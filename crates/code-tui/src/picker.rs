@@ -1166,6 +1166,7 @@ mod tests {
                     models: 1,
                     warning: None,
                     warning_detail: None,
+                    not_installed: false,
                 },
                 crate::engine::ProviderView {
                     id: "m-pending".into(),
@@ -1176,6 +1177,7 @@ mod tests {
                     models: 0,
                     warning: None,
                     warning_detail: None,
+                    not_installed: false,
                 },
                 crate::engine::ProviderView {
                     id: "harness:claude".into(),
@@ -1186,6 +1188,7 @@ mod tests {
                     models: 0,
                     warning: Some("not installed".into()),
                     warning_detail: None,
+                    not_installed: true,
                 },
                 crate::engine::ProviderView {
                     id: "harness:copilot".into(),
@@ -1196,6 +1199,7 @@ mod tests {
                     models: 1,
                     warning: None,
                     warning_detail: None,
+                    not_installed: false,
                 },
                 crate::engine::ProviderView {
                     id: "harness:agy".into(),
@@ -1206,6 +1210,7 @@ mod tests {
                     models: 1,
                     warning: None,
                     warning_detail: None,
+                    not_installed: false,
                 },
             ],
             ..Catalog::default()

@@ -1451,7 +1451,9 @@ impl App {
             let warned = self
                 .discovery_warned
                 .insert(p.id.clone(), p.warning.clone());
-            if warned != Some(p.warning.clone()) {
+            // Not installed is not a failure to fix: stay quiet (the warning
+            // is recorded above, so a later change still warns).
+            if !p.not_installed && warned != Some(p.warning.clone()) {
                 self.transcript.notice(
                     Level::Warn,
                     format!(
@@ -6166,6 +6168,54 @@ mod tests {
             ),
             "{shown:?}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_not_installed_harness_stays_quiet_but_an_installed_failure_warns() {
+        let (_dir, mut app) = discovering(&listing(r#"{"one":{}}"#), serde_json::json!({}));
+        discovered(&mut app).await;
+        app.catalog.providers.push(ProviderView {
+            id: "harness:agy".into(),
+            label: "agy (harness)".into(),
+            enabled: true,
+            is_harness: true,
+            discovers: true,
+            models: 0,
+            warning: Some("not installed".into()),
+            warning_detail: None,
+            not_installed: true,
+        });
+        app.catalog.providers.push(ProviderView {
+            id: "harness:claude".into(),
+            label: "claude (harness)".into(),
+            enabled: true,
+            is_harness: true,
+            discovers: true,
+            models: 0,
+            warning: Some("timed out".into()),
+            warning_detail: None,
+            not_installed: false,
+        });
+        app.model_notices();
+        let shown = notices(&app);
+        assert!(
+            shown.iter().all(|n| !n.contains("agy")),
+            "not-installed harness warned: {shown:?}"
+        );
+        assert!(
+            shown
+                .iter()
+                .any(|n| n
+                    .starts_with("warn: model discovery for claude (harness) failed: timed out")),
+            "installed-but-failing harness not warned: {shown:?}"
+        );
+        // A second pass stays quiet for both, as before.
+        let before = notices(&app).len();
+        app.model_notices();
+        assert_eq!(notices(&app).len(), before);
+        // The missing harness detail is retained for /model.
+        let agy = app.catalog.provider("harness:agy").unwrap();
+        assert_eq!(agy.failure().as_deref(), Some("not installed"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
