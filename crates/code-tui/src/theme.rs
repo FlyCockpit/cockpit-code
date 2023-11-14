@@ -134,8 +134,24 @@ pub fn theme() -> &'static Theme {
     THEME.get_or_init(|| Theme::new(true))
 }
 
-/// Resolve `auto|light|dark`. Auto uses `COLORFGBG`, then an OSC 11 background
-/// query to the terminal (raw mode must be on), then falls back to dark.
+/// How long the OSC 11 background probe may sit on the startup path. A
+/// terminal that answers does so within a few ms; bounding the probe keeps
+/// silent terminals off the critical path (measured: answered probes cost
+/// 0 ms even at 250 ms, so 50 ms loses nothing).
+const OSC_PROBE_MS: u64 = 50;
+
+/// Whether the terminal looks able to answer escape queries at all.
+pub(crate) fn term_capable() -> bool {
+    match std::env::var("TERM") {
+        Ok(t) => !t.is_empty() && t != "dumb",
+        Err(_) => false,
+    }
+}
+
+/// Resolve `auto|light|dark` without blocking on the terminal: explicit
+/// settings and `COLORFGBG` are instant; `auto` otherwise probes OSC 11,
+/// bounded to `OSC_PROBE_MS`, then falls back to dark. Keeping the probe
+/// synchronous preserves the keystrokes-ahead-of-the-reply handling below.
 /// Whether the theme is dark, plus any keystrokes the terminal query read
 /// ahead of its reply (typed before the UI was up; they go to the composer).
 pub fn detect_dark(setting: &str) -> (bool, Vec<u8>) {
@@ -148,6 +164,9 @@ pub fn detect_dark(setting: &str) -> (bool, Vec<u8>) {
         && let Some(bg) = v.rsplit(';').next().and_then(|s| s.parse::<u8>().ok())
     {
         return (!matches!(bg, 7 | 15), vec![]);
+    }
+    if !term_capable() {
+        return (true, vec![]);
     }
     let (luma, typed) = query_background();
     (luma.map(|l| l < 0.5).unwrap_or(true), typed)
@@ -177,7 +196,7 @@ fn query_background_into(typed: &mut Vec<u8>) -> Option<f32> {
     tty.write_all(b"\x1b]11;?\x1b\\").ok()?;
     tty.flush().ok()?;
     let mut buf = Vec::new();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(OSC_PROBE_MS);
     while std::time::Instant::now() < deadline {
         let mut chunk = [0u8; 64];
         match tty.read(&mut chunk) {
@@ -215,7 +234,13 @@ fn query_background_into(typed: &mut Vec<u8>) -> Option<f32> {
             return None;
         }
     }
-    let text = String::from_utf8_lossy(&buf);
+    parse_osc11_luma(&buf)
+}
+
+/// Luminance of an OSC 11 reply (`ESC ] 11 ; rgb:RR/GG/BB`), if it parses.
+#[cfg(unix)]
+fn parse_osc11_luma(reply: &[u8]) -> Option<f32> {
+    let text = String::from_utf8_lossy(reply);
     let rgb = text.split("rgb:").nth(1)?;
     let parts: Vec<f32> = rgb
         .split(['/', '\x07', '\x1b'])
@@ -230,6 +255,28 @@ fn query_background_into(typed: &mut Vec<u8>) -> Option<f32> {
         return None;
     }
     Some(0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2])
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn osc11_reply_luminance() {
+        assert_eq!(
+            parse_osc11_luma(b"\x1b]11;rgb:0000/0000/0000\x07"),
+            Some(0.0)
+        );
+        assert!(parse_osc11_luma(b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\").is_some_and(|l| l > 0.99));
+        assert_eq!(parse_osc11_luma(b"hello"), None);
+        assert_eq!(parse_osc11_luma(b"\x1b]11;rgb:ff/ff\x07"), None);
+    }
+
+    #[test]
+    fn explicit_themes_never_query() {
+        assert_eq!(detect_dark("light"), (false, vec![]));
+        assert_eq!(detect_dark("dark"), (true, vec![]));
+    }
 }
 
 #[cfg(windows)]

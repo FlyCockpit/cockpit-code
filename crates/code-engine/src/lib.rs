@@ -1150,16 +1150,16 @@ impl Session {
         // anywhere else means the name now leads elsewhere, or is gone.
         let moved = (saved != cwd).then(|| (saved, cwd.clone()));
         freeze_strict_tools(&mut journal, &store)?;
-        if journal.settings.lsp_servers.is_none() {
-            let resolved = lsp_defaults::resolve(&store.config().lsp, &cwd).servers;
-            if journal.is_persisted() && !journal.read_only {
-                journal.change_settings(
-                    vec![("lspServers".into(), serde_json::json!(resolved))],
-                    |_, _| None,
-                )?;
-            } else {
-                journal.settings.lsp_servers = Some(resolved);
-            }
+        // Cheap defaults so a session is usable before detection completes:
+        // an empty server set now, the real walk on a background task.
+        let mut lsp_detection_pending: Option<lsp_defaults::Partial> = None;
+        if journal.settings.lsp_servers.is_none()
+            && let Some(partial) = lsp_defaults::stage_one(&store.config().lsp)
+        {
+            // Empty set, not persisted: a crash before the background walk
+            // finishes leaves the session unresolved, so the next open retries.
+            journal.settings.lsp_servers = Some(Default::default());
+            lsp_detection_pending = Some(partial);
         }
         if journal.settings.shells.is_none() {
             let resolved = tools::Shells::resolve();
@@ -1350,10 +1350,64 @@ impl Session {
         session.watch_mail_turns();
         session.watch_heartbeats();
         session.refresh_discovery();
+        if let Some(partial) = lsp_detection_pending {
+            session.detect_lsp_servers(partial);
+        }
         if let Some(id) = &safety {
             session.control.discover_safety(id);
         }
         Ok(session)
+    }
+
+    /// Finish LSP detection off the startup path: the tree walk runs in the
+    /// background, then the servers persist exactly as a synchronous resolve
+    /// would have written them and frontends are told to re-read.
+    fn detect_lsp_servers(&self, partial: lsp_defaults::Partial) {
+        let Some(runtime) = tokio::runtime::Handle::try_current().ok() else {
+            // No runtime: leave `lspServers` unresolved so the next open
+            // retries detection instead of freezing an empty set.
+            self.control.journal.lock().unwrap().settings.lsp_servers = None;
+            return;
+        };
+        let control = Arc::downgrade(&self.control);
+        let cwd = self.control.journal.lock().unwrap().header.cwd.clone();
+        runtime.spawn(async move {
+            let detection =
+                tokio::task::spawn_blocking(move || lsp_defaults::finish(partial, &cwd))
+                    .await
+                    .unwrap_or_else(|_| lsp_defaults::Detection::default());
+            let Some(control) = control.upgrade() else {
+                return;
+            };
+            let mut journal = control.journal.lock().unwrap();
+            if journal
+                .settings
+                .lsp_servers
+                .as_ref()
+                .is_some_and(|s| !s.is_empty())
+            {
+                // A turn already started and froze its own servers: theirs win.
+                return;
+            }
+            let value = serde_json::json!(detection.servers);
+            if journal.is_persisted() && !journal.read_only {
+                // Same write a synchronous resolve made; failures only lose
+                // the freeze, the next open re-runs detection.
+                let _ = journal.change_settings(vec![("lspServers".into(), value)], |_, _| None);
+            } else {
+                journal.settings.lsp_servers = Some(detection.servers.clone());
+            }
+            drop(journal);
+            // The live manager holds the opening empty set: adopt the
+            // resolution so navigation, post-write diagnostics and the tool's
+            // availability (already broadcast by `DiscoveryUpdated`) work
+            // without a restart.
+            control.lsp.adopt(detection.servers.clone());
+            control.emit(EngineEvent::DiscoveryUpdated {
+                errors: detection.hints,
+            });
+            control.changed.notify_waiters();
+        });
     }
     fn apply_options(&self, options: SessionOptions) -> Result<(), EngineError> {
         if let Some(host) = options.harness_host {
@@ -5320,6 +5374,91 @@ mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A new session never walks the tree on the opening path: the empty LSP
+    /// set is replaced in the background, and a persisted session then holds
+    /// the same resolution a synchronous one would have written.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lsp_detection_finishes_after_the_session_opens() {
+        use std::time::Duration;
+        let (_temp, store) = crate::test_support::store(serde_json::json!({}));
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::write(cwd.path().join("sample.demo"), "x").unwrap();
+        let store = {
+            let mut config = serde_json::to_value(store.config()).unwrap_or_default();
+            config["lsp"] = serde_json::json!({"demo": {
+                "command": "/bin/true", "fileGlobs": ["*.demo"], "rootMarkers": []
+            }});
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+            code_config::ConfigStore::load(code_config::Directories {
+                config: dir.path().to_owned(),
+                data: dir.path().join("data"),
+                cache: dir.path().join("cache"),
+            })
+            .unwrap()
+        };
+        let session = Session::create(store, cwd.path().to_owned(), Default::default()).unwrap();
+        // Immediately after the open, the walk has not run yet.
+        assert!(session.settings().lsp_servers.is_some_and(|s| s.is_empty()));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let resolved = session
+                .settings()
+                .lsp_servers
+                .is_some_and(|s| s.contains_key("demo"));
+            if resolved {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "background LSP detection never finished"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The resolution matches a synchronous resolve of the same config.
+        let servers = session.settings().lsp_servers.unwrap();
+        let demo = &servers["demo"];
+        assert_eq!(demo.command, "/bin/true");
+        assert_eq!(demo.file_globs, vec!["*.demo".to_string()]);
+        // The live manager adopted it: the tool exists in definitions and the
+        // manager can route a matching file to the detected server.
+        assert!(session.control.lsp.available());
+        let (language, adopted) = session
+            .control
+            .lsp
+            .select(&serde_json::json!({}), &cwd.path().join("sample.demo"))
+            .expect("detected server must route");
+        assert_eq!(language, "demo");
+        assert_eq!(adopted.command, "/bin/true");
+        // Adopting again cannot replace a settled non-empty set.
+        session.control.lsp.adopt(Default::default());
+        assert!(session.control.lsp.available());
+        session.shutdown().await.unwrap();
+    }
+
+    /// The deferral also keeps a tree whose ignore file blocks the walker
+    /// from stalling the open itself.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_blocked_tree_does_not_stall_the_session_open() {
+        use std::time::{Duration, Instant};
+        let tree = crate::tools::ignore_files::tests::blocking_tree();
+        let (_temp, store) = crate::test_support::store(serde_json::json!({
+            "lsp": {"demo": {"command": "/bin/true", "fileGlobs": ["*.demo"], "rootMarkers": []}}
+        }));
+        let started = Instant::now();
+        let session = Session::create(store, tree.path().to_owned(), Default::default()).unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "the open stalled on the tree walk: {elapsed:?}"
+        );
+        // Usable at once: the empty set answers until detection settles.
+        assert!(session.settings().lsp_servers.is_some_and(|s| s.is_empty()));
+        session.shutdown().await.unwrap();
+    }
 
     #[cfg(unix)]
     #[tokio::test]

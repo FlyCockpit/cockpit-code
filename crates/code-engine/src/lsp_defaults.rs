@@ -14,12 +14,19 @@ struct DefaultServer {
     alternatives: Vec<String>,
     install: String,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Detection {
     pub servers: BTreeMap<String, LspServer>,
     pub hints: Vec<String>,
     pub scan_truncated: bool,
+}
+
+/// Candidate servers from [`stage_one`], waiting for the tree walk.
+#[derive(Clone)]
+pub struct Partial {
+    candidates: BTreeMap<String, LspServer>,
+    hints: Vec<String>,
 }
 #[cfg(unix)]
 fn executable(command: &str) -> bool {
@@ -68,11 +75,21 @@ fn matches(server: &LspServer, path: &Path) -> bool {
 }
 /// Never downloads or starts a server. Only executable binaries and observed project languages qualify.
 pub fn resolve(config: &LspConfig, cwd: &Path) -> Detection {
+    match stage_one(config) {
+        Some(partial) => finish(partial, cwd),
+        None => Detection::default(),
+    }
+}
+
+/// Everything except the tree walk: candidate servers patched with `config`.
+/// Returns `None` when no configured candidate can ever match a project file
+/// (only globs add servers), so the walk is not needed.
+pub fn stage_one(config: &LspConfig) -> Option<Partial> {
     let defaults: BTreeMap<String, DefaultServer> =
         serde_json::from_str(include_str!("builtin/lsp-defaults.json"))
             .expect("builtin LSP defaults");
     let mut candidates = BTreeMap::new();
-    let mut hints = Vec::new();
+    let hints = Vec::new();
     for (id, default) in &defaults {
         let mut server = default.server.clone();
         if !executable(&server.command)
@@ -103,6 +120,33 @@ pub fn resolve(config: &LspConfig, cwd: &Path) -> Detection {
             server.root_markers.clone_from(v);
         }
     }
+    let empty = candidates
+        .values()
+        .all(|server| server.file_globs.is_empty());
+    if empty {
+        // With no globs to match, the walk cannot add a server.
+        return None;
+    }
+    Some(Partial { candidates, hints })
+}
+
+fn install_hint(id: &str) -> String {
+    let defaults: BTreeMap<String, DefaultServer> =
+        serde_json::from_str(include_str!("builtin/lsp-defaults.json"))
+            .expect("builtin LSP defaults");
+    defaults
+        .get(id)
+        .map(|d| d.install.as_str())
+        .unwrap_or("Install the configured language server and put its command on PATH")
+        .to_string()
+}
+/// Walks the working tree once to see which languages are present.
+pub fn finish(partial: Partial, cwd: &Path) -> Detection {
+    let Partial {
+        candidates,
+        mut hints,
+        ..
+    } = partial;
     let mut observed = std::collections::BTreeSet::new();
     let mut count = 0;
     let mut scan_truncated = false;
@@ -140,10 +184,7 @@ pub fn resolve(config: &LspConfig, cwd: &Path) -> Detection {
         if executable(&server.command) {
             servers.insert(id, server);
         } else {
-            let install = defaults
-                .get(&id)
-                .map(|d| d.install.as_str())
-                .unwrap_or("Install the configured language server and put its command on PATH");
+            let install = install_hint(&id);
             hints.push(format!("{id}: {} unavailable. {install}", server.command));
         }
     }
@@ -159,6 +200,58 @@ mod tests {
     use super::*;
     use ignore_files::tests::{blocking_tree, in_time};
 
+    fn config_with(servers: &str) -> LspConfig {
+        serde_json::from_str::<LspConfig>(servers).expect("lsp config")
+    }
+
+    #[test]
+    fn stage_one_without_globs_needs_no_walk() {
+        // Every builtin candidate disabled: no candidate carries file globs,
+        // so no tree walk can ever add a server.
+        let defaults: BTreeMap<String, serde_json::Value> =
+            serde_json::from_str(include_str!("builtin/lsp-defaults.json")).expect("defaults");
+        let mut disabled = serde_json::Map::new();
+        for id in defaults.keys() {
+            disabled.insert(id.clone(), serde_json::json!({"enabled": false}));
+        }
+        let config: LspConfig =
+            serde_json::from_value(serde_json::Value::Object(disabled)).expect("lsp config");
+        assert!(stage_one(&config).is_none());
+        let detection = resolve(&config, std::path::Path::new("/"));
+        assert!(detection.servers.is_empty());
+        assert!(detection.hints.is_empty());
+        assert!(!detection.scan_truncated);
+    }
+
+    #[test]
+    fn stage_one_with_globs_defers_only_the_walk() {
+        let config = config_with(
+            r#"{"demo":{"command":"/bin/true","fileGlobs":["*.demo"],"rootMarkers":[]}}"#,
+        );
+        let partial = stage_one(&config).expect("walk needed");
+        // The candidate survives the split and the walk still finds it.
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("sample.demo"), "x").unwrap();
+        let detection = finish(partial, temp.path());
+        assert_eq!(detection.servers.len(), 1);
+        assert!(detection.servers.contains_key("demo"));
+        assert!(detection.hints.is_empty());
+    }
+
+    #[test]
+    fn a_missing_language_server_becomes_a_hint() {
+        let config = config_with(
+            r#"{"demo":{"command":"/nonexistent-ls-xyz","fileGlobs":["*.demo"],"rootMarkers":[]}}"#,
+        );
+        let partial = stage_one(&config).expect("walk needed");
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("sample.demo"), "x").unwrap();
+        let detection = finish(partial, temp.path());
+        assert!(detection.servers.is_empty());
+        assert_eq!(detection.hints.len(), 1);
+        assert!(detection.hints[0].starts_with("demo: /nonexistent-ls-xyz unavailable."));
+    }
+
     #[test]
     fn an_ignore_file_that_blocks_cannot_hang_the_detection() {
         let temp = blocking_tree();
@@ -166,5 +259,20 @@ mod tests {
             let found = resolve(&LspConfig::default(), temp.path());
             assert!(found.scan_truncated);
         });
+    }
+
+    #[test]
+    fn a_user_override_keeps_the_builtin_globs_so_the_walk_is_needed() {
+        // Patching a builtin's command does not clear its file globs: the
+        // split must still hand the candidates to the tree walk.
+        let config = config_with(r#"{"demo":{"command":"/bin/true"}}"#);
+        let partial = stage_one(&config).expect("walk needed");
+        assert!(!partial.candidates.is_empty());
+        // An empty tree observes nothing, so nothing qualifies.
+        let temp = tempfile::tempdir().unwrap();
+        let detection = finish(partial, temp.path());
+        assert!(detection.servers.is_empty());
+        assert!(detection.hints.is_empty());
+        assert!(!detection.scan_truncated);
     }
 }
