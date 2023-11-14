@@ -204,6 +204,22 @@ mod tests {
         serde_json::from_str::<LspConfig>(servers).expect("lsp config")
     }
 
+    /// A command that exists on every runner (macOS has no /bin/true); the
+    /// detection never starts it, it only checks that it is present.
+    fn portable_command() -> String {
+        std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn demo_config() -> LspConfig {
+        serde_json::from_value(serde_json::json!({"demo": {
+            "command": portable_command(), "fileGlobs": ["*.demo"], "rootMarkers": []
+        }}))
+        .expect("lsp config")
+    }
+
     #[test]
     fn stage_one_without_globs_needs_no_walk() {
         // Every builtin candidate disabled: no candidate carries file globs,
@@ -225,10 +241,7 @@ mod tests {
 
     #[test]
     fn stage_one_with_globs_defers_only_the_walk() {
-        let config = config_with(
-            r#"{"demo":{"command":"/bin/true","fileGlobs":["*.demo"],"rootMarkers":[]}}"#,
-        );
-        let partial = stage_one(&config).expect("walk needed");
+        let partial = stage_one(&demo_config()).expect("walk needed");
         // The candidate survives the split and the walk still finds it.
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(temp.path().join("sample.demo"), "x").unwrap();

@@ -1150,16 +1150,36 @@ impl Session {
         // anywhere else means the name now leads elsewhere, or is gone.
         let moved = (saved != cwd).then(|| (saved, cwd.clone()));
         freeze_strict_tools(&mut journal, &store)?;
-        // Cheap defaults so a session is usable before detection completes:
-        // an empty server set now, the real walk on a background task.
+        // Stage one resolves the candidate set without a tree walk. A `None`
+        // means no candidate carries file globs, so the walk cannot add a
+        // server: the empty set is frozen immediately (persisted exactly as
+        // a synchronous resolve would write it), never re-resolved against
+        // a later config. A `Some` starts empty so the session is usable
+        // now, and the real walk runs on a background task.
         let mut lsp_detection_pending: Option<lsp_defaults::Partial> = None;
-        if journal.settings.lsp_servers.is_none()
-            && let Some(partial) = lsp_defaults::stage_one(&store.config().lsp)
-        {
-            // Empty set, not persisted: a crash before the background walk
-            // finishes leaves the session unresolved, so the next open retries.
-            journal.settings.lsp_servers = Some(Default::default());
-            lsp_detection_pending = Some(partial);
+        if journal.settings.lsp_servers.is_none() {
+            match lsp_defaults::stage_one(&store.config().lsp) {
+                Some(partial) => {
+                    // Empty set, not persisted: a crash before the background
+                    // walk finishes leaves the session unresolved, so the
+                    // next open retries.
+                    journal.settings.lsp_servers = Some(Default::default());
+                    lsp_detection_pending = Some(partial);
+                }
+                None => {
+                    // The resolution is complete: freeze the empty set
+                    // through the same path a synchronous resolve used.
+                    let resolved = lsp_defaults::Detection::default().servers;
+                    if journal.is_persisted() && !journal.read_only {
+                        journal.change_settings(
+                            vec![("lspServers".into(), serde_json::json!(resolved))],
+                            |_, _| None,
+                        )?;
+                    } else {
+                        journal.settings.lsp_servers = Some(resolved);
+                    }
+                }
+            }
         }
         if journal.settings.shells.is_none() {
             let resolved = tools::Shells::resolve();
@@ -1389,20 +1409,26 @@ impl Session {
                 // A turn already started and froze its own servers: theirs win.
                 return;
             }
-            let value = serde_json::json!(detection.servers);
+            // The live manager holds the opening empty set: adopt the
+            // resolution before any persist attempt so navigation, post-write
+            // diagnostics and the tool's availability work without a restart.
+            control.lsp.adopt(detection.servers.clone());
+            // Resolve in memory exactly as a synchronous resolve would have,
+            // then persist best-effort. A failed write leaves `lspServers`
+            // unresolved, so the next open retries detection instead of
+            // freezing an empty set behind the session.
             if journal.is_persisted() && !journal.read_only {
-                // Same write a synchronous resolve made; failures only lose
-                // the freeze, the next open re-runs detection.
-                let _ = journal.change_settings(vec![("lspServers".into(), value)], |_, _| None);
+                let value = serde_json::json!(detection.servers);
+                if journal
+                    .change_settings(vec![("lspServers".into(), value)], |_, _| None)
+                    .is_err()
+                {
+                    journal.settings.lsp_servers = None;
+                }
             } else {
                 journal.settings.lsp_servers = Some(detection.servers.clone());
             }
             drop(journal);
-            // The live manager holds the opening empty set: adopt the
-            // resolution so navigation, post-write diagnostics and the tool's
-            // availability (already broadcast by `DiscoveryUpdated`) work
-            // without a restart.
-            control.lsp.adopt(detection.servers.clone());
             control.emit(EngineEvent::DiscoveryUpdated {
                 errors: detection.hints,
             });
@@ -5385,10 +5411,13 @@ mod tests {
         let (_temp, store) = crate::test_support::store(serde_json::json!({}));
         let cwd = tempfile::tempdir().unwrap();
         std::fs::write(cwd.path().join("sample.demo"), "x").unwrap();
+        // A binary that exists on every runner (macOS has no /bin/true): never
+        // started, only checked for presence by the detection.
+        let command = std::env::current_exe().unwrap();
         let store = {
             let mut config = serde_json::to_value(store.config()).unwrap_or_default();
             config["lsp"] = serde_json::json!({"demo": {
-                "command": "/bin/true", "fileGlobs": ["*.demo"], "rootMarkers": []
+                "command": command, "fileGlobs": ["*.demo"], "rootMarkers": []
             }});
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
@@ -5420,7 +5449,7 @@ mod tests {
         // The resolution matches a synchronous resolve of the same config.
         let servers = session.settings().lsp_servers.unwrap();
         let demo = &servers["demo"];
-        assert_eq!(demo.command, "/bin/true");
+        assert_eq!(demo.command, command);
         assert_eq!(demo.file_globs, vec!["*.demo".to_string()]);
         // The live manager adopted it: the tool exists in definitions and the
         // manager can route a matching file to the detected server.
@@ -5431,11 +5460,89 @@ mod tests {
             .select(&serde_json::json!({}), &cwd.path().join("sample.demo"))
             .expect("detected server must route");
         assert_eq!(language, "demo");
-        assert_eq!(adopted.command, "/bin/true");
+        assert_eq!(adopted.command, command);
         // Adopting again cannot replace a settled non-empty set.
         session.control.lsp.adopt(Default::default());
         assert!(session.control.lsp.available());
         session.shutdown().await.unwrap();
+    }
+
+    /// A session created with every builtin LSP server disabled resolves to
+    /// the empty set, and that resolution is frozen: resuming later against a
+    /// config that enables a glob-carrying server must not adopt it, exactly
+    /// like a synchronous resolve would never have found it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_empty_lsp_resolution_is_frozen_across_a_resume() {
+        let disabled: serde_json::Map<String, serde_json::Value> = {
+            let defaults: std::collections::BTreeMap<String, serde_json::Value> =
+                serde_json::from_str(include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/src/builtin/lsp-defaults.json"
+                )))
+                .expect("defaults");
+            defaults
+                .keys()
+                .map(|id| (id.clone(), serde_json::json!({"enabled": false})))
+                .collect()
+        };
+        // One home, two configs: `store` rewrites config.json in place.
+        let home = tempfile::tempdir().unwrap();
+        let (config_dir, data_dir, cache_dir) = (
+            home.path().join("config"),
+            home.path().join("data"),
+            home.path().join("cache"),
+        );
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let store = |lsp: serde_json::Value| {
+            std::fs::write(
+                config_dir.join("config.json"),
+                crate::test_support::session_config(serde_json::json!({"lsp": lsp})).to_string(),
+            )
+            .unwrap();
+            code_config::ConfigStore::load(code_config::Directories {
+                config: config_dir.clone(),
+                data: data_dir.clone(),
+                cache: cache_dir.clone(),
+            })
+            .unwrap()
+        };
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::write(cwd.path().join("sample.demo"), "x").unwrap();
+        let session = Session::create(
+            store(disabled.into()),
+            cwd.path().to_owned(),
+            Default::default(),
+        )
+        .unwrap();
+        assert!(
+            session
+                .settings()
+                .lsp_servers
+                .is_some_and(|servers| servers.is_empty()),
+            "the empty resolution must be frozen at creation"
+        );
+        let id = session.id();
+        session.rename("persist").unwrap();
+        session.shutdown().await.unwrap();
+
+        // The frozen empty set is on disk; the config now carries a
+        // glob-carrying candidate that matches the cwd.
+        let resumed = Session::resume(
+            store(serde_json::json!({
+                "demo": {"command": std::env::current_exe().unwrap(), "fileGlobs": ["*.demo"], "rootMarkers": []}
+            })),
+            &id,
+            SessionOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            resumed.settings().lsp_servers,
+            Some(Default::default()),
+            "a glob-carrying config must not be adopted into a session created with no candidates"
+        );
+        assert!(!resumed.control.lsp.available());
+        resumed.shutdown().await.unwrap();
     }
 
     /// The deferral also keeps a tree whose ignore file blocks the walker
@@ -5446,7 +5553,7 @@ mod tests {
         use std::time::{Duration, Instant};
         let tree = crate::tools::ignore_files::tests::blocking_tree();
         let (_temp, store) = crate::test_support::store(serde_json::json!({
-            "lsp": {"demo": {"command": "/bin/true", "fileGlobs": ["*.demo"], "rootMarkers": []}}
+            "lsp": {"demo": {"command": std::env::current_exe().unwrap(), "fileGlobs": ["*.demo"], "rootMarkers": []}}
         }));
         let started = Instant::now();
         let session = Session::create(store, tree.path().to_owned(), Default::default()).unwrap();

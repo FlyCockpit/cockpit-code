@@ -703,8 +703,12 @@ mod tests {
                 .unwrap();
         let id = {
             let mut journal = session.control.journal.lock().unwrap();
-            journal.settings.shells = Some(serde_json::from_value(frozen.clone()).unwrap());
-            journal.ensure_persisted().unwrap();
+            // Persisted through change_settings like every real freeze: the
+            // background LSP detection appends its own envelope and must not
+            // resurrect this test's in-memory pokes from stale settings.json.
+            journal
+                .change_settings(vec![("shells".into(), frozen.clone())], |_, _| None)
+                .unwrap();
             journal.header.id.clone()
         };
         {
@@ -742,8 +746,13 @@ mod tests {
         {
             // A default PowerShell is reviewed like a named one.
             let powershell = json!([["pwsh", "/bin/sh"]]);
-            session.control.journal.lock().unwrap().settings.shells =
-                Some(serde_json::from_value(powershell).unwrap());
+            session
+                .control
+                .journal
+                .lock()
+                .unwrap()
+                .change_settings(vec![("shells".into(), powershell)], |_, _| None)
+                .unwrap();
             let state = session.state.lock().await;
             let call = crate::schema::ToolCall {
                 id: "call-2".into(),
@@ -759,15 +768,32 @@ mod tests {
                 "{}",
                 output.output
             );
-            session.control.journal.lock().unwrap().settings.shells =
-                Some(serde_json::from_value(frozen.clone()).unwrap());
+            session
+                .control
+                .journal
+                .lock()
+                .unwrap()
+                .change_settings(vec![("shells".into(), frozen.clone())], |_, _| None)
+                .unwrap();
         }
         session.shutdown().await.unwrap();
-        let session = crate::Session::resume(store, &id, Default::default()).unwrap();
+        let session = crate::Session::resume(store.clone(), &id, Default::default()).unwrap();
         assert_eq!(
             serde_json::to_value(session.control.shells()).unwrap(),
             frozen
         );
+        // The freeze was durable: no later background write resurrected the
+        // review-only pwsh interlude into the resumed session's settings.
+        let text = std::fs::read_to_string(
+            store
+                .directories()
+                .data
+                .join("sessions")
+                .join(&id)
+                .join("settings.json"),
+        )
+        .unwrap();
+        assert!(!text.contains("pwsh"), "{text}");
         session.shutdown().await.unwrap();
     }
 
