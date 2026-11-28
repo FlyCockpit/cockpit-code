@@ -28,8 +28,8 @@
 use std::io::Cursor;
 
 use brush_parser::ast::{
-    self, Command, CommandPrefixOrSuffixItem, CompoundCommand, IoFileRedirectTarget, IoRedirect,
-    Pipeline, SimpleCommand, SourceLocation,
+    self, Command, CommandPrefixOrSuffixItem, CompoundCommand, IoRedirect, Pipeline, SimpleCommand,
+    SourceLocation,
 };
 use brush_parser::{Parser, ParserOptions};
 
@@ -161,7 +161,7 @@ pub enum Classification {
     Parsed {
         simple_commands: Vec<SimpleCommandInfo>,
         /// True if the source was compound (chained/piped/grouped/
-        /// backgrounded/redirected/substituted) rather than one bare
+        /// backgrounded/redirected/substituted/assignment-prefixed) rather than one bare
         /// simple command. Surfaced for callers that want to message it.
         compound: bool,
     },
@@ -378,67 +378,49 @@ impl Decomposer {
     /// marks the source compound (a substituted program isn't statically
     /// knowable) but the outer program is still keyed and evaluated.
     fn push_simple(&mut self, sc: &SimpleCommand) {
-        // Prefix items are assignments / redirects only (the grammar
-        // never puts the command name in the prefix); a redirect target
-        // or assignment value can carry a substitution, so scan them.
-        if let Some(prefix) = &sc.prefix {
-            self.note_prefix_or_suffix(&prefix.0);
+        // Prefix items are assignments / redirects only. Every one
+        // changes execution context or I/O, with or without substitution.
+        if sc
+            .prefix
+            .as_ref()
+            .is_some_and(|prefix| !prefix.0.is_empty())
+        {
+            self.note_effect();
         }
         let Some(name_word) = &sc.word_or_name else {
             // No program word — a commandless line still executes: a
             // redirect (`>out`, `FOO=bar >out`) opens/truncates a file,
             // and a bare assignment (`FOO=bar`, `PATH=/evil/bin`,
             // `PROMPT_COMMAND=…`) mutates interactive-shell state. The
-            // prefix scan above already recorded prefix redirects and
+            // prefix check above already recorded prefix redirects and
             // assignments; the grammar never produces a suffix without a
             // program word, but scanning it keeps that true by
             // construction instead of by assumption.
             if let Some(suffix) = &sc.suffix {
-                self.note_prefix_or_suffix(&suffix.0);
+                self.note_suffix(&suffix.0);
             }
             return;
         };
         let program = name_word.value.clone();
-        let executable = normalize_executable_word(&program);
-        let normalized_program = executable
-            .normalized
-            .clone()
-            .unwrap_or_else(|| program.clone());
-        if word_has_substitution(&program) || !executable.persistable {
+        let literal_program = normalize_literal_word(&program);
+        let dynamic_program = literal_program
+            .as_ref()
+            .is_none_or(|p| p.is_empty() || p.chars().any(char::is_whitespace));
+        let normalized_program = literal_program.unwrap_or_else(|| program.clone());
+        if word_has_substitution(&program) || dynamic_program {
             self.compound = true;
         }
 
-        // First subcommand token: the first suffix *word* that is a clean
-        // bare identifier (`pr`, `push`, `build`) — not an option
-        // (`-x`/`--flag`), not a quoted string, not a path operand
-        // (`/tmp`, `./x`, `a/b`), not anything carrying shell
-        // metacharacters. This keys `gh pr`, `git push`, `cargo build`
-        // while leaving `cd /tmp`, `echo "a && b"`, `cat file.txt` keyed
-        // on `argv[0]` alone: those first args are *operands*, not
-        // subcommands, and a narrower key (no subcommand) is the safe
-        // direction. `ls -la` and `./script` likewise have no subcommand.
+        // Keep source argv for display/path policy, but make semantic
+        // decisions on quote/escape-reduced literals. Otherwise '--hard'
+        // can evade risk checks and borrow an ordinary git reset grant.
         let mut args = Vec::new();
-        let mut subcommand = None;
-        let mut saw_first_non_option = false;
         if let Some(suffix) = &sc.suffix {
-            self.note_prefix_or_suffix(&suffix.0);
+            self.note_suffix(&suffix.0);
             for item in &suffix.0 {
                 match item {
-                    CommandPrefixOrSuffixItem::Word(w) => {
-                        args.push(w.value.clone());
-                        // Stop at the first non-option word: if it's a clean
-                        // subcommand token, take it; otherwise the command has
-                        // no subcommand (its first operand is a value, not a
-                        // verb). Either way we don't scan further — a later
-                        // bare word is an argument to this operand.
-                        if !saw_first_non_option && !w.value.starts_with('-') {
-                            saw_first_non_option = true;
-                            if is_subcommand_token(&w.value) {
-                                subcommand = Some(w.value.clone());
-                            }
-                        }
-                    }
-                    CommandPrefixOrSuffixItem::AssignmentWord(_, w) => {
+                    CommandPrefixOrSuffixItem::Word(w)
+                    | CommandPrefixOrSuffixItem::AssignmentWord(_, w) => {
                         args.push(w.value.clone());
                     }
                     _ => {}
@@ -446,22 +428,40 @@ impl Decomposer {
             }
         }
 
-        let wrapper = !executable.persistable
+        let literal_args = args
+            .iter()
+            .map(|arg| normalize_literal_word(arg))
+            .collect::<Option<Vec<_>>>();
+        let risk_args = literal_args.as_deref().unwrap_or(&args);
+        // The first non-option operand is a subcommand only when it is
+        // an identifier. Never skip a path/value to key on a later word.
+        let subcommand = risk_args
+            .iter()
+            .find(|arg| !arg.starts_with('-'))
+            .filter(|arg| is_subcommand_token(arg))
+            .cloned();
+        let wrapper = dynamic_program
             || is_wrapper(&normalized_program)
             || is_privileged_non_persistable(&normalized_program);
-        let risk = classify_risk(
+        let mut risk = classify_risk(
             &normalized_program,
             subcommand.as_deref(),
-            &args,
+            risk_args,
             wrapper,
-            !executable.persistable,
+            dynamic_program,
         );
+        if literal_args.is_none() {
+            self.compound = true;
+            risk.tier = RiskTier::Dynamic;
+            risk.reasons.push("dynamic command arguments".into());
+        }
         let substitution_sources: Vec<String> = std::iter::once(program.as_str())
             .chain(args.iter().map(String::as_str))
             .flat_map(command_substitutions)
             .collect();
 
-        let execution_bearing_option = has_execution_bearing_option(&args, &normalized_program);
+        let execution_bearing_option =
+            has_execution_bearing_option(risk_args, program_basename(&normalized_program));
         // Source span of this simple command within the original string,
         // from the AST's `SourceLocation`. `index` counts chars (the
         // tokenizer advances it once per `char`), so the range slices a
@@ -502,51 +502,36 @@ impl Decomposer {
         }
     }
 
-    /// Scan prefix/suffix items: a redirect to a process-substitution, or
-    /// a word/assignment carrying `$(...)`/backticks, means a dynamic
-    /// program — mark compound (forces a prompt, never auto-granted).
-    fn note_prefix_or_suffix(&mut self, items: &[CommandPrefixOrSuffixItem]) {
+    /// Suffix assignments are argv operands (`dd of=out`), not environment
+    /// prefixes. Scan them like words; redirects always carry I/O effects.
+    fn note_suffix(&mut self, items: &[CommandPrefixOrSuffixItem]) {
         for item in items {
             match item {
-                CommandPrefixOrSuffixItem::Word(w) => {
+                CommandPrefixOrSuffixItem::Word(w)
+                | CommandPrefixOrSuffixItem::AssignmentWord(_, w) => {
                     if word_has_substitution(&w.value) {
                         self.compound = true;
                     }
                 }
-                CommandPrefixOrSuffixItem::AssignmentWord(_, w) => {
-                    // Assignments are effects even without substitution:
-                    // they mutate interactive-shell state. `PROMPT_COMMAND=…`
-                    // runs at the next prompt; `PATH=/evil/bin` redirects
-                    // later commands to attacker-controlled executables.
-                    self.effects_only = true;
-                    if word_has_substitution(&w.value) {
-                        self.compound = true;
-                    }
-                }
+                CommandPrefixOrSuffixItem::IoRedirect(_) => self.note_effect(),
                 CommandPrefixOrSuffixItem::ProcessSubstitution(_, _) => {
                     self.compound = true;
                 }
-                CommandPrefixOrSuffixItem::IoRedirect(redir) => self.note_one_redirect(redir),
             }
         }
     }
 
     fn note_redirects(&mut self, redirects: &[IoRedirect]) {
-        for redir in redirects {
-            self.note_one_redirect(redir);
+        if !redirects.is_empty() {
+            self.note_effect();
         }
     }
 
-    fn note_one_redirect(&mut self, redir: &IoRedirect) {
-        // Every I/O redirect is an effect (opens, truncates, or creates a
-        // file; reads a descriptor) even on a line with no program word:
-        // `>important-file` executes a filesystem mutation with no
-        // program token at all. Recorded so "decomposed to no simple
-        // command" can never be read as "no effect".
+    fn note_effect(&mut self) {
+        // Keep commandless effects out of Empty, and effects attached to
+        // a runnable command out of the bare-command approval/grant path.
         self.effects_only = true;
-        if let IoRedirect::File(_, _, IoFileRedirectTarget::ProcessSubstitution(_, _)) = redir {
-            self.compound = true;
-        }
+        self.compound = true;
     }
 }
 
@@ -679,15 +664,9 @@ fn program_basename(program: &str) -> &str {
     program.rsplit(['/', '\\']).next().unwrap_or(program)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ExecutableWord {
-    normalized: Option<String>,
-    persistable: bool,
-}
-
-/// Reduce static shell quoting/escaping in argv[0]. Anything requiring shell
-/// expansion is dynamic and must not become a persistent approval key.
-fn normalize_executable_word(word: &str) -> ExecutableWord {
+/// Reduce literal shell quoting/escaping without performing expansion.
+/// Unknown expansion must never hide flags behind an ordinary grant.
+fn normalize_literal_word(word: &str) -> Option<String> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum State {
         Normal,
@@ -706,18 +685,10 @@ fn normalize_executable_word(word: &str) -> ExecutableWord {
                 '\\' => match chars.next() {
                     Some('\n') => {}
                     Some(next) => out.push(next),
-                    None => {
-                        return ExecutableWord {
-                            normalized: None,
-                            persistable: false,
-                        };
-                    }
+                    None => return None,
                 },
                 '$' | '`' | '*' | '?' | '[' | ']' | '{' | '}' | '~' => {
-                    return ExecutableWord {
-                        normalized: None,
-                        persistable: false,
-                    };
+                    return None;
                 }
                 _ => out.push(ch),
             },
@@ -728,10 +699,7 @@ fn normalize_executable_word(word: &str) -> ExecutableWord {
             State::Double => match ch {
                 '"' => state = State::Normal,
                 '$' | '`' => {
-                    return ExecutableWord {
-                        normalized: None,
-                        persistable: false,
-                    };
+                    return None;
                 }
                 '\\' => match chars.next() {
                     Some('\n') => {}
@@ -740,24 +708,14 @@ fn normalize_executable_word(word: &str) -> ExecutableWord {
                         out.push('\\');
                         out.push(next);
                     }
-                    None => {
-                        return ExecutableWord {
-                            normalized: None,
-                            persistable: false,
-                        };
-                    }
+                    None => return None,
                 },
                 _ => out.push(ch),
             },
         }
     }
 
-    let persistable =
-        state == State::Normal && !out.is_empty() && !out.chars().any(char::is_whitespace);
-    ExecutableWord {
-        normalized: persistable.then_some(out),
-        persistable,
-    }
+    (state == State::Normal).then_some(out)
 }
 
 fn classify_risk(
