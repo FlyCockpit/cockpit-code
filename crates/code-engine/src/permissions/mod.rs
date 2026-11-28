@@ -1,5 +1,7 @@
 //! Session-only policy and no-history model safety gate, lifted from Cockpit with DB/redaction removed.
 pub mod classify;
+#[cfg(test)]
+mod tests;
 use crate::{
     Control,
     model::Model,
@@ -156,7 +158,9 @@ fn command_key(operation: &PreparedOperation) -> Option<String> {
         return None;
     }
     let c = &simple_commands[0];
-    if c.wrapper || c.execution_bearing_option {
+    // Broad program/subcommand grants are only safe for ordinary commands.
+    // Redirects and assignments already fail the compound check above.
+    if c.wrapper || c.execution_bearing_option || c.risk.tier != classify::RiskTier::Ordinary {
         return None;
     }
     Some(format!(
@@ -203,16 +207,14 @@ fn grant_key(operation: &PreparedOperation) -> Option<String> {
             operation.call.arguments["tool"].as_str()?
         ));
     }
-    command_key(operation).or_else(|| {
-        path_grant(operation).map(|(tool, prefix)| format!("path:{tool}:{}", prefix.display()))
-    })
+    if operation.call.name == "bash" {
+        return command_key(operation);
+    }
+    path_grant(operation).map(|(tool, prefix)| format!("path:{tool}:{}", prefix.display()))
 }
 fn granted(grants: &BTreeSet<String>, operation: &PreparedOperation) -> bool {
-    if web_tool(operation) || operation.call.name == "mcp" {
+    if web_tool(operation) || matches!(operation.call.name.as_str(), "mcp" | "bash") {
         return grant_key(operation).is_some_and(|key| grants.contains(&key));
-    }
-    if let Some(key) = command_key(operation) {
-        return grants.contains(&key);
     }
     operation.target.as_ref().is_some_and(|path| {
         grants.iter().any(|key| {
@@ -238,7 +240,11 @@ fn static_read_only_in(command: &str, cwd: &Path, outputs: Option<&Path>) -> boo
     }
     let resolver = crate::paths::Resolver::new(cwd.into());
     let c = &simple_commands[0];
-    if c.wrapper || c.execution_bearing_option || c.normalized_program.contains('/') {
+    if c.wrapper
+        || c.execution_bearing_option
+        || c.risk.tier != classify::RiskTier::Ordinary
+        || c.normalized_program.contains('/')
+    {
         return false;
     }
     let (allowed, skip) = match c.normalized_program.as_str() {
@@ -644,8 +650,7 @@ impl SessionGate {
                 } else {
                     (
                         true,
-                        "allowed once; wrappers/compound operations cannot receive a session grant"
-                            .into(),
+                        "allowed once; this operation cannot receive a session grant".into(),
                     )
                 }
             }

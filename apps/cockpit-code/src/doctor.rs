@@ -1,4 +1,4 @@
-use code_config::{ConfigStore, Modality, ModelConfig, PermissionMode, Provider};
+use code_config::{ConfigStore, Modality, ModelConfig, ModelRole as Role, Provider};
 use code_engine::model::Model;
 
 /// Problems that stop a session from starting (`errors`) or that the user
@@ -7,17 +7,6 @@ use code_engine::model::Model;
 pub struct Findings {
     pub errors: Vec<String>,
     pub warnings: Vec<String>,
-}
-
-/// What a model reference is used for; each role is checked like the engine does.
-#[derive(Clone, Copy)]
-pub enum Role {
-    /// The session model, built with `Model::new` (text output, limits, URL, thinking).
-    Chat,
-    /// The safety reviewer: session startup requires it to be configured with
-    /// text input and output (`permissions::validate_model`); `active` when the
-    /// permission mode reviews actions with it (auto, unattended).
-    Safety { active: bool },
 }
 
 /// Why a model reference can't be used.
@@ -134,25 +123,16 @@ pub fn check(store: &ConfigStore) -> Findings {
             "no usable model: no enabled provider with a model a session can use was loaded; fix the skipped files above".into()
         });
     }
-    let config = store.config();
-    if config.default_model.is_none() {
-        findings.warnings.push(
-            "config.json has no defaultModel; sessions need --model <provider>/<model>".into(),
-        );
-    }
-    let active = matches!(
-        config.permissions.mode,
-        PermissionMode::Auto | PermissionMode::Unattended
-    );
-    for (key, id, role) in [
-        ("defaultModel", &config.default_model, Role::Chat),
-        (
-            "permissions.autoModel",
-            &config.permissions.auto_model,
-            Role::Safety { active },
-        ),
-    ] {
-        let Some(id) = id else { continue };
+    for (key, id, role) in store.config().model_assignments() {
+        let Some(id) = id else {
+            if matches!(role, Role::Chat) {
+                findings.warnings.push(
+                    "config.json has no defaultModel; sessions need --model <provider>/<model>"
+                        .into(),
+                );
+            }
+            continue;
+        };
         match unresolved(store, id, role) {
             Some(Problem::Broken(why)) => findings.errors.push(format!("{key} {id}: {why}")),
             Some(Problem::Pending(why)) => findings.warnings.push(format!("{key} {id}: {why}")),

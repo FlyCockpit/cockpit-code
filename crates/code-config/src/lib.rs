@@ -311,7 +311,39 @@ impl Default for Config {
         }
     }
 }
+/// How a model selected in config.json is used by a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelRole {
+    Chat,
+    /// The reviewer is active in modes that review actions automatically.
+    Safety {
+        active: bool,
+    },
+}
+
 impl Config {
+    /// Model selections to diagnose, with their config keys and effective roles.
+    /// Unset selections are included so callers can explain missing defaults.
+    pub fn model_assignments(&self) -> [(&'static str, Option<&str>, ModelRole); 2] {
+        [
+            (
+                "defaultModel",
+                self.default_model.as_deref(),
+                ModelRole::Chat,
+            ),
+            (
+                "permissions.autoModel",
+                self.permissions.auto_model.as_deref(),
+                ModelRole::Safety {
+                    active: matches!(
+                        self.permissions.mode,
+                        PermissionMode::Auto | PermissionMode::Unattended
+                    ),
+                },
+            ),
+        ]
+    }
+
     pub fn higher_is_better(&self, key: &str) -> bool {
         self.benchmarks.get(key).is_none_or(|b| b.higher_is_better)
     }

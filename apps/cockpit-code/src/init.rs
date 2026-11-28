@@ -260,32 +260,17 @@ pub fn run(args: &InitArgs, json_output: bool, cwd: &Path) -> Result<(), Box<dyn
         .iter()
         .map(|e| format!("skipped {e}"))
         .collect();
-    let config = store.config();
-    for (key, requested, stored, role) in [
-        (
-            "defaultModel",
-            &args.default_model,
-            &config.default_model,
-            crate::doctor::Role::Chat,
-        ),
-        (
-            "permissions.autoModel",
-            &args.safety_model,
-            &config.permissions.auto_model,
-            crate::doctor::Role::Safety {
-                active: matches!(
-                    config.permissions.mode,
-                    code_config::PermissionMode::Auto | code_config::PermissionMode::Unattended
-                ),
-            },
-        ),
-    ] {
+    for (key, stored, role) in store.config().model_assignments() {
+        let requested = match role {
+            code_config::ModelRole::Chat => &args.default_model,
+            code_config::ModelRole::Safety { .. } => &args.safety_model,
+        };
         if let Some(requested) = requested
-            && stored.as_ref() != Some(requested)
+            && stored != Some(requested.as_str())
         {
             warnings.push(format!(
                 "{key} is still {} because config.json was kept; pass --force to replace it",
-                stored.as_deref().unwrap_or("unset")
+                stored.unwrap_or("unset")
             ));
         }
         if let Some(id) = stored
