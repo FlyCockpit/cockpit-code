@@ -359,6 +359,7 @@ pub(super) fn translate(event: EngineEvent) -> Option<UiEvent> {
             command: request.command,
             reason: request.reason,
             grant_key: request.grant_key,
+            grant_scope: request.grant_scope,
             verdict: request.sidecar_verdict.map(|v| {
                 let why = request
                     .sidecar_reason

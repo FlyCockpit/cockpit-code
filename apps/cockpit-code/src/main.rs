@@ -825,8 +825,12 @@ async fn consume(
                 session.resolve_reviewer_guidance(&request.id, false)?;
             }
             EngineEvent::ApprovalRequest { request } => {
+                // Only a real grant is offered; anything else can be allowed once.
+                let offered = request.grant_key.as_deref().map(|key| {
+                    code_engine::permissions::session_choice(key, request.grant_scope.as_deref())
+                });
                 let prompt = format!(
-                    "\n{}: {} {}\n{}\n{}\nAllow [o]nce, [s]ession, or deny with feedback: ",
+                    "\n{}: {} {}\n{}\n{}\n{}: ",
                     request.breadcrumb,
                     request.tool,
                     request
@@ -838,12 +842,21 @@ async fn consume(
                     format_args!(
                         "{}\nSession grant: {}",
                         request.diff.as_deref().unwrap_or(""),
-                        request.grant_key.as_deref().unwrap_or("once only")
-                    )
+                        offered
+                            .as_deref()
+                            .unwrap_or("none; this call can only be allowed once")
+                    ),
+                    if offered.is_some() {
+                        "Allow [o]nce, [s]ession, or deny with feedback"
+                    } else {
+                        "Allow [o]nce, or deny with feedback"
+                    }
                 );
                 let decision = match tty_line(prompt).await {
                     Some(s) if s == "o" || s == "once" => ApprovalDecision::Once,
-                    Some(s) if s == "s" || s == "session" => ApprovalDecision::Session,
+                    Some(s) if offered.is_some() && (s == "s" || s == "session") => {
+                        ApprovalDecision::Session
+                    }
                     Some(feedback) => ApprovalDecision::Deny { feedback },
                     None => ApprovalDecision::Deny {
                         feedback: "user unavailable: no controlling /dev/tty".into(),

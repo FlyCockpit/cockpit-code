@@ -61,6 +61,7 @@ pub struct ApprovalView {
     pub command: Option<String>,
     pub reason: String,
     pub grant_key: Option<String>,
+    pub grant_scope: Option<String>,
     /// Sidecar verdict (`unsafe`, …) and hint when the safety model escalated.
     pub verdict: Option<(String, String)>,
 }
