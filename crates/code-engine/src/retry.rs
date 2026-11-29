@@ -1,6 +1,9 @@
 //! Backoff/header parsing adapted from FlyCockpit's Cockpit, without daemon probes.
 use std::time::{Duration, SystemTime};
+
+/// Retries per model request; the policy is in `model::retry`.
 pub const MAX_RETRIES: usize = 8;
+
 pub fn retry_after(value: &str) -> Option<u64> {
     let value = value.trim_matches([' ', '\t']);
     let seconds = if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {

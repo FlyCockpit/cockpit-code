@@ -6,6 +6,7 @@ pub(super) async fn start_child(
     args: &Value,
     task_call_id: &str,
     cancel: &CancellationToken,
+    approved_cwd: Option<&std::path::Path>,
 ) -> Result<String, EngineError> {
     if state.control.flat_mode() {
         if state.agent_id != "root" {
@@ -37,8 +38,27 @@ pub(super) async fn start_child(
         )));
     }
     let child_remaining = current_remaining.map(|depth| depth.saturating_sub(1));
-    if args["continue"].as_str().is_some() {
+    if task_continue(args)?.is_some() {
         return continue_child(state, args, task_call_id, cancel, child_remaining).await;
+    }
+    let resolver = paths::Resolver::new(state.cwd.clone());
+    let cwd = resolver
+        .resolve(args["cwd"].as_str().unwrap_or("."))
+        .map_err(|e| EngineError::bad(e.to_string()))?;
+    if !cwd.is_dir() {
+        return Err(EngineError::bad("child cwd is not a directory"));
+    }
+    resolver
+        .validate(&cwd)
+        .map_err(|e| EngineError::bad(e.to_string()))?;
+    // Enforced here as well as in permission metadata, so no dispatch path
+    // (direct, script, repaired or not) can root a child outside the session
+    // without the gate having approved that exact directory.
+    let scope = state.control.journal.lock().unwrap().header.cwd.clone();
+    if !cwd.starts_with(&scope) && approved_cwd != Some(cwd.as_path()) {
+        return Err(EngineError::bad(
+            "child cwd is outside the session directory and was not approved",
+        ));
     }
     let role = field(args, "agent")?;
     let stable_prompt = match role {
@@ -144,16 +164,6 @@ pub(super) async fn start_child(
             ..settings
         },
     )?;
-    let resolver = paths::Resolver::new(state.cwd.clone());
-    let cwd = resolver
-        .resolve(args["cwd"].as_str().unwrap_or("."))
-        .map_err(|e| EngineError::bad(e.to_string()))?;
-    if !cwd.is_dir() {
-        return Err(EngineError::bad("child cwd is not a directory"));
-    }
-    resolver
-        .validate(&cwd)
-        .map_err(|e| EngineError::bad(e.to_string()))?;
     let store = code_config::ConfigStore::load(state.store.directories())
         .map_err(|e| EngineError::bad(e.to_string()))?;
     let inherited = if context == "fork" {

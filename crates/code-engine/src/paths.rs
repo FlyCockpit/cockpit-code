@@ -71,23 +71,14 @@ impl Resolver {
         } else {
             self.cwd.join(expanded)
         };
-        let mut resolved = PathBuf::new();
-        for part in absolute.components() {
-            match part {
-                Component::ParentDir => {
-                    resolved.pop();
-                }
-                Component::CurDir => {}
-                _ => {
-                    resolved.push(part.as_os_str());
-                    if std::fs::symlink_metadata(&resolved).is_ok() {
-                        resolved = std::fs::canonicalize(&resolved)
-                            .with_context(|| format!("resolve {}", resolved.display()))?;
-                    }
-                }
-            }
-        }
-        Ok(resolved)
+        walk(&absolute)
+    }
+    /// The path the shell opens for an argv word it already expanded: joined
+    /// to cwd, `..` applied after resolving symlinked prefixes. Unlike
+    /// [`Self::resolve`] it strips no quotes, expands no `~` and salvages no
+    /// suffix, so permission checks see the file the program would open.
+    pub fn resolve_literal(&self, word: &str) -> Result<PathBuf> {
+        walk(&self.cwd.join(word))
     }
     pub fn validate(&self, path: &Path) -> Result<()> {
         if self.resolve(path.to_str().context("path is not UTF-8")?)? != path {
@@ -95,6 +86,27 @@ impl Resolver {
         }
         Ok(())
     }
+}
+
+/// Lexical walk that resolves each existing symlinked prefix before `..`.
+fn walk(absolute: &Path) -> Result<PathBuf> {
+    let mut resolved = PathBuf::new();
+    for part in absolute.components() {
+        match part {
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::CurDir => {}
+            _ => {
+                resolved.push(part.as_os_str());
+                if std::fs::symlink_metadata(&resolved).is_ok() {
+                    resolved = std::fs::canonicalize(&resolved)
+                        .with_context(|| format!("resolve {}", resolved.display()))?;
+                }
+            }
+        }
+    }
+    Ok(resolved)
 }
 
 fn normalize(raw: &str) -> Result<String> {

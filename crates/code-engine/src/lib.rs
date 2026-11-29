@@ -3703,6 +3703,7 @@ fn execute_inner<'a>(
                 variation_note = Some(note);
             }
         }
+        let mut approved_target = None;
         if let Some((target,scope)) = external_metadata(state,&call)? {
             let mut operation = state.metadata_operation(call.clone(),Some(target));
             operation.cwd = scope;
@@ -3718,6 +3719,7 @@ fn execute_inner<'a>(
             if let Some(path) = &operation.target {
                 paths::Resolver::new(state.cwd.clone()).validate(path).map_err(|e|EngineError::bad(e.to_string()))?;
             }
+            approved_target = operation.target;
         }
         state.tools.revise_foreground(&call);
         match call.name.as_str(){
@@ -3753,7 +3755,7 @@ fn execute_inner<'a>(
                     Ok(serde_json::json!({"questionId":id,"callId":call.id,"status":"pending; answer arrives at next model boundary"}).to_string())
                 }
             },
-            _=>tree::execute(state, &call, &cancel, barrier.clone(), tx).await,
+            _=>tree::execute(state, &call, &cancel, barrier.clone(), tx, approved_target.as_deref()).await,
 
         }
     }.await.map(|output|if let Some(note)=variation_note {format!("{note}\n{output}")} else {output});
@@ -3820,7 +3822,7 @@ fn external_metadata(
                     .to_string_lossy()
                     .into_owned()
             })
-    } else if call.name == "task" && call.arguments.get("continue").is_none() {
+    } else if call.name == "task" && tree::task_continue(&call.arguments)?.is_none() {
         Some(call.arguments["cwd"].as_str().unwrap_or(".").to_owned())
     } else {
         None

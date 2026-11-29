@@ -28,8 +28,8 @@
 use std::io::Cursor;
 
 use brush_parser::ast::{
-    self, Command, CommandPrefixOrSuffixItem, CompoundCommand, IoRedirect, Pipeline, SimpleCommand,
-    SourceLocation,
+    self, Command, CommandPrefixOrSuffixItem, CompoundCommand, IoFileRedirectTarget, IoRedirect,
+    Pipeline, SimpleCommand, SourceLocation,
 };
 use brush_parser::{Parser, ParserOptions};
 
@@ -47,7 +47,19 @@ const WRAPPER_COMMANDS: &[&str] = &[
     "zsh",
     "dash",
     "ksh",
+    "ash",
+    "mksh",
+    "yash",
+    "posh",
+    "csh",
+    "tcsh",
+    "rc",
+    "elvish",
+    "nu",
+    "xonsh",
     "fish", // `-c "<script>"`
+    "gdb",
+    "lldb", // debuggers run a program and their own command scripts
     "eval",
     "source",
     ".", // evaluate a dynamic string / file
@@ -69,6 +81,21 @@ const WRAPPER_COMMANDS: &[&str] = &[
     "flock",
     "run-parts", // wrappers whose operands select commands/scripts
     "watch",     // re-runs an arbitrary command on an interval
+    "pwsh",
+    "powershell", // shells with `-Command`
+    "strace",
+    "ltrace", // trace a command they run
+    "tmux",
+    "screen",
+    "script", // run a command inside a terminal session
+    "su",
+    "runuser",
+    "nsenter",
+    "systemd-run", // run a command as another user or in another context
+    "ionice",
+    "taskset",
+    "chrt",
+    "parallel", // exec-prefix wrappers
 ];
 
 /// Commands that execute under a changed root/namespace or multiplex
@@ -88,9 +115,17 @@ pub struct SimpleCommandInfo {
     /// First subcommand token, if any (`pr` for `gh pr create`). `None`
     /// for no-subcommand commands (`ls`, `./script`).
     pub subcommand: Option<String>,
-    /// Static suffix argv words after `argv[0]`, preserving source order.
-    /// Risk classifiers use them to raise the tier for dangerous flags.
+    /// Suffix argv words after `argv[0]`, in source order, as the shell
+    /// passes them: quotes and escapes removed (`''--pre=sh` is `--pre=sh`).
+    /// Every consumer (risk, flags, static read-only, path checks, grant
+    /// keys) reads these, so no check can see a different word than the
+    /// program does. A word whose value is not static (expansion, glob,
+    /// tilde) keeps its source text and sets `dynamic_args`.
     pub args: Vec<String>,
+    /// Whether any suffix word's value depends on expansion, so `args` is
+    /// not the exact argv. Such commands are never static read-only and get
+    /// no grant key.
+    pub dynamic_args: bool,
     /// Whether this command is a wrapper/eval that hides behavior the
     /// parser can't inspect. Wrappers are never persistable.
     pub wrapper: bool,
@@ -204,8 +239,40 @@ impl Classification {
 /// Classify a proposed shell-command string. Pure and synchronous —
 /// the standalone-testable core of the subsystem.
 pub fn classify(command: &str) -> Classification {
+    analyze(command).classification
+}
+
+/// File targets of every redirect in `command`, including commandless
+/// lines and substitution bodies, as the shell passes them (quotes and
+/// escapes removed; a dynamic target keeps its source text). Fd duplication
+/// targets are included; they resolve to harmless names.
+pub fn redirect_targets(command: &str) -> Vec<String> {
+    analyze(command).redirect_targets
+}
+
+/// Every word that can name a path anywhere `command` runs: normalized argv
+/// words of every simple command (including those inside substitutions in
+/// prefix assignments, redirect words and expanding heredocs, even on
+/// commandless lines), redirect targets, and for a dynamic word the literal
+/// text before its first expansion and that prefix's directory.
+pub fn path_words(command: &str) -> Vec<String> {
+    analyze(command).path_words
+}
+
+struct Analysis {
+    classification: Classification,
+    redirect_targets: Vec<String>,
+    path_words: Vec<String>,
+}
+
+fn analyze(command: &str) -> Analysis {
+    let done = |classification| Analysis {
+        classification,
+        redirect_targets: vec![],
+        path_words: vec![],
+    };
     if command.trim().is_empty() {
-        return Classification::Empty;
+        return done(Classification::Empty);
     }
 
     // Match the `sh -c <command>` grammar used by the bash tool.
@@ -217,19 +284,24 @@ pub fn classify(command: &str) -> Classification {
 
     let program = match parser.parse_program() {
         Ok(p) => p,
-        Err(e) => return Classification::Unparseable(e.to_string()),
+        Err(e) => return done(Classification::Unparseable(e.to_string())),
     };
 
     // A parse that yields no complete commands (e.g. only comments) has
     // nothing to run.
     if program.complete_commands.is_empty() {
-        return Classification::Empty;
+        return done(Classification::Empty);
     }
 
     let mut acc = Decomposer::default();
     for complete_command in &program.complete_commands {
         acc.walk_compound_list(complete_command);
     }
+    let finish = |classification| Analysis {
+        classification,
+        redirect_targets: acc.redirect_targets.clone(),
+        path_words: acc.path_words.clone(),
+    };
 
     if acc.simple_commands.is_empty() {
         // No runnable simple command — but "nothing to run" is not "no
@@ -244,15 +316,15 @@ pub fn classify(command: &str) -> Classification {
         // genuinely effect-free line (whitespace, comments) stays
         // `Empty`.
         if acc.effects_only || acc.compound {
-            return Classification::EffectsOnly;
+            return finish(Classification::EffectsOnly);
         }
-        return Classification::Empty;
+        return finish(Classification::Empty);
     }
 
-    Classification::Parsed {
+    finish(Classification::Parsed {
         compound: acc.compound,
-        simple_commands: acc.simple_commands,
-    }
+        simple_commands: acc.simple_commands.clone(),
+    })
 }
 
 /// Accumulates simple commands while walking the AST, tracking whether
@@ -267,6 +339,14 @@ struct Decomposer {
     /// (`PATH`, `PROMPT_COMMAND`, …) even without substitution. Either
     /// must keep such lines out of the benign `Empty` bucket.
     effects_only: bool,
+    /// Normalized file targets of every redirect seen.
+    redirect_targets: Vec<String>,
+    /// See [`path_words`].
+    path_words: Vec<String>,
+    /// Whether the simple command being walked has no program word. Its
+    /// substitution bodies still contribute path words, but not simple
+    /// commands, so the line stays `EffectsOnly`.
+    commandless: bool,
 }
 
 impl Decomposer {
@@ -333,6 +413,9 @@ impl Decomposer {
             CompoundCommand::Subshell(s) => self.walk_compound_list(&s.list),
             CompoundCommand::BraceGroup(b) => self.walk_compound_list(&b.list),
             CompoundCommand::ForClause(f) => {
+                for value in f.values.iter().flatten() {
+                    self.note_substitutions(&value.value, false);
+                }
                 if let Some(body) = for_body(f) {
                     self.walk_compound_list(body);
                 }
@@ -343,7 +426,11 @@ impl Decomposer {
             }
             CompoundCommand::IfClause(i) => self.walk_if(i),
             CompoundCommand::CaseClause(c) => {
+                self.note_substitutions(&c.value.value, false);
                 for item in &c.cases {
+                    for pattern in &item.patterns {
+                        self.note_substitutions(&pattern.value, false);
+                    }
                     if let Some(cmd) = &item.cmd {
                         self.walk_compound_list(cmd);
                     }
@@ -380,12 +467,20 @@ impl Decomposer {
     fn push_simple(&mut self, sc: &SimpleCommand) {
         // Prefix items are assignments / redirects only. Every one
         // changes execution context or I/O, with or without substitution.
-        if sc
-            .prefix
-            .as_ref()
-            .is_some_and(|prefix| !prefix.0.is_empty())
+        self.commandless = sc.word_or_name.is_none();
+        if let Some(prefix) = &sc.prefix
+            && !prefix.0.is_empty()
         {
             self.note_effect();
+            for item in &prefix.0 {
+                match item {
+                    CommandPrefixOrSuffixItem::IoRedirect(redirect) => self.note_redirect(redirect),
+                    CommandPrefixOrSuffixItem::AssignmentWord(_, word) => {
+                        self.note_substitutions(&word.value, false);
+                    }
+                    _ => {}
+                }
+            }
         }
         let Some(name_word) = &sc.word_or_name else {
             // No program word — a commandless line still executes: a
@@ -399,6 +494,7 @@ impl Decomposer {
             if let Some(suffix) = &sc.suffix {
                 self.note_suffix(&suffix.0);
             }
+            self.commandless = false;
             return;
         };
         let program = name_word.value.clone();
@@ -411,31 +507,37 @@ impl Decomposer {
             self.compound = true;
         }
 
-        // Keep source argv for display/path policy, but make semantic
-        // decisions on quote/escape-reduced literals. Otherwise '--hard'
-        // can evade risk checks and borrow an ordinary git reset grant.
-        let mut args = Vec::new();
+        // Every decision reads the quote/escape-reduced argv the program
+        // receives. Raw source words would let '--hard' or ''--pre=sh read
+        // as operands while the program sees options.
+        let mut raw_args = Vec::new();
         if let Some(suffix) = &sc.suffix {
             self.note_suffix(&suffix.0);
             for item in &suffix.0 {
                 match item {
                     CommandPrefixOrSuffixItem::Word(w)
                     | CommandPrefixOrSuffixItem::AssignmentWord(_, w) => {
-                        args.push(w.value.clone());
+                        raw_args.push(w.value.clone());
                     }
                     _ => {}
                 }
             }
         }
-
-        let literal_args = args
+        let mut dynamic_args = false;
+        let args: Vec<String> = raw_args
             .iter()
-            .map(|arg| normalize_literal_word(arg))
-            .collect::<Option<Vec<_>>>();
-        let risk_args = literal_args.as_deref().unwrap_or(&args);
+            .map(|raw| {
+                normalize_literal_word(raw).unwrap_or_else(|| {
+                    dynamic_args = true;
+                    self.note_dynamic_path(raw);
+                    raw.clone()
+                })
+            })
+            .collect();
+        self.path_words.extend(args.iter().cloned());
         // The first non-option operand is a subcommand only when it is
         // an identifier. Never skip a path/value to key on a later word.
-        let subcommand = risk_args
+        let subcommand = args
             .iter()
             .find(|arg| !arg.starts_with('-'))
             .filter(|arg| is_subcommand_token(arg))
@@ -446,22 +548,22 @@ impl Decomposer {
         let mut risk = classify_risk(
             &normalized_program,
             subcommand.as_deref(),
-            risk_args,
+            &args,
             wrapper,
             dynamic_program,
         );
-        if literal_args.is_none() {
+        if dynamic_args {
             self.compound = true;
             risk.tier = RiskTier::Dynamic;
             risk.reasons.push("dynamic command arguments".into());
         }
         let substitution_sources: Vec<String> = std::iter::once(program.as_str())
-            .chain(args.iter().map(String::as_str))
-            .flat_map(command_substitutions)
+            .chain(raw_args.iter().map(String::as_str))
+            .flat_map(|word| command_substitutions(word, false))
             .collect();
 
         let execution_bearing_option =
-            has_execution_bearing_option(risk_args, program_basename(&normalized_program));
+            has_execution_bearing_option(&args, program_basename(&normalized_program));
         // Source span of this simple command within the original string,
         // from the AST's `SourceLocation`. `index` counts chars (the
         // tokenizer advances it once per `char`), so the range slices a
@@ -475,31 +577,51 @@ impl Decomposer {
             normalized_program,
             subcommand,
             args,
+            dynamic_args,
             wrapper,
             execution_bearing_option,
             risk,
             span,
         });
 
-        // Command substitutions execute their bodies before the outer command.
-        // Parse every statically recoverable body so grants for the outer
-        // command never authorize an embedded program.  An unparseable body
-        // remains compound and therefore still fails closed by prompting.
         for source in substitution_sources {
-            match classify(&source) {
-                Classification::Parsed {
-                    simple_commands, ..
-                } => {
-                    self.compound = true;
-                    self.simple_commands.extend(simple_commands);
-                }
-                Classification::EffectsOnly
-                | Classification::Empty
-                | Classification::Unparseable(_) => {
-                    self.compound = true;
-                }
-            }
+            self.note_substitution(&source);
         }
+    }
+
+    fn note_substitutions(&mut self, raw: &str, heredoc: bool) {
+        for source in command_substitutions(raw, heredoc) {
+            self.note_substitution(&source);
+        }
+        if word_has_substitution(raw) {
+            self.compound = true;
+        }
+    }
+
+    /// Command substitutions execute their bodies before the outer command.
+    /// Parse every statically recoverable body so grants for the outer
+    /// command never authorize an embedded program. An unparseable body
+    /// remains compound and therefore still fails closed by prompting.
+    fn note_substitution(&mut self, source: &str) {
+        self.compound = true;
+        let inner = analyze(source);
+        self.redirect_targets.extend(inner.redirect_targets);
+        self.path_words.extend(inner.path_words);
+        if let Classification::Parsed {
+            simple_commands, ..
+        } = inner.classification
+            && !self.commandless
+        {
+            self.simple_commands.extend(simple_commands);
+        }
+    }
+
+    fn note_dynamic_path(&mut self, raw: &str) {
+        let prefix = literal_prefix(raw);
+        if let Some(parent) = std::path::Path::new(&prefix).parent() {
+            self.path_words.push(parent.to_string_lossy().into_owned());
+        }
+        self.path_words.push(prefix);
     }
 
     /// Suffix assignments are argv operands (`dd of=out`), not environment
@@ -513,7 +635,7 @@ impl Decomposer {
                         self.compound = true;
                     }
                 }
-                CommandPrefixOrSuffixItem::IoRedirect(_) => self.note_effect(),
+                CommandPrefixOrSuffixItem::IoRedirect(redirect) => self.note_redirect(redirect),
                 CommandPrefixOrSuffixItem::ProcessSubstitution(_, _) => {
                     self.compound = true;
                 }
@@ -522,9 +644,33 @@ impl Decomposer {
     }
 
     fn note_redirects(&mut self, redirects: &[IoRedirect]) {
-        if !redirects.is_empty() {
-            self.note_effect();
+        for redirect in redirects {
+            self.note_redirect(redirect);
         }
+    }
+
+    fn note_redirect(&mut self, redirect: &IoRedirect) {
+        self.note_effect();
+        let target = match redirect {
+            IoRedirect::File(_, _, IoFileRedirectTarget::Filename(word))
+            | IoRedirect::File(_, _, IoFileRedirectTarget::Duplicate(word))
+            | IoRedirect::OutputAndError(word, _) => word,
+            IoRedirect::HereString(_, word) => return self.note_substitutions(&word.value, false),
+            IoRedirect::HereDocument(_, doc) => {
+                if doc.requires_expansion {
+                    self.note_substitutions(&doc.doc.value, true);
+                }
+                return;
+            }
+            IoRedirect::File(..) => return,
+        };
+        self.note_substitutions(&target.value, false);
+        let normalized = normalize_literal_word(&target.value).unwrap_or_else(|| {
+            self.note_dynamic_path(&target.value);
+            target.value.clone()
+        });
+        self.path_words.push(normalized.clone());
+        self.redirect_targets.push(normalized);
     }
 
     fn note_effect(&mut self) {
@@ -553,10 +699,61 @@ fn word_has_substitution(word: &str) -> bool {
     word.contains("$(") || word.contains('`')
 }
 
-/// Extract balanced $(...) bodies for recursive classification. Backticks remain
-/// compound and prompt fail-closed because decoding their shell quoting here would
-/// duplicate the parser.
-fn command_substitutions(word: &str) -> Vec<String> {
+/// Bodies of every `$(...)` and backquoted substitution in a raw word (or an
+/// expanding heredoc body), found by the shell's own word grammar so quoted
+/// parentheses cannot end a body early. Unparsable words fall back to a
+/// balanced `$(` scan; they stay compound either way.
+fn command_substitutions(word: &str, heredoc: bool) -> Vec<String> {
+    fn collect(
+        word: &str,
+        pieces: &[brush_parser::word::WordPieceWithSource],
+        out: &mut Vec<String>,
+    ) {
+        use brush_parser::word::WordPiece;
+        for piece in pieces {
+            match &piece.piece {
+                WordPiece::CommandSubstitution(body)
+                | WordPiece::BackquotedCommandSubstitution(body) => out.push(body.clone()),
+                WordPiece::DoubleQuotedSequence(inner)
+                | WordPiece::GettextDoubleQuotedSequence(inner) => collect(word, inner, out),
+                // Operands of `${v:-...}` and `$((...))` stay unparsed text:
+                // parse what is inside the delimiters as a word again.
+                WordPiece::ParameterExpansion(_) | WordPiece::ArithmeticExpression(_) => {
+                    let text = word.get(piece.start_index..piece.end_index).unwrap_or(word);
+                    let inner = text
+                        .strip_prefix("$((")
+                        .and_then(|t| t.strip_suffix("))"))
+                        .or_else(|| text.strip_prefix("${").and_then(|t| t.strip_suffix('}')));
+                    match inner {
+                        Some(inner) => out.extend(command_substitutions(inner, false)),
+                        None => out.extend(balanced_substitutions(text)),
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let options = ParserOptions {
+        sh_mode: true,
+        ..ParserOptions::default()
+    };
+    let parsed = if heredoc {
+        brush_parser::word::parse_heredoc(word, &options)
+    } else {
+        brush_parser::word::parse(word, &options)
+    };
+    match parsed {
+        Ok(pieces) => {
+            let mut bodies = Vec::new();
+            collect(word, &pieces, &mut bodies);
+            bodies
+        }
+        Err(_) => balanced_substitutions(word),
+    }
+}
+
+/// Fallback: balanced `$(...)` bodies by byte scan.
+fn balanced_substitutions(word: &str) -> Vec<String> {
     let bytes = word.as_bytes();
     let mut bodies = Vec::new();
     let mut index = 0;
@@ -605,46 +802,294 @@ fn is_subcommand_token(word: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// Values of these options can install a command string or executable path,
-/// so permission decisions must review their invocations.
+/// Whether the argv can make the program run code or write a target named
+/// by the model: option values that install a command, a pager, a config or
+/// a repository, inline interpreter programs, and git's `--output`. A session
+/// grant for the bare program must never cover these spellings, and they are
+/// never static read-only. `args` are normalized words, so quoting cannot
+/// hide an option. GNU-style programs accept unambiguous long-option
+/// prefixes, so any prefix of a listed long option counts. Words after `--`
+/// are scanned too: without each option's arity, `--` may be an option value
+/// (`python3 -W -- -c ...`), so stopping there would fail open.
 fn has_execution_bearing_option(args: &[String], program: &str) -> bool {
-    let mut parse_options = true;
-    let mut index = 0;
-    while index < args.len() {
-        let arg = &args[index];
-        if !parse_options {
-            break;
-        }
-        if arg == "--" {
-            parse_options = false;
-            index += 1;
-            continue;
-        }
-        match program {
-            "git" if arg == "-c" || arg.starts_with("-c") && arg.len() > 2 => return true,
-            "git" if arg == "--config-env" || arg.starts_with("--config-env=") => return true,
-            "rsync" if arg == "-e" || arg.starts_with("-e") && arg.len() > 2 => return true,
-            "rsync" if arg == "--rsh" || arg.starts_with("--rsh=") => return true,
-            "scp" if arg == "-S" || arg.starts_with("-S") && arg.len() > 2 => return true,
-            "ssh" if arg == "-o" => {
-                if let Some(value) = args.get(index + 1)
-                    && (value.starts_with("ProxyCommand=") || value.starts_with("LocalCommand="))
-                {
-                    return true;
-                }
-            }
-            "ssh"
-                if let Some(value) = arg.strip_prefix("-o")
-                    && (value.starts_with("ProxyCommand=")
-                        || value.starts_with("LocalCommand=")) =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-        index += 1;
+    let family = interpreter_family(program);
+    if matches!(
+        family,
+        "awk"
+            | "gawk"
+            | "mawk"
+            | "nawk"
+            | "sed"
+            | "gsed"
+            | "sqlite3"
+            | "vim"
+            | "vi"
+            | "nvim"
+            | "view"
+            | "ex"
+            | "emacs"
+    ) {
+        // Operands or many option spellings are programs: awk system(), sed
+        // `e`/`w`, SQLite dot commands and writefile(), editor ex commands
+        // and Lisp (`-c`, `+cmd`, `-eval`, `--execute`).
+        return true;
     }
-    false
+    let operands = || args.iter().filter(|arg| !arg.starts_with('-'));
+    for (index, arg) in args.iter().enumerate() {
+        let short = arg
+            .strip_prefix('-')
+            .filter(|rest| !rest.is_empty() && !rest.starts_with('-'));
+        let short_has = |flags: &[char]| short.is_some_and(|s| s.contains(flags));
+        let long = |names: &[&str]| long_option_prefix(arg, names);
+        let hit = match family {
+            "git" => {
+                arg.starts_with("-c")
+                    || arg.starts_with("-C")
+                    // grep -O<pager> runs the pager on matching files.
+                    || short_has(&['O'])
+                    || long(&[
+                        "config",
+                        "open-files-in-pager",
+                        "sendmail-cmd",
+                        "smtp-server",
+                        "to-cmd",
+                        "cc-cmd",
+                        "header-cmd",
+                        "template",
+                        "config-env",
+                        "exec-path",
+                        "git-dir",
+                        "work-tree",
+                        "output",
+                        "exec",
+                        "upload-pack",
+                        "receive-pack",
+                        "extcmd",
+                        "ext-diff",
+                        "textconv",
+                    ])
+                    // `-x<cmd>` and clusters (`-ix<cmd>`) for rebase/difftool.
+                    || (short_has(&['x'])
+                        && operands()
+                            .next()
+                            .is_some_and(|s| s == "rebase" || s == "difftool"))
+            }
+            "rg" => long(&["pre", "pre-glob", "hostname-bin"]),
+            "rsync" => short_has(&['e']) || long(&["rsh", "rsync-path"]),
+            "scp" | "sftp" => short_has(&['S', 'o', 'F']),
+            "ssh" => {
+                let value = arg.strip_prefix("-o").map(|v| {
+                    if v.is_empty() {
+                        args.get(index + 1).map_or("", String::as_str)
+                    } else {
+                        v
+                    }
+                });
+                value.is_some_and(|v| {
+                    v.starts_with("ProxyCommand=") || v.starts_with("LocalCommand=")
+                })
+            }
+            "tar" => {
+                // Old-style `tar xIf ...` bundles options without a dash.
+                short_has(&['I', 'F'])
+                    || (index == 0 && !arg.starts_with('-') && arg.contains(['I', 'F']))
+                    || long(&[
+                        "use-compress-program",
+                        "to-command",
+                        "checkpoint-action",
+                        "info-script",
+                        "new-volume-script",
+                        "rsh-command",
+                        "rmt-command",
+                    ])
+            }
+            "sort" => long(&["compress-program"]),
+            "python" | "pypy" => short_has(&['c']),
+            // Loaders and preloads accept inline code (`--import=data:...`).
+            "node" | "nodejs" | "bun" => {
+                short_has(&['e', 'p', 'r'])
+                    || long(&[
+                        "eval",
+                        "print",
+                        "import",
+                        "require",
+                        "loader",
+                        "experimental-loader",
+                        "env-file",
+                        "run",
+                    ])
+            }
+            "ruby" | "lua" | "luajit" | "rscript" | "osascript" => short_has(&['e']),
+            // `-M'strict;system(...)'` runs inline code as a `use` line.
+            "perl" => short_has(&['e', 'E', 'M', 'm']),
+            "php" => {
+                short_has(&['r', 'B', 'R', 'E', 'F', 'd', 'z'])
+                    || long(&[
+                        "run",
+                        "process-begin",
+                        "process-code",
+                        "process-end",
+                        "process-file",
+                        "define",
+                        "zend-extension",
+                    ])
+            }
+            "tclsh" | "wish" | "expect" | "guile" => short_has(&['c']),
+            "R" | "julia" | "racket" | "elixir" | "erl" | "groovy" | "clojure" | "clj" => {
+                short_has(&['e', 'E']) || long(&["eval", "print", "expr"])
+            }
+            "sbcl" | "ecl" | "clisp" => long(&["eval", "load"]) || short_has(&['x']),
+            "psql" => short_has(&['c', 'f']) || long(&["command", "file"]),
+            "mysql" | "mariadb" => short_has(&['e']) || long(&["execute"]),
+            "man" => short_has(&['P', 'H']) || long(&["pager", "html"]),
+            // `--eval` adds rules; `VAR=value` operands override recipe
+            // variables (`CC`, `SHELL`), so either can run any command.
+            "make" => short_has(&['E']) || long(&["eval"]) || arg.contains('='),
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+    }
+    // Subcommands whose operands are commands to run.
+    match family {
+        // Global options can take values (`git --namespace status reset`,
+        // `docker --context default rm`), so with one before it the
+        // subcommand is unknown: no grant, no static read-only.
+        _ if SUBCOMMAND_PROGRAMS.contains(&family)
+            && args.first().is_some_and(|arg| arg.starts_with('-')) =>
+        {
+            true
+        }
+        "git" => {
+            let mut ops = operands();
+            match ops.next().map(String::as_str) {
+                Some("filter-branch") => true,
+                // Config values install pagers, editors, hooks and helpers;
+                // only a proven read keeps a grant.
+                Some("config") => !git_config_read(args),
+                Some("bisect") => ops.next().is_some_and(|s| s == "run"),
+                Some("submodule") => ops.any(|s| s == "foreach"),
+                _ => false,
+            }
+        }
+        "deno" => operands().next().is_some_and(|s| s == "eval"),
+        _ => false,
+    }
+}
+
+/// `git config` whose action (the word right after `config`) is a read and
+/// whose argv carries no write action anywhere.
+fn git_config_read(args: &[String]) -> bool {
+    let read = matches!(
+        args.get(1).map(String::as_str),
+        Some("get" | "list" | "--get" | "--get-all" | "--get-regexp" | "--list" | "-l")
+    );
+    let writes = args.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "set"
+                | "unset"
+                | "rename-section"
+                | "remove-section"
+                | "edit"
+                | "-e"
+                | "--add"
+                | "--replace-all"
+                | "--unset"
+                | "--unset-all"
+                | "--rename-section"
+                | "--remove-section"
+                | "--edit"
+        ) || long_option_prefix(arg, &["add", "replace-all", "unset", "unset-all", "edit"])
+    });
+    read && !writes
+}
+
+/// Programs whose first operand is a subcommand that grant keys and risk
+/// rules key on.
+const SUBCOMMAND_PROGRAMS: &[&str] = &[
+    "git",
+    "docker",
+    "podman",
+    "kubectl",
+    "helm",
+    "npm",
+    "pnpm",
+    "yarn",
+    "bun",
+    "deno",
+    "gh",
+    "glab",
+    "cargo",
+    "rustup",
+    "go",
+    "terraform",
+    "tofu",
+    "systemctl",
+    "journalctl",
+    "apt",
+    "apt-get",
+    "dnf",
+    "yum",
+    "brew",
+    "pip",
+    "pip3",
+    "uv",
+    "poetry",
+    "pipx",
+    "conda",
+    "gem",
+    "bundle",
+    "composer",
+    "dotnet",
+    "mvn",
+    "gradle",
+    "aws",
+    "gcloud",
+    "az",
+    "nix",
+    "snap",
+    "flatpak",
+    "launchctl",
+    "defaults",
+    "kind",
+    "minikube",
+    "docker-compose",
+    "compose",
+];
+
+/// Whether `arg` is `--<prefix>[=value]` for a non-empty prefix of a name.
+fn long_option_prefix(arg: &str, names: &[&str]) -> bool {
+    let Some(option) = arg.strip_prefix("--") else {
+        return false;
+    };
+    let option = option.split_once('=').map_or(option, |(name, _)| name);
+    !option.is_empty() && names.iter().any(|name| name.starts_with(option))
+}
+
+/// Interpreter basename without a version suffix (`python3.12` is
+/// `python`, `perl5.36` is `perl`, `Rscript` is `rscript`).
+fn interpreter_family(program: &str) -> &str {
+    let trimmed = program.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    match trimmed {
+        "python" | "pypy" | "perl" | "ruby" | "lua" | "php" | "node" | "emacs" | "vim" | "nvim" => {
+            trimmed
+        }
+        "Rscript" => "rscript",
+        "gmake" => "make",
+        _ => {
+            // Packaged editor builds: `vim.tiny`, `vim.basic`, `emacs-nox`.
+            let stem = program.split(['.', '-']).next().unwrap_or(program);
+            let stem = stem.trim_end_matches(|c: char| c.is_ascii_digit());
+            match stem {
+                "vim" | "vi" | "nvim" | "gvim" | "rvim" | "vimdiff" | "evim" | "view" | "gview"
+                | "rview" | "ex" => "vim",
+                "emacs" | "emacsclient" => "emacs",
+                _ => program,
+            }
+        }
+    }
 }
 
 /// Whether `program` (argv[0]) is a wrapper/eval command. Matches the
@@ -716,6 +1161,36 @@ fn normalize_literal_word(word: &str) -> Option<String> {
     }
 
     (state == State::Normal).then_some(out)
+}
+
+/// The quote-reduced text of `word` before its first expansion or glob:
+/// `/a/out''puts/x.t?` gives `/a/outputs/x.t`. The path that word names
+/// starts with this text whatever the expansion yields.
+fn literal_prefix(word: &str) -> String {
+    let mut out = String::new();
+    let mut single = false;
+    let mut double = false;
+    let mut chars = word.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' if !double => single = !single,
+            _ if single => out.push(ch),
+            '"' => double = !double,
+            '$' | '`' => break,
+            '*' | '?' | '[' | ']' | '{' | '}' | '~' if !double => break,
+            '\\' => match chars.next() {
+                Some('\n') => {}
+                Some(next) if !double || matches!(next, '$' | '`' | '"' | '\\') => out.push(next),
+                Some(next) => {
+                    out.push('\\');
+                    out.push(next);
+                }
+                None => break,
+            },
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn classify_risk(
@@ -968,25 +1443,33 @@ fn apply_builtin_dangerous_flag_rules(
     }
 }
 
-fn has_any_arg(args: &[String], flags: &[&str]) -> bool {
-    args.iter().any(|arg| flags.contains(&arg.as_str()))
+/// A short-option cluster (`-xdf`) containing any of `flags`.
+fn short_cluster_has(arg: &str, flags: &[char]) -> bool {
+    arg.strip_prefix('-')
+        .filter(|rest| !rest.is_empty() && !rest.starts_with('-'))
+        .is_some_and(|rest| rest.contains(flags))
 }
 
 fn git_push_dangerous_flag(args: &[String]) -> bool {
-    has_any_arg(
-        args,
-        &["--force", "-f", "--force-with-lease", "--delete", "-d"],
-    ) || args
-        .iter()
-        .any(|arg| arg.starts_with("--force-with-lease="))
+    args.iter().any(|arg| {
+        short_cluster_has(arg, &['f', 'd'])
+            || long_option_prefix(
+                arg,
+                &["force", "force-with-lease", "force-if-includes", "delete", "mirror", "prune"],
+            )
+            // `+ref` force-pushes and `:ref` deletes a remote ref.
+            || arg.starts_with('+')
+            || arg.starts_with(':')
+    })
 }
 
 fn git_reset_hard_flag(args: &[String]) -> bool {
-    has_any_arg(args, &["--hard"])
+    args.iter().any(|arg| long_option_prefix(arg, &["hard"]))
 }
 
 fn git_clean_force_flag(args: &[String]) -> bool {
-    has_any_arg(args, &["-f", "-fd", "-fdx", "--force"])
+    args.iter()
+        .any(|arg| short_cluster_has(arg, &['f']) || long_option_prefix(arg, &["force"]))
 }
 
 fn rm_recursive_or_force_flag(args: &[String]) -> bool {
@@ -1007,7 +1490,8 @@ fn always_matches(_: &[String]) -> bool {
 }
 
 fn container_force_removal_flag(args: &[String]) -> bool {
-    has_any_arg(args, &["-f", "--force"])
+    args.iter()
+        .any(|arg| short_cluster_has(arg, &['f']) || long_option_prefix(arg, &["force"]))
 }
 
 fn container_system_prune(args: &[String]) -> bool {
