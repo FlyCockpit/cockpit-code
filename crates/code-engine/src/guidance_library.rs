@@ -215,6 +215,12 @@ fn files(dir: &Path) -> Vec<PathBuf> {
     paths
 }
 fn read(path: &Path) -> Result<String, EngineError> {
+    if crate::paths::credential_redirect(path) {
+        return Err(EngineError::bad(format!(
+            "{}: resolves to a credential-shaped path; refusing to read it",
+            path.display()
+        )));
+    }
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .and_then(|f| f.take(128 * 1024 + 1).read_to_end(&mut bytes))

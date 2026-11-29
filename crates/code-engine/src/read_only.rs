@@ -52,6 +52,10 @@ impl PermissionGate for Scope {
         {
             bail!("Read-only scope is limited to the session cwd and git root. {ALLOWED}");
         }
+        // Nobody can approve a reviewer's or hidden variation's read.
+        if crate::permissions::credential_operation(op) {
+            bail!("credential-shaped paths are not readable here. {ALLOWED}");
+        }
         Ok(())
     }
 }
@@ -203,6 +207,7 @@ impl ReadOnly {
                 .as_str()
                 .and_then(|s| self.resolver.resolve(s).ok())
                 .filter(|path| self.roots.iter().any(|root| path.starts_with(root)))
+                .filter(|path| !crate::paths::credential_path(path))
         } else {
             None
         };

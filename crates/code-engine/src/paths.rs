@@ -109,6 +109,65 @@ fn walk(absolute: &Path) -> Result<PathBuf> {
     Ok(resolved)
 }
 
+/// Whether a path is credential-shaped: a part names a key or credential
+/// store (`.ssh`, `.aws`, `.config/gh`, keychains, browser profiles), an
+/// `.env` file, an `id_rsa`/`id_ed25519` key or a `.pem` file. Every tool's
+/// permission rule shares this one definition.
+pub(crate) fn credential_path(path: &Path) -> bool {
+    let parts = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    parts.iter().any(|p| {
+        [
+            ".ssh",
+            ".aws",
+            "keychains",
+            ".mozilla",
+            "firefox",
+            "chromium",
+            "chrome",
+        ]
+        .contains(&p.as_str())
+            || p.starts_with(".env")
+            || p == "id_ed25519"
+            || p == "id_rsa"
+            || p.ends_with(".pem")
+    }) || parts.windows(2).any(|p| p[0] == ".config" && p[1] == "gh")
+}
+
+/// Whether a file a walk found under `root` (a search, the code index, a
+/// subscription) must be left out: it is credential-shaped and `root` is
+/// not. A credential-shaped root already needed approval for the walk.
+pub(crate) fn credential_result(root: &Path, path: &Path) -> bool {
+    !credential_path(root) && credential_path(path)
+}
+
+/// Whether a file is credential-shaped by its name or by what a symlink
+/// makes it open.
+pub(crate) fn credential_file(path: &Path) -> bool {
+    credential_path(path) || std::fs::canonicalize(path).is_ok_and(|real| credential_path(&real))
+}
+/// Whether a file the engine reads by itself (prompt sources, reviewer
+/// guidance) opens a credential-shaped file. A symlink counts by its whole
+/// target (`AGENTS.md -> .env`, `AGENTS.md -> credentials` inside `~/.aws`);
+/// a plain file only by its own name, so a project that lives under a
+/// credential-shaped directory (`chromium/`) still reads its own AGENTS.md.
+pub(crate) fn credential_redirect(path: &Path) -> bool {
+    let (Some(name), Ok(real)) = (path.file_name(), std::fs::canonicalize(path)) else {
+        return false;
+    };
+    let dir = path
+        .parent()
+        .map(|dir| std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned()))
+        .unwrap_or_default();
+    if real == dir.join(name) {
+        credential_path(Path::new(name))
+    } else {
+        credential_path(&real)
+    }
+}
+
 fn normalize(raw: &str) -> Result<String> {
     let mut text = raw;
     loop {

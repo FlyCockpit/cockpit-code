@@ -117,6 +117,11 @@ impl Index {
         )?)?
         .trim()
         .to_owned();
+        // Credential-shaped files stay out of impact, current and baseline.
+        let credential = |p: &str| crate::paths::credential_result(root, &root.join(p));
+        changed.retain(|path, (_, old)| {
+            !credential(path) && old.as_deref().is_none_or(|old| !credential(old))
+        });
         let mut results = Vec::new();
         for (path, (status, old_path)) in changed.iter().take(cap) {
             check(cancel)?;

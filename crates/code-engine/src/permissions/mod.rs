@@ -1,7 +1,11 @@
 //! Session-only policy and no-history model safety gate, lifted from Cockpit with DB/redaction removed.
 pub mod classify;
 #[cfg(test)]
+mod credential_tests;
+mod credentials;
+#[cfg(test)]
 mod tests;
+use crate::paths::credential_path;
 use crate::{
     Control,
     model::Model,
@@ -11,6 +15,7 @@ use crate::{
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use code_config::{ConfigStore, PermissionMode, ThinkingMode};
+pub(crate) use credentials::credential_operation;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -62,7 +67,11 @@ impl PermissionGate for CustomGate {
         if self.policy.output_policy(operation)?.is_some() {
             return Ok(());
         }
-        if crate::guidance::protected_write(operation) {
+        if credential_operation(operation) {
+            // The session's own mode rule first: ask, review or refuse (it
+            // also asks for reviewer guidance writes).
+            self.policy.authorize_operation(operation, cancel).await?;
+        } else if crate::guidance::protected_write(operation) {
             self.policy
                 .ask(
                     operation,
@@ -368,10 +377,9 @@ fn command_scope(operation: &PreparedOperation) -> Option<PathBuf> {
     let scope = std::fs::canonicalize(&operation.cwd).ok()?;
     command_in_scope(operation, &scope).then_some(scope)
 }
-/// A tool grant for the target's directory. Credential-shaped targets can
-/// only be allowed once.
+/// A tool grant for the target's directory.
 fn path_grant(operation: &PreparedOperation) -> Option<(String, PathBuf)> {
-    let path = operation.target.as_ref().filter(|p| !credential_path(p))?;
+    let path = operation.target.as_ref()?;
     let prefix = if path.is_dir() {
         path.clone()
     } else {
@@ -416,6 +424,9 @@ fn web_tool(operation: &PreparedOperation) -> bool {
             && operation.call.arguments["url"].is_string())
 }
 fn grant(operation: &PreparedOperation) -> Option<Grant> {
+    if credential_operation(operation) {
+        return None;
+    }
     if web_tool(operation) {
         return web_key(operation).map(|key| Grant { key, scope: None });
     }
@@ -441,6 +452,9 @@ fn grant(operation: &PreparedOperation) -> Option<Grant> {
     })
 }
 fn granted(grants: &BTreeSet<Grant>, operation: &PreparedOperation) -> bool {
+    if credential_operation(operation) {
+        return false;
+    }
     if operation.call.name == "bash" {
         let Some(key) = command_key(operation) else {
             return false;
@@ -456,12 +470,11 @@ fn granted(grants: &BTreeSet<Grant>, operation: &PreparedOperation) -> bool {
         return grant(operation).is_some_and(|g| grants.contains(&g));
     }
     operation.target.as_ref().is_some_and(|path| {
-        !credential_path(path)
-            && grants.iter().any(|g| {
-                g.key
-                    .strip_prefix(&format!("path:{}:", operation.call.name))
-                    .is_some_and(|prefix| path.starts_with(Path::new(prefix)))
-            })
+        grants.iter().any(|g| {
+            g.key
+                .strip_prefix(&format!("path:{}:", operation.call.name))
+                .is_some_and(|prefix| path.starts_with(Path::new(prefix)))
+        })
     })
 }
 /// Conservative allowlist. Complex syntax, substitutions, wrappers and unknown flags use the sidecar.
@@ -562,6 +575,54 @@ fn static_read_only_in(command: &str, cwd: &Path, outputs: Option<&Path>) -> boo
     }
     true
 }
+/// A static read-only command that reads only the files it names, so the
+/// gate may run it without review. Not `rg` searching a directory (or the
+/// cwd when it names none), nor `git diff`/`git show`: their output can
+/// hold any tracked or working-tree file (a patch, a blob), a
+/// credential-shaped one among them.
+fn static_named_read(command: &str, cwd: &Path) -> bool {
+    if !static_read_only(command, cwd) {
+        return false;
+    }
+    let classify::Classification::Parsed {
+        simple_commands, ..
+    } = classify::classify(command)
+    else {
+        return false;
+    };
+    let Some(c) = simple_commands.first() else {
+        return false;
+    };
+    match (
+        c.normalized_program.as_str(),
+        c.args.first().map(String::as_str),
+    ) {
+        // `-E` is rg's `--encoding`: it takes the next word, so the pattern
+        // and paths are not where this reads them.
+        ("rg", _) if c.args.iter().any(|arg| arg == "-E") => false,
+        ("rg", _) => {
+            let mut options = true;
+            let operands = c
+                .args
+                .iter()
+                .filter(|arg| {
+                    if options && *arg == "--" {
+                        options = false;
+                        return false;
+                    }
+                    !(options && arg.starts_with('-'))
+                })
+                .collect::<Vec<_>>();
+            let resolver = crate::paths::Resolver::new(cwd.into());
+            operands.len() > 1
+                && operands[1..]
+                    .iter()
+                    .all(|arg| resolver.resolve_literal(arg).is_ok_and(|p| p.is_file()))
+        }
+        ("git", Some("diff" | "show")) => false,
+        _ => true,
+    }
+}
 /// A word and the paths it can carry inside it: the value after the first
 /// `=` (`--output=/x`, `of=/x`) and, for a short-option cluster, every
 /// possible attached value (`-ro/x` may be `-r -o /x`).
@@ -577,28 +638,8 @@ fn path_candidates(word: &str) -> impl Iterator<Item = &str> {
         .map(move |(index, _)| &cluster[index..]);
     std::iter::once(word).chain(value).chain(attached)
 }
-fn credential_path(path: &Path) -> bool {
-    let parts = path
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
-        .collect::<Vec<_>>();
-    parts.iter().any(|p| {
-        [
-            ".ssh",
-            ".aws",
-            "keychains",
-            ".mozilla",
-            "firefox",
-            "chromium",
-            "chrome",
-        ]
-        .contains(&p.as_str())
-            || p.starts_with(".env")
-            || p == "id_ed25519"
-            || p == "id_rsa"
-            || p.ends_with(".pem")
-    }) || parts.windows(2).any(|p| p[0] == ".config" && p[1] == "gh")
-}
+/// Why a credential-shaped operation asks, in every mode but yolo.
+const CREDENTIAL_REASON: &str = "Reading or writing a credential-shaped path (.env, .ssh, keys, browser profiles) needs approval every time.";
 pub const TOOL_CALL_PROMPT: &str = include_str!("../builtin/safety-tool-call.md");
 pub const WRITE_EDIT_PROMPT: &str = include_str!("../builtin/safety-write-edit.md");
 
@@ -1005,14 +1046,16 @@ impl SessionGate {
             .mode
             .unwrap_or(snapshot.config().permissions.mode);
         if !matches!(mode, PermissionMode::Auto | PermissionMode::Unattended)
+            // Unattended refuses these in authorize; no reviewer sees them.
+            || (mode == PermissionMode::Unattended && credential_operation(op))
             || !needs_review(op)
             || granted(&self.grants.lock().unwrap(), op)
-            || (!op.outside()
-                && !web_tool(op)
+            || (op.call.name == "bash"
+                && !op.outside()
                 && op
                     .command
                     .as_ref()
-                    .is_some_and(|c| static_read_only(c, op.effective_cwd())))
+                    .is_some_and(|c| static_named_read(c, op.effective_cwd())))
         {
             return Ok(None);
         }
@@ -1070,7 +1113,9 @@ impl SessionGate {
             override_mode.unwrap_or_else(|| self.config.lock().unwrap().config().permissions.mode);
         crate::exclusive::check_mode(&self.control.journal.lock().unwrap().settings, mode)?;
         let final_check = self.final_checks.lock().unwrap().contains(&op.call.id);
+        let credential = credential_operation(op);
         let gated = final_check
+            || credential
             || op.call.name == "bash"
             || (op.call.name == "jobs" && op.call.arguments["action"] == "input")
             || op.outside()
@@ -1079,6 +1124,11 @@ impl SessionGate {
             || (matches!(mode, PermissionMode::Auto | PermissionMode::Unattended)
                 && (matches!(op.call.name.as_str(), "write" | "edit")
                     || (op.call.name == "generate" && op.target.is_some())));
+        if credential && mode == PermissionMode::Unattended {
+            bail!(
+                "permission denied: unattended mode refuses credential-shaped paths (.env, .ssh, keys, browser profiles); nobody is there to approve them"
+            );
+        }
         if crate::guidance::protected_write(op) {
             return self
                 .ask(
@@ -1096,17 +1146,21 @@ impl SessionGate {
             return Ok(());
         }
         if mode == PermissionMode::Manual {
-            return self
-                .ask(op, "manual permission mode".into(), None, cancel)
-                .await;
+            let reason = if credential {
+                CREDENTIAL_REASON
+            } else {
+                "manual permission mode"
+            };
+            return self.ask(op, reason.into(), None, cancel).await;
         }
         if !final_check
+            && op.call.name == "bash"
+            && !credential
             && !op.outside()
-            && !web_tool(op)
             && op
                 .command
                 .as_ref()
-                .is_some_and(|command| static_read_only(command, op.effective_cwd()))
+                .is_some_and(|command| static_named_read(command, op.effective_cwd()))
         {
             return Ok(());
         }

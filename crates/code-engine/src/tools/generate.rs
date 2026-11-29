@@ -123,14 +123,21 @@ async fn execute_with(mut ctx: Context<'_>, limits: Limits) -> Result<Generated>
     }
     let mut inputs = Vec::new();
     for raw in args["inputs"].as_array().into_iter().flatten() {
-        let path = resolver.resolve(raw.as_str().context("inputs must be paths")?)?;
-        if !path.starts_with(&ctx.op.cwd) {
-            // Reading a reference outside cwd follows `read` rules.
+        let raw = raw.as_str().context("inputs must be paths")?;
+        let path = resolver.resolve(raw)?;
+        if !path.starts_with(&ctx.op.cwd)
+            || crate::paths::credential_path(&path)
+            || crate::paths::credential_path(&ctx.op.cwd.join(raw))
+        {
+            // Reading a reference outside cwd or a credential-shaped one
+            // follows `read` rules.
             let mut read = ctx.op.clone();
             read.call.name = "read".into();
             read.requested.name = "read".into();
             read.call.arguments = json!({"path": path});
-            read.requested.arguments = read.call.arguments.clone();
+            // The spelling asked for, so the gate sees a credential-shaped
+            // name even when it links to an ordinary file.
+            read.requested.arguments = json!({"path": raw});
             read.target = Some(path.clone());
             read.command = None;
             ctx.gate.authorize(&read, ctx.cancel).await?;
@@ -1157,6 +1164,85 @@ mod tests {
     #[tokio::test]
     async fn command_generations_with_reused_tool_ids_have_distinct_usage() {
         assert_reused_tool_ids_have_distinct_usage(command_provider_config()).await;
+    }
+
+    /// Records what it is asked to authorize and denies everything.
+    #[derive(Default)]
+    struct DenyGate(std::sync::Mutex<Vec<(String, Option<PathBuf>, Value)>>);
+    #[async_trait::async_trait]
+    impl PermissionGate for DenyGate {
+        async fn authorize(
+            &self,
+            operation: &PreparedOperation,
+            _cancel: &CancellationToken,
+        ) -> Result<()> {
+            self.0.lock().unwrap().push((
+                operation.call.name.clone(),
+                operation.target.clone(),
+                operation.requested.arguments["path"].clone(),
+            ));
+            bail!("denied")
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn credential_reference_inputs_are_authorized_before_they_are_read() {
+        let (_dir, session) = generation_session(command_provider_config());
+        let cwd = session.cwd();
+        std::fs::create_dir_all(cwd.join(".ssh")).unwrap();
+        for file in [".ssh/ref.png", "ref.png"] {
+            std::fs::write(cwd.join(file), b"png").unwrap();
+        }
+        // A credential-shaped name for an ordinary image asks like the rest.
+        std::os::unix::fs::symlink(cwd.join("ref.png"), cwd.join(".env.ref")).unwrap();
+        for (input, first) in [
+            (".ssh/ref.png", "read"),
+            (".env.ref", "read"),
+            ("ref.png", "generate"),
+        ] {
+            let gate = DenyGate::default();
+            let snapshot = session.control.config.lock().unwrap().clone();
+            let cancel = CancellationToken::new();
+            let error = execute(Context {
+                control: &session.control,
+                gate: &gate,
+                barrier: &CommitBarrier::default(),
+                op: PreparedOperation::metadata(
+                    crate::schema::ToolCall {
+                        id: "call_0".into(),
+                        name: "generate".into(),
+                        complete: true,
+                        arguments: json!({"kind":"image", "prompt":"test image", "model":"p/m", "inputs":[input], "outPath":cwd.join("out.png")}),
+                    },
+                    cwd.clone(),
+                    None,
+                ),
+                snapshot,
+                session_id: session.id(),
+                agent_id: "root".into(),
+                assets: cwd.join("assets"),
+                temp: cwd.join("tmp"),
+                cancel: &cancel,
+            })
+            .await
+            .err()
+            .unwrap();
+            assert!(error.to_string().contains("denied"), "{error}");
+            let seen = gate.0.lock().unwrap().clone();
+            assert_eq!(seen.len(), 1, "{input}: {seen:?}");
+            assert_eq!(seen[0].0, first, "{input}");
+            if first == "read" {
+                assert_eq!(seen[0].1, Some(cwd.join(input).canonicalize().unwrap()));
+                assert_eq!(
+                    seen[0].2,
+                    json!(input),
+                    "the gate sees the spelling asked for"
+                );
+            }
+            assert!(!cwd.join("out.png").exists());
+        }
+        session.shutdown().await.unwrap();
     }
 
     struct CommitGate {

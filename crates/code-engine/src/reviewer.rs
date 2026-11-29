@@ -34,7 +34,10 @@ fn guidance(cwd: &Path) -> Vec<(PathBuf, String)> {
         .into_iter()
         .filter_map(|path| {
             let meta = std::fs::metadata(&path).ok()?;
-            if !meta.is_file() || meta.len() > 128 * 1024 {
+            if !meta.is_file()
+                || meta.len() > 128 * 1024
+                || crate::paths::credential_redirect(&path)
+            {
                 return None;
             }
             let resolver = crate::paths::Resolver::new(cwd.to_owned());
