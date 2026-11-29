@@ -137,6 +137,14 @@ fn validate_parent(path: &Path, expected: &Path) -> anyhow::Result<()> {
 }
 fn read_content(path: &Path) -> Result<Option<Vec<u8>>, EngineError> {
     use std::io::Read;
+    // Guidance redirected to a credential-shaped file is never read into a
+    // reviewer prompt.
+    if crate::paths::credential_redirect(path) {
+        return Err(EngineError::bad(format!(
+            "reviewer guidance {} resolves to a credential-shaped path; refusing to read it",
+            path.display()
+        )));
+    }
     match std::fs::File::open(path) {
         Ok(file) => {
             let mut bytes = Vec::new();
@@ -590,6 +598,29 @@ pub(crate) fn protected_write(op: &PreparedOperation) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn guidance_redirected_to_a_credential_file_is_never_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join(".env"), "DUMMY=not-a-secret").unwrap();
+        std::fs::write(root.join("plain.md"), "be careful").unwrap();
+        let guidance = root.join("reviewer-guidance.md");
+        std::os::unix::fs::symlink(root.join(".env"), &guidance).unwrap();
+        let error = read_content(&guidance).unwrap_err();
+        assert!(
+            error.message.contains("credential-shaped"),
+            "{}",
+            error.message
+        );
+        std::fs::remove_file(&guidance).unwrap();
+        std::os::unix::fs::symlink(root.join("plain.md"), &guidance).unwrap();
+        assert_eq!(
+            read_content(&guidance).unwrap(),
+            Some(b"be careful".to_vec())
+        );
+    }
 
     #[tokio::test]
     async fn invalid_guidance_blobs_allow_startup_without_trusting_the_working_file() {

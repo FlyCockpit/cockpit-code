@@ -68,7 +68,7 @@ fn redirects_and_assignments_cannot_use_bare_command_approval() {
 }
 
 #[test]
-fn plain_read_only_commands_remain_auto_allowed() {
+fn plain_read_only_commands_are_static_read_only_and_grantable() {
     let temp = tempfile::tempdir().unwrap();
     let cwd = temp.path().canonicalize().unwrap();
     for command in [

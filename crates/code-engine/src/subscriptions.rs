@@ -39,7 +39,8 @@ fn signature(path: &Path) -> Option<String> {
     if !meta.is_file() {
         return None;
     }
-    if meta.len() <= 256 * 1024 {
+    // A credential-shaped file is never read just to notice a change.
+    if meta.len() <= 256 * 1024 && !crate::paths::credential_file(path) {
         std::fs::read(path).ok().map(|b| crate::context::digest(&b))
     } else {
         Some(format!("large:{}:{:?}", meta.len(), meta.modified().ok()))
@@ -50,7 +51,10 @@ fn remember(state: &mut WatchState, path: &Path) {
         state.seen.clear();
     }
     state.seen.insert(path.into(), signature(path));
+    // Change notices never quote a credential-shaped file, so its text is
+    // not kept.
     if std::fs::metadata(path).is_ok_and(|m| m.len() <= 256 * 1024)
+        && !crate::paths::credential_file(path)
         && let Ok(bytes) = std::fs::read(path)
     {
         state.memory.remember(path, &bytes);
@@ -119,11 +123,21 @@ impl Control {
         Ok(paths)
     }
     fn subscription_change(&self, change: SubscriptionChange) -> Result<(), EngineError> {
+        let real = std::fs::canonicalize(&change.path).unwrap_or_else(|_| change.path.clone());
         let recipients = {
             let j = self.journal.lock().unwrap();
             j.subscriptions
                 .iter()
-                .filter(|(_, paths)| paths.iter().any(|p| change.path.starts_with(p)))
+                // A directory subscription carries no credential-shaped
+                // file below it; subscribing to a credential-shaped
+                // directory itself needed approval.
+                .filter(|(_, paths)| {
+                    paths.iter().any(|p| {
+                        change.path.starts_with(p)
+                            && !crate::paths::credential_result(p, &change.path)
+                            && !crate::paths::credential_result(p, &real)
+                    })
+                })
                 .map(|(id, _)| id.clone())
                 .collect::<Vec<_>>()
         };
@@ -425,15 +439,15 @@ pub(crate) async fn task_subscriptions(
         let path = resolver
             .resolve(&raw.to_string_lossy())
             .map_err(|e| EngineError::bad(e.to_string()))?;
-        if !path.starts_with(&cwd) {
-            let call = ToolCall {
-                id: uuid::Uuid::new_v4().to_string(),
-                name: "read".into(),
-                arguments: serde_json::json!({"path":path}),
-                complete: true,
-            };
-            let mut operation = state.metadata_operation(call, Some(path));
-            operation.cwd = cwd.clone();
+        let call = ToolCall {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: "read".into(),
+            arguments: serde_json::json!({"path":path}),
+            complete: true,
+        };
+        let mut operation = state.metadata_operation(call, Some(path));
+        operation.cwd = cwd.clone();
+        if operation.outside() || crate::permissions::credential_operation(&operation) {
             state
                 .gate
                 .authorize(&operation, cancel)

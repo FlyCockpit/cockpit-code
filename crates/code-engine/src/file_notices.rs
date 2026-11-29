@@ -18,7 +18,7 @@ impl ReadMemory {
         if let Some((_, old)) = self.texts.remove(path) {
             self.bytes -= old.len();
         }
-        if bytes.len() > FILE {
+        if bytes.len() > FILE || crate::paths::credential_file(path) {
             return;
         }
         let Ok(text) = std::str::from_utf8(bytes) else {
@@ -43,6 +43,13 @@ impl ReadMemory {
         self.texts.keys().cloned().collect()
     }
     pub fn notice(&self, path: &Path) -> String {
+        // Never quote a credential-shaped file: reading it again asks.
+        if crate::paths::credential_file(path) {
+            return format!(
+                "{} changed; it is credential-shaped, so no diff is shown. Reading it asks for approval.",
+                path.display()
+            );
+        }
         let fallback = || {
             format!(
                 "{} changed; re-read it (diff unavailable or larger than 2,000 characters).",

@@ -112,6 +112,7 @@ impl Index {
         let mut seen = HashSet::new();
         let mut bytes = 0;
         let mut skipped = 0;
+        let mut credentials = 0;
         let resolver = crate::paths::Resolver::new(root.into());
         let walker = ignore::WalkBuilder::new(root)
             .hidden(false)
@@ -127,6 +128,10 @@ impl Index {
                 }
             };
             if !entry.file_type().is_some_and(|t| t.is_file()) {
+                continue;
+            }
+            if crate::paths::credential_result(root, entry.path()) {
+                credentials += 1;
                 continue;
             }
             if seen.len() >= MAX_FILES || bytes >= MAX_SOURCE_BYTES {
@@ -222,6 +227,11 @@ impl Index {
         if skipped > 0 {
             self.warnings.push(format!(
                 "Skipped {skipped} unreadable, non-UTF-8, binary, symlinked or >2 MiB files"
+            ));
+        }
+        if credentials > 0 {
+            self.warnings.push(format!(
+                "Skipped {credentials} credential-shaped files; read one by path to ask for approval"
             ));
         }
         self.rebuild(cancel)

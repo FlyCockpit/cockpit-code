@@ -539,6 +539,12 @@ fn read_source(
             path.display()
         )));
     }
+    if crate::paths::credential_redirect(path) {
+        return Err(EngineError::bad(format!(
+            "context source {} resolves to a credential-shaped path; refusing to read it",
+            path.display()
+        )));
+    }
     let bytes = tools::read_bytes(path)
         .map_err(|e| EngineError::bad(format!("context source {}: {e}", path.display())))?;
     hashes.insert(path.into(), Some(digest(&bytes)));
@@ -690,6 +696,23 @@ pub(crate) struct BoundaryState {
 #[cfg(test)]
 mod tests {
     use super::skill_metadata;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_prompt_source_linked_to_a_credential_file_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join(".env"), "DUMMY=not-a-secret").unwrap();
+        std::os::unix::fs::symlink(root.join(".env"), root.join("AGENTS.md")).unwrap();
+        let mut hashes = std::collections::BTreeMap::new();
+        let error = super::read_source(&root.join("AGENTS.md"), &mut hashes).unwrap_err();
+        assert!(
+            error.message.contains("credential-shaped"),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains("not-a-secret"));
+    }
     use super::{BASE, ClientPrompt, ClientPromptMode, FrozenContext};
 
     #[test]

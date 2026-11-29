@@ -3838,7 +3838,9 @@ fn external_metadata(
     } else {
         state.cwd.clone()
     };
-    if call.name == "task" && target.starts_with(&scope) {
+    // A child started in a credential-shaped directory reads its files
+    // (AGENTS.md) into its prompt, so it follows the credential rule.
+    if call.name == "task" && target.starts_with(&scope) && !paths::credential_path(&target) {
         return Ok(None);
     }
     Ok(Some((target, scope)))

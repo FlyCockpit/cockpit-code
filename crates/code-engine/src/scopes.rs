@@ -777,16 +777,17 @@ pub(crate) async fn execute(
                 let path = crate::paths::Resolver::new(state.cwd.clone())
                     .resolve(&path.to_string_lossy())
                     .map_err(|e| EngineError::bad(e.to_string()))?;
-                if !path.starts_with(&state.cwd) {
-                    let call = ToolCall {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        name: "read".into(),
-                        arguments: json!({"path":path}),
-                        complete: true,
-                    };
+                let call = ToolCall {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    name: "read".into(),
+                    arguments: json!({"path":path}),
+                    complete: true,
+                };
+                let operation = state.metadata_operation(call, Some(path));
+                if operation.outside() || crate::permissions::credential_operation(&operation) {
                     state
                         .gate
-                        .authorize(&state.metadata_operation(call, Some(path)), cancel)
+                        .authorize(&operation, cancel)
                         .await
                         .map_err(|e| EngineError::bad(e.to_string()))?;
                 }
