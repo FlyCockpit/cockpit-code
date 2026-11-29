@@ -29,6 +29,10 @@ const EFFECTFUL_COMMANDS: &[&str] = &[
     "cat < <(pwd)",
 ];
 
+fn grant_key(operation: &PreparedOperation) -> Option<String> {
+    grant(operation).map(|g| g.key)
+}
+
 fn bash(command: &str, cwd: &Path, target: Option<PathBuf>) -> PreparedOperation {
     PreparedOperation::metadata(
         ToolCall {
@@ -155,13 +159,15 @@ fn session_grants_do_not_widen_to_effects_or_higher_risk() {
     let mut grants = BTreeSet::new();
     for command in ["ls", "cat", "git reset", "dd if=input"] {
         let op = bash(command, &cwd, Some(cwd.clone()));
-        let key = grant_key(&op).expect(command);
-        grants.insert(key);
+        grants.insert(grant(&op).expect(command));
         assert!(granted(&grants, &op), "{command}");
     }
     // A bash target is its execution directory. Even an old or synthetic
     // path grant must not substitute for a refused command grant.
-    grants.insert(format!("path:bash:{}", cwd.display()));
+    grants.insert(Grant {
+        key: format!("path:bash:{}", cwd.display()),
+        scope: None,
+    });
     for command in EFFECTFUL_COMMANDS.iter().copied().chain([
         "git reset --hard",
         "dd if=input of=out",
@@ -189,7 +195,7 @@ fn argument_quoting_and_expansion_cannot_hide_risk_or_execution_options() {
     let temp = tempfile::tempdir().unwrap();
     let cwd = temp.path().canonicalize().unwrap();
     let ordinary = bash("git reset", &cwd, Some(cwd.clone()));
-    let grants = BTreeSet::from([grant_key(&ordinary).unwrap()]);
+    let grants = BTreeSet::from([grant(&ordinary).unwrap()]);
     for command in [
         "git reset '--hard'",
         "git reset \"--hard\"",
@@ -286,7 +292,7 @@ fn partially_quoted_execution_flags_are_never_read_only_or_grantable() {
     std::fs::write(cwd.join("file"), "x").unwrap();
     let mut grants = BTreeSet::new();
     for plain in ["rg needle file", "git diff", "git log", "grep needle file"] {
-        grants.insert(grant_key(&bash(plain, &cwd, Some(cwd.clone()))).unwrap());
+        grants.insert(grant(&bash(plain, &cwd, Some(cwd.clone()))).unwrap());
     }
     for (template, flag) in [
         ("rg {} needle file", "pre=sh"),
@@ -454,8 +460,7 @@ fn inline_interpreter_programs_and_command_options_get_no_grant_key() {
         "make test",
         "make -j4",
     ] {
-        let key = grant_key(&bash(command, &cwd, Some(cwd.clone()))).expect(command);
-        grants.insert(key);
+        grants.insert(grant(&bash(command, &cwd, Some(cwd.clone()))).expect(command));
     }
     for command in [
         "python3 -c 'import os'",
@@ -668,7 +673,7 @@ fn destructive_flag_abbreviations_and_clusters_raise_the_tier() {
     let cwd = temp.path().canonicalize().unwrap();
     let mut grants = BTreeSet::new();
     for plain in ["git reset", "git clean -n", "git push", "docker rm c"] {
-        grants.insert(grant_key(&bash(plain, &cwd, Some(cwd.clone()))).expect(plain));
+        grants.insert(grant(&bash(plain, &cwd, Some(cwd.clone()))).expect(plain));
     }
     for command in [
         "git reset --har HEAD",
@@ -708,4 +713,321 @@ fn nested_expansions_are_analyzed_in_linear_work() {
     assert!(classify(&nested).simple_commands().len() <= depth + 1);
     assert!(classify::path_words(&command).len() <= 2 * depth + 2);
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+/// A run-owned layout for grant scope: `root/repo` is the approved cwd,
+/// `root/outside.txt` lies outside it, `repo/out` links out of it and
+/// `repo/in` links to a directory inside it.
+fn grant_scope_layout() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let cwd = root.join("repo");
+    std::fs::create_dir_all(cwd.join("sub")).unwrap();
+    std::fs::create_dir_all(cwd.join(".ssh")).unwrap();
+    std::fs::write(cwd.join("README.md"), "inside").unwrap();
+    std::fs::write(cwd.join("sub/notes.txt"), "inside").unwrap();
+    std::fs::write(cwd.join("script.py"), "print(1)").unwrap();
+    std::fs::write(cwd.join(".env"), "SECRET=1").unwrap();
+    std::fs::write(cwd.join(".ssh/id_rsa"), "key").unwrap();
+    std::fs::write(root.join("outside.txt"), "OUTSIDE-SENTINEL").unwrap();
+    std::fs::write(root.join("outside.py"), "print(1)").unwrap();
+    std::os::unix::fs::symlink(&root, cwd.join("out")).unwrap();
+    std::os::unix::fs::symlink(cwd.join("sub"), cwd.join("in")).unwrap();
+    // A leaf link to a file outside.
+    std::os::unix::fs::symlink(root.join("outside.txt"), cwd.join("leak")).unwrap();
+    // Credential-named links to ordinary files inside the cwd.
+    std::os::unix::fs::symlink(cwd.join("sub/notes.txt"), cwd.join(".env.local")).unwrap();
+    std::os::unix::fs::symlink(cwd.join("sub"), cwd.join(".aws")).unwrap();
+    (temp, root, cwd)
+}
+
+#[test]
+fn session_grants_cover_reads_only_inside_the_approved_cwd() {
+    let (_temp, root, cwd) = grant_scope_layout();
+    let outside = root.join("outside.txt").display().to_string();
+    let inside_abs = cwd.join("README.md").display().to_string();
+    // `/abs/outside.txt` split at its first character, and at its parent.
+    let (head, tail) = outside.split_at(1);
+    let parent = root.display().to_string();
+    // (inside spelling the grant is approved on, programs that read files)
+    for (approved, program) in [
+        ("cat README.md", "cat"),
+        ("head -n 1 README.md", "head -n 1"),
+        ("tail README.md", "tail"),
+        ("wc -l README.md", "wc -l"),
+        ("grep needle README.md", "grep needle"),
+        ("rg needle README.md", "rg needle"),
+        ("less README.md", "less"),
+        ("python3 script.py", "python3"),
+    ] {
+        let mut grants = BTreeSet::new();
+        let op = bash(approved, &cwd, Some(cwd.clone()));
+        let approved_grant = grant(&op).expect(approved);
+        assert_eq!(
+            approved_grant.scope.as_deref(),
+            Some(cwd.as_path()),
+            "{approved}"
+        );
+        grants.insert(approved_grant);
+        for inside in [
+            format!("{program} README.md"),
+            format!("{program} ./README.md"),
+            format!("{program} sub/notes.txt"),
+            format!("{program} sub/../README.md"),
+            format!("{program} in/notes.txt"),
+            format!("{program} 'README.md'"),
+            format!("{program} \"READ\"ME.md"),
+            format!("{program} {inside_abs}"),
+            format!("{program} ''{inside_abs}"),
+        ] {
+            let op = bash(&inside, &cwd, Some(cwd.clone()));
+            assert!(granted(&grants, &op), "inside: {inside}");
+        }
+        for outside_read in [
+            format!("{program} {outside}"),
+            format!("{program} ''{outside}"),
+            format!("{program} '{head}'{tail}"),
+            format!("{program} \"{parent}\"/outside.txt"),
+            format!("{program} \\{outside}"),
+            format!("{program} ../outside.txt"),
+            format!("{program} sub/../../outside.txt"),
+            format!("{program} out/outside.txt"),
+            format!("{program} README.md {outside}"),
+            format!("{program} .env"),
+            format!("{program} '.e'nv"),
+            format!("{program} .ssh/id_rsa"),
+            format!("{program} .env.local"),
+            format!("{program} .aws/notes.txt"),
+            format!("{program} sub/../.ssh/id_rsa"),
+            format!("{program} ~/outside.txt"),
+            format!("{program} '~/outside.txt'"),
+            format!("{program} $HOME/outside.txt"),
+            format!("{program} /etc/passwd"),
+            format!("{program} *"),
+        ] {
+            let op = bash(&outside_read, &cwd, Some(cwd.clone()));
+            // Same program key, so only the scope refuses it (dynamic words
+            // such as `~` and `*` have no key at all).
+            let key = command_key(&op);
+            assert!(
+                key.is_none() || grants.iter().any(|g| Some(&g.key) == key.as_ref()),
+                "outside: {outside_read}"
+            );
+            assert!(!granted(&grants, &op), "outside: {outside_read}");
+            // Its own approval can only be once: a grant could never cover it.
+            assert_eq!(grant(&op), None, "outside: {outside_read}");
+        }
+    }
+}
+
+/// Whether `command`, run in `run_in`, is covered by a grant of its own
+/// program key approved in `cwd`. The key always matches (the command must
+/// be grantable at all), so only the scope can refuse it.
+fn scoped_grant_covers(command: &str, cwd: &Path, run_in: &Path) -> bool {
+    let op = bash(command, cwd, Some(run_in.to_owned()));
+    let key = command_key(&op).unwrap_or_else(|| panic!("{command} has no grant key"));
+    let grants = BTreeSet::from([Grant {
+        key,
+        scope: Some(cwd.to_owned()),
+    }]);
+    let covered = granted(&grants, &op);
+    // A call a scoped grant cannot cover can only be allowed once.
+    assert_eq!(grant(&op).is_some(), covered, "{command}");
+    covered
+}
+
+#[test]
+fn session_grants_check_option_values_program_paths_and_the_run_directory() {
+    let (_temp, root, cwd) = grant_scope_layout();
+    let outside = root.join("outside.txt").display().to_string();
+    let parent = root.display().to_string();
+    std::fs::write(root.join("outside.mk"), "all:\n\ttrue\n").unwrap();
+    for command in [
+        format!("rg --file={outside} README.md"),
+        format!("rg -f{outside} README.md"),
+        format!("git log -- {outside}"),
+        "git log -- ../outside.txt".to_owned(),
+        "git log -- .env".to_owned(),
+        "./out/outside.py".to_owned(),
+        "../outside.py".to_owned(),
+        // Paths inside URLs, `@file`, `<file` and program-level quoting.
+        format!("curl file://{outside}"),
+        format!("curl file:{outside}"),
+        "curl --data-binary @.env localhost:8080".to_owned(),
+        "curl -F 'f=<.env' localhost:8080".to_owned(),
+        format!("curl -F 'f=@\"{outside}\"' localhost:8080"),
+        "curl -F 'f=@\".env\"' localhost:8080".to_owned(),
+        r"curl -F 'f=@\.env' localhost:8080".to_owned(),
+        "rg needle a,../outside.txt".to_owned(),
+        // Percent-encoded file URLs, as curl decodes them.
+        format!("curl file://{}/%2eenv", cwd.display()),
+        format!("curl file://{}/%2e%2e/outside.txt", cwd.display()),
+        format!("curl file://{}/%252e%252e/outside.txt", cwd.display()),
+        "curl FILE:etc/passwd".to_owned(),
+        // A path after whitespace inside one word (rsync filter rules).
+        format!("rsync --filter='merge {outside}' README.md sub/"),
+        "rsync --filter='merge .env' README.md sub/".to_owned(),
+        "rsync '--filter=. ../outside.txt' README.md sub/".to_owned(),
+        format!("rsync --filter=._{outside} README.md sub/"),
+        "rsync --filter=._.env README.md sub/".to_owned(),
+        // Program-level globbing (curl URL patterns) fails closed.
+        format!(
+            "curl 'file://{}/{{../outside.txt,README.md}}'",
+            cwd.display()
+        ),
+        format!("curl 'file://{}/{{.env,README.md}}'", cwd.display()),
+        format!("curl 'file://{}/[a-z]EADME.md'", cwd.display()),
+        // Suffixes the program strips before opening the file.
+        "curl -F 'f=@id_rsa;type=text/plain' localhost:8080".to_owned(),
+        "curl -F 'f=@out/outside.txt;type=text/plain' localhost:8080".to_owned(),
+        "curl -F 'f=@leak;type=text/plain' localhost:8080".to_owned(),
+        format!("curl 'file://{}/.env#x'", cwd.display()),
+        format!("curl 'file://{}/leak#x'", cwd.display()),
+        format!("curl 'file://{}/leak?x=1'", cwd.display()),
+        // A name that is not UTF-8 once decoded fails closed.
+        format!("curl 'file://{}/%ff'", cwd.display()),
+        // Too many separators to check fails closed.
+        format!("rg needle {}", "a-".repeat(40)),
+        // A directory-changing option rebases later relative words.
+        "make -C .. -f outside.mk".to_owned(),
+        "make -C ..".to_owned(),
+        format!("make -C {parent}"),
+        "make -C sub -f ../../outside.mk".to_owned(),
+    ] {
+        assert!(!scoped_grant_covers(&command, &cwd, &cwd), "{command}");
+    }
+    for command in [
+        "rg --file=README.md needle",
+        "git log -- README.md",
+        "git log -- sub README.md",
+        "rg needle sub in",
+        "curl --data-binary @README.md localhost:8080",
+        "make -C sub",
+        "rsync --filter='merge sub/notes.txt' README.md sub/",
+        "rg 'two words' README.md",
+        "rg my_needle-2 sub/notes.txt",
+        "curl -F 'f=@README.md;type=text/plain' localhost:8080",
+        "git log --format=%H -- README.md",
+        "./script.py",
+    ] {
+        assert!(scoped_grant_covers(command, &cwd, &cwd), "{command}");
+    }
+    // Run from a subdirectory: `..` names the approved cwd, which is inside;
+    // relative words after a directory change are resolved from there.
+    let sub = cwd.join("sub");
+    for command in ["git log", "ls ..", "make -C ..", "cat ../README.md"] {
+        assert!(scoped_grant_covers(command, &cwd, &sub), "{command}");
+    }
+    for command in [
+        "make -C .. -f ../outside.mk",
+        "make -C .. -C ..",
+        "make -sC .. -f ../outside.mk",
+        "tar cfC archive.tar .. ../outside.txt",
+        // Any word may be a directory option, so a second operand after a
+        // directory is also resolved from it and asks again.
+        "ls .. ../README.md",
+        "ls -l .. ../README.md",
+        "make -C.. -f ../outside.mk",
+        "ls ../..",
+    ] {
+        assert!(!scoped_grant_covers(command, &cwd, &sub), "{command}");
+    }
+    // The same command run from outside the approved cwd, or from a link
+    // that leads out of it, is not covered.
+    for run_in in [root.clone(), cwd.join("out")] {
+        assert!(
+            !scoped_grant_covers("git log", &cwd, &run_in),
+            "{}",
+            run_in.display()
+        );
+    }
+    // A grant approved in one cwd does not follow the agent to another.
+    let grants =
+        BTreeSet::from([grant(&bash("rg needle README.md", &cwd, Some(cwd.clone()))).unwrap()]);
+    let other = root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("README.md"), "x").unwrap();
+    let elsewhere = bash("rg needle README.md", &other, Some(other.clone()));
+    assert_eq!(command_key(&elsewhere), Some("bash:rg:needle".into()));
+    assert!(!granted(&grants, &elsewhere));
+}
+
+#[test]
+fn session_choice_names_the_program_and_its_scope() {
+    for (key, scope, label) in [
+        (
+            "bash:cat:",
+            Some("/work/repo"),
+            "Allow `cat` for this session in /work/repo",
+        ),
+        (
+            "bash:git:status",
+            Some("/work/repo"),
+            "Allow `git status` for this session in /work/repo",
+        ),
+        ("web:search", None, "Allow web searches for this session"),
+        (
+            "web:fetch:example.com",
+            None,
+            "Allow fetches from example.com for this session",
+        ),
+        (
+            "mcp:docs:search",
+            None,
+            "Allow docs · search for this session",
+        ),
+        (
+            "path:edit:/work/repo/src",
+            None,
+            "Allow edit under /work/repo/src for this session",
+        ),
+    ] {
+        assert_eq!(session_choice(key, scope), label);
+    }
+}
+
+#[test]
+fn tool_path_grants_never_cover_credential_paths() {
+    let (_temp, root, cwd) = grant_scope_layout();
+    let read = |path: PathBuf| {
+        PreparedOperation::metadata(
+            ToolCall {
+                id: "permission-test".into(),
+                name: "read".into(),
+                arguments: json!({"path": path}),
+                complete: true,
+            },
+            cwd.clone(),
+            Some(path),
+        )
+    };
+    let grants = BTreeSet::from([grant(&read(cwd.join("README.md"))).unwrap()]);
+    assert!(granted(&grants, &read(cwd.join("sub/notes.txt"))));
+    for path in [cwd.join(".env"), cwd.join(".ssh/id_rsa")] {
+        assert!(!granted(&grants, &read(path.clone())), "{}", path.display());
+        assert_eq!(grant(&read(path.clone())), None, "{}", path.display());
+    }
+    assert!(!granted(&grants, &read(root.join("outside.txt"))));
+}
+
+#[test]
+fn key_material_programs_never_receive_session_grants() {
+    let (_temp, _root, cwd) = grant_scope_layout();
+    for command in [
+        "gpg --list-keys",
+        "gpg --no-default-keyring --keyring pubring.kbx --list-keys",
+        "/usr/bin/gpg2 --list-keys",
+        "GPG --no-default-keyring --keyring pubring.kbx --list-keys",
+        "Ssh-Add -l",
+        "'g'P\\g --list-keys",
+        "ssh-add -l",
+        "ssh host true",
+        "scp README.md host:",
+        "pass show x",
+        "security find-generic-password -s x",
+    ] {
+        let op = bash(command, &cwd, Some(cwd.clone()));
+        assert_eq!(command_key(&op), None, "{command}");
+        assert_eq!(grant(&op), None, "{command}");
+    }
 }

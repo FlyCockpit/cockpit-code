@@ -82,7 +82,7 @@ impl PermissionGate for CustomGate {
 pub(crate) struct SessionGate {
     control: Arc<Control>,
     config: Arc<Mutex<ConfigStore>>,
-    grants: Mutex<BTreeSet<String>>,
+    grants: Mutex<BTreeSet<Grant>>,
     approval_queue: tokio::sync::Mutex<()>,
     libraries: tokio::sync::Mutex<crate::reviewer::Libraries>,
     prechecks: Mutex<HashMap<String, (String, SafetyVerdict)>>,
@@ -145,10 +145,19 @@ impl SessionGate {
         }
     }
 }
-fn command_key(operation: &PreparedOperation) -> Option<String> {
+/// A session grant. Shell grants also carry the directory they were approved
+/// in: they cover the program only while it runs there and every operand
+/// stays inside it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Grant {
+    key: String,
+    scope: Option<PathBuf>,
+}
+/// The single ordinary simple command a shell grant may cover.
+fn grantable_command(operation: &PreparedOperation) -> Option<classify::SimpleCommandInfo> {
     let command = operation.command.as_deref()?;
     let classify::Classification::Parsed {
-        simple_commands,
+        mut simple_commands,
         compound: false,
     } = classify::classify(command)
     else {
@@ -157,26 +166,236 @@ fn command_key(operation: &PreparedOperation) -> Option<String> {
     if simple_commands.len() != 1 {
         return None;
     }
-    let c = &simple_commands[0];
+    let c = simple_commands.pop()?;
     // Broad program/subcommand grants are only safe for ordinary commands.
     // Redirects and assignments already fail the compound check above.
     if c.wrapper || c.execution_bearing_option || c.risk.tier != classify::RiskTier::Ordinary {
         return None;
     }
+    // Programs whose work is the key material in their own home directory
+    // (`~/.gnupg`, `~/.ssh`, keychains) read it whatever the operands say,
+    // so they can only be allowed once. Case-insensitive file systems run
+    // `GPG` as `gpg`.
+    let name = Path::new(&c.normalized_program)
+        .file_name()?
+        .to_str()?
+        .to_ascii_lowercase();
+    if [
+        "gpg",
+        "gpg2",
+        "gpgsm",
+        "gpg-agent",
+        "ssh",
+        "ssh-add",
+        "ssh-keygen",
+        "ssh-copy-id",
+        "scp",
+        "sftp",
+        "pass",
+        "security",
+        "secret-tool",
+    ]
+    .contains(&name.as_str())
+    {
+        return None;
+    }
+    Some(c)
+}
+fn command_key(operation: &PreparedOperation) -> Option<String> {
+    let c = grantable_command(operation)?;
     Some(format!(
         "bash:{}:{}",
         c.normalized_program,
         c.subcommand.as_deref().unwrap_or("")
     ))
 }
+/// Whether a shell command stays inside `scope`: it runs there, and its
+/// program path and every word that may name a path resolve, symlinks
+/// followed, inside it and to no credential-shaped path, before or after
+/// symlinks. Programs give their arguments their own syntax, so this is a
+/// deliberate over-approximation that fails closed:
+/// - words with characters programs commonly expand, unquote or glob
+///   themselves (`~` first, quotes, `\`, `{}`, `[]`, `*`, `?`, control
+///   characters) never qualify, nor does argv that is not static;
+/// - every segment of a word between separators may be a path
+///   (`scope_words`), and a word with too many separators never qualifies;
+/// - every relative word is also resolved against each directory another
+///   word names, since any word may be a directory-changing option value
+///   (`make -C .. -f ../x`, `tar cfC a.tar .. ../x`). A word is never
+///   resolved against the directory it names itself, so `ls ..` from a
+///   subdirectory is covered, while `ls .. ../x` asks again.
+fn command_in_scope(operation: &PreparedOperation, scope: &Path) -> bool {
+    /// More directory bases than this fails closed.
+    const MAX_BASES: usize = 64;
+    let Some(c) = grantable_command(operation) else {
+        return false;
+    };
+    let cwd = operation.effective_cwd();
+    if c.dynamic_args || credential_path(cwd) {
+        return false;
+    }
+    let program = c
+        .normalized_program
+        .contains('/')
+        .then(|| c.normalized_program.clone());
+    let mut words: Vec<String> = std::iter::once(".".to_owned()).chain(program).collect();
+    for arg in &c.args {
+        let Some(parts) = scope_words(arg) else {
+            return false;
+        };
+        words.extend(parts);
+    }
+    if words.iter().any(|word| {
+        word.starts_with('~')
+            || word.contains(['"', '\'', '\\', '{', '}', '[', ']', '*', '?'])
+            || word.contains(char::is_control)
+    }) {
+        return false;
+    }
+    // A base and the word that named it.
+    let mut bases: Vec<(PathBuf, Option<usize>)> = vec![(cwd.to_path_buf(), None)];
+    let mut next = 0;
+    while let Some((base, named_by)) = bases.get(next).cloned() {
+        next += 1;
+        let resolver = crate::paths::Resolver::new(base.clone());
+        for (index, word) in words.iter().enumerate() {
+            if named_by == Some(index) {
+                continue;
+            }
+            let Ok(path) = resolver.resolve_literal(word) else {
+                return false;
+            };
+            if !path.starts_with(scope)
+                || credential_path(&path)
+                || credential_path(&base.join(word))
+            {
+                return false;
+            }
+            // Changing to the base itself changes nothing.
+            let known = path == base
+                || bases
+                    .iter()
+                    .any(|(p, by)| p == &path && (by.is_none() || *by == Some(index)));
+            if path.is_dir() && !known {
+                if bases.len() >= MAX_BASES {
+                    return false;
+                }
+                bases.push((path, Some(index)));
+            }
+        }
+    }
+    true
+}
+/// Every part of one argv word that may name a path, over-approximated:
+/// the word and its percent-decoded forms (`file:///x/%2eenv`); for each,
+/// the option values `path_candidates` finds and every segment between two
+/// separators, any character other than a letter, digit, `.` or `/`
+/// (`file:///x`, `@.env`, `f=<x`, `merge /etc/x`, rsync's `._/etc/x`,
+/// curl's `@x;type=t` and `x#frag`); a segment after `file:` also as an
+/// absolute path. None (fail closed) for a word with too many separators.
+fn scope_words(word: &str) -> Option<Vec<String>> {
+    /// More separators in one word than this fails closed.
+    const MAX_SEPARATORS: usize = 32;
+    let mut forms = vec![word.to_owned()];
+    while forms.len() < 4 {
+        let decoded = percent_decode(forms.last().unwrap())?;
+        if forms.contains(&decoded) {
+            break;
+        }
+        forms.push(decoded);
+    }
+    let mut words = vec![];
+    for form in &forms {
+        for candidate in path_candidates(form) {
+            let separators: Vec<(usize, char)> = candidate
+                .char_indices()
+                .filter(|&(_, c)| !(c.is_alphanumeric() || c == '.' || c == '/'))
+                .collect();
+            if separators.len() > MAX_SEPARATORS {
+                return None;
+            }
+            let starts = std::iter::once((0, false)).chain(separators.iter().map(|&(i, c)| {
+                let file = c == ':' && candidate[..i].to_ascii_lowercase().ends_with("file");
+                (i + c.len_utf8(), file)
+            }));
+            for (start, after_file) in starts {
+                let ends = separators
+                    .iter()
+                    .map(|&(i, _)| i)
+                    .chain([candidate.len()])
+                    .filter(|&end| end >= start);
+                for end in ends {
+                    let segment = &candidate[start..end];
+                    words.push(segment.to_owned());
+                    if after_file {
+                        words.push(format!("/{segment}"));
+                    }
+                }
+            }
+        }
+    }
+    words.sort();
+    words.dedup();
+    Some(words)
+}
+/// `%XX` escapes decoded once; anything else is kept. None when the bytes
+/// are not UTF-8: the program would open a name this check cannot see.
+fn percent_decode(word: &str) -> Option<String> {
+    let bytes = word.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%'
+            && let (Some(hi), Some(lo)) = (
+                bytes.get(i + 1).copied().and_then(hex),
+                bytes.get(i + 2).copied().and_then(hex),
+            )
+        {
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+/// The directory a shell grant approved for this operation covers: the
+/// agent's cwd, symlinks resolved. None when the operation itself reaches
+/// outside it, so the grant could never be reused for it.
+fn command_scope(operation: &PreparedOperation) -> Option<PathBuf> {
+    let scope = std::fs::canonicalize(&operation.cwd).ok()?;
+    command_in_scope(operation, &scope).then_some(scope)
+}
+/// A tool grant for the target's directory. Credential-shaped targets can
+/// only be allowed once.
 fn path_grant(operation: &PreparedOperation) -> Option<(String, PathBuf)> {
-    let path = operation.target.as_ref()?;
+    let path = operation.target.as_ref().filter(|p| !credential_path(p))?;
     let prefix = if path.is_dir() {
         path.clone()
     } else {
         path.parent()?.to_owned()
     };
     Some((operation.call.name.clone(), prefix))
+}
+/// What "allow for session" grants, in words, for every approval surface:
+/// "Allow `cat` for this session in /repo".
+pub fn session_choice(key: &str, scope: Option<&str>) -> String {
+    let parts: Vec<&str> = key.splitn(3, ':').collect();
+    let what = match parts.as_slice() {
+        ["bash", prog, ""] => format!("`{prog}`"),
+        ["bash", prog, sub] => format!("`{prog} {sub}`"),
+        ["web", "search"] => "web searches".into(),
+        ["web", "fetch", host] => format!("fetches from {host}"),
+        ["mcp", server, tool] => format!("{server} · {tool}"),
+        ["path", tool, dir] => format!("{tool} under {dir}"),
+        _ => format!("`{key}`"),
+    };
+    match scope {
+        Some(dir) => format!("Allow {what} for this session in {dir}"),
+        None => format!("Allow {what} for this session"),
+    }
 }
 /// Web session grants: `web_search` as a whole, `web_fetch` per host.
 fn web_key(operation: &PreparedOperation) -> Option<String> {
@@ -196,31 +415,53 @@ fn web_tool(operation: &PreparedOperation) -> bool {
         || (matches!(operation.call.name.as_str(), "read_image" | "read_video")
             && operation.call.arguments["url"].is_string())
 }
-fn grant_key(operation: &PreparedOperation) -> Option<String> {
+fn grant(operation: &PreparedOperation) -> Option<Grant> {
     if web_tool(operation) {
-        return web_key(operation);
+        return web_key(operation).map(|key| Grant { key, scope: None });
     }
     if operation.call.name == "mcp" {
-        return Some(format!(
-            "mcp:{}:{}",
-            operation.call.arguments["server"].as_str()?,
-            operation.call.arguments["tool"].as_str()?
-        ));
+        return Some(Grant {
+            key: format!(
+                "mcp:{}:{}",
+                operation.call.arguments["server"].as_str()?,
+                operation.call.arguments["tool"].as_str()?
+            ),
+            scope: None,
+        });
     }
     if operation.call.name == "bash" {
-        return command_key(operation);
+        return Some(Grant {
+            key: command_key(operation)?,
+            scope: Some(command_scope(operation)?),
+        });
     }
-    path_grant(operation).map(|(tool, prefix)| format!("path:{tool}:{}", prefix.display()))
+    path_grant(operation).map(|(tool, prefix)| Grant {
+        key: format!("path:{tool}:{}", prefix.display()),
+        scope: None,
+    })
 }
-fn granted(grants: &BTreeSet<String>, operation: &PreparedOperation) -> bool {
-    if web_tool(operation) || matches!(operation.call.name.as_str(), "mcp" | "bash") {
-        return grant_key(operation).is_some_and(|key| grants.contains(&key));
+fn granted(grants: &BTreeSet<Grant>, operation: &PreparedOperation) -> bool {
+    if operation.call.name == "bash" {
+        let Some(key) = command_key(operation) else {
+            return false;
+        };
+        return grants.iter().any(|g| {
+            g.key == key
+                && g.scope
+                    .as_deref()
+                    .is_some_and(|scope| command_in_scope(operation, scope))
+        });
+    }
+    if web_tool(operation) || operation.call.name == "mcp" {
+        return grant(operation).is_some_and(|g| grants.contains(&g));
     }
     operation.target.as_ref().is_some_and(|path| {
-        grants.iter().any(|key| {
-            key.strip_prefix(&format!("path:{}:", operation.call.name))
-                .is_some_and(|prefix| path.starts_with(Path::new(prefix)))
-        })
+        !credential_path(path)
+            && grants.iter().any(|g| {
+                g.key
+                    .strip_prefix(&format!("path:{}:", operation.call.name))
+                    .is_some_and(|prefix| path.starts_with(Path::new(prefix)))
+            })
     })
 }
 /// Conservative allowlist. Complex syntax, substitutions, wrappers and unknown flags use the sidecar.
@@ -614,6 +855,7 @@ impl SessionGate {
         if !force_once && granted(&self.grants.lock().unwrap(), op) {
             return Ok(());
         }
+        let offered = grant(op).filter(|_| !force_once);
         let id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
         self.control
@@ -645,7 +887,11 @@ impl SessionGate {
             }),
             sidecar_reason: sidecar.as_ref().map(|s| s.reason.clone()),
             sidecar_hint: sidecar.as_ref().map(|s| s.hint.clone()),
-            grant_key: if force_once { None } else { grant_key(op) },
+            grant_key: offered.as_ref().map(|g| g.key.clone()),
+            grant_scope: offered
+                .as_ref()
+                .and_then(|g| g.scope.as_ref())
+                .map(|scope| scope.display().to_string()),
         };
         self.control.commit(
             &op.agent_id,
@@ -668,9 +914,15 @@ impl SessionGate {
         let (allowed, feedback) = match decision {
             ApprovalDecision::Once => (true, "allowed once".to_owned()),
             ApprovalDecision::Session => {
-                if let Some(key) = grant_key(op).filter(|_| !force_once) {
-                    self.grants.lock().unwrap().insert(key.clone());
-                    (true, format!("allowed for session: {key}"))
+                if let Some(grant) = offered {
+                    let feedback = match &grant.scope {
+                        Some(scope) => {
+                            format!("allowed for session: {} in {}", grant.key, scope.display())
+                        }
+                        None => format!("allowed for session: {}", grant.key),
+                    };
+                    self.grants.lock().unwrap().insert(grant);
+                    (true, feedback)
                 } else {
                     (
                         true,

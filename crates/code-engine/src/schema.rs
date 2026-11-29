@@ -631,7 +631,12 @@ pub struct ApprovalRequest {
     pub sidecar_reason: Option<String>,
     #[serde(default)]
     pub sidecar_hint: Option<String>,
+    /// What "allow for session" would grant; None means the operation can
+    /// only be allowed once, so no session choice is offered.
     pub grant_key: Option<String>,
+    /// For shell grants, the directory the grant is limited to.
+    #[serde(default)]
+    pub grant_scope: Option<String>,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

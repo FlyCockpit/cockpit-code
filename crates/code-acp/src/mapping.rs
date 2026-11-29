@@ -2,6 +2,7 @@
 //! presentation, permission options (Cockpit's option mapping, extended to the
 //! engine's three decisions) and question forms.
 
+use code_engine::permissions::session_choice;
 use code_engine::schema::{
     ApprovalDecision, ApprovalRequest, QuestionAnswer, QuestionKind, QuestionSpec,
 };
@@ -255,7 +256,7 @@ pub fn approval_options(req: &ApprovalRequest) -> Vec<Value> {
     if let Some(key) = &req.grant_key {
         options.push(json!({
             "optionId": ALLOW_SESSION,
-            "name": format!("Allow for session ({})", clip(key, 60)),
+            "name": session_choice(key, req.grant_scope.as_deref()),
             "kind": "allow_always",
         }));
     }
@@ -307,7 +308,10 @@ pub fn approval_details(req: &ApprovalRequest) -> String {
         lines.push(s);
     }
     if let Some(key) = &req.grant_key {
-        lines.push(format!("Session grant covers: `{key}`"));
+        lines.push(format!(
+            "Session grant: {}",
+            session_choice(key, req.grant_scope.as_deref())
+        ));
     }
     lines.join("\n\n")
 }

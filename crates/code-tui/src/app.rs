@@ -151,20 +151,6 @@ fn retry_text(attempt: usize, delay_ms: u64, reason: Option<&str>) -> String {
     }
 }
 
-/// A session grant key (`bash:git:status`, `web:fetch:host`,
-/// `path:edit:/dir`, `mcp:server:tool`) in words.
-fn grant_label(key: &str) -> String {
-    let parts: Vec<&str> = key.splitn(3, ':').collect();
-    match parts.as_slice() {
-        ["bash", prog, ""] => format!("bash commands that run {prog}"),
-        ["bash", prog, sub] => format!("bash commands that run {prog} {sub}"),
-        ["web", "search"] => "web searches".into(),
-        ["web", "fetch", host] => format!("fetches from {host}"),
-        ["mcp", server, tool] => format!("{server} · {tool}"),
-        ["path", tool, dir] => format!("{tool} under {dir}"),
-        _ => key.to_string(),
-    }
-}
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_COMPOSER_ROWS: usize = 10;
 /// Side column for the criteria panel.
@@ -1581,25 +1567,29 @@ impl App {
                 {
                     md.push_str(&format!("```diff\n{}\n```\n", diff.trim_end()));
                 }
-                let session = match &a.grant_key {
-                    Some(k) => format!("until this session ends: {}", grant_label(k)),
-                    None => "not grantable for compound/wrapped calls; counts as once".into(),
-                };
                 let title = if a.agent == "root" {
                     format!("Allow {}?", a.tool)
                 } else {
                     format!("Allow {}? · {crumb}", a.tool)
                 };
-                let mut options = vec![
-                    DialogOption::new("once", "Allow once").key('o').guarded(),
-                    DialogOption::new("session", "Allow for session")
-                        .key('s')
-                        .guarded()
-                        .describe(session),
+                let mut options = vec![DialogOption::new("once", "Allow once").key('o').guarded()];
+                // Only a real grant is offered; anything else can be allowed once.
+                if let Some(key) = &a.grant_key {
+                    options.push(
+                        DialogOption::new("session", "Allow for session")
+                            .key('s')
+                            .guarded()
+                            .describe(code_engine::permissions::session_choice(
+                                key,
+                                a.grant_scope.as_deref(),
+                            )),
+                    );
+                }
+                options.push(
                     DialogOption::new("deny", "Deny with feedback")
                         .key('d')
                         .describe("the feedback is returned to the model"),
-                ];
+                );
                 if a.agent != "root" && self.view.as_deref() != Some(a.agent.as_str()) {
                     options.push(
                         DialogOption::new("jump", "Jump to agent")
@@ -5062,7 +5052,47 @@ mod tests {
             command: Some("rm -rf build".into()),
             reason: "cleanup".into(),
             grant_key: None,
+            grant_scope: None,
             verdict: None,
+        }
+    }
+
+    /// An approval the engine offers a scoped session grant for.
+    fn grantable(agent: &str) -> crate::engine::ApprovalView {
+        crate::engine::ApprovalView {
+            command: Some("cat README.md".into()),
+            grant_key: Some("bash:cat:".into()),
+            grant_scope: Some("/work/repo".into()),
+            ..approval(agent)
+        }
+    }
+
+    #[tokio::test]
+    async fn session_choice_is_offered_only_for_a_grant_and_names_its_scope() {
+        let (_dir, mut app) = app();
+        for (view, session) in [
+            (approval("root"), None),
+            (
+                grantable("root"),
+                Some("Allow `cat` for this session in /work/repo"),
+            ),
+        ] {
+            app.overlay = Overlay::None;
+            app.prompts.clear();
+            app.prompts.push_back(Prompt::Approval(view));
+            app.next_prompt();
+            let Overlay::Dialog(d, _) = &app.overlay else {
+                panic!("no dialog open");
+            };
+            let found = d.options.iter().find(|o| o.id == "session");
+            assert_eq!(found.and_then(|o| o.description.as_deref()), session);
+            // No option still says an ungrantable call "counts as once".
+            assert!(d.options.iter().all(|o| {
+                !o.description
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("counts as once")
+            }));
         }
     }
 
@@ -5071,12 +5101,17 @@ mod tests {
         let (_dir, mut app) = app();
         // Tool approvals (root's and a child's, with Jump to agent).
         for agent in ["root", "child"] {
-            let ids = guarded_and_safe(&mut app, |app| {
-                app.prompts.clear();
-                app.prompts.push_back(Prompt::Approval(approval(agent)));
-                app.next_prompt();
-            });
-            assert_eq!(ids, ["once", "session"], "{agent}");
+            for (view, expected) in [
+                (approval(agent), &["once"][..]),
+                (grantable(agent), &["once", "session"][..]),
+            ] {
+                let ids = guarded_and_safe(&mut app, |app| {
+                    app.prompts.clear();
+                    app.prompts.push_back(Prompt::Approval(view.clone()));
+                    app.next_prompt();
+                });
+                assert_eq!(ids, expected, "{agent}");
+            }
         }
         for (tampered, deleted, library) in [
             (true, true, false),
