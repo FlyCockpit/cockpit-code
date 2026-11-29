@@ -542,11 +542,15 @@ impl Decomposer {
             .find(|arg| !arg.starts_with('-'))
             .filter(|arg| is_subcommand_token(arg))
             .cloned();
+        // Case-insensitive file systems run `ENV` as `env` and `RM` as
+        // `rm`, so names are classified in lowercase (the grant key keeps
+        // the spelling).
+        let class_name = normalized_program.to_ascii_lowercase();
         let wrapper = dynamic_program
-            || is_wrapper(&normalized_program)
-            || is_privileged_non_persistable(&normalized_program);
+            || is_wrapper(&class_name)
+            || is_privileged_non_persistable(&class_name);
         let mut risk = classify_risk(
-            &normalized_program,
+            &class_name,
             subcommand.as_deref(),
             &args,
             wrapper,
@@ -563,7 +567,7 @@ impl Decomposer {
             .collect();
 
         let execution_bearing_option =
-            has_execution_bearing_option(&args, program_basename(&normalized_program));
+            has_execution_bearing_option(&args, program_basename(&class_name));
         // Source span of this simple command within the original string,
         // from the AST's `SourceLocation`. `index` counts chars (the
         // tokenizer advances it once per `char`), so the range slices a
@@ -810,7 +814,9 @@ fn is_subcommand_token(word: &str) -> bool {
 /// hide an option. GNU-style programs accept unambiguous long-option
 /// prefixes, so any prefix of a listed long option counts. Words after `--`
 /// are scanned too: without each option's arity, `--` may be an option value
-/// (`python3 -W -- -c ...`), so stopping there would fail open.
+/// (`python3 -W -- -c ...`), so stopping there would fail open. `program`
+/// is lowercase: case-insensitive file systems run `RENAME.UL` as
+/// `rename.ul`.
 fn has_execution_bearing_option(args: &[String], program: &str) -> bool {
     let family = interpreter_family(program);
     if matches!(
@@ -828,10 +834,19 @@ fn has_execution_bearing_option(args: &[String], program: &str) -> bool {
             | "view"
             | "ex"
             | "emacs"
+            | "rename"
+            | "rename.ul"
+            | "prename"
+            | "file-rename"
+            | "perl-rename"
+            | "mmv"
     ) {
         // Operands or many option spellings are programs: awk system(), sed
         // `e`/`w`, SQLite dot commands and writefile(), editor ex commands
-        // and Lisp (`-c`, `+cmd`, `-eval`, `--execute`).
+        // and Lisp (`-c`, `+cmd`, `-eval`, `--execute`). Renamers compute
+        // each destination by substituting model-written text into the
+        // operand (`rename.ul repo/x out /r/repo/x` moves to `/r/out`), so
+        // no operand names where they write.
         return true;
     }
     let operands = || args.iter().filter(|arg| !arg.starts_with('-'));
@@ -889,11 +904,16 @@ fn has_execution_bearing_option(args: &[String], program: &str) -> bool {
                     v.starts_with("ProxyCommand=") || v.starts_with("LocalCommand=")
                 })
             }
-            "tar" => {
+            // `-s` (BSD tar) and `--transform` rewrite member names with a
+            // substitution whose delimiter the model picks, so the written
+            // path (`-s _x_/abs_`) is hidden from the scope check.
+            "tar" | "bsdtar" | "gtar" => {
                 // Old-style `tar xIf ...` bundles options without a dash.
-                short_has(&['I', 'F'])
-                    || (index == 0 && !arg.starts_with('-') && arg.contains(['I', 'F']))
+                short_has(&['I', 'F', 's'])
+                    || (index == 0 && !arg.starts_with('-') && arg.contains(['I', 'F', 's']))
                     || long(&[
+                        "transform",
+                        "xform",
                         "use-compress-program",
                         "to-command",
                         "checkpoint-action",
@@ -903,7 +923,10 @@ fn has_execution_bearing_option(args: &[String], program: &str) -> bool {
                         "rmt-command",
                     ])
             }
+            "pax" => short_has(&['s']),
             "sort" => long(&["compress-program"]),
+            // GNU split pipes each chunk into `$SHELL -c <filter>`.
+            "split" => long(&["filter"]),
             "python" | "pypy" => short_has(&['c']),
             // Loaders and preloads accept inline code (`--import=data:...`).
             "node" | "nodejs" | "bun" => {
@@ -935,7 +958,7 @@ fn has_execution_bearing_option(args: &[String], program: &str) -> bool {
                     ])
             }
             "tclsh" | "wish" | "expect" | "guile" => short_has(&['c']),
-            "R" | "julia" | "racket" | "elixir" | "erl" | "groovy" | "clojure" | "clj" => {
+            "r" | "julia" | "racket" | "elixir" | "erl" | "groovy" | "clojure" | "clj" => {
                 short_has(&['e', 'E']) || long(&["eval", "print", "expr"])
             }
             "sbcl" | "ecl" | "clisp" => long(&["eval", "load"]) || short_has(&['x']),
@@ -1069,14 +1092,13 @@ fn long_option_prefix(arg: &str, names: &[&str]) -> bool {
 }
 
 /// Interpreter basename without a version suffix (`python3.12` is
-/// `python`, `perl5.36` is `perl`, `Rscript` is `rscript`).
+/// `python`, `perl5.36` is `perl`, `Rscript4.4` is `rscript`), for a
+/// lowercase program name.
 fn interpreter_family(program: &str) -> &str {
     let trimmed = program.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
     match trimmed {
-        "python" | "pypy" | "perl" | "ruby" | "lua" | "php" | "node" | "emacs" | "vim" | "nvim" => {
-            trimmed
-        }
-        "Rscript" => "rscript",
+        "python" | "pypy" | "perl" | "ruby" | "lua" | "php" | "node" | "emacs" | "vim" | "nvim"
+        | "rscript" | "r" => trimmed,
         "gmake" => "make",
         _ => {
             // Packaged editor builds: `vim.tiny`, `vim.basic`, `emacs-nox`.
