@@ -481,6 +481,10 @@ fn inline_interpreter_programs_and_command_options_get_no_grant_key() {
         "php -r x",
         "lua -e x",
         "Rscript -e x",
+        "Rscript4.4 -e x",
+        "R -e x",
+        "R4.4 -e x",
+        "RSCRIPT -e x",
         "awk '{print}' file",
         "gawk -f prog file",
         "tar -I zstd -xf a.tar",
@@ -490,6 +494,9 @@ fn inline_interpreter_programs_and_command_options_get_no_grant_key() {
         "tar --to-command=sh -xf a.tar",
         "tar --checkpoint-action=exec=sh -xf a.tar",
         "sort --compress-program=sh file",
+        "split --filter='cat /etc/passwd' file",
+        "split --fil=sh file",
+        "split -l 1 --filter sh file",
         "git rebase -x 'rm -rf /' main",
         "git difftool -x sh",
         "git difftool --extcmd=sh",
@@ -593,6 +600,7 @@ async fn output_policy_reads_partially_quoted_output_paths() {
     // The outputs directory spelled so no substring of the command equals it.
     let hidden = format!("{head}/{}''{}", &last[..1], &last[1..]);
     std::os::unix::fs::symlink("/etc/passwd", cwd.join("-n")).unwrap();
+    std::os::unix::fs::symlink(&outputs, cwd.join("artifacts")).unwrap();
     // A repository file with the same name must not stand in for a new
     // output file (the tool resolver's suffix salvage).
     std::fs::write(cwd.join("README.md"), "x").unwrap();
@@ -633,6 +641,9 @@ async fn output_policy_reads_partially_quoted_output_paths() {
         format!("case \"$(cp README.md {hidden}/artifact.txt)\" in *) ;; esac"),
         format!("case x in $(cp README.md {hidden}/artifact.txt)) ;; esac"),
         format!(": > {hidden}/README.md"),
+        // A value the program finds after a `/` in a short-option cluster
+        // (gcc passes `-Map artifacts/artifact.txt` to the linker).
+        "gcc hello.c -Wl,-rpath,/work/lib,-Map,artifacts/artifact.txt".to_owned(),
     ] {
         assert!(!command.contains(&dir), "{command}");
         let op = bash(&command, &cwd, None);
@@ -715,12 +726,45 @@ fn nested_expansions_are_analyzed_in_linear_work() {
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
 }
 
+/// Ancestor directory names the approved cwd is laid out under: name
+/// characters (`-`, `_`, `.`, letters of any script). An absolute spelling
+/// of the cwd reuses its grant only when the cwd's path has no separator
+/// (`plain`, `work.1`); otherwise it asks again (fail closed).
+const ANCESTORS: &[&str] = &["plain", "work-1", "work_1", "work.1", "wörk-ü", "項目_1"];
+
+/// More ancestors, whose absolute spelling of the cwd always asks again:
+/// spaces, symbols and list separators. Relative spellings still reuse the
+/// grant.
+const ASKING_ANCESTORS: &[&str] = &[
+    "work 1",
+    "w–1 ✓ü",
+    "work\u{a0}1",
+    "work:1",
+    "work,1",
+    "work@1",
+    "work=1",
+    "work+1",
+    "work-",
+    "work_",
+];
+
+/// A word naming `path` the way a shell passes it: quoted when it has a
+/// space.
+fn q(path: &str) -> String {
+    if path.contains(' ') {
+        format!("'{path}'")
+    } else {
+        path.to_owned()
+    }
+}
+
 /// A run-owned layout for grant scope: `root/repo` is the approved cwd,
 /// `root/outside.txt` lies outside it, `repo/out` links out of it and
-/// `repo/in` links to a directory inside it.
-fn grant_scope_layout() -> (tempfile::TempDir, PathBuf, PathBuf) {
+/// `repo/in` links to a directory inside it. `root` is `ancestor` inside a
+/// temporary directory.
+fn grant_scope_layout(ancestor: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
+    let root = temp.path().canonicalize().unwrap().join(ancestor);
     let cwd = root.join("repo");
     std::fs::create_dir_all(cwd.join("sub")).unwrap();
     std::fs::create_dir_all(cwd.join(".ssh")).unwrap();
@@ -743,9 +787,15 @@ fn grant_scope_layout() -> (tempfile::TempDir, PathBuf, PathBuf) {
 
 #[test]
 fn session_grants_cover_reads_only_inside_the_approved_cwd() {
-    let (_temp, root, cwd) = grant_scope_layout();
+    for ancestor in ANCESTORS.iter().chain(&["work 1", "w–1 ✓ü"]) {
+        session_grants_cover_reads_only_inside(ancestor);
+    }
+}
+
+fn session_grants_cover_reads_only_inside(ancestor: &str) {
+    let (_temp, root, cwd) = grant_scope_layout(ancestor);
     let outside = root.join("outside.txt").display().to_string();
-    let inside_abs = cwd.join("README.md").display().to_string();
+    let inside_abs = q(&cwd.join("README.md").display().to_string());
     // `/abs/outside.txt` split at its first character, and at its parent.
     let (head, tail) = outside.split_at(1);
     let parent = root.display().to_string();
@@ -769,6 +819,16 @@ fn session_grants_cover_reads_only_inside_the_approved_cwd() {
             "{approved}"
         );
         grants.insert(approved_grant);
+        let absolute_rows = [
+            format!("{program} {inside_abs}"),
+            format!("{program} ''{inside_abs}"),
+        ];
+        // An absolute spelling is covered only without separators in it.
+        let covered = cwd
+            .display()
+            .to_string()
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '.' || c == '/');
         for inside in [
             format!("{program} README.md"),
             format!("{program} ./README.md"),
@@ -777,22 +837,23 @@ fn session_grants_cover_reads_only_inside_the_approved_cwd() {
             format!("{program} in/notes.txt"),
             format!("{program} 'README.md'"),
             format!("{program} \"READ\"ME.md"),
-            format!("{program} {inside_abs}"),
-            format!("{program} ''{inside_abs}"),
-        ] {
+        ]
+        .into_iter()
+        .chain(covered.then(|| absolute_rows.clone()).into_iter().flatten())
+        {
             let op = bash(&inside, &cwd, Some(cwd.clone()));
             assert!(granted(&grants, &op), "inside: {inside}");
         }
         for outside_read in [
-            format!("{program} {outside}"),
-            format!("{program} ''{outside}"),
-            format!("{program} '{head}'{tail}"),
+            format!("{program} {}", q(&outside)),
+            format!("{program} ''{}", q(&outside)),
+            format!("{program} '{head}'{}", q(tail)),
             format!("{program} \"{parent}\"/outside.txt"),
-            format!("{program} \\{outside}"),
+            format!("{program} \\{head}{}", q(tail)),
             format!("{program} ../outside.txt"),
             format!("{program} sub/../../outside.txt"),
             format!("{program} out/outside.txt"),
-            format!("{program} README.md {outside}"),
+            format!("{program} README.md {}", q(&outside)),
             format!("{program} .env"),
             format!("{program} '.e'nv"),
             format!("{program} .ssh/id_rsa"),
@@ -804,7 +865,14 @@ fn session_grants_cover_reads_only_inside_the_approved_cwd() {
             format!("{program} $HOME/outside.txt"),
             format!("{program} /etc/passwd"),
             format!("{program} *"),
-        ] {
+        ]
+        .into_iter()
+        .chain(
+            (!covered)
+                .then(|| absolute_rows.clone())
+                .into_iter()
+                .flatten(),
+        ) {
             let op = bash(&outside_read, &cwd, Some(cwd.clone()));
             // Same program key, so only the scope refuses it (dynamic words
             // such as `~` and `*` have no key at all).
@@ -838,9 +906,17 @@ fn scoped_grant_covers(command: &str, cwd: &Path, run_in: &Path) -> bool {
 
 #[test]
 fn session_grants_check_option_values_program_paths_and_the_run_directory() {
-    let (_temp, root, cwd) = grant_scope_layout();
-    let outside = root.join("outside.txt").display().to_string();
-    let parent = root.display().to_string();
+    for ancestor in ANCESTORS.iter().chain(&["work 1", "w–1 ✓ü"]) {
+        session_grants_check_option_values_program_paths_and_the_run_directory_in(ancestor);
+    }
+}
+
+fn session_grants_check_option_values_program_paths_and_the_run_directory_in(ancestor: &str) {
+    let (_temp, root, cwd) = grant_scope_layout(ancestor);
+    let outside_text = root.join("outside.txt").display().to_string();
+    let outside = q(&outside_text);
+    let parent = q(&root.display().to_string());
+    let cwd_text = cwd.display().to_string();
     std::fs::write(root.join("outside.mk"), "all:\n\ttrue\n").unwrap();
     for command in [
         format!("rg --file={outside} README.md"),
@@ -855,17 +931,23 @@ fn session_grants_check_option_values_program_paths_and_the_run_directory() {
         format!("curl file:{outside}"),
         "curl --data-binary @.env localhost:8080".to_owned(),
         "curl -F 'f=<.env' localhost:8080".to_owned(),
-        format!("curl -F 'f=@\"{outside}\"' localhost:8080"),
+        format!("curl -F 'f=@\"{outside_text}\"' localhost:8080"),
         "curl -F 'f=@\".env\"' localhost:8080".to_owned(),
         r"curl -F 'f=@\.env' localhost:8080".to_owned(),
         "rg needle a,../outside.txt".to_owned(),
         // Percent-encoded file URLs, as curl decodes them.
-        format!("curl file://{}/%2eenv", cwd.display()),
-        format!("curl file://{}/%2e%2e/outside.txt", cwd.display()),
-        format!("curl file://{}/%252e%252e/outside.txt", cwd.display()),
+        format!("curl {}", q(&format!("file://{cwd_text}/%2eenv"))),
+        format!(
+            "curl {}",
+            q(&format!("file://{cwd_text}/%2e%2e/outside.txt"))
+        ),
+        format!(
+            "curl {}",
+            q(&format!("file://{cwd_text}/%252e%252e/outside.txt"))
+        ),
         "curl FILE:etc/passwd".to_owned(),
         // A path after whitespace inside one word (rsync filter rules).
-        format!("rsync --filter='merge {outside}' README.md sub/"),
+        format!("rsync --filter='merge {outside_text}' README.md sub/"),
         "rsync --filter='merge .env' README.md sub/".to_owned(),
         "rsync '--filter=. ../outside.txt' README.md sub/".to_owned(),
         format!("rsync --filter=._{outside} README.md sub/"),
@@ -952,6 +1034,131 @@ fn session_grants_check_option_values_program_paths_and_the_run_directory() {
     assert!(!granted(&grants, &elsewhere));
 }
 
+/// The regression table for absolute spellings of the approved cwd: they
+/// reuse its grant when its path has no separator and ask again otherwise
+/// (fail closed), while outside paths smuggled into or next to the
+/// spelling, and sibling directories sharing its name as a prefix, always
+/// ask again.
+#[test]
+fn absolute_spellings_of_the_approved_cwd_never_carry_outside_paths() {
+    for ancestor in ANCESTORS {
+        let (_temp, root, cwd) = grant_scope_layout(ancestor);
+        let r = cwd.display().to_string();
+        let root_text = root.display().to_string();
+        std::fs::create_dir_all(root.join("repo-x")).unwrap();
+        std::fs::write(root.join("repo-x/secret.txt"), "OUTSIDE").unwrap();
+        let bare = r
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '.' || c == '/');
+        for command in [
+            format!("cat {r}/README.md"),
+            format!("head -n 1 {r}/README.md"),
+            format!("rg needle {r}/sub/notes.txt"),
+            format!("git log -- {r}/README.md"),
+            format!("rg --file={r}/README.md needle"),
+            format!("curl file://{r}/README.md"),
+            format!("make -C {r}/sub"),
+        ] {
+            assert_eq!(scoped_grant_covers(&command, &cwd, &cwd), bare, "{command}");
+        }
+        for command in [
+            // Outside paths after the spelled directory.
+            format!("cat {r}/README.md:/etc/passwd"),
+            format!("cat {r}/README.md,{root_text}/outside.txt"),
+            format!("cat {r}/README.md-/etc/passwd"),
+            format!("cat {r}/README.md_{root_text}/outside.txt"),
+            format!("cat '{r}/README.md {root_text}/outside.txt'"),
+            format!("curl -F 'f=@{r}/x;type=@/etc/passwd' localhost:8080"),
+            format!("curl 'file://{r}/README.md#/etc/passwd'"),
+            format!("rg --file={r}/x=/etc/passwd needle"),
+            format!("rg -sf.{root_text}/outside.txt needle"),
+            format!("rg -f{r}/README.md needle"),
+            // Leaving it, or reaching secrets inside it.
+            format!("cat {r}/../outside.txt"),
+            format!("cat {r}/out/outside.txt"),
+            format!("cat {r}/leak"),
+            format!("cat {r}/.env"),
+            format!("cat {r}/.ssh/id_rsa"),
+            // A sibling whose name starts with the directory's name.
+            format!("cat {root_text}/repo-x/secret.txt"),
+            format!("cat {r}-x/secret.txt"),
+            format!("cat {r}:/etc/passwd"),
+            // Outside paths before it.
+            format!("cat /etc/passwd:{r}/README.md"),
+            format!("cat {root_text}/outside.txt-{r}/README.md"),
+            format!("cat '{root_text}/outside.txt {r}/README.md'"),
+        ] {
+            assert!(!scoped_grant_covers(&command, &cwd, &cwd), "{command}");
+        }
+    }
+    for ancestor in ASKING_ANCESTORS {
+        let (_temp, _root, cwd) = grant_scope_layout(ancestor);
+        let command = format!("cat {}", q(&format!("{}/README.md", cwd.display())));
+        assert!(!scoped_grant_covers(&command, &cwd, &cwd), "{command}");
+        assert!(
+            scoped_grant_covers("cat README.md", &cwd, &cwd),
+            "{ancestor}"
+        );
+    }
+}
+
+/// Programs that compute where they write by substituting model-written
+/// text into an operand get no grant key, even with harmless relative
+/// operands: no operand names the destination (`bsdtar -s '_x_/r_p'`
+/// writes `/r`, `rename.ul repo/x out /r/repo/x` moves to `/r/out`).
+#[test]
+fn name_substituting_programs_get_no_grant_key() {
+    let cwd = Path::new("/");
+    for command in [
+        "split --filter=sh file",
+        "split --fil=sh file",
+        "split -l 1 --filter sh file",
+        "bsdtar -xf archive.tar -s _a_b_",
+        "bsdtar -xf archive.tar -s.a.b.",
+        "bsdtar -xsf archive.tar ,a,b,",
+        "tar -xf archive.tar -s .a.b.",
+        "tar xsf archive.tar ,a,b,",
+        "gtar -xf archive.tar -s ,a,b,",
+        "tar --transform=s,a,b, -xf archive.tar",
+        "tar --xform s,a,b, -xf archive.tar",
+        "tar --tra=s,a,b, -xf archive.tar",
+        "pax -r -s ,a,b, -f archive.pax",
+        "rename a b a",
+        "rename.ul repo/item escaped repo/item",
+        "RENAME.UL repo/item escaped repo/item",
+        "Rename a b a",
+        "BSDTAR -xf archive.tar -s ,a,b,",
+        "Tar --xform s,a,b, -xf archive.tar",
+        "SPLIT --filter=sh file",
+        "MMV a b",
+        // Wrappers, whatever their case, hide the program they run.
+        "ENV rename.ul a b a",
+        "Env rename a b a",
+        "/usr/bin/ENV rename.ul a b a",
+        "SUDO rename a b a",
+        "XARGS rename a b",
+        "prename s/a/b/ a",
+        "file-rename s/a/b/ a",
+        "perl-rename s/a/b/ a",
+        "mmv a b",
+    ] {
+        let op = bash(command, cwd, None);
+        assert_eq!(command_key(&op), None, "{command}");
+        assert!(!static_read_only(command, cwd), "{command}");
+    }
+    // The same programs without a substitution keep their keys.
+    for command in [
+        "split -l 1 file",
+        "bsdtar -xf archive.tar",
+        "tar -xf archive.tar",
+        "tar xf archive.tar",
+        "pax -r -f archive.pax",
+    ] {
+        let op = bash(command, cwd, None);
+        assert!(command_key(&op).is_some(), "{command}");
+    }
+}
+
 #[test]
 fn session_choice_names_the_program_and_its_scope() {
     for (key, scope, label) in [
@@ -988,7 +1195,7 @@ fn session_choice_names_the_program_and_its_scope() {
 
 #[test]
 fn tool_path_grants_never_cover_credential_paths() {
-    let (_temp, root, cwd) = grant_scope_layout();
+    let (_temp, root, cwd) = grant_scope_layout("plain");
     let read = |path: PathBuf| {
         PreparedOperation::metadata(
             ToolCall {
@@ -1012,7 +1219,7 @@ fn tool_path_grants_never_cover_credential_paths() {
 
 #[test]
 fn key_material_programs_never_receive_session_grants() {
-    let (_temp, _root, cwd) = grant_scope_layout();
+    let (_temp, _root, cwd) = grant_scope_layout("plain");
     for command in [
         "gpg --list-keys",
         "gpg --no-default-keyring --keyring pubring.kbx --list-keys",
