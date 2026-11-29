@@ -112,16 +112,16 @@ impl SessionGate {
                 .as_ref()
                 .is_some_and(|cwd| cwd.starts_with(&dir))
                 || command.contains(dir.to_string_lossy().as_ref());
-            if let classify::Classification::Parsed {
-                simple_commands, ..
-            } = classify::classify(command)
-            {
-                mentions |= simple_commands
-                    .iter()
-                    .flat_map(|c| c.args.iter().chain(c.risk.affected_paths.iter()))
-                    .chain(crate::subscriptions::shell_write_paths(command).iter())
-                    .any(|raw| resolver.resolve(raw).is_ok_and(|p| p.starts_with(&dir)));
-            }
+            // The same normalized words the program and the static check
+            // see, so a partly quoted path cannot hide an outputs mention.
+            mentions |= classify::path_words(command)
+                .iter()
+                .flat_map(|word| path_candidates(word))
+                .any(|word| {
+                    resolver
+                        .resolve_literal(word)
+                        .is_ok_and(|p| p.starts_with(&dir))
+                });
             if mentions {
                 if static_read_only_in(command, op.effective_cwd(), Some(&dir)) {
                     return Ok(Some(()));
@@ -242,6 +242,7 @@ fn static_read_only_in(command: &str, cwd: &Path, outputs: Option<&Path>) -> boo
     let c = &simple_commands[0];
     if c.wrapper
         || c.execution_bearing_option
+        || c.dynamic_args
         || c.risk.tier != classify::RiskTier::Ordinary
         || c.normalized_program.contains('/')
     {
@@ -261,20 +262,28 @@ fn static_read_only_in(command: &str, cwd: &Path, outputs: Option<&Path>) -> boo
     if !allowed {
         return false;
     }
-    for raw in c.args.iter().skip(skip) {
-        if raw.contains([
-            '$', '`', '*', '?', '[', ']', '{', '}', '\\', '<', '>', '(', ')',
-        ]) {
+    // `args` are the words the program receives. Quoted shell or path
+    // syntax (`'~/x'`, `'$HOME'`, `' /etc/x'`) is literal to the program but
+    // the path resolver would read it differently, so it fails closed.
+    let mut options = true;
+    for arg in c.args.iter().skip(skip) {
+        if arg.starts_with('~')
+            || arg.trim() != arg
+            || arg.contains([
+                '$', '`', '*', '?', '[', ']', '{', '}', '\\', '<', '>', '(', ')', '\'', '"',
+            ])
+        {
             return false;
         }
-        let raw = raw
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .or_else(|| raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-            .unwrap_or(raw);
-        if raw.starts_with('-') {
+        // Git reads `<rev>:<path>` from the object store, not the work tree.
+        if c.normalized_program == "git" && arg.contains(':') {
+            return false;
+        }
+        if options && arg == "--" {
+            // Every later word is an operand, even one starting with `-`.
+            options = false;
+        } else if options && arg.starts_with('-') {
             if ![
-                "--",
                 "-l",
                 "-a",
                 "-la",
@@ -299,11 +308,11 @@ fn static_read_only_in(command: &str, cwd: &Path, outputs: Option<&Path>) -> boo
                 "--no-ext-diff",
                 "--no-textconv",
             ]
-            .contains(&raw)
+            .contains(&arg.as_str())
             {
                 return false;
             }
-        } else if !resolver.resolve(raw).is_ok_and(|p| {
+        } else if !resolver.resolve_literal(arg).is_ok_and(|p| {
             (p.starts_with(cwd) || outputs.is_some_and(|dir| p.starts_with(dir)))
                 && !credential_path(&p)
         }) {
@@ -311,6 +320,21 @@ fn static_read_only_in(command: &str, cwd: &Path, outputs: Option<&Path>) -> boo
         }
     }
     true
+}
+/// A word and the paths it can carry inside it: the value after the first
+/// `=` (`--output=/x`, `of=/x`) and, for a short-option cluster, every
+/// possible attached value (`-ro/x` may be `-r -o /x`).
+fn path_candidates(word: &str) -> impl Iterator<Item = &str> {
+    let value = word.split_once('=').map(|(_, value)| value);
+    let cluster = word
+        .strip_prefix('-')
+        .filter(|rest| !rest.starts_with('-'))
+        .unwrap_or("");
+    let attached = cluster
+        .char_indices()
+        .skip(1)
+        .map(move |(index, _)| &cluster[index..]);
+    std::iter::once(word).chain(value).chain(attached)
 }
 fn credential_path(path: &Path) -> bool {
     let parts = path

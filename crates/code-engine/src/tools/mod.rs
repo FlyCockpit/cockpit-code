@@ -1229,7 +1229,10 @@ impl ToolBox {
         let resolver = crate::paths::Resolver::new(cwd.clone());
         let mut shell_writes = Vec::new();
         if let Some(control) = self.control.upgrade() {
-            for raw in crate::subscriptions::shell_write_paths(command) {
+            for raw in crate::permissions::classify::redirect_targets(command)
+                .into_iter()
+                .take(64)
+            {
                 if let Ok(path) = resolver.resolve(&raw) {
                     shell_writes.push((path.clone(), crate::subscriptions::file_signature(&path)));
                 }

@@ -1,6 +1,7 @@
 //! Explicit HTTP wires: request bytes, opaque reasoning and billing remain under our control.
 pub mod command;
 pub mod history;
+mod retry;
 pub(crate) mod sse;
 use crate::{schema::*, think::ThinkSplitter, tools::ToolDefinition};
 use code_config::{
@@ -407,7 +408,7 @@ impl Model {
         let client = crate::http_client(|| {
             Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(30))
+                .connect_timeout(retry::connect_timeout(provider.timeouts.first_token_secs))
         })
         .map_err(|_| EngineError::bad("could not create HTTP client"))?;
         Ok(Self {
@@ -679,6 +680,9 @@ impl Model {
         // Adapted from FlyCockpit's Cockpit: restart build+drain, never resume partial JSON/tool args.
         let retry_limit = request.retry_limit.min(crate::retry::MAX_RETRIES);
         let mut attempt = 0usize;
+        // Failures after the request may have reached the provider; only
+        // these can be billed, so only these are capped (see `retry_allowed`).
+        let mut sent_failures = 0usize;
         loop {
             crate::exclusive::check_request(&request.session_id, &request.kind, &self.id())?;
             let call_id = Uuid::new_v4().to_string();
@@ -716,20 +720,18 @@ impl Model {
                     return Ok(completion);
                 }
                 Err(e)
-                    if e.retryable
-                        && !cancel.is_cancelled()
-                        && (attempt
-                            < if request.fallback_ready
-                                && matches!(e.kind, ErrorKind::Network | ErrorKind::Unavailable)
-                            {
-                                retry_limit.min(1)
-                            } else {
-                                retry_limit
-                            }
-                            || (e.kind == ErrorKind::Network
-                                && !request.fallback_ready
-                                && retry_limit > 0)) =>
+                    if !cancel.is_cancelled()
+                        && retry::retry_allowed(
+                            &e,
+                            attempt,
+                            sent_failures,
+                            retry_limit,
+                            request.fallback_ready,
+                        ) =>
                 {
+                    if e.kind != ErrorKind::Network {
+                        sent_failures += 1;
+                    }
                     let delay = e
                         .retry_after_secs
                         .map(|n| Duration::from_secs(n.min(300)))
@@ -865,7 +867,16 @@ impl Model {
             .send();
         let response = tokio::select! {
             _ = cancel.cancelled() => return Err(EngineError::cancelled()),
-            response = timeout_at(first_deadline,request) => response.map_err(|_|EngineError::network("first-token timeout"))?.map_err(|_|EngineError::network("provider network error"))?,
+            response = timeout_at(first_deadline,request) => response,
+        };
+        // `Network` only when nothing can have been sent (see retry.rs).
+        let response = match response {
+            Ok(Ok(response)) => response,
+            Ok(Err(e)) if e.is_connect() => {
+                return Err(EngineError::network("provider unreachable"));
+            }
+            Ok(Err(_)) => return Err(EngineError::unavailable("provider network error")),
+            Err(_) => return Err(EngineError::unavailable("first-token timeout")),
         };
         if !response.status().is_success() {
             let status = response.status().as_u16();
@@ -897,12 +908,12 @@ impl Model {
         if is_json {
             let mut body = Vec::new();
             loop {
-                let chunk = tokio::select! { _ = cancel.cancelled() => return Err(EngineError::cancelled()), c = timeout_at(first_deadline,bytes.next()) => c.map_err(|_| EngineError::network("response timeout"))? };
+                let chunk = tokio::select! { _ = cancel.cancelled() => return Err(EngineError::cancelled()), c = timeout_at(first_deadline,bytes.next()) => c.map_err(|_| EngineError::unavailable("response timeout"))? };
                 let Some(chunk) = chunk else {
                     break;
                 };
                 body.extend_from_slice(
-                    &chunk.map_err(|_| EngineError::network("response interrupted"))?,
+                    &chunk.map_err(|_| EngineError::unavailable("response interrupted"))?,
                 );
                 if body.len() > 32 * 1024 * 1024 {
                     return Err(EngineError::bad("response exceeds 32 MiB"));
@@ -925,9 +936,10 @@ impl Model {
             } else {
                 first_deadline
             };
-            let next = tokio::select! { _ = cancel.cancelled() => return Err(EngineError::cancelled()), next = timeout_at(deadline,bytes.next()) => next.map_err(|_|EngineError::network(if state.semantic {"idle timeout"} else {"first-token timeout"}))? };
+            let next = tokio::select! { _ = cancel.cancelled() => return Err(EngineError::cancelled()), next = timeout_at(deadline,bytes.next()) => next.map_err(|_|EngineError::unavailable(if state.semantic {"idle timeout"} else {"first-token timeout"}))? };
             let Some(chunk) = next else { break };
-            let chunk = chunk.map_err(|_| EngineError::network("provider stream interrupted"))?;
+            let chunk =
+                chunk.map_err(|_| EngineError::unavailable("provider stream interrupted"))?;
             for data in parser.push(&chunk)? {
                 if data.trim().is_empty() {
                     continue;
@@ -968,7 +980,7 @@ impl Model {
             }
         }
         if !state.done {
-            return Err(EngineError::network(
+            return Err(EngineError::unavailable(
                 "provider stream ended before completion",
             ));
         }

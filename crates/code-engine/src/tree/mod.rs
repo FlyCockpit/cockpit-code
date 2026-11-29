@@ -227,12 +227,25 @@ fn timeout(args: &Value) -> Result<Duration, EngineError> {
     }
     Ok(Duration::from_secs_f64(seconds))
 }
+/// The agent a `task` call continues. Absent and `null` both start a new
+/// child; every caller (permission metadata, launch, transcript) must agree,
+/// or a new child could skip the outside-cwd approval.
+pub(crate) fn task_continue(args: &Value) -> Result<Option<&str>, EngineError> {
+    match args.get("continue") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(id)) => Ok(Some(id)),
+        Some(_) => Err(EngineError::bad("continue must be an agent id string")),
+    }
+}
+/// `approved_cwd` is the outside-session directory the permission gate
+/// approved for this call, if any; a new child may only start there.
 pub(crate) fn execute<'a>(
     state: &'a State,
     call: &'a ToolCall,
     cancel: &'a CancellationToken,
     barrier: Arc<CommitBarrier>,
     tx: &'a EventSender,
+    approved_cwd: Option<&'a std::path::Path>,
 ) -> Pin<Box<dyn Future<Output = Result<String, EngineError>> + Send + 'a>> {
     Box::pin(async move {
         let args = &call.arguments;
@@ -240,7 +253,7 @@ pub(crate) fn execute<'a>(
             "decide" | "decisions" => crate::decisions::execute(state, args, &call.name),
             "agents" => crate::agents::execute(state, args, cancel).await,
             "scope" => crate::scopes::execute(state, args, cancel, barrier.clone()).await,
-            "task" => start_child(state, args, &call.id, cancel).await,
+            "task" => start_child(state, args, &call.id, cancel, approved_cwd).await,
             "models" => models(state, args),
             "report" => state.control.partial_report(&state.agent_id, args),
             "message" => {
@@ -628,3 +641,21 @@ pub(crate) async fn resume_discussion_child(
 
 mod control;
 mod launch;
+
+#[cfg(test)]
+mod continue_tests {
+    use super::*;
+
+    #[test]
+    fn task_continue_treats_absent_and_null_alike_and_rejects_other_values() {
+        assert_eq!(task_continue(&json!({})).unwrap(), None);
+        assert_eq!(task_continue(&json!({"continue":null})).unwrap(), None);
+        assert_eq!(
+            task_continue(&json!({"continue":"explore-1"})).unwrap(),
+            Some("explore-1")
+        );
+        for value in [json!(1), json!(false), json!(["a"]), json!({})] {
+            assert!(task_continue(&json!({"continue":value})).is_err());
+        }
+    }
+}

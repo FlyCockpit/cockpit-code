@@ -22,7 +22,7 @@ in [config-json.md](config-json.md).
 | `enabled` | bool | `true` | `/model` can also toggle it per session. |
 | `allowInSubagents` | bool | `true` | `false` hides all its models from subagents. |
 | `promptCaching` | `auto` \| `1h` \| `off` | `auto` | Anthropic cache policy. |
-| `timeouts` | `{firstTokenSecs, idleSecs}` | `120`, `300` | Both must be positive. |
+| `timeouts` | `{firstTokenSecs, idleSecs}` | `120`, `300` | Both must be positive. A request that times out, is cut off, or gets a 5xx or rate limit after reaching the provider is retried at most 8 times with backoff, because each retry resends the whole prompt. With a fallback model, a timeout, cut-off stream or 5xx is retried once and then the turn switches to the fallback. Only a connection that never opens (offline, DNS, refused, or a timeout while the provider is unreachable) keeps waiting for the network without a limit. |
 | `maxConcurrentContexts` | positive int | unlimited | For servers that hold one model/context at a time (llama.cpp, llama-swap). Requests queue for a slot; shared by all the provider's models. |
 | `reportedCost` | object | none | Read billed cost from responses; see below. A model can override it. |
 | `command` | object | none | Only for `type: "command"`; see `command-providers.md`. Replaces `baseUrl`/`headers`. |

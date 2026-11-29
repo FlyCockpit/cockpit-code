@@ -1091,4 +1091,109 @@ mod tests {
         }
         session.shutdown().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn script_task_outside_cwd_needs_approval_whatever_continue_holds() {
+        let (temp, store) =
+            crate::test_support::store(json!({"permissions":{"mode":"unattended"}}));
+        let cwd = temp.path().canonicalize().unwrap();
+        let session = crate::Session::create(store, cwd, Default::default()).unwrap();
+        {
+            let state = session.state.lock().await;
+            let defs = crate::tree::definitions(None, false);
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let cancel = CancellationToken::new();
+            let barrier = Arc::new(CommitBarrier::default());
+            let mut details = ToolResultDetails::default();
+            let base = json!({"agent":"explore","prompt":"look around","cwd":"/"});
+            let mut null = base.clone();
+            null["continue"] = Value::Null;
+            // Absent and null both start a new child rooted outside the
+            // session, so both must reach the gate (denied: no safety model).
+            for args in [base.clone(), null] {
+                let error = dispatch(
+                    &state,
+                    &defs,
+                    "task",
+                    "t",
+                    args,
+                    &cancel,
+                    barrier.clone(),
+                    &tx,
+                    &mut details,
+                )
+                .await
+                .unwrap_err();
+                assert!(error.contains("safety model unavailable"), "{error}");
+            }
+            let mut number = base.clone();
+            number["continue"] = json!(7);
+            let error = dispatch(
+                &state,
+                &defs,
+                "task",
+                "t",
+                number,
+                &cancel,
+                barrier.clone(),
+                &tx,
+                &mut details,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error.contains("continue must be an agent id string"),
+                "{error}"
+            );
+            // A string continues an existing child: no new cwd, no outside gate.
+            let string = json!({"continue":"explore-1","prompt":"carry on"});
+            let error = dispatch(
+                &state,
+                &defs,
+                "task",
+                "t",
+                string,
+                &cancel,
+                barrier.clone(),
+                &tx,
+                &mut details,
+            )
+            .await
+            .unwrap_err();
+            assert!(!error.contains("safety model"), "{error}");
+            assert!(error.contains("not found"), "{error}");
+            // Real Monty code can pass an explicit None for `continue`.
+            let call = ToolCall {
+                id: "s".into(),
+                name: "script".into(),
+                arguments: json!({"code":
+                    "task(agent='explore', prompt='look', cwd='/', **{'continue': None})"}),
+                complete: true,
+            };
+            let error = execute(&state, &call, &cancel, barrier.clone(), &tx)
+                .await
+                .unwrap_err();
+            assert!(
+                error.message.contains("safety model unavailable"),
+                "{}",
+                error.message
+            );
+            // start_child enforces the gate itself when no approval is passed.
+            let call = ToolCall {
+                id: "t".into(),
+                name: "task".into(),
+                arguments: base,
+                complete: true,
+            };
+            let error = crate::tree::execute(&state, &call, &cancel, barrier.clone(), &tx, None)
+                .await
+                .unwrap_err();
+            assert!(
+                error.message.contains("was not approved"),
+                "{}",
+                error.message
+            );
+        }
+        session.shutdown().await.unwrap();
+    }
 }

@@ -447,14 +447,3 @@ pub(crate) async fn task_subscriptions(
 pub(crate) fn file_signature(path: &Path) -> Option<String> {
     signature(path)
 }
-pub(crate) fn shell_write_paths(command: &str) -> Vec<String> {
-    static REDIRECT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = REDIRECT.get_or_init(|| {
-        regex::Regex::new(r#"(?:^|[^<])>{1,2}\s*(?:"([^"]+)"|'([^']+)'|([^\s;|&<>]+))"#).unwrap()
-    });
-    re.captures_iter(command)
-        .filter_map(|c| (1..=3).find_map(|i| c.get(i).map(|m| m.as_str().to_owned())))
-        .filter(|p| !p.contains(['$', '`']))
-        .take(64)
-        .collect()
-}
