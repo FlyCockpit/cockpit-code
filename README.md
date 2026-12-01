@@ -58,11 +58,21 @@ cockpit-code -p "fix the failing test" # headless, one task
 
 ## Installation
 
+### Homebrew (macOS and Linux)
+
+```sh
+brew install FlyCockpit/tap/cockpit-code
+```
+
+To upgrade later:
+
+```sh
+brew upgrade FlyCockpit/tap/cockpit-code
+```
+
 ### Prebuilt binaries
 
-HTTPS uses the operating system's certificate store, and falls back to bundled Mozilla root certificates when none is available.
-
-Each [GitHub release](https://github.com/FlyCockpit/cockpit-code/releases) has `cockpit-code-<version>-<target>.tar.gz` archives for Linux (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`) and macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`), a `SHA256SUMS` file and the third-party license notices. The Linux binaries are statically linked with musl, so they run on any distribution, glibc or musl based. Download the archive for your platform, check it and put the binary on your `PATH`:
+If you don't use Homebrew, each [GitHub release](https://github.com/FlyCockpit/cockpit-code/releases) has `cockpit-code-<version>-<target>.tar.gz` archives for Linux (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`) and macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`), a `cockpit-code.rb` Homebrew formula, a `SHA256SUMS` file and the third-party license notices. The Linux binaries are statically linked with musl, so they run on any distribution, glibc or musl based. HTTPS uses the operating system's certificate store, and falls back to bundled Mozilla root certificates when none is available. Download the archive for your platform, check it and put the binary on your `PATH`:
 
 ```sh
 VERSION=1.0.0
@@ -189,7 +199,7 @@ cargo build -p cockpit-code --no-default-features   # headless and ACP only
 cargo deny check                                     # licenses, bans, sources and advisories
 ```
 
-CI runs these checks on Linux and macOS for every pull request. Pushing a `v*` tag runs the release workflow, which builds the binaries and publishes the GitHub release.
+CI runs these checks on Linux and macOS for every pull request. Pushing a `v*` tag runs the release workflow, which builds the binaries, publishes the GitHub release and updates the Homebrew tap.
 
 ### Workspace layout
 

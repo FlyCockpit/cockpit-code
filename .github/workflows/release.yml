@@ -1,5 +1,6 @@
-# Builds release binaries for a `v*` tag and publishes them as a GitHub Release
-# with SHA256SUMS and third-party license notices.
+# Builds release binaries for a `v*` tag, publishes them as a GitHub Release
+# with SHA256SUMS, a Homebrew formula and third-party license notices, and
+# updates FlyCockpit/homebrew-tap.
 name: Release
 
 on:
@@ -147,9 +148,61 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  package:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Check assets, generate formula, and write checksums
+        working-directory: dist
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          archives=()
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin x86_64-apple-darwin; do
+            archive="cockpit-code-$VERSION-$target.tar.gz"
+            test -s "$archive"
+            archives+=("$archive")
+          done
+          test -s THIRD_PARTY_LICENSES.html
+          test -s release-notes.md
+          mv release-notes.md "$RUNNER_TEMP/release-notes.md"
+          # The Homebrew formula pins each archive's checksum; it is written
+          # first so that SHA256SUMS covers it too.
+          LC_ALL=C sha256sum -- "${archives[@]}" > "$RUNNER_TEMP/archives.sum"
+          ../packaging/homebrew/formula.sh "$VERSION" "$RUNNER_TEMP/archives.sum" > cockpit-code.rb
+          ruby -c cockpit-code.rb
+          LC_ALL=C sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS"
+          mv "$RUNNER_TEMP/SHA256SUMS" SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+      - name: Upload Homebrew formula
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: homebrew-formula
+          path: dist/cockpit-code.rb
+          if-no-files-found: error
+          overwrite: true
+      - name: Upload checksums
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: checksums
+          path: dist/SHA256SUMS
+          if-no-files-found: error
+          overwrite: true
+
   publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [prepare, build]
+    needs: [prepare, build, package]
     runs-on: ubuntu-latest
     # Job-level permissions replace the workflow's: contents to publish the release, id-token and
     # attestations to sign build provenance for the release assets (no repository secret involved).
@@ -158,12 +211,51 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check existing release state
+        id: release_state
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          out_file="$RUNNER_TEMP/release-view.json"
+          err_file="$RUNNER_TEMP/release-view.err"
+          if gh release view "$RELEASE_TAG" --json isDraft > "$out_file" 2> "$err_file"; then
+            is_draft=$(python3 -c 'import json, sys; print("true" if json.load(open(sys.argv[1]))["isDraft"] else "false")' "$out_file")
+            if [ "$is_draft" = "true" ]; then
+              echo "::error::Draft release $RELEASE_TAG already exists. Inspect and delete or publish it before re-running."
+              exit 1
+            fi
+            echo "already_published=true" >> "$GITHUB_OUTPUT"
+          elif grep -qi "release not found" "$err_file"; then
+            echo "already_published=false" >> "$GITHUB_OUTPUT"
+          else
+            cat "$err_file" >&2
+            exit 1
+          fi
+      - if: steps.release_state.outputs.already_published != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
           path: dist
           merge-multiple: true
-      - name: Check assets and write checksums
+      - if: steps.release_state.outputs.already_published != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: homebrew-formula
+          path: dist
+      - if: steps.release_state.outputs.already_published != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: checksums
+          path: dist
+      - name: Verify staged release assets
+        if: steps.release_state.outputs.already_published != 'true'
         working-directory: dist
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -174,25 +266,266 @@ jobs:
             test -s "cockpit-code-$VERSION-$target.tar.gz"
           done
           test -s THIRD_PARTY_LICENSES.html
+          test -s cockpit-code.rb
+          test -s SHA256SUMS
+          test -s release-notes.md
           mv release-notes.md "$RUNNER_TEMP/release-notes.md"
-          sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS"
-          mv "$RUNNER_TEMP/SHA256SUMS" SHA256SUMS
+          ruby -c cockpit-code.rb
+          sha256sum --check --strict SHA256SUMS
+          diff -u \
+            <(printf '%s\n' * | grep -v '^SHA256SUMS$' | LC_ALL=C sort) \
+            <(awk '{print $2}' SHA256SUMS | LC_ALL=C sort)
       # Signed SLSA build provenance for every published asset. Verify with
       # `gh attestation verify <file> --repo FlyCockpit/cockpit-code`.
       - name: Attest build provenance
+        if: steps.release_state.outputs.already_published != 'true'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: |
             dist/cockpit-code-*.tar.gz
             dist/THIRD_PARTY_LICENSES.html
+            dist/cockpit-code.rb
             dist/SHA256SUMS
       - name: Publish GitHub Release
+        if: steps.release_state.outputs.already_published != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
+        shell: bash
         run: |
-          gh release create "$RELEASE_TAG" --verify-tag \
-            --title "Cockpit Code $RELEASE_TAG" \
-            --notes-file "$RUNNER_TEMP/release-notes.md" \
-            dist/*
+          set -euo pipefail
+          # Verify the tag exists on GitHub before creating the release (equivalent
+          # to `gh release create --verify-tag`).
+          gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" > /dev/null
+          # Create a new draft release and retain its numeric ID so every asset
+          # upload and the final publish target this exact release rather than
+          # re-resolving by tag name (GitHub permits duplicate same-tag drafts).
+          release_json="$RUNNER_TEMP/created-release.json"
+          python3 - "$RELEASE_TAG" "$RUNNER_TEMP/release-notes.md" <<'PY' \
+            | gh api --method POST "repos/$GH_REPO/releases" --input - > "$release_json"
+          import json
+          import sys
+          from pathlib import Path
+
+          tag, notes_path = sys.argv[1], Path(sys.argv[2])
+          json.dump(
+              {
+                  "tag_name": tag,
+                  "name": f"Cockpit Code {tag}",
+                  "body": notes_path.read_text(),
+                  "draft": True,
+              },
+              sys.stdout,
+          )
+          PY
+          release_id=$(python3 -c 'import json, sys; rid = json.load(open(sys.argv[1]))["id"]; assert isinstance(rid, int) and rid > 0; print(rid)' "$release_json")
+          upload_base=$(python3 -c 'import json, sys; u = json.load(open(sys.argv[1]))["upload_url"].split("{", 1)[0]; assert u.startswith("https://"); print(u)' "$release_json")
+          for file in dist/*; do
+            name=$(basename "$file")
+            gh api --method POST "$upload_base" \
+              -f "name=$name" \
+              -H "Content-Type: application/octet-stream" \
+              --input "$file" > /dev/null
+          done
+          # Publish this exact numeric draft ID. If another release for $RELEASE_TAG
+          # was published concurrently, GitHub rejects the PATCH and this step exits
+          # before staging published/cockpit-code.rb.
+          published_json="$RUNNER_TEMP/published-release.json"
+          gh api --method PATCH "repos/$GH_REPO/releases/$release_id" -F draft=false > "$published_json"
+          python3 - "$published_json" "$release_id" "$RELEASE_TAG" <<'PY'
+          import json
+          import sys
+
+          rel = json.load(open(sys.argv[1]))
+          expected_id, expected_tag = int(sys.argv[2]), sys.argv[3]
+          if (
+              rel.get("id") != expected_id
+              or rel.get("tag_name") != expected_tag
+              or rel.get("draft") is not False
+          ):
+              raise SystemExit(
+                  f"::error::Unexpected published release state: id={rel.get('id')} tag={rel.get('tag_name')} draft={rel.get('draft')}"
+              )
+          PY
+          mkdir -p published
+          cp dist/cockpit-code.rb published/cockpit-code.rb
+      - name: Verify existing published release
+        if: steps.release_state.outputs.already_published == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Preserve already-published release bytes on reruns so existing checksums,
+          # attestations, and Homebrew installs are never broken by rebuilt archives.
+          rm -rf published-dist published
+          mkdir -p published-dist published
+          gh release download "$RELEASE_TAG" --dir published-dist
+          (
+            cd published-dist
+            for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin x86_64-apple-darwin; do
+              test -s "cockpit-code-$VERSION-$target.tar.gz"
+            done
+            test -s THIRD_PARTY_LICENSES.html
+            test -s cockpit-code.rb
+            test -s SHA256SUMS
+            # Authenticate the downloaded manifest and formula against this repo's
+            # SLSA build provenance for this exact tag and commit before trusting them.
+            for attested in SHA256SUMS cockpit-code.rb; do
+              gh attestation verify "$attested" \
+                --repo "$GH_REPO" \
+                --signer-workflow "$GH_REPO/.github/workflows/release.yml" \
+                --source-ref "$GITHUB_REF" \
+                --source-digest "$GITHUB_SHA" \
+                --deny-self-hosted-runners
+            done
+            sha256sum --check --strict SHA256SUMS
+            diff -u \
+              <(printf '%s\n' * | grep -v '^SHA256SUMS$' | LC_ALL=C sort) \
+              <(awk '{print $2}' SHA256SUMS | LC_ALL=C sort)
+            ../packaging/homebrew/formula.sh "$VERSION" SHA256SUMS > "$RUNNER_TEMP/expected-cockpit-code.rb"
+            diff -u "$RUNNER_TEMP/expected-cockpit-code.rb" cockpit-code.rb
+            ruby -c cockpit-code.rb
+          )
+          cp published-dist/cockpit-code.rb published/cockpit-code.rb
+      - name: Upload published Homebrew formula
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: published-homebrew-formula
+          path: published/cockpit-code.rb
+          if-no-files-found: error
+          overwrite: true
+
+  publish-homebrew-formula:
+    name: Publish Homebrew formula
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [prepare, publish]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions: {}
+    steps:
+      - name: Validate tap token
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "::error::Set HOMEBREW_TAP_TOKEN to a token with contents:write access to FlyCockpit/homebrew-tap."
+            exit 1
+          fi
+      - name: Download published formula
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: published-homebrew-formula
+          path: artifacts
+      - name: Verify published formula
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s artifacts/cockpit-code.rb
+          ruby -c artifacts/cockpit-code.rb
+          grep -Fqx "  version \"$VERSION\"" artifacts/cockpit-code.rb
+      - name: Checkout Homebrew tap
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: FlyCockpit/homebrew-tap
+          ref: main
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+          fetch-depth: 0
+      - name: Commit formula to tap
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          check_not_downgrade() {
+            python3 - "$VERSION" Formula/cockpit-code.rb <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          new_raw, formula_path = sys.argv[1], Path(sys.argv[2])
+          if not formula_path.exists():
+              raise SystemExit(0)
+
+          text = formula_path.read_text()
+          m = re.search(r'^\s*version\s+"([^"]+)"\s*$', text, re.M)
+          if m:
+              cur_raw = m.group(1)
+          else:
+              m = re.search(r'/releases/download/v([^/]+)/', text)
+              if not m:
+                  raise SystemExit(f"::error::Cannot parse version from existing {formula_path}")
+              cur_raw = m.group(1)
+
+          NUM = r'(?:0|[1-9][0-9]*)'
+          PRE_IDENT = r'(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+          BUILD_IDENT = r'[0-9A-Za-z-]+'
+          SEMVER = re.compile(
+              rf'^{NUM}\.{NUM}\.{NUM}'
+              rf'(?:-({PRE_IDENT}(?:\.{PRE_IDENT})*))?'
+              rf'(?:\+{BUILD_IDENT}(?:\.{BUILD_IDENT})*)?$',
+              re.ASCII,
+          )
+
+          def parse_semver(raw: str):
+              match = SEMVER.fullmatch(raw)
+              if not match:
+                  raise SystemExit(f"::error::Unsupported SemVer version: {raw}")
+              core = raw.split('+', 1)[0].split('-', 1)[0]
+              major, minor, patch = (int(x) for x in core.split('.'))
+              pre_raw = match.group(1)
+              if pre_raw is None:
+                  return (major, minor, patch, 1, ())
+              idents = []
+              for part in pre_raw.split('.'):
+                  if part.isascii() and part.isdigit():
+                      idents.append((0, int(part)))
+                  else:
+                      idents.append((1, part))
+              return (major, minor, patch, 0, tuple(idents))
+
+          new_v = parse_semver(new_raw)
+          cur_v = parse_semver(cur_raw)
+          if new_v < cur_v:
+              raise SystemExit(
+                  f"::error::Refusing to downgrade {formula_path} from {cur_raw} to {new_raw}."
+              )
+          PY
+          }
+
+          for attempt in 1 2 3 4 5; do
+            if [ "$attempt" -gt 1 ]; then
+              sleep "$attempt"
+              git fetch origin main
+              git reset --hard origin/main
+            fi
+            check_not_downgrade
+            mkdir -p Formula
+            cp ../artifacts/cockpit-code.rb Formula/cockpit-code.rb
+            git add Formula/cockpit-code.rb
+            if git diff --cached --quiet -- Formula/cockpit-code.rb; then
+              echo "Formula/cockpit-code.rb already matches $RELEASE_TAG."
+              exit 0
+            fi
+            git commit -m "cockpit-code $RELEASE_TAG"
+            if git push origin HEAD:main; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              exit 1
+            fi
+          done
