@@ -15,9 +15,7 @@ pub(crate) struct ReadMemory {
 }
 impl ReadMemory {
     pub fn remember(&mut self, path: &Path, bytes: &[u8]) {
-        if let Some((_, old)) = self.texts.remove(path) {
-            self.bytes -= old.len();
-        }
+        self.forget(path);
         if bytes.len() > FILE {
             return;
         }
@@ -38,6 +36,14 @@ impl ReadMemory {
         self.clock += 1;
         self.bytes += bytes.len();
         self.texts.insert(path.into(), (self.clock, text.into()));
+    }
+    pub fn forget(&mut self, path: &Path) {
+        if let Some((_, old)) = self.texts.remove(path) {
+            self.bytes -= old.len();
+        }
+    }
+    pub fn text(&self, path: &Path) -> Option<&str> {
+        self.texts.get(path).map(|(_, text)| text.as_str())
     }
     pub fn paths(&self) -> Vec<PathBuf> {
         self.texts.keys().cloned().collect()

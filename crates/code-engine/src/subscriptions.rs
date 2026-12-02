@@ -9,7 +9,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -43,6 +43,34 @@ fn signature(path: &Path) -> Option<String> {
         std::fs::read(path).ok().map(|b| crate::context::digest(&b))
     } else {
         Some(format!("large:{}:{:?}", meta.len(), meta.modified().ok()))
+    }
+}
+/// The state an agent's shell command started from.
+pub(crate) struct CommandStart {
+    at: SystemTime,
+    pending: BTreeSet<PathBuf>,
+}
+/// Whether a file, or for a deleted one its nearest directory left, changed after `at`.
+fn changed_since(path: &Path, at: SystemTime) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(meta) = path
+        .ancestors()
+        .find_map(|p| std::fs::symlink_metadata(p).ok())
+    else {
+        return false;
+    };
+    let changed = Duration::new(
+        meta.ctime().max(0) as u64,
+        meta.ctime_nsec().clamp(0, 999_999_999) as u32,
+    );
+    SystemTime::UNIX_EPOCH + changed >= at
+}
+fn changed_text(state: &WatchState, path: &Path) -> String {
+    let text = state.memory.notice(path);
+    if text.is_empty() {
+        format!("{} changed; re-read it.", path.display())
+    } else {
+        text
     }
 }
 fn remember(state: &mut WatchState, path: &Path) {
@@ -184,20 +212,140 @@ impl Control {
         }
         Ok(())
     }
-    pub(crate) fn subscription_write(&self, agent: &str, path: &Path) -> Result<(), EngineError> {
+    pub(crate) fn subscription_write(
+        &self,
+        agent: &str,
+        path: &Path,
+    ) -> Result<String, EngineError> {
         let mut state = self.subscription_watch.lock().unwrap();
-        let text = state.memory.notice(path);
-        remember(&mut state, path);
-        drop(state);
-        self.subscription_change(SubscriptionChange {
+        // The watcher may have told everyone of this revision already; a later one is its to tell.
+        let seen = signature(path);
+        let told = state.seen.get(path) == Some(&seen);
+        let text = changed_text(&state, path);
+        if !told {
+            remember(&mut state, path);
+            state.seen.insert(path.into(), seen);
+        }
+        let change = SubscriptionChange {
             path: path.into(),
             source: Some(agent.into()),
-            text: if text.is_empty() {
-                format!("{} changed; re-read it.", path.display())
-            } else {
-                text
-            },
+            text: text.clone(),
+        };
+        // Published before the watcher can publish what comes next.
+        if !told {
+            self.subscription_change(change)?;
+        } else if self.subscription_pending(agent, path) {
+            self.commit(agent, HistoryEvent::SubscriptionChanged { change })?;
+        }
+        Ok(text)
+    }
+    fn subscription_pending(&self, agent: &str, path: &Path) -> bool {
+        let j = self.journal.lock().unwrap();
+        j.subscription_pending
+            .get(agent)
+            .is_some_and(|p| p.changes.contains_key(path))
+    }
+    /// What an agent's command starts from; `None` if it subscribes to nothing.
+    pub(crate) fn subscription_command_start(&self, agent: &str) -> Option<CommandStart> {
+        let j = self.journal.lock().unwrap();
+        j.subscriptions.get(agent).filter(|d| !d.is_empty())?;
+        let pending = j.subscription_pending.get(agent);
+        Some(CommandStart {
+            // File times come from a coarser clock.
+            at: SystemTime::now() - Duration::from_millis(20),
+            pending: pending
+                .map(|p| p.changes.keys().cloned().collect())
+                .unwrap_or_default(),
         })
+    }
+    /// Takes unexplained changes in the agent's subscribed directories since `start` as its
+    /// own, except `foreign` files, and returns them.
+    pub(crate) fn subscription_command_changes(
+        &self,
+        agent: &str,
+        start: &CommandStart,
+        foreign: impl Fn(&Path) -> bool,
+    ) -> Vec<(PathBuf, String)> {
+        let (roots, pending) = {
+            let j = self.journal.lock().unwrap();
+            let pending = j.subscription_pending.get(agent).map(|p| {
+                let new = |c: &&SubscriptionChange| {
+                    c.source.is_none() && !start.pending.contains(&c.path)
+                };
+                p.changes.values().filter(new).cloned().collect::<Vec<_>>()
+            });
+            (
+                j.subscriptions.get(agent).cloned().unwrap_or_default(),
+                pending.unwrap_or_default(),
+            )
+        };
+        let mut changes = vec![];
+        for mut change in pending {
+            if !changed_since(&change.path, start.at) || foreign(&change.path) {
+                continue;
+            }
+            let envelope = {
+                let mut j = self.journal.lock().unwrap();
+                // Not if a later change, perhaps another agent's, took its place.
+                let same = j
+                    .subscription_pending
+                    .get(agent)
+                    .and_then(|p| p.changes.get(&change.path))
+                    .is_some_and(|c| c.source.is_none() && c.text == change.text);
+                if !same {
+                    continue;
+                }
+                change.source = Some(agent.into());
+                // Others were already told.
+                let event = HistoryEvent::SubscriptionChanged {
+                    change: change.clone(),
+                };
+                let Ok(envelope) = j.append(agent, event) else {
+                    continue;
+                };
+                envelope
+            };
+            self.emit(EngineEvent::Committed { envelope });
+            changes.push((change.path, change.text));
+        }
+        // What the watcher has not seen yet, within the bounds of a new subscription.
+        let began = std::time::Instant::now();
+        let mut paths = roots
+            .iter()
+            .flat_map(|root| ignore::WalkBuilder::new(root).hidden(false).build())
+            .take(1024)
+            .take_while(|_| began.elapsed() < Duration::from_millis(150))
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+            .map(ignore::DirEntry::into_path)
+            .collect::<Vec<_>>();
+        let unseen = |state: &WatchState, path: &Path| {
+            !state.staging.contains(path)
+                && changed_since(path, start.at)
+                && state.seen.get(path) != Some(&signature(path))
+        };
+        {
+            let state = self.subscription_watch.lock().unwrap();
+            let gone = state.seen.iter().filter(|(path, seen)| {
+                seen.is_some() && roots.iter().any(|r| path.starts_with(r)) && !path.exists()
+            });
+            paths.extend(gone.map(|(path, _)| path.clone()));
+            paths.retain(|path| unseen(&state, path));
+        }
+        for path in paths {
+            // As in a native write: the file's lock first, then the watcher's.
+            let lock = crate::tools::path_barrier(&path);
+            let _guard = lock.lock().unwrap();
+            let state = self.subscription_watch.lock().unwrap();
+            if foreign(&path) || !unseen(&state, &path) {
+                continue;
+            }
+            drop(state);
+            if let Ok(text) = self.subscription_write(agent, &path) {
+                changes.push((path, text));
+            }
+        }
+        changes
     }
     pub(crate) fn deliver_subscriptions(&self, agent: &str) -> Result<(), EngineError> {
         let (envelope, changes, overflow) = {
@@ -354,9 +502,9 @@ impl Control {
                     if state.seen.get(&path).is_some_and(|old| *old == hash) {
                         continue;
                     }
-                    let text = state.memory.notice(&path);
+                    let text = changed_text(&state, &path);
                     remember(&mut state, &path);
-                    drop(state);
+                    state.seen.insert(path.clone(), hash);
                     if control
                         .subscription_change(SubscriptionChange {
                             path,

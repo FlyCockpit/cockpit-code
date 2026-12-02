@@ -6,6 +6,7 @@ pub(crate) mod elision;
 pub(crate) mod generate;
 pub(crate) mod lsp;
 pub(crate) mod media;
+mod own_changes;
 mod paging;
 pub(crate) mod shell_compress;
 mod shells;
@@ -34,6 +35,7 @@ use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 pub use crate::tool_definition::ToolDefinition;
+pub(crate) use own_changes::Writes;
 pub use shells::Shells;
 /// Authorization sees exactly the target, canonical arguments and diff execution will use.
 #[derive(Clone, Debug, Serialize)]
@@ -218,7 +220,7 @@ impl CommitBarrier {
         }
     }
 }
-fn path_barrier(path: &Path) -> Arc<Mutex<()>> {
+pub(crate) fn path_barrier(path: &Path) -> Arc<Mutex<()>> {
     static PATHS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
     let mut paths = PATHS.get_or_init(Mutex::default).lock().unwrap();
     paths.retain(|_, weak| weak.strong_count() > 0);
@@ -229,7 +231,6 @@ fn path_barrier(path: &Path) -> Arc<Mutex<()>> {
     paths.insert(path.to_owned(), Arc::downgrade(&lock));
     lock
 }
-type RecentWrites = HashMap<PathBuf, (String, Vec<u8>)>;
 #[derive(Clone)]
 pub struct ToolBox {
     control: Weak<crate::Control>,
@@ -246,7 +247,9 @@ pub struct ToolBox {
     gate: Arc<dyn PermissionGate>,
     reads: Arc<Mutex<HashMap<PathBuf, Vec<u8>>>>,
     read_contents: Arc<Mutex<crate::file_notices::ReadMemory>>,
-    own_writes: Arc<Mutex<RecentWrites>>,
+    own_writes: Arc<Mutex<Writes>>,
+    /// The revisions of changed files this agent was last told about.
+    announced: Arc<Mutex<HashMap<PathBuf, Vec<u8>>>>,
     lsp: Arc<lsp::Manager>,
     pub(crate) intel: Arc<crate::intel::Manager>,
     bash_history: Arc<Mutex<HashMap<String, bash_hints::History>>>,
@@ -276,6 +279,7 @@ impl ToolBox {
             reads: Arc::default(),
             read_contents: Arc::default(),
             own_writes: Arc::default(),
+            announced: Arc::default(),
             lsp: Arc::default(),
             intel: Arc::default(),
             bash_history: Arc::default(),
@@ -290,6 +294,7 @@ impl ToolBox {
     ) -> Self {
         Self {
             control: Arc::downgrade(control),
+            own_writes: control.writes.clone(),
             ..Self::new(cwd, gate)
         }
     }
@@ -323,6 +328,7 @@ impl ToolBox {
             reads: Arc::new(Mutex::new(self.reads.lock().unwrap().clone())),
             read_contents: Arc::new(Mutex::new(self.read_contents.lock().unwrap().clone())),
             own_writes: self.own_writes.clone(),
+            announced: Arc::default(),
             lsp: self.lsp.clone(),
             intel: self.intel.clone(),
             bash_history: self.bash_history.clone(),
@@ -426,19 +432,30 @@ impl ToolBox {
     pub(crate) fn context_observations(&self) -> Vec<(PathBuf, String, String)> {
         let reads = self.reads.lock().unwrap().clone();
         let mut changed = reads
-            .into_iter()
-            .filter_map(|(path, expected)| match read_bytes(&path) {
-                Ok(bytes) if hash(&bytes) == expected => None,
-                Ok(bytes) => Some((
-                    path.clone(),
-                    hash(&bytes).iter().map(|b| format!("{b:02x}")).collect(),
-                    self.read_contents.lock().unwrap().notice(&path),
-                )),
-                Err(_) => Some((
-                    path.clone(),
-                    "unreadable or removed".into(),
-                    format!("{} removed or unreadable; re-read it.", path.display()),
-                )),
+            .into_keys()
+            .filter_map(|path| {
+                // Not while a command's change to it is being taken as the agent's own.
+                let lock = path_barrier(&path);
+                let _guard = lock.lock().unwrap();
+                let expected = self.reads.lock().unwrap().get(&path).cloned()?;
+                match read_bytes(&path) {
+                    Ok(bytes) if hash(&bytes) == expected => None,
+                    Ok(bytes) => {
+                        let revision = hash(&bytes);
+                        let shown = revision.iter().map(|b| format!("{b:02x}")).collect();
+                        self.announced
+                            .lock()
+                            .unwrap()
+                            .insert(path.clone(), revision);
+                        let notice = self.read_contents.lock().unwrap().notice(&path);
+                        Some((path, shown, notice))
+                    }
+                    Err(_) => {
+                        let notice =
+                            format!("{} removed or unreadable; re-read it.", path.display());
+                        Some((path, "unreadable or removed".into(), notice))
+                    }
+                }
             })
             .collect::<Vec<_>>();
         changed.sort_by(|a, b| a.0.cmp(&b.0));
@@ -447,57 +464,6 @@ impl ToolBox {
     pub(crate) fn watch_source(&self, path: &Path, bytes: &[u8]) {
         self.read_contents.lock().unwrap().remember(path, bytes);
     }
-    fn mutation_snapshot(&self) -> Vec<(PathBuf, Vec<u8>)> {
-        let mut paths = self
-            .reads
-            .lock()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>();
-        paths.extend(self.read_contents.lock().unwrap().paths());
-        paths.sort();
-        paths.dedup();
-        paths
-            .into_iter()
-            .filter_map(|p| read_bytes(&p).ok().map(|b| (p, hash(&b))))
-            .collect()
-    }
-    fn remember_mutations(&self, before: Vec<(PathBuf, Vec<u8>)>, command: &str) {
-        for (path, old) in before {
-            // Attribute explicit shell redirections only. Formatters and git remain
-            // disk changes, including when launched from a shell tool.
-            let named = [
-                path.to_string_lossy().to_string(),
-                path.strip_prefix(&self.cwd)
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_default(),
-            ];
-            if !named.iter().filter(|p| !p.is_empty()).any(|p| {
-                [
-                    format!(">{p}"),
-                    format!("> {p}"),
-                    format!(">'{p}'"),
-                    format!("> '{p}'"),
-                    format!(">\"{p}\""),
-                    format!("> \"{p}\""),
-                ]
-                .iter()
-                .any(|p| command.contains(p))
-            }) {
-                continue;
-            }
-            if let Ok(bytes) = read_bytes(&path)
-                && hash(&bytes) != old
-            {
-                self.reads
-                    .lock()
-                    .unwrap()
-                    .insert(path.clone(), hash(&bytes));
-                self.remember_write(&path, &bytes);
-            }
-        }
-    }
     pub(crate) fn read_notice(&self, path: &Path) -> Option<String> {
         let memory = self.read_contents.lock().unwrap();
         memory
@@ -505,23 +471,6 @@ impl ToolBox {
             .iter()
             .any(|p| p == path)
             .then(|| memory.notice(path))
-    }
-    pub(crate) fn own_revision(&self, path: &Path) -> bool {
-        self.own_writes
-            .lock()
-            .unwrap()
-            .get(path)
-            .is_some_and(|(id, revision)| {
-                id == &self.agent_id && read_bytes(path).is_ok_and(|b| hash(&b) == *revision)
-            })
-    }
-    fn remember_write(&self, path: &Path, bytes: &[u8]) {
-        self.read_contents.lock().unwrap().remember(path, bytes);
-        let mut writes = self.own_writes.lock().unwrap();
-        if writes.len() >= 4096 {
-            writes.clear();
-        }
-        writes.insert(path.into(), (self.agent_id.clone(), hash(bytes)));
     }
     pub fn definitions() -> Vec<ToolDefinition> {
         let string = json!({"type":"string"});
@@ -553,7 +502,7 @@ impl ToolBox {
             ),
             def(
                 "bash",
-                "Run OS commands/processes; script orchestrates harness calls/discovery. Fresh shell per call, no startup files: \"bash\" if installed, else \"sh\"; shell picks another installed one. Optional cwd resolves against your agent cwd. Scope and permission rules are unchanged; no shell state persists. Output previews compressed. Large output is saved to a session file for read/grep. A command still running after yieldMs (0–600000 ms; default 15000, tty 1000) continues as a background job: you get its jobId and output so far. background:true does so at once. In script, bash without yieldMs/tty/background waits for the end. timeout_secs (1–600) is a hard kill limit from the start that also applies to background jobs; default none, or 120 when script waits for the end. Jobs end with you; jobs wait/output/kill collects them. tty:true uses a PTY; jobs.input(jobId,chars) sends input to tty/background jobs (in script also yieldMs ones), empty chars polls.",
+                "Run OS commands/processes; script orchestrates harness calls/discovery. Fresh shell per call, no startup files: \"bash\" if installed, else \"sh\"; shell picks another installed one. Optional cwd resolves against your agent cwd. Scope and permission rules are unchanged; no shell state persists. Files you have read or subscribed to that change while it runs are listed as its changes. Output previews compressed. Large output is saved to a session file for read/grep. A command still running after yieldMs (0–600000 ms; default 15000, tty 1000) continues as a background job: you get its jobId and output so far. background:true does so at once. In script, bash without yieldMs/tty/background waits for the end. timeout_secs (1–600) is a hard kill limit from the start that also applies to background jobs; default none, or 120 when script waits for the end. Jobs end with you; jobs wait/output/kill collects them. tty:true uses a PTY; jobs.input(jobId,chars) sends input to tty/background jobs (in script also yieldMs ones), empty chars polls.",
                 json!({"command":{"type":"string","x-cockpit-aliases":["cmd"]},"timeout_secs":{"type":"integer","minimum":1,"maximum":600,"x-cockpit-aliases":["timeoutSecs"]},"background":{"type":"boolean"},"tty":{"type":"boolean"},"shell":{"type":"string","description":"Installed shell to run command in; the default is listed first"},"yieldMs":{"type":"integer","minimum":0,"maximum":600000},"cwd":{"type":"string","description":"Working directory, absolute or relative to agent cwd; default agent cwd"}}),
                 json!(["command"]),
             ),
@@ -770,15 +719,13 @@ impl ToolBox {
                     {
                         self.interactive_bash(&prepared.call, &cancel).await
                     } else {
-                        let before = self.mutation_snapshot();
-                        let result = self
-                            .run_bash(&prepared.call.id, &prepared.call.arguments, &cancel, None)
-                            .await;
-                        self.remember_mutations(
-                            before,
-                            prepared.call.arguments["command"].as_str().unwrap_or(""),
-                        );
-                        result
+                        self.watched_bash(
+                            &prepared.call.id,
+                            &prepared.call.arguments,
+                            &cancel,
+                            None,
+                        )
+                        .await
                     }
                 }
                 "write" | "edit" => {
@@ -1099,7 +1046,7 @@ impl ToolBox {
                 } else {
                     temp.persist(path).map_err(|e| e.error)?;
                 }
-                self.reads.lock().unwrap().insert(path.clone(), hash(bytes));
+                self.saw(path, hash(bytes));
                 self.remember_write(path, bytes);
                 Ok(())
             }))
@@ -1136,10 +1083,7 @@ impl ToolBox {
                     bail!("binary file; use bash for binary inspection")
                 }
                 let body = std::str::from_utf8(&bytes).context("file is not UTF-8")?;
-                self.reads
-                    .lock()
-                    .unwrap()
-                    .insert(path.clone(), hash(&bytes));
+                self.saw(&path, hash(&bytes));
                 self.read_contents.lock().unwrap().remember(&path, &bytes);
                 let mut page = paging::Page::new(args, 2000);
                 for (index, line) in body.lines().enumerate() {
@@ -1272,10 +1216,7 @@ impl ToolBox {
         cancel: &CancellationToken,
         job: Arc<crate::jobs::JobHandle>,
     ) -> Result<String> {
-        let before = self.mutation_snapshot();
-        let result = self.run_bash(call_id, args, cancel, Some(job)).await;
-        self.remember_mutations(before, args["command"].as_str().unwrap_or(""));
-        result
+        self.watched_bash(call_id, args, cancel, Some(job)).await
     }
     async fn interactive_bash(
         &self,
@@ -1336,19 +1277,6 @@ impl ToolBox {
         let cwd = self.resolver.resolve(args["cwd"].as_str().unwrap_or("."))?;
         if !cwd.is_dir() {
             bail!("bash cwd must be an existing directory");
-        }
-        let resolver = crate::paths::Resolver::new(cwd.clone());
-        let mut shell_writes = Vec::new();
-        if let Some(control) = self.control.upgrade() {
-            for raw in crate::permissions::classify::redirect_targets(command)
-                .into_iter()
-                .take(64)
-            {
-                if let Ok(path) = resolver.resolve(&raw) {
-                    shell_writes.push((path.clone(), crate::subscriptions::file_signature(&path)));
-                }
-            }
-            let _ = control;
         }
         let limits = BashLimits::new(args)?;
         let own_run = self.owns_foreground(call_id);
@@ -1464,14 +1392,6 @@ impl ToolBox {
         }
         // Foreground shell ownership ends here, including descendants holding output pipes open.
         drop(guard);
-        if let Some(control) = self.control.upgrade() {
-            for (path, before) in shell_writes {
-                if before != crate::subscriptions::file_signature(&path) {
-                    let _ = control.subscription_write(&self.agent_id, &path);
-                    let _ = control.notice_parent_scope_write(&self.agent_id, &path);
-                }
-            }
-        }
         let stdout = out_task.await??;
         let stderr = err_task.await??;
         let mut output = format!(

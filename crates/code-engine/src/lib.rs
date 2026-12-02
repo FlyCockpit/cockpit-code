@@ -123,6 +123,8 @@ pub(crate) struct Control {
     guidance_turns: Mutex<HashMap<String, Arc<Mutex<guidance_selector::Turn>>>>,
     guidance: Mutex<guidance::Trust>,
     subscription_watch: Mutex<subscriptions::WatchState>,
+    /// Which agent wrote which file.
+    writes: Arc<Mutex<tools::Writes>>,
     scope_serviced: Mutex<std::collections::BTreeSet<String>>,
     scope_applies: Mutex<HashMap<String, (Arc<CommitBarrier>, CancellationToken)>>,
     idle: Mutex<idle::IdleState>,
@@ -824,6 +826,7 @@ impl Session {
             guidance_selection_locks: Mutex::default(),
             guidance: Mutex::default(),
             subscription_watch: Mutex::default(),
+            writes: Arc::default(),
             scope_serviced: Mutex::default(),
             scope_applies: Mutex::default(),
             idle: Mutex::default(),
@@ -2312,12 +2315,17 @@ impl State {
                 &self.agent_id,
                 HistoryEvent::SystemReminder {
                     text: format!(
-                        "{}\nRe-read before editing; the stale-write check remains in force.",
+                        "{}\n{}Re-read before editing; the stale-write check remains in force.",
                         changed_files
                             .iter()
                             .map(|(_, _, diff)| diff.as_str())
                             .collect::<Vec<_>>()
-                            .join("\n")
+                            .join("\n"),
+                        if self.tools.command_running() {
+                            "A command of yours that is still running may have made these changes. "
+                        } else {
+                            ""
+                        }
                     ),
                 },
             )?;
