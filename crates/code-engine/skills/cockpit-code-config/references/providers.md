@@ -45,7 +45,7 @@ in [config-json.md](config-json.md).
 | `priorThinking` | `keep` \| `drop` \| `summarize` | `keep` | How earlier reasoning is sent back. Non-`keep` is rejected for `anthropic`, `openai-responses`, and for DeepSeek or OpenRouter chat (they need complete replay). |
 | `thinkingSummaryModel` | `provider/model` | safety model | Who summarizes for `priorThinking: summarize`. |
 | `textToolRecovery` | bool | `false` | Accept tool calls wrapped in `<tool_call>` text for weak tool-callers. |
-| `capabilities.input` | subset of `text`,`image`,`video`,`audio`,`pdf`,`file` | `[]` | UTF-8 attachments are always inlined as text. Other binaries require their media type, or `file` for non-media files. |
+| `capabilities.input` | subset of `text`,`image`,`video`,`audio`,`pdf`,`file` | `[]` | UTF-8 attachments are always inlined as text. Other binaries require their media type, or `file` for non-media files. A type missing here is read by `helperModels` (config.json) if set. |
 | `capabilities.output` | subset of `text`,`image`,`video`,`audio` | `[]` | Use `["text"]` for normal chat models. |
 | `capabilities.tools` | bool | `false` | Native tool calling. |
 | `capabilities.assistantPrefill` | bool | `false` | The model accepts a request that ends with an assistant message and continues it. Without it, every request ends with user input or a tool result. |

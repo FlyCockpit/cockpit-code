@@ -2,9 +2,11 @@
 mod default_model;
 pub mod discovery;
 pub mod goal;
+mod helper_models;
 pub mod lsp;
 pub mod tools;
 pub use goal::{GoalConfig, GoalLimits, UsageResume};
+pub use helper_models::HelperModels;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -212,6 +214,8 @@ pub struct Config {
     pub script: ScriptConfig,
     /// Limits for the `generate` tool's provider output.
     pub generate: GenerateConfig,
+    /// Models that read what the active model cannot.
+    pub helper_models: HelperModels,
     /// How the `edit` tool matches text.
     pub edit: EditConfig,
     pub lsp: lsp::LspConfig,
@@ -322,6 +326,7 @@ impl Default for Config {
             subagents: Subagents::default(),
             script: ScriptConfig::default(),
             generate: GenerateConfig::default(),
+            helper_models: HelperModels::default(),
             edit: EditConfig::default(),
             lsp: lsp::LspConfig::default(),
             benchmarks: BTreeMap::new(),
@@ -352,6 +357,14 @@ pub enum ModelRole {
 }
 
 impl Config {
+    /// The model that reads inputs of `kind` (`None` is a generic file) for models that cannot.
+    pub fn helper_model(&self, kind: Option<&Modality>) -> Option<&str> {
+        self.helper_models.get(kind)
+    }
+    /// The configured helper models with the input types they read.
+    pub fn helpers(&self) -> Vec<(Option<Modality>, &str)> {
+        self.helper_models.entries()
+    }
     /// Whether new agents are offered `web_search`.
     pub fn offers_web_search(&self) -> bool {
         self.web.provider.is_some()
@@ -424,6 +437,7 @@ impl Config {
             ));
         }
         validate_web(&self.web)?;
+        self.helper_models.validate()?;
         if self.generate.max_output_bytes == 0 {
             return Err(ConfigError::Invalid(
                 "generate.maxOutputBytes must be positive".into(),

@@ -154,6 +154,23 @@ pub fn check(store: &ConfigStore) -> Findings {
             None => {}
         }
     }
+    for (kind, id) in store.config().helpers() {
+        let kind = kind.as_ref();
+        let takes = |config: &ModelConfig| match kind {
+            Some(kind) => config.capabilities.input.contains(kind),
+            None => config.capabilities.file_input,
+        };
+        let problem = match unresolved(store, id, Role::Chat) {
+            Some(problem) => Some(problem.text().to_owned()),
+            None => (!store.model(id).is_some_and(|(_, config)| takes(config)))
+                .then(|| "its capabilities.input does not include this type".into()),
+        };
+        if let Some(why) = problem {
+            let key = code_config::HelperModels::key(kind);
+            let warning = format!("helperModels.{key} {id}: {why}");
+            findings.warnings.push(warning);
+        }
+    }
     findings
 }
 
@@ -218,6 +235,23 @@ mod tests {
         assert_eq!(findings.errors.len(), 2, "{findings:?}");
         assert!(findings.errors[0].starts_with("no usable model"));
         assert!(findings.errors[1].contains("provider p was skipped"));
+    }
+
+    #[test]
+    fn a_helper_model_that_cannot_help_is_a_warning() {
+        let dir = TempDir::new("helpers");
+        let p = r#"{"type":"command","command":{"argv":["true"]},"models":{
+            "m":{"capabilities":{"input":["text"],"output":["text"]}},
+            "eyes":{"capabilities":{"input":["text","image"],"output":["text"]}}}}"#;
+        let config = r#"{"defaultModel":"p/m","helperModels":{"image":"p/eyes","pdf":"p/eyes","audio":"p/gone"}}"#;
+        let findings = check(&store(dir.path(), config, &[("p", p)]));
+        assert!(findings.errors.is_empty(), "{findings:?}");
+        assert_eq!(findings.warnings.len(), 2, "{findings:?}");
+        assert!(findings.warnings[0].starts_with("helperModels.audio p/gone: "));
+        assert_eq!(
+            findings.warnings[1],
+            "helperModels.pdf p/eyes: its capabilities.input does not include this type"
+        );
     }
 
     #[test]

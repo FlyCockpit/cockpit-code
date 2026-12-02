@@ -4,7 +4,7 @@ use crate::{
     schema::{Attachment, EngineError, HistoryEvent, MediaInput},
 };
 use base64::Engine as _;
-use code_config::{Capabilities, Modality, ProviderType};
+use code_config::{Capabilities, HelperModels, Modality, ProviderType};
 use serde_json::{Value, json};
 use std::path::{Component, Path};
 
@@ -61,7 +61,7 @@ fn mime_modality(mime: &str) -> Option<Modality> {
         None
     }
 }
-fn content_modality(attachment: &Attachment, bytes: &[u8]) -> Option<Modality> {
+pub(crate) fn content_modality(attachment: &Attachment, bytes: &[u8]) -> Option<Modality> {
     if let Some(mime) = sniff_media(bytes) {
         mime_modality(mime)
     } else if std::str::from_utf8(bytes).is_ok() {
@@ -138,6 +138,14 @@ pub(crate) fn read(root: Option<&Path>, attachment: &Attachment) -> Result<Vec<u
 pub(crate) fn sent_as_text(bytes: &[u8]) -> bool {
     sniff_media(bytes).is_none() && std::str::from_utf8(bytes).is_ok()
 }
+/// Whether a model takes inputs of `kind` (`None` is a generic file).
+pub(crate) fn accepts(capabilities: &Capabilities, kind: Option<&Modality>) -> bool {
+    match kind {
+        Some(Modality::Text) => true,
+        Some(kind) => capabilities.input.contains(kind),
+        None => capabilities.file_input,
+    }
+}
 pub(crate) fn validate(
     capabilities: &Capabilities,
     history: &[HistoryEvent],
@@ -155,27 +163,29 @@ pub(crate) fn validate(
             _ => vec![],
         };
         for input in inputs {
-            let (kind, name) = match input {
+            let (kind, name, remote) = match input {
                 MediaInput::Attachment { attachment } if attachment.placeholder.is_some() => {
                     continue;
                 }
                 MediaInput::Attachment { attachment } => (
                     content_modality(&attachment, &read(root, &attachment)?),
                     attachment.name,
+                    false,
                 ),
                 MediaInput::Url { mime_type, .. } => {
-                    (mime_modality(&mime_type), "remote media".into())
+                    (mime_modality(&mime_type), "remote media".into(), true)
                 }
             };
-            let accepted = match &kind {
-                Some(Modality::Text) => true,
-                Some(kind) => capabilities.input.contains(kind),
-                None => capabilities.file_input,
-            };
-            if !accepted {
+            if !accepts(capabilities, kind.as_ref()) {
+                let fix = if remote {
+                    // Helpers read files only.
+                    String::new()
+                } else {
+                    let key = HelperModels::key(kind.as_ref());
+                    format!("set helperModels.{key} in config.json to a model that does, or ")
+                };
                 return Err(EngineError::bad(format!(
-                    "model capabilities.input does not accept {:?} attachment '{}'",
-                    kind, name
+                    "model capabilities.input does not accept {kind:?} attachment '{name}'; {fix}choose another model"
                 )));
             }
         }

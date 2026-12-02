@@ -5,7 +5,7 @@ use crate::{
     tools::{CommitBarrier, ToolDefinition, ToolOutput},
 };
 use anyhow::{Context, Result, bail};
-use code_config::{Capabilities, Modality, ProviderType};
+use code_config::{Capabilities, Config, HelperModels, Modality, ProviderType};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::{io::Cursor, sync::Arc, time::Duration};
@@ -32,10 +32,18 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
 pub(crate) fn handles(name: &str) -> bool {
     matches!(name, "read_image" | "read_video")
 }
-pub(crate) fn filter(definitions: &mut Vec<ToolDefinition>, capabilities: &Capabilities) {
+pub(crate) fn filter(
+    definitions: &mut Vec<ToolDefinition>,
+    capabilities: &Capabilities,
+    config: &Config,
+) {
+    let reads = |kind| {
+        attachments::accepts(capabilities, Some(&kind))
+            || config.helper_model(Some(&kind)).is_some()
+    };
     definitions.retain(|d| match d.name.as_str() {
-        "read_image" => capabilities.input.contains(&Modality::Image),
-        "read_video" => capabilities.input.contains(&Modality::Video),
+        "read_image" => reads(Modality::Image),
+        "read_video" => reads(Modality::Video),
         _ => true,
     });
 }
@@ -78,10 +86,15 @@ async fn run(
     } else {
         Modality::Image
     };
-    if !model.capabilities().input.contains(&kind) {
-        bail!("the active model does not accept {kind:?} input");
+    let accepted = attachments::accepts(model.capabilities(), Some(&kind));
+    if !accepted && state.store.config().helper_model(Some(&kind)).is_none() {
+        bail!(
+            "the active model does not accept {kind:?} input; set helperModels.{} in config.json to a model that does",
+            HelperModels::key(Some(&kind))
+        );
     }
     if video
+        && accepted
         && !matches!(
             model.wire(),
             ProviderType::OpenaiChat | ProviderType::OpenaiResponses
@@ -180,6 +193,9 @@ async fn run(
     }
     state.gate.authorize(&op, cancel).await?;
     if video && let Some(url) = args["url"].as_str() {
+        if !accepted {
+            bail!("the helper model reads video files only; download the video first");
+        }
         return Ok((
             "Video URL attached as native video input.".into(),
             MediaInput::Url {

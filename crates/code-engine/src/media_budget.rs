@@ -197,6 +197,14 @@ impl State {
             .iter()
             .map(|item| (item.attachment.path.clone(), self.control.placeholder(item)))
             .collect();
+        self.drop_media(placeholders)?;
+        Ok(items.len())
+    }
+    /// Sends each text instead of its asset from now on.
+    pub(crate) fn drop_media(
+        &mut self,
+        placeholders: BTreeMap<String, String>,
+    ) -> Result<(), EngineError> {
         self.control
             .commit(&self.agent_id, HistoryEvent::MediaShed { placeholders })?;
         self.anchor = None;
@@ -204,7 +212,7 @@ impl State {
         if self.agent_id == "root" {
             *self.control.last_root_request.lock().unwrap() = None;
         }
-        Ok(items.len())
+        Ok(())
     }
     /// What to do about a request that does not fit: older media is dropped here and
     /// `Shed` returned, then comes `Compacted`, then the error.

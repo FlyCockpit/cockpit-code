@@ -90,8 +90,11 @@ pub(crate) fn enabled_mcps(settings: &SessionSettings, snapshot: &ConfigStore) -
         .collect()
 }
 pub(crate) fn check_model(settings: &SessionSettings, model: &Model) -> Result<(), EngineError> {
+    check_id(settings, &model.id())
+}
+pub(crate) fn check_id(settings: &SessionSettings, id: &str) -> Result<(), EngineError> {
     if let Some(ex) = &settings.exclusive
-        && ex.model != format!("{}/{}", model.provider_id, model.model_id)
+        && ex.model != id
     {
         return Err(EngineError::bad(
             "model checkpoint is unavailable under the current exclusive model; run the asker on the exclusive model first",

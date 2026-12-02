@@ -272,6 +272,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("mcp {id} (parsed)");
         }
         println!("{}", store.config().web_search_status());
+        for (kind, id) in store.config().helpers() {
+            let key = code_config::HelperModels::key(kind.as_ref());
+            println!("helper model {key}: {id}");
+        }
         for e in store.errors() {
             println!("skipped {e}");
         }

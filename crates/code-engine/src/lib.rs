@@ -38,6 +38,7 @@ pub mod lsp_defaults;
 mod mail;
 pub mod mcp;
 mod media_budget;
+mod media_helper;
 pub mod model;
 mod outputs;
 mod pages;
@@ -135,6 +136,8 @@ pub(crate) struct Control {
     compact_suggestion: Mutex<Option<(String, bool)>>,
     /// Images whose description was started.
     described: Mutex<std::collections::BTreeSet<String>>,
+    /// What helper models reported, by helper and asset path.
+    helper_reports: Mutex<std::collections::BTreeMap<(String, String), String>>,
     /// Bytes a request may have, by provider that rejected a larger one.
     request_limits: Mutex<std::collections::BTreeMap<String, u64>>,
     config: Arc<Mutex<ConfigStore>>,
@@ -843,6 +846,7 @@ impl Session {
             idle: Mutex::default(),
             compact_suggestion: Mutex::default(),
             described: Mutex::default(),
+            helper_reports: Mutex::default(),
             request_limits: Mutex::default(),
             config: config.clone(),
             usage,
@@ -1921,39 +1925,43 @@ impl State {
                 .unwrap_or_else(|| self.available_definitions()),
         );
         if model.wire() == code_config::ProviderType::Command {
-            let journal = self.control.journal.lock().unwrap();
-            let record = &journal.agents[&self.agent_id];
-            let mut depth = 0;
-            let mut parent = record.parent_id.as_ref();
-            while let Some(id) = parent {
-                depth += 1;
-                parent = journal.agents.get(id).and_then(|a| a.parent_id.as_ref());
-            }
-            request.command_context = model::command::RequestContext {
-                cwd: self.cwd.clone(),
-                state_dir: Some(self.store.directories().data.join("command-conversations")),
-                parent_conversation_id: record
-                    .parent_id
-                    .as_ref()
-                    .map(|id| format!("{}:{id}", journal.header.id))
-                    .unwrap_or_default(),
-                depth,
-                agent: record.agent.clone(),
-                permission_mode: serde_json::to_value(
-                    journal
-                        .settings
-                        .mode
-                        .unwrap_or(self.store.config().permissions.mode),
-                )
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_owned))
-                .unwrap_or_else(|| "manual".into()),
-                latest: model.command_latest(),
-                output_file: None,
-            };
+            request.command_context = self.command_context(model);
         }
         request.enable_tools()?;
         Ok(request)
+    }
+    /// What a command provider gets to know about this agent.
+    fn command_context(&self, model: &model::Model) -> model::command::RequestContext {
+        let journal = self.control.journal.lock().unwrap();
+        let record = &journal.agents[&self.agent_id];
+        let mut depth = 0;
+        let mut parent = record.parent_id.as_ref();
+        while let Some(id) = parent {
+            depth += 1;
+            parent = journal.agents.get(id).and_then(|a| a.parent_id.as_ref());
+        }
+        model::command::RequestContext {
+            cwd: self.cwd.clone(),
+            state_dir: Some(self.store.directories().data.join("command-conversations")),
+            parent_conversation_id: record
+                .parent_id
+                .as_ref()
+                .map(|id| format!("{}:{id}", journal.header.id))
+                .unwrap_or_default(),
+            depth,
+            agent: record.agent.clone(),
+            permission_mode: serde_json::to_value(
+                journal
+                    .settings
+                    .mode
+                    .unwrap_or(self.store.config().permissions.mode),
+            )
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "manual".into()),
+            latest: model.command_latest(),
+            output_file: None,
+        }
     }
     fn metadata_operation(
         &self,
@@ -2000,7 +2008,8 @@ impl State {
     fn live_definitions(&self) -> Vec<tools::ToolDefinition> {
         let mut definitions = self.raw_definitions();
         if let Ok(model) = self.model() {
-            tools::media::filter(&mut definitions, model.capabilities());
+            let helpers = self.store.config();
+            tools::media::filter(&mut definitions, model.capabilities(), helpers);
         }
         let overrides = self.tool_overrides();
         let mut definitions = tool_names::apply(definitions, &overrides).unwrap_or_default();
@@ -2208,7 +2217,8 @@ impl State {
             let raw = self.raw_definitions();
             for (provider, _, model, config) in self.store.models() {
                 let mut raw = raw.clone();
-                tools::media::filter(&mut raw, &config.capabilities);
+                let helpers = self.store.config();
+                tools::media::filter(&mut raw, &config.capabilities, helpers);
                 context.freeze_model(format!("{provider}/{model}"), |overrides, profile| {
                     self.tool_surface(raw, overrides, profile)
                 })?;
@@ -2263,7 +2273,7 @@ impl State {
         }
         let mut context = context.clone();
         let mut raw = self.raw_definitions();
-        tools::media::filter(&mut raw, model.capabilities());
+        tools::media::filter(&mut raw, model.capabilities(), self.store.config());
         context.freeze_new_model(id, |overrides, profile| {
             self.tool_surface(raw, overrides, profile)
         })?;
@@ -3029,6 +3039,7 @@ async fn run(
         if let Some(focus) = requested_focus {
             Box::pin(compact(state, focus, tx, cancel)).await?;
         }
+        Box::pin(state.read_for(&model, cancel)).await?;
         definitions = state.definitions();
         let mut request = state.prepare(&model, &definitions, &state.history())?;
         if state.fit_media_budget(&model, &request)? {
@@ -3171,7 +3182,15 @@ async fn run(
                     {
                         continue;
                     }
-                    let history = state.history();
+                    let (reports, read) = Box::pin(state.reports_for(&candidate, cancel)).await;
+                    if cancel.is_cancelled() {
+                        return Err(EngineError::cancelled());
+                    }
+                    if read.is_err() {
+                        continue;
+                    }
+                    let mut history = state.history();
+                    drop_media(&mut history, &reports);
                     let assets = state.control.journal.lock().unwrap().dir.join("assets");
                     if attachments::validate(
                         &candidate.config.capabilities,
@@ -3200,6 +3219,10 @@ async fn run(
                             >= w
                     }) {
                         continue;
+                    }
+                    // Only for the model that needs them.
+                    if !reports.is_empty() {
+                        state.drop_media(reports)?;
                     }
                     selected = Some(candidate);
                     break;
@@ -4088,6 +4111,11 @@ async fn compact(
     let window = model.context_window().unwrap_or(65536);
     model.reserve_output(model.output_reservation().min((window / 8).max(256)));
 
+    // Best effort: what stays unread is named in the new context.
+    let read = Box::pin(state.read_for(&model, cancel)).await;
+    if cancel.is_cancelled() {
+        read?;
+    }
     let mut history = state.history();
     state.without_media(&mut history);
     let latest = history.iter().rposition(|e| match e {
