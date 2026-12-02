@@ -4527,9 +4527,7 @@ impl App {
             }
             DialogPurpose::Viewer => {}
             DialogPurpose::TerminalClose(tid) => {
-                if id == "close" {
-                    self.term_close_chosen(&tid, text);
-                }
+                self.term_close_chosen(&tid, id, text);
             }
             DialogPurpose::Guidance(gid) => {
                 let library = self
@@ -5052,7 +5050,7 @@ While a child's transcript is open, the composer sends it a steering message (de
 
 **Agents**: `/agents` is the whole tree: filter by state, context, subtree and model (click the chips or 1–4), `/` searches titles, briefs and reports; ⏎ opens a transcript, `a` asks a child for its status (a read-only fork answers, the child is not interrupted), `f` finalizes a branch bottom-up (each agent writes a last report with tools disabled), `s` stops it. The strip offers the same for the viewed child. Rows show partial reports (`◐`, replaced in place), new descendants (`↳`), finalize progress (`◇`) and stops (`■`). When children report to an idle root, a `↻ children reported` row explains why a turn started; after esc, results wait (status bar) until you send a message. `/subagents` picks tree or flat (one layer) before the first message; the mode shows in the session header.
 
-**Terminals**: when an agent asks you to do something in a terminal (enter a password, log in), the sidebar opens on the right (at 100+ columns beside the chat, drag its left edge to resize; narrower it covers the chat above the composer) and the bell rings. The header shows who asked, the prompt, the proposed command (typed, not run; if it is run-once, Enter runs it and the shell then exits), the cwd and the sharing mode: **status only** (the agent gets your note and how it ended: the shell's exit status or that you closed it, and whether you submitted the proposed command unedited) or **output shared on close** (the last 64 KiB). You can always make it more private, or select rows (drag, or `s` then ↑↓) and stage just that excerpt. Nothing is sent before you close it; keystrokes are never recorded, and the screen is discarded on close. The terminal takes keys only after ctrl+] or a click (it takes focus by itself only when you are idle, never mid-typing). Selection there never copies to the clipboard. Tty jobs agents start (`bash tty:true`) show as red **agent-visible output** tabs you can watch and type into. `/terminal` shows or hides the sidebar.
+**Terminals**: when an agent asks you to do something in a terminal (enter a password, log in), the sidebar opens on the right (at 100+ columns beside the chat, drag its left edge to resize; narrower it covers the chat above the composer) and the bell rings. The header shows who asked, the prompt, the proposed command (typed, not run; if it is run-once, Enter runs it and the shell then exits), the cwd and the sharing mode: **status only** (the agent gets your note, Worked or Didn't work if you choose it, and how it ended: the shell's exit status or that you closed it, and whether you submitted the proposed command unedited) or **output shared on close** (the last 64 KiB). You can always make it more private, or select rows (drag, or `s` then ↑↓) and stage just that excerpt. Nothing is sent before you close it; keystrokes are never recorded, and the screen is discarded on close. The terminal takes keys only after ctrl+] or a click (it takes focus by itself only when you are idle, never mid-typing). Selection there never copies to the clipboard. Tty jobs agents start (`bash tty:true`) show as red **agent-visible output** tabs you can watch and type into. `/terminal` shows or hides the sidebar.
 
 **Decisions**: choices agents made for you (scope answers, proposal and roadblock resolutions, safety verdicts, fallbacks, stops, `decide` calls) go to `/decisions`: keep closes one, change steers the deciding agent, discuss opens a private side chat. The status bar shows the open count.
 
@@ -5624,7 +5622,7 @@ mod tests {
             });
             app.term_close_dialog(i);
         });
-        assert_eq!(ids, ["close"]);
+        assert_eq!(ids, ["close", "worked", "failed"]);
     }
 
     /// One key name per guarded action: the Quit dialog (a job running)

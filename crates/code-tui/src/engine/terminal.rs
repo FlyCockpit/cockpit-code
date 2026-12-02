@@ -4,6 +4,7 @@
 //! them. User keystrokes go to the PTY through one ordered worker
 //! ([`TermCmd`]); they are never recorded.
 use super::Engine;
+pub use code_engine::terminals::Verdict;
 use code_engine::terminals::{ShareMode, TerminalEvent, TerminalInfo, TerminalKind};
 use std::sync::mpsc as std_mpsc;
 use tokio::sync::{broadcast, mpsc};
@@ -75,7 +76,7 @@ pub type TermRx = mpsc::Receiver<TermMsg>;
 pub enum TermCmd {
     Input(String, String),
     Resize(String, u16, u16),
-    Close(String, Option<String>),
+    Close(String, Option<String>, Option<Verdict>),
 }
 
 pub type TermTx = mpsc::UnboundedSender<TermCmd>;
@@ -137,11 +138,12 @@ impl Engine {
                     TermCmd::Resize(id, cols, rows) => {
                         session.terminal_resize(&id, cols, rows).await
                     }
-                    TermCmd::Close(id, note) => {
-                        session.terminal_close(&id, note).await.inspect_err(|e| {
+                    TermCmd::Close(id, note, verdict) => session
+                        .terminal_close(&id, note, verdict)
+                        .await
+                        .inspect_err(|e| {
                             let _ = errors.send(format!("terminal close: {}", e.message));
-                        })
-                    }
+                        }),
                 };
                 // Input/resize races with a closing shell are expected; they
                 // carry no detail worth showing (and never the input).

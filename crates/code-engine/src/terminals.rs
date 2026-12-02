@@ -36,6 +36,13 @@ pub enum ShareMode {
     Status,
     Output,
 }
+/// What the user says of the terminal's work when closing it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Worked,
+    DidNotWork,
+}
 /// A snapshot is UI-only, like TerminalEvent. Never put it in a transcript.
 pub struct TerminalSnapshot {
     pub terminal: TerminalInfo,

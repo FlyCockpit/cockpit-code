@@ -17,7 +17,7 @@
 //! clipboard is never touched from here. Transcript rows carry metadata only
 //! (who asked, prompt, share mode, status, the user's note).
 use super::*;
-use crate::engine::{TermCmd, TermInfo, TermMsg, TermRx, TermTx};
+use crate::engine::{TermCmd, TermInfo, TermMsg, TermRx, TermTx, Verdict};
 use crate::termview::{TermView, is_leave_key, key_bytes};
 use crate::transcript::{Card, CardPart, Tone};
 use crate::ui::TermAct;
@@ -170,8 +170,8 @@ pub(super) struct Terms {
     drag: Option<TermDrag>,
     /// A keyboard row selection is being extended (↑↓, enter shares).
     kbd_sel: bool,
-    /// The close note per terminal (shared with the agent anyway).
-    notes: BTreeMap<String, Option<String>>,
+    /// The close note and verdict per terminal (shared with the agent anyway).
+    notes: BTreeMap<String, (Option<String>, Option<Verdict>)>,
     /// A private request opened the panel; it hides again when the last
     /// private terminal closes (unless the user toggled it meanwhile).
     auto_shown: bool,
@@ -537,7 +537,7 @@ impl App {
     fn term_closed(&mut self, i: usize, info: TermInfo) {
         let view = &self.terms.views[i];
         let by_user = view.report.closed_by_user();
-        let note = self.terms.notes.remove(&info.id).flatten();
+        let (note, verdict) = self.terms.notes.remove(&info.id).unwrap_or_default();
         let shared = view.report.shared();
         let status = match info.exit {
             Some(code) => format!("exit {code}"),
@@ -548,6 +548,11 @@ impl App {
             "terminal closed · {} · {status} · {shared}",
             info.breadcrumb
         );
+        match verdict {
+            Some(Verdict::Worked) => head.push_str(" · worked"),
+            Some(Verdict::DidNotWork) => head.push_str(" · didn't work"),
+            None => {}
+        }
         if let Some(n) = &note {
             head.push_str(&format!(" · note: {}", first_line(n)));
         }
@@ -802,7 +807,7 @@ impl App {
                 match self.engine.terminal_make_private(&id) {
                     Ok(()) => {
                         self.terms.views[i].screen.clear_selection();
-                        self.hint("status only: the agent gets how it ended and your note");
+                        self.hint("status only: the agent gets how it ended and what you tell it");
                     }
                     Err(e) => self.hint(e),
                 }
@@ -869,13 +874,14 @@ impl App {
         let info = &self.terms.views[i].info;
         let sharing = if info.staged > 0 {
             format!(
-                "the **excerpt you staged** ({}), how it ended and your note",
+                "the **excerpt you staged** ({}), how it ended, your note and Worked/Didn't work",
                 fmt_size(info.staged)
             )
         } else if info.share_output {
-            "**the last 64 KiB of output**, how it ended and your note".to_string()
+            "**the last 64 KiB of output**, how it ended, your note and Worked/Didn't work"
+                .to_string()
         } else {
-            "only **how it ended** and your note; no output".to_string()
+            "only **how it ended**, your note and Worked/Didn't work; no output".to_string()
         };
         let status = if info.status == "exited" {
             match info.exit {
@@ -896,6 +902,12 @@ impl App {
                 DialogOption::new("close", "Close and send")
                     .key('c')
                     .guarded(),
+                DialogOption::new("worked", "Worked: close and send")
+                    .key('w')
+                    .guarded(),
+                DialogOption::new("failed", "Didn't work: close and send")
+                    .key('d')
+                    .guarded(),
                 DialogOption::new("stay", "Keep it open"),
             ],
         )
@@ -907,7 +919,13 @@ impl App {
         );
     }
 
-    pub(super) fn term_close_chosen(&mut self, id: &str, note: Option<String>) {
+    pub(super) fn term_close_chosen(&mut self, id: &str, option: &str, note: Option<String>) {
+        let verdict = match option {
+            "close" => None,
+            "worked" => Some(Verdict::Worked),
+            "failed" => Some(Verdict::DidNotWork),
+            _ => return,
+        };
         let Some(i) = self.terms.index(id) else {
             return self.hint("that terminal already closed");
         };
@@ -916,8 +934,11 @@ impl App {
             return self.hint("the note is over 8 KiB");
         }
         self.terms.views[i].report.close_by_user();
-        self.terms.notes.insert(id.to_string(), note.clone());
-        self.terms.send(TermCmd::Close(id.to_string(), note));
+        self.terms
+            .notes
+            .insert(id.to_string(), (note.clone(), verdict));
+        self.terms
+            .send(TermCmd::Close(id.to_string(), note, verdict));
         self.hint("closing the terminal…");
     }
 
@@ -1299,7 +1320,7 @@ impl App {
                 )
             } else {
                 (
-                    " STATUS ONLY · the agent sees how it ended and your note ",
+                    " STATUS ONLY · the agent sees how it ended and what you tell it ",
                     t.green,
                 )
             };

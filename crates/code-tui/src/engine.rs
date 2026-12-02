@@ -38,7 +38,7 @@ pub use goal::{
     ContractDraft, ContractView, CriterionView, DraftItem, GoalView, ProposalView, RoadblockView,
     Section,
 };
-pub use terminal::{TermCmd, TermInfo, TermMsg, TermRx, TermTx};
+pub use terminal::{TermCmd, TermInfo, TermMsg, TermRx, TermTx, Verdict};
 use text::strip_ctx;
 pub use text::strip_guidance;
 pub use tree::{AgentDone, DecisionView, Review, TreeRow, agent_filters};
