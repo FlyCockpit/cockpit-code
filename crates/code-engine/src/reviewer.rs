@@ -56,6 +56,15 @@ fn guidance(cwd: &Path) -> Vec<(PathBuf, String)> {
         })
         .collect()
 }
+/// File reads off the async threads, so a deadline or interrupt still ends the
+/// review.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, EngineError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| EngineError::bad(e.to_string()))
+}
 /// Rounds of reads a review may make before it must answer.
 const MAX_READ_ROUNDS: usize = 3;
 #[allow(clippy::too_many_arguments)]
@@ -72,7 +81,8 @@ pub(crate) async fn check(
     cancel: &CancellationToken,
 ) -> Result<Value, EngineError> {
     let category = context["action"]["call"]["name"].as_str().unwrap_or("");
-    let current_guidance = guidance(cwd);
+    let dir = cwd.to_owned();
+    let current_guidance = blocking(move || guidance(&dir)).await?;
     // Agents in different directories of one repository share a library, and
     // with it the prompt cache, when they see the same guidance.
     let root = cwd
@@ -109,7 +119,17 @@ pub(crate) async fn check(
             references: vec![],
         })
         .clone();
-    if library.references.iter().any(|r| !r.unchanged()) {
+    let (references, token) = (library.references.clone(), cancel.clone());
+    let stale = blocking(move || {
+        references
+            .iter()
+            .any(|r| token.is_cancelled() || !r.unchanged())
+    })
+    .await?;
+    if cancel.is_cancelled() {
+        return Err(EngineError::cancelled());
+    }
+    if stale {
         library.version += 1;
         library.references.clear();
         if let Some(shared) = libraries.lock().unwrap().0.get_mut(&key) {

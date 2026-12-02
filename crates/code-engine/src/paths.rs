@@ -14,6 +14,10 @@ impl Resolver {
         }
     }
     pub fn resolve(&self, raw: &str) -> Result<PathBuf> {
+        walk(&self.named(raw)?)
+    }
+    /// The absolute path `raw` names, before any symlink is followed.
+    pub(crate) fn named(&self, raw: &str) -> Result<PathBuf> {
         let literal = if Path::new(raw).is_absolute() {
             PathBuf::from(raw)
         } else {
@@ -71,7 +75,7 @@ impl Resolver {
         } else {
             self.cwd.join(expanded)
         };
-        walk(&absolute)
+        Ok(absolute)
     }
     /// The path the shell opens for an argv word it already expanded: joined
     /// to cwd, `..` applied after resolving symlinked prefixes. Unlike

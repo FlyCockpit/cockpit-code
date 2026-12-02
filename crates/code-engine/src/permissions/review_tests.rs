@@ -282,6 +282,10 @@ async fn a_subagents_reads_inside_the_session_root_need_no_review() {
     )
     .await;
     assert_eq!(s.reviews(), 3);
+    let encoded = format!("file://{}/%2eenv.local", s.root.display());
+    std::os::unix::fs::symlink(s.root.join("shared.txt"), s.root.join(".env.local")).unwrap();
+    run(&tools, "read", json!({"path":encoded})).await;
+    assert_eq!(s.reviews(), 4);
     // A directory search that would print a credential file is reviewed too.
     std::fs::write(s.root.join("b/server.pem"), "key\n").unwrap();
     run(
@@ -290,11 +294,10 @@ async fn a_subagents_reads_inside_the_session_root_need_no_review() {
         json!({"pattern":"key", "path":s.root.join("b")}),
     )
     .await;
-    assert_eq!(s.reviews(), 4);
-    // So is a credential-shaped name that links to an ordinary file.
-    std::os::unix::fs::symlink(s.root.join("shared.txt"), s.root.join(".env.local")).unwrap();
-    run(&tools, "read", json!({"path":s.root.join(".env.local")})).await;
     assert_eq!(s.reviews(), 5);
+    // So is a credential-shaped name that links to an ordinary file.
+    run(&tools, "read", json!({"path":s.root.join(".env.local")})).await;
+    assert_eq!(s.reviews(), 6);
     s.session.shutdown().await.unwrap();
 }
 
@@ -508,6 +511,7 @@ fn read_only_lists_are_proven() {
         format!("cat '{abs}/f.txt'"),
         format!("cd {abs}/link && ls"),
         "cd ..; ls".to_owned(),
+        "cd sub && cat ../../f.txt".to_owned(),
         "cd sub/.. && ls".to_owned(),
         "cd sub; cd ..; cat x".to_owned(),
         // The owner's commands.
@@ -653,6 +657,10 @@ fn anything_not_proven_read_only_fails_closed() {
         // The cd may not run, so the next list may start in `a`.
         "ls && cd sub; cd ../..; ls".to_owned(),
         "cd sub && cat x; cd ../../..; ls".to_owned(),
+        // The cd may fail when it runs.
+        "cd sub; cat ../../x".to_owned(),
+        "cd sub\ncat ../../x".to_owned(),
+        "cd sub; cd ../..; ls".to_owned(),
         "cd ''".to_owned(),
         "cd -P sub".to_owned(),
         "cd sub extra".to_owned(),

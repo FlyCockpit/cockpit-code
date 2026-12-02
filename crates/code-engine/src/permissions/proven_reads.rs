@@ -35,8 +35,7 @@ pub(super) fn directory(op: &PreparedOperation) -> Option<Directory> {
         path.file_name()
             .is_some_and(|name| name.to_string_lossy().starts_with('.'))
     };
-    let requested = op.requested.arguments["path"].as_str().unwrap_or(".");
-    let hidden = is_hidden(path) || is_hidden(Path::new(requested));
+    let hidden = is_hidden(path) || requested(op).is_none_or(|path| is_hidden(&path));
     (matches!(op.call.name.as_str(), "read" | "grep" | "glob")
         && !hidden
         && !names_credential(op)
@@ -46,11 +45,17 @@ pub(super) fn directory(op: &PreparedOperation) -> Option<Directory> {
     .then(|| (op.call.name.clone(), dir.to_owned()))
 }
 
+/// The path as requested, expanded and decoded but with its symlinks kept.
+fn requested(op: &PreparedOperation) -> Option<PathBuf> {
+    let raw = op.requested.arguments["path"].as_str().unwrap_or(".");
+    Resolver::new(op.cwd.clone()).named(raw).ok()
+}
+
 /// Whether the path as requested or as resolved looks like a credential: a
 /// link of either kind counts.
 fn names_credential(op: &PreparedOperation) -> bool {
-    let requested = op.requested.arguments["path"].as_str().unwrap_or(".");
-    credential_path(&op.cwd.join(requested)) || op.target.as_deref().is_some_and(credential_path)
+    requested(op).is_none_or(|path| credential_path(&path))
+        || op.target.as_deref().is_some_and(credential_path)
 }
 
 /// What the grep tool walks: it prints contents.
@@ -100,7 +105,7 @@ pub(super) fn shell(op: &PreparedOperation, root: &Path) -> bool {
     }];
     for list in &lists {
         // In `a && b`, b runs in the directories where a succeeded; where a
-        // failed, the next list runs. A checked `cd` succeeds.
+        // failed, a `cd` included, the next list runs.
         let mut running = cwds;
         let mut stopped: Vec<Cwd> = vec![];
         for pipeline in &list.pipelines {
@@ -109,13 +114,18 @@ pub(super) fn shell(op: &PreparedOperation, root: &Path) -> bool {
                     if list.has_or || !static_words(c) {
                         return false;
                     }
-                    let entered: Option<Vec<Cwd>> = running
-                        .iter()
-                        .map(|cwd| cwd.enter(&c.args).filter(|cwd| readable(&cwd.path)))
-                        .collect();
-                    let Some(entered) = entered else {
+                    let mut entered = vec![];
+                    for cwd in &running {
+                        match cwd.enter(&c.args, &readable) {
+                            Cd::Entered(cwd) => entered.push(cwd),
+                            Cd::Missing => {}
+                            Cd::Refused => return false,
+                        }
+                    }
+                    if entered.is_empty() {
                         return false;
-                    };
+                    }
+                    stopped.append(&mut running);
                     running = entered;
                 }
                 commands => {
@@ -146,25 +156,23 @@ struct Cwd {
     exact: bool,
 }
 impl Cwd {
-    /// Where `cd <args>` leads. None when it is not a literal directory that
-    /// can be entered, when CDPATH may redirect it, or when `..` follows a
+    /// Where `cd <args>` leads. Refused when it is not a literal directory the
+    /// shell may be in, when CDPATH may redirect it, or when `..` follows a
     /// symlink.
-    fn enter(&self, args: &[String]) -> Option<Self> {
-        let [dir] = args else { return None };
+    fn enter(&self, args: &[String], readable: &dyn Fn(&Path) -> bool) -> Cd {
+        let [dir] = args else { return Cd::Refused };
         if dir.is_empty()
             || dir.starts_with(['-', '+'])
             || !plain_word(dir)
+            || credential_path(&self.path.join(dir))
             || std::env::var_os("CDPATH").is_some()
         {
-            return None;
+            return Cd::Refused;
         }
+        let Ok(path) = Resolver::new(self.path.clone()).resolve_literal(dir) else {
+            return Cd::Refused;
+        };
         let dir = Path::new(dir);
-        if credential_path(&self.path.join(dir)) {
-            return None;
-        }
-        let path = Resolver::new(self.path.clone())
-            .resolve_literal(dir.to_str()?)
-            .ok()?;
         let mut named = if dir.is_absolute() {
             PathBuf::new()
         } else {
@@ -182,8 +190,22 @@ impl Cwd {
             }
         }
         let exact = (self.exact || dir.is_absolute()) && named == path;
-        ((exact || !up) && path.is_dir() && enterable(&path)).then_some(Self { path, exact })
+        if (up && !exact) || !readable(&path) {
+            Cd::Refused
+        } else if path.is_dir() {
+            Cd::Entered(Self { path, exact })
+        } else {
+            Cd::Missing
+        }
     }
+}
+
+/// What a `cd` does. It may always fail as well.
+enum Cd {
+    Entered(Cwd),
+    /// No such directory: it fails.
+    Missing,
+    Refused,
 }
 
 /// A shell started in `cwd` keeps an inherited PWD that names the same
@@ -192,14 +214,6 @@ fn started_exactly_in(cwd: &Path) -> bool {
     std::env::var_os("PWD").is_none_or(|pwd| {
         Path::new(&pwd) == cwd || std::fs::canonicalize(&pwd).is_ok_and(|pwd| pwd != cwd)
     })
-}
-
-/// Whether `cd` into the existing directory `path` succeeds.
-fn enterable(path: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    std::ffi::CString::new(path.as_os_str().as_bytes())
-        // SAFETY: access(2) only reads the NUL-terminated path.
-        .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::X_OK) } == 0)
 }
 
 fn reads_only(
