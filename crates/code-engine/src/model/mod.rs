@@ -500,7 +500,7 @@ impl Model {
             }
         };
         let max_tokens = self.config.max_output_tokens.unwrap_or(8192);
-        let offered = self.config.capabilities.tools && !self.command_text();
+        let offered = self.offers_tools();
         let definitions: Vec<Value> = if offered {
             tools.iter().map(|t| match self.provider.kind {
             ProviderType::Anthropic => json!({"name":t.name,"description":t.description,"input_schema":schema(t),"strict":strict}),
@@ -660,6 +660,10 @@ impl Model {
     }
     pub fn command_latest(&self) -> bool {
         self.provider.latest_history_only(&self.config)
+    }
+    /// Requests carry native tools: the model supports them and its transport can.
+    pub(crate) fn offers_tools(&self) -> bool {
+        self.config.capabilities.tools && !self.command_text()
     }
     pub fn command_text(&self) -> bool {
         self.provider.text_command(&self.config)

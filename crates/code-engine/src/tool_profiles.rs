@@ -1,5 +1,10 @@
 //! Advertisement is independent of availability. Filter capabilities first.
-use crate::{tool_names::Names, tools::ToolDefinition};
+use crate::{
+    context::Surface,
+    schema::EngineError,
+    tool_names::{self, Names, Overrides},
+    tools::{ToolBox, ToolDefinition},
+};
 use code_config::tools::Profile;
 use std::collections::BTreeMap;
 
@@ -14,6 +19,45 @@ pub(crate) fn selected(profiles: &BTreeMap<String, Profile>, model: &str) -> Pro
         .or_else(|| profiles.get(""))
         .copied()
         .unwrap_or_default()
+}
+/// Every tool one agent may be given, before model capabilities and overrides.
+pub(crate) struct Available {
+    pub lsp: bool,
+    pub terminal: bool,
+    pub generate: bool,
+    pub remaining_depth: Option<usize>,
+    pub child: bool,
+}
+impl Available {
+    pub fn definitions(&self) -> Vec<ToolDefinition> {
+        let mut definitions = ToolBox::definitions();
+        definitions.retain(|d| d.name != "lsp" || self.lsp);
+        definitions.retain(|d| d.name != "terminal" || self.terminal);
+        definitions.push(crate::script::definition());
+        definitions.extend(crate::session_tools::definitions());
+        definitions.extend(crate::tools::web::definitions());
+        if self.generate {
+            definitions.push(crate::tools::generate::definition());
+        }
+        definitions.extend(crate::tree::definitions(self.remaining_depth, self.child));
+        add_hints(&mut definitions);
+        definitions
+    }
+}
+/// Native tools and callable catalog from an agent's capability-filtered tools.
+/// `flat_child`: in a flat session, whether the agent is a child.
+pub(crate) fn surface(
+    raw: Vec<ToolDefinition>,
+    overrides: &Overrides,
+    profile: Profile,
+    flat_child: Option<bool>,
+) -> Result<Surface, EngineError> {
+    let names = tool_names::names(overrides);
+    let mut catalog = tool_names::apply(raw, overrides)?;
+    if let Some(child) = flat_child {
+        crate::flat::filter_tools(&mut catalog, child, &names);
+    }
+    Ok((native(&catalog, profile, &names), catalog))
 }
 /// `catalog` already excludes disabled, unsupported and role-forbidden tools.
 /// Extensions remain in that catalog; this function only selects native advertising.
@@ -64,8 +108,6 @@ pub(crate) fn native(
         })
         .collect()
 }
-pub(crate) const HINT: &str = "Extensions via script: graph for relationship shortlists, context_pack for scoped maps, change_impact for explicit diff impact, available lsp for semantic identity, web_search/web_fetch for external pages, models for unfamiliar child models, decide/decisions for lasting choices. Known tool: call directly or tools.describe(name=...) for its schema. tools.search(query=...) returns a list of dicts, tools.describe a dict with schema. grep(pattern=...) searches files. Inspect tools.describe(name='...'), then call the described function. code and history are native; batch/filter before printing bounded answers.";
-
 /// Hints become part of the frozen catalog; description overrides may replace them.
 pub(crate) fn add_hints(definitions: &mut [ToolDefinition]) {
     for tool in definitions {

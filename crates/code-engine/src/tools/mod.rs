@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{SearcherBuilder, sinks};
 use ignore::WalkBuilder;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -31,12 +31,7 @@ use std::{
 use tokio::{io::AsyncReadExt, process::Command};
 use tokio_util::sync::CancellationToken;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ToolDefinition {
-    pub name: String,
-    pub description: String,
-    pub schema: Value,
-}
+pub use crate::tool_definition::ToolDefinition;
 /// Authorization sees exactly the target, canonical arguments and diff execution will use.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

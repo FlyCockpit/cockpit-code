@@ -77,8 +77,10 @@ pub mod terminals;
 mod text_recovery;
 pub mod think;
 pub mod tool_defaults;
+mod tool_definition;
 pub mod tool_names;
 mod tool_profiles;
+mod tool_prompt;
 pub mod tools;
 mod tree;
 pub mod usage;
@@ -1748,7 +1750,7 @@ impl State {
                     prior.with_history_tail(&history[profile.history_len..])?
                 } else {
                     model.prepare_with_assets(
-                        &self.prompt(),
+                        &self.prompt(Some(model)),
                         definitions,
                         history,
                         &cache_key,
@@ -1757,7 +1759,7 @@ impl State {
                 }
             } else {
                 model.prepare_with_assets(
-                    &self.prompt(),
+                    &self.prompt(Some(model)),
                     definitions,
                     history,
                     &cache_key,
@@ -1766,7 +1768,7 @@ impl State {
             }
         } else {
             model.prepare_with_assets(
-                &self.prompt(),
+                &self.prompt(Some(model)),
                 definitions,
                 history,
                 &cache_key,
@@ -1845,21 +1847,16 @@ impl State {
             .unwrap_or_default()
     }
     fn raw_definitions(&self) -> Vec<tools::ToolDefinition> {
-        let mut definitions = ToolBox::definitions();
-        definitions.retain(|d| d.name != "lsp" || self.control.lsp.available());
-        definitions.retain(|d| d.name != "terminal" || self.control.user_terminal_allowed());
-        definitions.push(script::definition());
-        definitions.extend(session_tools::definitions());
-        definitions.extend(tools::web::definitions());
-        if tools::generate::offered(&self.config.lock().unwrap()) {
-            definitions.push(tools::generate::definition());
+        // Its own statement: the depth lookup below locks the config again.
+        let generate = tools::generate::offered(&self.config.lock().unwrap());
+        tool_profiles::Available {
+            lsp: self.control.lsp.available(),
+            terminal: self.control.user_terminal_allowed(),
+            generate,
+            remaining_depth: self.current_remaining_depth(),
+            child: self.agent_id != "root",
         }
-        definitions.extend(tree::definitions(
-            self.current_remaining_depth(),
-            self.agent_id != "root",
-        ));
-        tool_profiles::add_hints(&mut definitions);
-        definitions
+        .definitions()
     }
     fn live_definitions(&self) -> Vec<tools::ToolDefinition> {
         let mut definitions = self.raw_definitions();
@@ -1895,6 +1892,16 @@ impl State {
             return profile.request.catalog().to_vec();
         }
         self.live_definitions()
+    }
+    /// Requests to the current model can call this tool.
+    fn has_tool(&self, canonical: &str) -> bool {
+        if self.model().is_ok_and(|m| !m.offers_tools()) {
+            return false;
+        }
+        let names = self.tool_names();
+        self.available_definitions()
+            .iter()
+            .any(|tool| names.canonical(&tool.name) == canonical)
     }
     fn native_definitions(&self, catalog: &[tools::ToolDefinition]) -> Vec<tools::ToolDefinition> {
         let id = self.model().map(|m| m.id()).unwrap_or_default();
@@ -1935,18 +1942,31 @@ impl State {
         }
         max.map(|n| n.saturating_sub(depth))
     }
-    fn prompt(&self) -> String {
-        let model = self.model().ok();
+    /// The system prompt of a request to `model`.
+    fn prompt(&self, model: Option<&model::Model>) -> String {
+        let offers_tools = model.is_none_or(|m| m.offers_tools());
         let prompt = self
             .context_state
             .frozen
             .as_ref()
-            .map(|c| c.prompt(&model.as_ref().map(|m| m.id()).unwrap_or_default()))
+            .map(|c| {
+                let id = model.map(|m| m.id()).unwrap_or_default();
+                c.prompt(&id, offers_tools)
+            })
             .or_else(|| self.child_profile.as_ref().map(|p| p.system.clone()))
             .unwrap_or_else(|| {
-                self.control.journal.lock().unwrap().agents[&self.agent_id]
+                let role = self.control.journal.lock().unwrap().agents[&self.agent_id]
                     .stable_prompt
-                    .clone()
+                    .clone();
+                let catalog = self.available_definitions();
+                let native = self.native_definitions(&catalog);
+                tool_prompt::AgentTools {
+                    native: if offers_tools { &native } else { &[] },
+                    catalog: if offers_tools { &catalog } else { &[] },
+                    names: self.tool_names(),
+                    delegates: self.current_remaining_depth() != Some(0),
+                }
+                .instructions(&role)
             });
         // The agent knows its own model. Last in the prompt so a model switch
         // (which starts a new cache anyway) only changes the tail; effort is left out
@@ -2012,7 +2032,9 @@ impl State {
                     client.as_ref(),
                 )?
             };
-            context.freeze_offered(self.model().ok().map(|m| m.id()), |context, overrides| {
+            let id = self.model().ok().map(|m| m.id());
+            let delegates = self.current_remaining_depth() != Some(0);
+            context.freeze_offered(id, delegates, |context, overrides| {
                 tool_names::apply(tool_defaults::definitions(), overrides)?;
                 self.context_state.frozen = Some(context.clone());
                 let catalog = self.live_definitions();
@@ -2062,13 +2084,9 @@ impl State {
         overrides: &tool_names::Overrides,
         profile: code_config::tools::Profile,
     ) -> Result<context::Surface, EngineError> {
-        let names = tool_names::names(overrides);
-        let mut catalog = tool_names::apply(raw, overrides)?;
-        if self.control.flat_mode() {
-            flat::filter_tools(&mut catalog, self.agent_id != "root", &names);
-        }
-        let native = tool_profiles::native(&catalog, profile, &names);
-        Ok((native, catalog))
+        let child = self.agent_id != "root";
+        let flat_child = self.control.flat_mode().then_some(child);
+        tool_profiles::surface(raw, overrides, profile, flat_child)
     }
     /// A model discovered after session creation gets its role surface exactly
     /// once, before its first request. Existing model surfaces are never rebuilt.
@@ -2129,57 +2147,24 @@ impl State {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            self.control.commit(&self.agent_id, HistoryEvent::SystemReminder { text:format!("{diffs}\nPrompt source files changed: {}. The session system prompt and skill catalog remain frozen. Read changed files or use skills.read for current contents; start a new session to rebuild context.", serde_json::json!(changed)) })?;
+            self.control.commit(&self.agent_id, HistoryEvent::SystemReminder { text:format!("{diffs}\nPrompt source files changed: {}. The session system prompt and skill catalog remain frozen. Read changed files{} for current contents; start a new session to rebuild context.", serde_json::json!(changed), if self.has_tool("script") { " or use skills.read" } else { "" }) })?;
         }
         self.context_state.observed_hashes = Some(observed);
         const SCRIPT_STATE_NOTICE: &str = "Monty state helpers are available through script: store(key,value) and load(key). Python locals/functions still start fresh each call. Values are per-agent JSON, capped at 1 MiB total/1024 keys (keys 1–256 bytes), cleared on agent end or process restart; missing keys return None. Existing tools[] and system prompt remain fixed.";
-        if self.available_definitions().iter().any(|tool| self.tool_names().canonical(&tool.name) == "script")
+        if self.has_tool("script")
             && !self.history().iter().any(|event| matches!(event, HistoryEvent::SystemReminder { text } if text.contains("Monty state helpers are available")))
         {
             self.control.commit(&self.agent_id, HistoryEvent::SystemReminder { text: self.tool_names().rewrite(SCRIPT_STATE_NOTICE) })?;
-        }
-        const CRITERIA_GUIDANCE: &str = "Use criteria only for multi-step work or work needing proof; trivial tasks just do the work. A child may create criteria only when its parent passed criteria through task parameters, and may update and meet passed ones. Only long-running children should send partial reports. Review panels run only when acceptance or findings criteria exist.";
-        if !context.prompt_contains("Use criteria only for multi-step work or work needing proof")
-            && !self.history().iter().any(|event| matches!(event, HistoryEvent::SystemReminder { text } if injection::body(text).unwrap_or(text) == CRITERIA_GUIDANCE))
-        {
-            self.control.commit(&self.agent_id, HistoryEvent::SystemReminder { text: CRITERIA_GUIDANCE.into() })?;
         }
         if !self.context_state.announced_capabilities {
             if self.control.flat_mode() {
                 self.control.commit(&self.agent_id, HistoryEvent::SystemReminder {
                     text: if self.agent_id == "root" {
-                        "This session uses flat subagents, fixed for the session. task defaults to foreground; multiple native task calls in one response run in parallel and the turn waits for all. background:true plus jobs remains available. Children cannot spawn, and their questions go directly to the user. Root agents list/show/ask/stop, scopes, model policy and decisions remain available. No maxDescendants, finalize, growth notices or partial reports."
+                        "This session uses flat subagents, fixed for the session. Foreground children launched by native calls in one response run in parallel and the turn waits for all; background launches remain available. Children cannot spawn, and their questions go directly to the user. There are no descendant limits, finalization, growth notices or partial reports."
                     } else {
-                        "You are a flat-mode child. You cannot spawn or use tree controls; task, agents, message, answer, escalate, models and partial report are unavailable, including through script. Use question to ask the user directly; your parent receives questions/answers in your final report. Scope, jobs, decide, criteria and your own compact remain available. Finish with one final report to your parent."
+                        "You are a flat-mode child. You cannot spawn children, use tree controls or send partial reports. Questions you ask go directly to the user; your parent receives them and the answers in your final report. Finish with one final report to your parent."
                     }.into(),
                 })?;
-            }
-            if !context.sources_contain(context::HEADROOM_GUIDANCE)
-                && !self.history().iter().any(|e| matches!(e, HistoryEvent::SystemReminder { text } if text.contains(context::HEADROOM_GUIDANCE))) {
-                self.control.commit(&self.agent_id, HistoryEvent::SystemReminder { text: context::HEADROOM_GUIDANCE.into() })?;
-            }
-            let offered = self.definitions();
-            if !offered
-                .iter()
-                .any(|tool| self.tool_names().canonical(&tool.name) == "decide")
-            {
-                self.control.commit(&self.agent_id, HistoryEvent::SystemReminder { text: "Decision recording is available through Monty: decide(question=...,choice=...,options=[...],why=...,files=[...],criteria=[...]). Root may inspect decisions.list() and decisions.search(query=...). Scope, criteria resolutions, safety verdicts, fallbacks and subtree stops are recorded automatically. Existing tools[] remain fixed.".into() })?;
-            }
-            let missing = ["lsp", "code", "graph", "context_pack", "change_impact"]
-                .into_iter()
-                .filter(|name| {
-                    self.available_definitions()
-                        .iter()
-                        .any(|tool| self.tool_names().canonical(&tool.name) == *name)
-                })
-                .filter(|name| {
-                    !offered
-                        .iter()
-                        .any(|tool| self.tool_names().canonical(&tool.name) == *name)
-                })
-                .collect::<Vec<_>>();
-            if !missing.is_empty() {
-                self.control.commit(&self.agent_id, HistoryEvent::SystemReminder { text:format!("Code intelligence capabilities are now available through Monty: {}. Use tools.describe(name=...) to inspect schemas, then call them inside script. Your existing tools[] remains fixed. Relationships are heuristic; confirm behavior in source.", missing.join(", ")) })?;
             }
             self.context_state.announced_capabilities = true;
         }
@@ -2193,7 +2178,7 @@ impl State {
                 .settings
                 .mode
                 .unwrap_or(self.store.config().permissions.mode);
-            self.control.commit(&self.agent_id, HistoryEvent::SystemReminder { text:format!("Current date: {date}. cwd: {}. Permission mode: {:?}. Enabled MCP servers: {}. MCP tools are reachable through script; discover with tools.search(query=...).{}", self.cwd.display(), mode, serde_json::json!(self.control.mcp.statuses().into_iter().filter(|s|s.enabled).map(|s|s.name).collect::<Vec<_>>()), if self.agent_id != "root" { " You are a noninteractive subagent. Finish with a concise report for your parent; use question with wait=blocking when you cannot make progress without an answer. Your cwd is your inside-cwd permission boundary." } else { "" }) })?;
+            self.control.commit(&self.agent_id, HistoryEvent::SystemReminder { text:format!("Current date: {date}. cwd: {}. Permission mode: {:?}. Enabled MCP servers: {}.{}", self.cwd.display(), mode, serde_json::json!(self.control.mcp.statuses().into_iter().filter(|s|s.enabled).map(|s|s.name).collect::<Vec<_>>()), if self.agent_id != "root" { " You are a noninteractive subagent. Finish with a concise report for your parent. Your cwd is your inside-cwd permission boundary." } else { "" }) })?;
             self.context_state.date = date;
         }
         let changed_files = self.tools.context_observations();
@@ -2219,7 +2204,29 @@ impl State {
             let was_available = self.remaining_depth != Some(0);
             let available = remaining != Some(0);
             self.remaining_depth = remaining;
-            self.control.commit(&self.agent_id, HistoryEvent::SystemReminder { text:format!("Subagent depth changed: remaining depth {}. task is {}{}.", serde_json::json!(remaining), if available { "available through script (the original model-facing schema remains fixed)" } else { "unavailable; direct and script calls are refused" }, if was_available != available { " (capability changed)" } else { "" }) })?;
+            let task = if !self.has_tool("task") {
+                String::new()
+            } else if available {
+                " `task` can launch children (the original model-facing schema remains fixed)."
+                    .into()
+            } else {
+                " `task` launches are refused.".into()
+            };
+            let changed = if was_available != available {
+                " The capability changed."
+            } else {
+                ""
+            };
+            let text = format!(
+                "Subagent depth changed: remaining depth {}.{task}{changed}",
+                serde_json::json!(remaining)
+            );
+            self.control.commit(
+                &self.agent_id,
+                HistoryEvent::SystemReminder {
+                    text: self.tool_names().rewrite(&text),
+                },
+            )?;
         }
         for usage in self.control.usage.snapshot() {
             for warning in usage.warnings {
@@ -2289,7 +2296,13 @@ impl State {
         if bucket <= self.context_state.budget_bucket {
             return Ok(false);
         }
-        self.control.commit(&self.agent_id, HistoryEvent::SystemReminder { text:format!("Context token budget: approximately {used}/{window} input tokens used; reserve {} for output. Preserve the contract and open criteria and consider compact with a focus.", model.output_reservation()) })?;
+        let compact = if self.has_tool("compact") {
+            self.tool_names()
+                .rewrite(" and consider `compact` with a focus")
+        } else {
+            String::new()
+        };
+        self.control.commit(&self.agent_id, HistoryEvent::SystemReminder { text:format!("Context token budget: approximately {used}/{window} input tokens used; reserve {} for output. Preserve the contract and open criteria{compact}.", model.output_reservation()) })?;
         self.context_state.budget_bucket = bucket;
         Ok(true)
     }
@@ -2319,7 +2332,7 @@ impl State {
             code_config::tools::Profile::Full => "full",
             code_config::tools::Profile::Core => "core",
         };
-        let prefix = serde_json::to_vec(&(self.prompt(), definitions))
+        let prefix = serde_json::to_vec(&(self.prompt(Some(model)), definitions))
             .map_err(|e| EngineError::bad(e.to_string()))?;
         let hash = crate::hex::hex(&Sha256::digest(&prefix));
         Ok(format!(
@@ -2895,7 +2908,7 @@ async fn run(
                 primary_effort: primary_model.effort.clone(),
                 primary_caching: primary_model.caching(),
                 request: request.clone(),
-                system: state.prompt(),
+                system: state.prompt(Some(&model)),
                 compacted_estimate: state.compacted_estimate,
                 warned_context: state.warned_context,
                 config: model.config.clone(),
@@ -4309,7 +4322,7 @@ mod tests {
         std::fs::write(
             store.directories().config.join("providers/p.json"),
             serde_json::to_vec(&serde_json::json!({
-                "type":"command", "command":{"argv":["unused-provider"]},
+                "type":"openai-chat", "baseUrl":"http://127.0.0.1:9",
                 "models":{"m":{"capabilities":{"input":["text"],"output":["text"],"tools":true}}}
             }))
             .unwrap(),
@@ -4333,11 +4346,28 @@ mod tests {
                     .iter()
                     .all(|text| !text.contains("older frozen") && !text.contains("retired"))
             );
-            assert!(
-                reminders
-                    .iter()
-                    .any(|text| text.contains("Code intelligence capabilities"))
-            );
+            let model = state.model().unwrap();
+            let prompt = state.prompt(Some(&model));
+            assert!(prompt.contains("- question(questions: [...]"), "{prompt}");
+            assert!(prompt.contains("- graph("), "{prompt}");
+            // The tool text stays as frozen when the depth limit changes later.
+            std::fs::write(
+                state.store.directories().config.join("config.json"),
+                r#"{"defaultModel":"p/m","skillsDirs":[],"subagents":{"maxDepth":0}}"#,
+            )
+            .unwrap();
+            assert!(state.config.lock().unwrap().reload_if_changed().unwrap());
+            assert_eq!(state.current_remaining_depth(), Some(0));
+            assert_eq!(state.prompt(Some(&model)), prompt);
+            assert!(state.has_tool("script"));
+            // A model without native tools is not told to call any.
+            let mut text_only = model.clone();
+            text_only.config.capabilities.tools = false;
+            let text = state.prompt(Some(&text_only));
+            assert!(!text.contains("Native tools"), "{text}");
+            state.active_model = Some(text_only);
+            assert!(!state.has_tool("script"));
+            state.active_model = None;
             let catalog = state.available_definitions();
             let task = catalog.iter().find(|d| d.name == "task").unwrap();
             assert!(task.schema["properties"].get("title").is_some());

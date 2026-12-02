@@ -1,0 +1,77 @@
+//! A tool as a model sees it, and the names tools are shown under.
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{collections::BTreeMap, sync::LazyLock};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    pub name: String,
+    pub description: String,
+    pub schema: Value,
+}
+#[derive(Clone, Default)]
+pub(crate) struct Names {
+    pub names: BTreeMap<String, String>,
+}
+impl Names {
+    pub fn configured<'a>(&'a self, canonical: &'a str) -> &'a str {
+        self.names
+            .get(canonical)
+            .map(String::as_str)
+            .unwrap_or(canonical)
+    }
+    pub fn canonical<'a>(&'a self, name: &'a str) -> &'a str {
+        self.names
+            .iter()
+            .find_map(|(c, n)| (n == name).then_some(c.as_str()))
+            .unwrap_or(name)
+    }
+    /// Engine-owned prose only. Never pass file/tool/user content here.
+    pub fn rewrite(&self, text: &str) -> String {
+        static IDENT: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r"\b[A-Za-z_][A-Za-z_0-9]*\b").unwrap());
+        // With no renames every identifier maps to itself.
+        if self.names.is_empty() {
+            return text.to_owned();
+        }
+        IDENT
+            .replace_all(text, |c: &regex::Captures<'_>| {
+                let span = c.get(0).unwrap();
+                let prefix = &text[..span.start()];
+                let suffix = text[span.end()..].trim_start();
+                let mut quote = None;
+                let mut previous = None;
+                let mut escaped = false;
+                for ch in prefix.chars() {
+                    if escaped {
+                        escaped = false;
+                        previous = Some(ch);
+                        continue;
+                    }
+                    if ch == '\\' {
+                        escaped = true;
+                        previous = Some(ch);
+                        continue;
+                    }
+                    if let Some(q) = quote {
+                        if ch == q {
+                            quote = None;
+                        }
+                    } else if matches!(ch, '\'' | '"')
+                        && !(ch == '\'' && previous.is_some_and(char::is_alphanumeric))
+                    {
+                        quote = Some(ch);
+                    }
+                    previous = Some(ch);
+                }
+                // Method/action names, argument keys and literal values are fixed schema.
+                if quote.is_some() || prefix.ends_with(['/', '.']) || suffix.starts_with(['=', ':'])
+                {
+                    c[0].to_owned()
+                } else {
+                    self.configured(&c[0]).to_owned()
+                }
+            })
+            .into_owned()
+    }
+}

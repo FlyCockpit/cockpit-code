@@ -82,6 +82,10 @@ escalate and retain compact (15 tools). Disabled tools reduce those counts.
 Code intelligence, models, ledger, web and eligible media remain
 callable through Monty: `print(tools.search(query='lsp'))`, then
 `print(tools.describe(name='lsp'))` and call the described keyword function.
+The system prompt's tool section is generated from the agent's own frozen tools
+(role, depth, flat/tree, profile, renames and disabled tools): it lists the native
+tools and, when `script` is available, the script-only ones. Renamed or
+disabled tools are renamed or left out there too.
 Core changes advertisement only. `enabled:false` removes both surfaces;
 flat-forbidden tools never return through discovery. Native definitions and the
 callable catalog freeze per session/role/model before its first request; resume,

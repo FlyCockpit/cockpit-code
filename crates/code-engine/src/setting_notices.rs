@@ -75,6 +75,9 @@ impl State {
             });
         for (key, value) in notices {
             let text = match key.as_str() {
+                "mcps" if !self.has_tool("script") => {
+                    format!("MCP enabled servers changed to {value}.")
+                }
                 "mcps" => format!(
                     "MCP enabled servers changed to {value}. MCP tools are available only through script as mcp.<server>.<tool>; use tools.search(query) or tools.describe(name)."
                 ),
