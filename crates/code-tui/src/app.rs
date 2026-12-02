@@ -57,6 +57,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("permissions", "pick the permission mode"),
     ("compact", "summarize the context: /compact [focus]"),
     ("resume", "switch to another session"),
+    ("session", "alias of /resume"),
+    ("sessions", "alias of /resume"),
     ("fork", "fork this session here or at a message"),
     ("new", "start a new session"),
     (
@@ -3924,7 +3926,7 @@ impl App {
                 self.overlay = Overlay::Dialog(Box::new(dialog), DialogPurpose::Mode);
             }
             "compact" => self.compact((!arg.is_empty()).then(|| arg.to_string())),
-            "resume" => {
+            "resume" | "session" | "sessions" => {
                 if self.running {
                     return self.hint("cancel the running turn first");
                 }
@@ -4987,7 +4989,7 @@ While a child's transcript is open, the composer sends it a steering message (de
 
 **Attention**: when an approval, question, proposal, roadblock or trust prompt starts waiting, or a turn finishes, the terminal bell rings (tmux flags the window) and the window title gets a `●` marker until you come back; `attention: desktop` in config.json also sends an OSC 9 / OSC 777 desktop notification, `attention: off` disables it.
 
-**Commands** `/model` `/effort` `/permissions` `/compact [focus]` `/resume` `/fork` `/new` `/rename <title>` `/goal [text|pause|resume|edit|clear]` `/criteria` `/agents` `/decisions` `/subagents [tree|flat]` `/jobs` `/terminal` `/mcp` `/answer` `/btw [question]` `/diff [staged|turn]` `/guidance` `/prune` `/cost` `/copy` `/mouse` `/vim` `/exclusive [model|off]` `/help` `/quit` (`/exit`)
+**Commands** `/model` `/effort` `/permissions` `/compact [focus]` `/resume` (`/session`, `/sessions`) `/fork` `/new` `/rename <title>` `/goal [text|pause|resume|edit|clear]` `/criteria` `/agents` `/decisions` `/subagents [tree|flat]` `/jobs` `/terminal` `/mcp` `/answer` `/btw [question]` `/diff [staged|turn]` `/guidance` `/prune` `/cost` `/copy` `/mouse` `/vim` `/exclusive [model|off]` `/help` `/quit` (`/exit`)
 
 **Scopes**: a child given `scope` dirs writes only there; a write outside asks the owner. Requests show as `⇄ scope request` rows (click for the diff); the owner answers apply/reject/grant, or escalates with a reason; only then a dialog offers apply · reject with a reason · grant scope (esc puts it off, `/answer` reopens it). Watched-path changes show as `✎` rows (who changed what; click for the diffs). The agent strip shows a viewed child's scope and watched paths.
 
@@ -5210,8 +5212,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_picker_sets_the_default_model_in_the_config_it_reads() {
-        let (dir, mut app) =
-            discovering("exit 1", serde_json::json!({"models":{"m":{},"n":{}}}));
+        let (dir, mut app) = discovering("exit 1", serde_json::json!({"models":{"m":{},"n":{}}}));
         let path = dir.0.join("config/config.json");
         app.command("model", "");
         let ctrl_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
@@ -5224,7 +5225,12 @@ mod tests {
         assert!(matches!(app.overlay, Overlay::Picker(_)));
         std::fs::write(&path, "{ nope").unwrap();
         app.on_key(ctrl_d);
-        assert!(notices(&app).last().unwrap().starts_with("error: default model not set: "));
+        assert!(
+            notices(&app)
+                .last()
+                .unwrap()
+                .starts_with("error: default model not set: ")
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ nope");
     }
 
@@ -5275,6 +5281,21 @@ mod tests {
         }
         assert!(app.engine.switch(EngineTarget::New).is_ok());
         assert_eq!(app.engine.active_model().as_deref(), Some("copilot/m"));
+    }
+
+    #[tokio::test]
+    async fn session_and_sessions_are_aliases_of_resume() {
+        let (_dir, mut app) = app();
+        app.composer.set_wire("/session");
+        let shown = app.slash_matches();
+        let alias = |name: &str| (name.to_string(), "alias of /resume".to_string());
+        assert_eq!(shown, [alias("session"), alias("sessions")]);
+        assert!(HELP.contains("`/resume` (`/session`, `/sessions`)"));
+        for (command, _) in shown {
+            app.overlay = Overlay::None;
+            app.command(&command, "");
+            assert!(matches!(app.overlay, Overlay::List(_, ListPurpose::Resume)));
+        }
     }
 
     #[tokio::test]
