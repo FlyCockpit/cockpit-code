@@ -14,8 +14,8 @@ pub struct Findings {
 pub enum Problem {
     /// No session can start with it (or, for an active safety model, review).
     Broken(String),
-    /// Worth knowing, but a session can start: a chat model the provider has
-    /// not discovered yet, or a disabled provider for an unused safety model.
+    /// Worth knowing, but a session can start: a model the provider has not
+    /// discovered yet, or a disabled provider for an unused safety model.
     Pending(String),
 }
 impl Problem {
@@ -60,16 +60,13 @@ pub fn unresolved(store: &ConfigStore, id: &str, role: Role) -> Option<Problem> 
         });
     }
     let Some((_, config)) = store.model(id) else {
-        // Sessions refresh discovery after they validate the safety model.
-        return Some(
-            if provider.discovery().is_some() && matches!(role, Role::Chat) {
-                Problem::Pending(format!(
-                    "{model} is not in provider {provider_id}'s discovery cache; run `cockpit-code discover {provider_id}`"
-                ))
-            } else {
-                Problem::Broken(format!("provider {provider_id} has no model {model}"))
-            },
-        );
+        return Some(if provider.discovery().is_some() {
+            Problem::Pending(format!(
+                "{model} is not in provider {provider_id}'s discovery cache; run `cockpit-code discover {provider_id}`"
+            ))
+        } else {
+            Problem::Broken(format!("provider {provider_id} has no model {model}"))
+        });
     };
     match role {
         Role::Chat => chat_error(provider_id, model, provider, config).map(Problem::Broken),
@@ -119,8 +116,9 @@ fn chat_error(
 
 /// Checks that a session could start: some enabled provider has a model the
 /// engine accepts for chat (or discovers its models), and the configured
-/// default and safety models resolve. Session startup rejects a missing or
-/// text-incapable safety model in every mode.
+/// default and safety models resolve or can still be discovered. Session
+/// startup rejects any other missing, or a text-incapable, safety model in
+/// every mode.
 pub fn check(store: &ConfigStore) -> Findings {
     let mut findings = Findings::default();
     let has_chat_model = store
@@ -416,8 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn a_chat_model_still_to_be_discovered_is_a_warning_a_safety_model_is_not() {
-        // Sessions refresh discovery after they validate the safety model.
+    fn a_model_still_to_be_discovered_is_a_warning() {
         let dir = TempDir::new("discovery");
         let command = r#"{"type":"command","command":{"argv":["adapter"],"discover":{"argv":["adapter","models"]}}}"#;
         let findings = check(&store(
@@ -425,9 +422,9 @@ mod tests {
             r#"{"defaultModel":"c/m","permissions":{"autoModel":"c/s"}}"#,
             &[("c", command)],
         ));
-        assert_eq!(findings.warnings.len(), 1, "{findings:?}");
+        assert!(findings.errors.is_empty(), "{findings:?}");
+        assert_eq!(findings.warnings.len(), 2, "{findings:?}");
         assert!(findings.warnings[0].contains("cockpit-code discover c"));
-        assert_eq!(findings.errors.len(), 1, "{findings:?}");
-        assert!(findings.errors[0].starts_with("permissions.autoModel c/s"));
+        assert!(findings.warnings[1].starts_with("permissions.autoModel c/s"));
     }
 }
