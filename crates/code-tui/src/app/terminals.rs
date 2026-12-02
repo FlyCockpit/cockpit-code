@@ -895,7 +895,7 @@ impl App {
         let dialog = Dialog::new(
             format!("Close terminal · {}", info.breadcrumb),
             Body::Markdown(format!(
-                "{status}\n\n{} receives {sharing}. How it ended: whether the shell exited or you closed it, the shell's name and exit status, and whether Enter was the first key on the proposed command. The screen and scrollback are discarded.",
+                "{status}\n\n{} receives {sharing}. How it ended: whether the shell exited or you closed it, the shell's name and exit status, each command's exit status and whether it was exactly the proposed one (no command text), and whether Enter was the first key on the proposed command. The screen and scrollback are discarded.",
                 info.breadcrumb
             )),
             vec![
