@@ -730,14 +730,22 @@ impl AcpSession {
             ));
         }
         let safety = self.safety().unwrap_or_default();
-        let none = safety.is_empty().then_some(("", "(none)"));
+        let listed = models.iter().any(|(id, _)| *id == safety);
+        let unlisted = (!listed).then_some((
+            safety.as_str(),
+            if safety.is_empty() {
+                "(none)"
+            } else {
+                "(not available)"
+            },
+        ));
         options.push(select(
             "safety_model",
             "Safety model",
             "Reviews tool calls in auto and unattended modes, for the whole tree",
             None,
             &safety,
-            model_options(none),
+            model_options(unlisted),
         ));
         Value::Array(options)
     }
@@ -922,6 +930,16 @@ impl AcpSession {
                 return;
             }
             let decision = match reply {
+                Ok(result) if mapping::manual_approvals(&result) => {
+                    // Before the engine asks for the call again, on the same card.
+                    this.approval_status(&call_id, synthetic, true);
+                    match this.set_mode(PermissionMode::Manual) {
+                        Ok(()) => return this.announce_settings(),
+                        Err(e) => ApprovalDecision::Deny {
+                            feedback: e.message,
+                        },
+                    }
+                }
                 Ok(result) => mapping::approval_decision(&result),
                 Err(e) => ApprovalDecision::Deny {
                     feedback: format!("user unavailable: {}", e.message),
@@ -931,11 +949,12 @@ impl AcpSession {
         });
     }
 
-    /// The engine decided an approval the client was still being asked for.
-    fn retire_approval(&self, id: &str) {
+    /// The engine decided an approval the client was still being asked for, or
+    /// (`again`) decides its call again: the question is over, nothing failed.
+    fn retire_approval(&self, id: &str, again: bool) {
         let asking = self.state.lock().unwrap().asking.remove(id);
         if let Some(asking) = asking {
-            self.approval_status(&asking.call_id, asking.synthetic, false);
+            self.approval_status(&asking.call_id, asking.synthetic, again);
         }
     }
 
@@ -947,6 +966,11 @@ impl AcpSession {
         call_id: &str,
     ) {
         let allowed = !matches!(decision, ApprovalDecision::Deny { .. });
+        let again = matches!(decision, ApprovalDecision::Retry);
+        if again {
+            // The engine may ask for the call again, on the same card.
+            self.approval_status(call_id, synthetic, true);
+        }
         if let Err(e) = self.session.respond_approval(&req.id, decision) {
             eprintln!("acp: approval {}: {}", req.id, e.message);
             if synthetic {
@@ -958,7 +982,9 @@ impl AcpSession {
             }
             return;
         }
-        self.approval_status(call_id, synthetic, allowed);
+        if !again {
+            self.approval_status(call_id, synthetic, allowed);
+        }
     }
 
     fn approval_status(&self, call_id: &str, synthetic: bool, allowed: bool) {
@@ -1340,7 +1366,9 @@ impl AcpSession {
                 elapsed_ms,
                 ..
             } => {
-                let note = if phase == "queued" {
+                let note = if phase == "discovering" {
+                    format!("Discovering safety model… ({model})")
+                } else if phase == "queued" {
                     format!("Reviewing with {model}: queued…")
                 } else if phase == "started" {
                     format!("Reviewing with {model}…")
@@ -1412,9 +1440,9 @@ impl AcpSession {
             }
             EngineEvent::Committed { envelope } => match envelope.event {
                 HistoryEvent::Goal { .. } if envelope.agent_id == "root" => self.plan(v),
-                HistoryEvent::Approval { id, .. } => {
+                HistoryEvent::Approval { id, verdict, .. } => {
                     v.undefer(&id);
-                    self.retire_approval(&id);
+                    self.retire_approval(&id, verdict.as_deref() == Some("retry"));
                 }
                 HistoryEvent::Compaction { summary } if envelope.agent_id == "root" => {
                     self.message(&format!("\n\n_Context compacted._\n\n{summary}\n\n"))
@@ -1821,14 +1849,25 @@ mod tests {
         for synthetic in [false, true] {
             for decision in [
                 ApprovalDecision::Once,
+                ApprovalDecision::Retry,
                 ApprovalDecision::Deny {
                     feedback: "no".into(),
                 },
             ] {
+                let again = matches!(decision, ApprovalDecision::Retry);
                 if !synthetic {
                     acp.state.lock().unwrap().approving.insert("call".into());
                 }
                 acp.resolve_approval(&req, decision, synthetic, "call");
+                if again {
+                    // The question was over before the engine refused.
+                    let shown = if synthetic {
+                        "completed"
+                    } else {
+                        "in_progress"
+                    };
+                    assert_eq!(next_status(&mut frames), shown);
+                }
                 if synthetic {
                     assert_eq!(next_status(&mut frames), "failed");
                 }
@@ -1837,6 +1876,32 @@ mod tests {
             }
         }
         acp.session.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn an_unavailable_safety_model_offers_retry_and_manual() {
+        let options = |unavailable: bool| {
+            let req: ApprovalRequest = serde_json::from_value(json!({
+                "id":"a", "callId":"call", "agentId":"root", "breadcrumb":"root", "tool":"bash",
+                "requested":{}, "resolved":{}, "reason":"no model",
+                "safetyUnavailable":unavailable
+            }))
+            .unwrap();
+            mapping::approval_options(&req)
+        };
+        assert_eq!(options(false).len(), 2);
+        let offered = options(true);
+        let chosen =
+            |i: usize| json!({"outcome":{"outcome":"selected", "optionId":offered[i]["optionId"]}});
+        assert_eq!(offered[1]["optionId"], mapping::DENY);
+        assert!(matches!(
+            mapping::approval_decision(&chosen(2)),
+            ApprovalDecision::Retry
+        ));
+        assert!(mapping::manual_approvals(&chosen(3)));
+        assert!(!mapping::manual_approvals(&chosen(2)));
+        // Neither allows anything.
+        assert!(offered[2..].iter().all(|o| o["kind"] == "reject_once"));
     }
 
     #[tokio::test]
@@ -1857,7 +1922,7 @@ mod tests {
         assert_eq!(next_status(&mut frames), "pending");
         tokio::task::yield_now().await;
         assert!(frames.try_recv().unwrap().contains("request_permission"));
-        acp.retire_approval("a");
+        acp.retire_approval("a", false);
         assert_eq!(next_status(&mut frames), "failed");
         tokio::task::yield_now().await;
         assert_eq!(acp.out.waiting(), 0);

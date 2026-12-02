@@ -1,7 +1,7 @@
 //! Frontends start from static/cached models; only the requested provider is awaited.
 use crate::{
     Control, Session, State,
-    schema::{EngineError, EngineEvent},
+    schema::{ApprovalDecision, EngineError, EngineEvent},
 };
 use code_config::{ConfigStore, discovery::DEADLINE};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
@@ -111,6 +111,7 @@ impl Control {
             control.discovery_pending.lock().unwrap().remove(&id);
             control.emit(EngineEvent::DiscoveryUpdated { errors });
             control.changed.notify_waiters();
+            control.retry_reviews();
         }));
     }
     pub(crate) async fn await_model(
@@ -155,6 +156,69 @@ impl Control {
             )));
         }
         Ok(())
+    }
+}
+impl Control {
+    /// Look for a safety model its provider does not list, without waiting. A
+    /// list that is not out of date is asked for it only once.
+    pub(crate) fn discover_safety(self: &Arc<Self>, id: &str) {
+        let snapshot = self.config.lock().unwrap().clone();
+        if !pending_model(&snapshot, id) {
+            return;
+        }
+        let provider = id.split_once('/').unwrap().0;
+        // A failed discovery keeps its retry delay.
+        let force = snapshot.discovery_error(provider).is_none()
+            && self.safety_discovered.lock().unwrap().insert(id.into());
+        self.discover_provider(provider, force);
+    }
+    /// Discover a missing or unusable safety model again, whatever happened
+    /// before.
+    pub(crate) fn rediscover_safety(self: &Arc<Self>) {
+        let id = crate::exclusive::safety(&self.journal.lock().unwrap().settings);
+        if let Some(id) = id
+            && let Some((provider, _)) = id.split_once('/')
+        {
+            let config = self.config.lock().unwrap().clone();
+            if crate::permissions::validate_model(&config, &id).is_err()
+                && config
+                    .provider(provider)
+                    .is_some_and(|p| p.enabled && p.discovery().is_some())
+            {
+                self.discover_provider(provider, true);
+            }
+        }
+    }
+    /// Whether the user chose another safety model than `id`, or to approve
+    /// calls.
+    pub(crate) fn safety_replaced(&self, id: &str) -> bool {
+        let safety = crate::exclusive::safety(&self.journal.lock().unwrap().settings);
+        self.mode() == code_config::PermissionMode::Manual || safety.as_deref() != Some(id)
+    }
+    /// Whether a review by the missing safety model `id` may end differently now.
+    pub(crate) fn review_again(&self, id: &str) -> bool {
+        let config = self.config.lock().unwrap().clone();
+        self.safety_replaced(id)
+            || crate::permissions::validate_model(&config, id).is_ok()
+            || (pending_model(&config, id)
+                && id.split_once('/').is_some_and(|(provider, _)| {
+                    self.discovery_pending.lock().unwrap().contains(provider)
+                }))
+    }
+    /// Decide the calls again that wait for the user only because their
+    /// safety model was missing, where that changed.
+    pub(crate) fn retry_reviews(&self) {
+        self.changed.notify_waiters();
+        let mut approvals = self.approvals.lock().unwrap();
+        let retry = |approval: &crate::PendingApproval| {
+            approval
+                .safety
+                .as_ref()
+                .is_some_and(|id| self.review_again(id))
+        };
+        for (_, approval) in approvals.extract_if(|_, approval| retry(approval)) {
+            let _ = approval.decision.send(ApprovalDecision::Retry);
+        }
     }
 }
 impl State {

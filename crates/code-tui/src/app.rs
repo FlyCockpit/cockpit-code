@@ -1628,7 +1628,28 @@ impl App {
                 } else {
                     format!("Allow {}? · {crumb}", a.tool)
                 };
-                let mut options = vec![DialogOption::new("once", "Allow once").key('o').guarded()];
+                let mut options = vec![];
+                if a.safety_unavailable {
+                    options.push(
+                        DialogOption::new("retry", "Retry")
+                            .key('r')
+                            .describe("discover the safety model again"),
+                    );
+                    if self.engine.exclusive().is_none() {
+                        options.push(
+                            DialogOption::new("model", "Pick another safety model")
+                                .key('p')
+                                .describe("for this session; it then reviews this call"),
+                        );
+                    }
+                    options.push(
+                        DialogOption::new("manual", "Switch to manual approvals")
+                            .key('m')
+                            .guarded()
+                            .describe("every gated call of this session asks you"),
+                    );
+                }
+                options.push(DialogOption::new("once", "Allow once").key('o').guarded());
                 // Only a real grant is offered; anything else can be allowed once.
                 if let Some(key) = &a.grant_key {
                     options.push(
@@ -1750,6 +1771,7 @@ impl App {
         let label = match &choice {
             ApprovalChoice::Once => "allowed once".to_string(),
             ApprovalChoice::Session => "allowed for session".to_string(),
+            ApprovalChoice::Retry => "waits for its safety review again".to_string(),
             ApprovalChoice::Deny(f) => format!("denied: {f}"),
         };
         let tool = self.end_approval(id);
@@ -1850,12 +1872,12 @@ impl App {
             UiEvent::SafetyReview {
                 call_id,
                 model,
-                queued,
+                waiting,
                 result,
                 elapsed,
             } => {
                 let label = self.model_label(Some(&model));
-                self.transcript.review(&call_id, label, queued, result, elapsed);
+                self.transcript.review(&call_id, label, waiting, result, elapsed);
             }
             UiEvent::ToolEnd {
                 id,
@@ -2333,7 +2355,7 @@ impl App {
             UiEvent::SafetyReview {
                 call_id,
                 model,
-                queued,
+                waiting,
                 result,
                 elapsed,
             } => {
@@ -2341,7 +2363,7 @@ impl App {
                     .catalog
                     .get(&model)
                     .map_or(model.clone(), |m| m.label.clone());
-                tr.review(&call_id, label, queued, result, elapsed);
+                tr.review(&call_id, label, waiting, result, elapsed);
             }
             UiEvent::ToolEnd {
                 id,
@@ -4616,8 +4638,13 @@ impl App {
                 }
                 self.next_prompt();
             }
+            // Another safety model or manual mode decides the call again; the
+            // prompt reopens if the picker closes without one.
+            DialogPurpose::Approval(_) if id == "model" => self.command("model", "safety"),
+            DialogPurpose::Approval(_) if id == "manual" => self.set_mode(Mode::Manual),
             DialogPurpose::Approval(req) => {
                 let choice = match id {
+                    "retry" => ApprovalChoice::Retry,
                     "once" => ApprovalChoice::Once,
                     "session" => ApprovalChoice::Session,
                     _ => ApprovalChoice::Deny(text.unwrap_or_else(|| "denied by the user".into())),
@@ -5434,6 +5461,7 @@ mod tests {
             reason: "cleanup".into(),
             grant_key: None,
             grant_scope: None,
+            safety_unavailable: false,
             verdict: None,
         }
     }
@@ -5668,6 +5696,46 @@ mod tests {
             app.overlay,
             Overlay::Dialog(_, DialogPurpose::Approval(_))
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unavailable_safety_model_offers_retry_another_model_and_manual() {
+        let (dir, app) = discovering("sleep 1; exit 3", serde_json::json!({}));
+        drop(app);
+        let dirs = code_config::Directories {
+            config: dir.0.join("config"),
+            data: dir.0.join("data"),
+            cache: dir.0.join("cache"),
+        };
+        let config = r#"{"permissions":{"mode":"auto", "autoModel":"copilot/one"}}"#;
+        std::fs::write(dirs.config.join("config.json"), config).unwrap();
+        let (engine, rx) = test_support::at(dirs, dir.0.clone());
+        let mut app = App::new(engine, rx, None);
+        assert_eq!(app.engine.safety_discovering(), Some(true));
+        discovered(&mut app).await;
+        assert_eq!(app.engine.safety_discovering(), Some(false));
+        app.prompts
+            .push_back(Prompt::Approval(crate::engine::ApprovalView {
+                safety_unavailable: true,
+                ..approval("root")
+            }));
+        app.next_prompt();
+        let Overlay::Dialog(d, purpose) = std::mem::replace(&mut app.overlay, Overlay::None) else {
+            panic!("no dialog open");
+        };
+        let ids: Vec<_> = d.options.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(ids, ["retry", "model", "manual", "once", "deny"]);
+        app.dialog_chosen(purpose, "model", None);
+        assert!(matches!(app.overlay, Overlay::Picker(_)));
+        // Closing the picker decides nothing and asks again.
+        app.on_key(key(KeyCode::Esc));
+        app.next_prompt();
+        let Overlay::Dialog(_, purpose) = std::mem::replace(&mut app.overlay, Overlay::None) else {
+            panic!("the approval did not come back");
+        };
+        app.dialog_chosen(purpose, "manual", None);
+        assert_eq!(app.engine.mode(), Mode::Manual);
+        assert_eq!(app.prompts.len(), 1, "only the engine ends it");
     }
 
     #[tokio::test]

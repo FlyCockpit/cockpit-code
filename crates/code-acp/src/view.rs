@@ -129,7 +129,9 @@ impl View {
     /// kept for later when the call has no card yet.
     pub(crate) fn review(&mut self, out: &Out, sid: &str, call_id: String, note: String) {
         let review = |notes: &mut Vec<String>| {
-            notes.retain(|n| !n.starts_with("Reviewing with "));
+            notes.retain(|n| {
+                !n.starts_with("Reviewing with ") && !n.starts_with("Discovering safety model")
+            });
             notes.push(note);
         };
         match self.calls.get_mut(&call_id) {

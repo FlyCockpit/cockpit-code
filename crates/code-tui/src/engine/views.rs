@@ -62,6 +62,9 @@ pub struct ApprovalView {
     pub reason: String,
     pub grant_key: Option<String>,
     pub grant_scope: Option<String>,
+    /// The safety model is not available: retrying, another one or manual
+    /// approvals are offered.
+    pub safety_unavailable: bool,
     /// Sidecar verdict (`unsafe`, …) and hint when the safety model escalated.
     pub verdict: Option<(String, String)>,
 }
@@ -233,9 +236,20 @@ pub fn status_text(status: &str) -> String {
     }
 }
 
+/// What a safety review waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewWait {
+    /// The safety model is being discovered.
+    Discovery,
+    /// Its model slot.
+    Slot,
+}
+
 pub enum ApprovalChoice {
     Once,
     Session,
+    /// Look for the safety model again.
+    Retry,
     Deny(String),
 }
 
@@ -376,8 +390,8 @@ pub enum UiEvent {
     SafetyReview {
         call_id: String,
         model: String,
-        /// Waiting for its model slot.
-        queued: bool,
+        /// What it waits for before it runs.
+        waiting: Option<ReviewWait>,
         result: Option<(bool, String, String)>,
         elapsed: Option<std::time::Duration>,
     },

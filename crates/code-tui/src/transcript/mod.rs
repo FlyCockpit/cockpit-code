@@ -9,7 +9,7 @@
 mod calls;
 pub mod entry;
 
-use crate::engine::{FileEdit, ToolCall, ToolResultData, ToolResultDetails};
+use crate::engine::{FileEdit, ReviewWait, ToolCall, ToolResultData, ToolResultDetails};
 use crate::rows::{Meta, Row};
 use crate::theme::theme;
 use calls::{partial_field, pending_key};
@@ -49,8 +49,8 @@ pub struct ChildLink {
 #[derive(Clone)]
 pub struct Review {
     pub model: String,
-    /// Waiting for its model slot.
-    pub queued: bool,
+    /// What it waits for before it runs.
+    pub waiting: Option<ReviewWait>,
     /// None while the review runs; then (safe, verdict, reason).
     pub result: Option<(bool, String, String)>,
     /// How long the finished review took.
@@ -799,7 +799,7 @@ impl Transcript {
         &mut self,
         id: &str,
         model: String,
-        queued: bool,
+        waiting: Option<ReviewWait>,
         result: Option<(bool, String, String)>,
         elapsed: Option<Duration>,
     ) -> bool {
@@ -814,7 +814,7 @@ impl Transcript {
         e.update_tool(|t| {
             t.review = Some(Review {
                 model,
-                queued,
+                waiting,
                 result,
                 elapsed,
             });

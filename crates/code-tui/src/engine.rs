@@ -47,9 +47,9 @@ pub use views::QOption;
 pub use views::{
     AgentView, ApprovalChoice, ApprovalView, ChangeView, EventRx, Exclusive, GuidanceSel,
     GuidanceView, JobView, Launch, LocalRun, LockInfo, Mode, OpenError, PruneView, QAnswer, QItem,
-    QKind, QuestionView, QueueClass, QueueOutcome, Queued, Replay, ReplayItem, ScopeChoice,
-    ScopeView, SkillView, Target, Totals, UiEvent, Usage, age, alive, answers_text, fmt_cost,
-    status_text,
+    QKind, QuestionView, QueueClass, QueueOutcome, Queued, Replay, ReplayItem, ReviewWait,
+    ScopeChoice, ScopeView, SkillView, Target, Totals, UiEvent, Usage, age, alive, answers_text,
+    fmt_cost, status_text,
 };
 use views::{ForkCandidate, McpView, ResumeContext, SessionRow};
 
@@ -991,6 +991,7 @@ impl Engine {
         let decision = match choice {
             ApprovalChoice::Once => ApprovalDecision::Once,
             ApprovalChoice::Session => ApprovalDecision::Session,
+            ApprovalChoice::Retry => ApprovalDecision::Retry,
             ApprovalChoice::Deny(feedback) => ApprovalDecision::Deny { feedback },
         };
         self.session.respond_approval(id, decision).map_err(err)
@@ -1123,6 +1124,16 @@ impl Engine {
     /// sessions default from `permissions.autoModel`.
     pub fn safety_model(&self) -> Option<String> {
         self.session.safety_model()
+    }
+    /// The safety model is not known now: being discovered (true) or
+    /// unavailable.
+    pub fn safety_discovering(&self) -> Option<bool> {
+        let id = self.safety_model()?;
+        if self.session.configuration().model(&id).is_some() {
+            return None;
+        }
+        let (provider, _) = id.split_once('/')?;
+        Some(self.session.discovering().contains(provider))
     }
     /// Validates (exists, text in and out), persists and emits
     /// `setting_change`.

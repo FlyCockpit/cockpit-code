@@ -66,14 +66,12 @@ impl PermissionGate for CustomGate {
             return Ok(());
         }
         if crate::guidance::protected_write(operation) {
-            self.policy
-                .ask(
-                    operation,
-                    "Agent changes to reviewer guidance require approval in every mode.".into(),
-                    None,
-                    cancel,
-                )
-                .await?;
+            let reason = "Agent changes to reviewer guidance require approval in every mode.";
+            while let Decided::Again = self
+                .policy
+                .ask(operation, reason.into(), None, None, cancel)
+                .await?
+            {}
         }
         self.custom.authorize(operation, cancel).await
     }
@@ -776,7 +774,18 @@ async fn bounded<T>(
 type Review = std::result::Result<SafetyVerdict, ReviewFailure>;
 /// Why a review gave no verdict, in the words the agent or user sees.
 #[derive(Clone, Debug)]
-struct ReviewFailure(String);
+struct ReviewFailure {
+    reason: String,
+    /// The safety model, if its absence is why.
+    unavailable: Option<String>,
+}
+/// What a decision leaves to do.
+#[must_use]
+enum Decided {
+    Allowed,
+    /// The user wants the call decided again.
+    Again,
+}
 /// Call ids come from providers and may repeat across agents.
 type CallKey = (String, String, String);
 fn call_key(op: &PreparedOperation) -> CallKey {
@@ -825,33 +834,109 @@ impl SessionGate {
         }
         prechecks.insert(call_key(op), (operation_key(op), review));
     }
-    async fn sidecar(&self, op: &PreparedOperation, cancel: &CancellationToken) -> Review {
-        let id = crate::exclusive::safety(&self.control.journal.lock().unwrap().settings);
-        let model_id = id.as_deref().unwrap_or("");
-        let started = std::time::Instant::now();
-        let review = |phase: &str, verdict: Option<String>, reason: Option<String>| {
-            self.control.emit_for(
-                &op.agent_id,
-                EngineEvent::SafetyReview {
-                    call_id: op.call.id.clone(),
-                    agent_id: op.agent_id.clone(),
-                    breadcrumb: op.breadcrumb.clone(),
-                    model: model_id.into(),
-                    phase: phase.into(),
-                    verdict,
-                    reason,
-                    elapsed_ms: (phase == "finished").then(|| started.elapsed().as_millis() as u64),
-                },
-            );
+    /// Waits until the safety model is known, the user decides otherwise or,
+    /// unattended, the review is late. Attended, the discovery does not count
+    /// against the review deadline: the call stays queued.
+    async fn find_safety_model(
+        &self,
+        id: &str,
+        deadline: tokio::time::Instant,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<(), ReviewFailure> {
+        let unavailable = |why: &str| ReviewFailure {
+            reason: format!("safety model unavailable: {why}"),
+            unavailable: Some(id.into()),
         };
-        review("queued", None, None);
-        let running = std::sync::Once::new();
-        let on_start = || running.call_once(|| review("started", None, None));
-        let safety_only = self.final_checks.lock().unwrap().contains(&call_key(op));
-        // Everything a review waits for counts: project guidance, the model's
-        // slot and every request.
+        self.control.discover_safety(id);
+        let wait = self.control.await_model(id, cancel);
+        tokio::pin!(wait);
+        let mut check = deadline;
+        let found = loop {
+            let changed = self.control.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.control.safety_replaced(id) {
+                return Err(unavailable("the session settings changed"));
+            }
+            tokio::select! {
+                found = &mut wait => break found,
+                _ = changed => {}
+                _ = tokio::time::sleep_until(check) => {
+                    if self.control.unattended() {
+                        let secs = self.review_timeout().as_secs();
+                        return Err(ReviewFailure {
+                            reason: format!("safety review timed out after {secs}s: still discovering safety model {id}"),
+                            unavailable: None,
+                        });
+                    }
+                    check = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+                }
+            }
+        };
+        if self.control.safety_replaced(id) {
+            return Err(unavailable("the session settings changed"));
+        }
+        let snapshot = self.config.lock().unwrap().clone();
+        found
+            .and_then(|()| validate_model(&snapshot, id))
+            .map_err(|e| unavailable(&e.message))
+    }
+    /// The review of `op`, and when its time is up.
+    async fn sidecar(
+        &self,
+        op: &PreparedOperation,
+        cancel: &CancellationToken,
+    ) -> (Review, tokio::time::Instant) {
+        let safety = || crate::exclusive::safety(&self.control.journal.lock().unwrap().settings);
+        let mut id = safety();
+        let started = std::time::Instant::now();
+        let review =
+            |id: &Option<String>, phase: &str, verdict: Option<String>, reason: Option<String>| {
+                self.control.emit_for(
+                    &op.agent_id,
+                    EngineEvent::SafetyReview {
+                        call_id: op.call.id.clone(),
+                        agent_id: op.agent_id.clone(),
+                        breadcrumb: op.breadcrumb.clone(),
+                        model: id.clone().unwrap_or_default(),
+                        phase: phase.into(),
+                        verdict,
+                        reason,
+                        elapsed_ms: (phase == "finished")
+                            .then(|| started.elapsed().as_millis() as u64),
+                    },
+                );
+            };
         let limit = self.review_timeout();
-        let deadline = tokio::time::Instant::now() + limit;
+        let mut deadline = tokio::time::Instant::now() + limit;
+        while let Some(missing) = id.clone() {
+            let snapshot = self.config.lock().unwrap().clone();
+            if validate_model(&snapshot, &missing).is_ok() {
+                break;
+            }
+            if crate::discovery::pending_model(&snapshot, &missing) {
+                review(&id, "discovering", None, None);
+            }
+            let found = self.find_safety_model(&missing, deadline, cancel).await;
+            if !self.control.unattended() {
+                deadline = tokio::time::Instant::now() + limit;
+            }
+            let chosen = safety();
+            // In manual mode no model decides, whichever was chosen.
+            if let Err(failure) = found
+                && (chosen == id || self.control.mode() == PermissionMode::Manual)
+            {
+                review(&id, "finished", None, Some(failure.reason.clone()));
+                return (Err(failure), deadline);
+            }
+            id = chosen;
+        }
+        review(&id, "queued", None, None);
+        let running = std::sync::Once::new();
+        let on_start = || running.call_once(|| review(&id, "started", None, None));
+        let safety_only = self.final_checks.lock().unwrap().contains(&call_key(op));
+        // Everything else a review waits for counts: project guidance, the
+        // model's slot and every request.
         let result = self
             .sidecar_request(op, cancel, id.as_deref(), safety_only, deadline, &on_start)
             .await;
@@ -862,7 +947,7 @@ impl SessionGate {
             Err(_) if timed_out => (Some("timeout".into()), late.clone()),
             Err(e) => (None, e.to_string()),
         };
-        review("finished", verdict, Some(reason));
+        review(&id, "finished", verdict, Some(reason));
         if matches!(&result, Ok(v) if matches!(v.verdict, Verdict::Safe))
             && let Some(dir) = proven_reads::directory(op)
         {
@@ -872,13 +957,15 @@ impl SessionGate {
             }
             reads.insert(dir);
         }
-        result.map_err(|_| {
-            ReviewFailure(if timed_out {
+        let review = result.map_err(|_| ReviewFailure {
+            reason: if timed_out {
                 late
             } else {
                 "safety model unavailable".into()
-            })
-        })
+            },
+            unavailable: None,
+        });
+        (review, deadline)
     }
     fn review_timeout(&self) -> std::time::Duration {
         let config = self.config.lock().unwrap();
@@ -1034,8 +1121,9 @@ impl SessionGate {
         op: &PreparedOperation,
         reason: String,
         sidecar: Option<SafetyVerdict>,
+        unavailable: Option<String>,
         cancel: &CancellationToken,
-    ) -> Result<()> {
+    ) -> Result<Decided> {
         let _queue = tokio::select! {
             _ = cancel.cancelled() => bail!("cancelled while awaiting approval"),
             guard = self.approval_queue.lock() => guard,
@@ -1047,7 +1135,7 @@ impl SessionGate {
             _ => reason,
         };
         if !force_once && granted(&self.grants.lock().unwrap(), op) {
-            return Ok(());
+            return Ok(Decided::Allowed);
         }
         let offered = grant(op).filter(|_| !force_once);
         let id = uuid::Uuid::new_v4().to_string();
@@ -1057,12 +1145,22 @@ impl SessionGate {
             crate::PendingApproval {
                 decision: tx,
                 every_mode: force_once,
+                safety: unavailable.clone(),
             },
         );
         // A later switch finds it in `approvals`; an earlier one shows here.
         if !force_once && self.control.unattended() {
             self.control.approvals.lock().unwrap().remove(&id);
             bail!("permission denied: {}", crate::UNATTENDED_DENIED);
+        }
+        // So does a later change that lets the safety model decide, or the
+        // user choose how.
+        if unavailable
+            .as_ref()
+            .is_some_and(|safety| self.control.review_again(safety))
+        {
+            self.control.approvals.lock().unwrap().remove(&id);
+            return Ok(Decided::Again);
         }
         let request = ApprovalRequest {
             call_id: op.call.id.clone(),
@@ -1093,6 +1191,7 @@ impl SessionGate {
                 .as_ref()
                 .and_then(|g| g.scope.as_ref())
                 .map(|scope| scope.display().to_string()),
+            safety_unavailable: unavailable.is_some(),
         };
         self.control.commit(
             &op.agent_id,
@@ -1112,6 +1211,7 @@ impl SessionGate {
             .lock()
             .unwrap()
             .resume(&format!("approval:{id}"));
+        let again = matches!(decision, ApprovalDecision::Retry);
         let (allowed, feedback) = match decision {
             ApprovalDecision::Once => (true, "allowed once".to_owned()),
             ApprovalDecision::Session => {
@@ -1132,6 +1232,15 @@ impl SessionGate {
                 }
             }
             ApprovalDecision::Deny { feedback } => (false, feedback),
+            ApprovalDecision::Retry => {
+                if unavailable
+                    .as_ref()
+                    .is_some_and(|safety| !self.control.review_again(safety))
+                {
+                    self.control.rediscover_safety();
+                }
+                (false, "not decided: the call is decided again".into())
+            }
         };
         self.control.commit(
             &op.agent_id,
@@ -1139,10 +1248,13 @@ impl SessionGate {
                 id,
                 granted: allowed,
                 reason: feedback.clone(),
-                verdict: None,
+                verdict: again.then(|| "retry".into()),
                 hint: None,
             },
         )?;
+        if again {
+            return Ok(Decided::Again);
+        }
         if !allowed {
             bail!("permission denied: {feedback}");
         }
@@ -1151,7 +1263,7 @@ impl SessionGate {
                 .approve_guidance_write(op)
                 .map_err(|e| anyhow::anyhow!(e.message))?;
         }
-        Ok(())
+        Ok(Decided::Allowed)
     }
 }
 impl SessionGate {
@@ -1220,8 +1332,8 @@ impl SessionGate {
         {
             return Ok(None);
         }
-        let deadline = tokio::time::Instant::now() + self.review_timeout();
-        let verdict = match self.sidecar(op, cancel).await {
+        let (review, deadline) = self.sidecar(op, cancel).await;
+        let verdict = match review {
             Ok(verdict) => verdict,
             Err(_) if cancel.is_cancelled() => bail!("cancelled"),
             // The authorization reports the failure; it is not retried.
@@ -1288,6 +1400,10 @@ impl SessionGate {
                 operation: serde_json::to_value(op)?,
             },
         )?;
+        while let Decided::Again = self.decide(op, cancel).await? {}
+        Ok(())
+    }
+    async fn decide(&self, op: &PreparedOperation, cancel: &CancellationToken) -> Result<Decided> {
         let override_mode = self.control.journal.lock().unwrap().settings.mode;
         let mode =
             override_mode.unwrap_or_else(|| self.config.lock().unwrap().config().permissions.mode);
@@ -1309,23 +1425,24 @@ impl SessionGate {
                     op,
                     "Agent changes to reviewer guidance require approval in every mode.".into(),
                     None,
+                    None,
                     cancel,
                 )
                 .await;
         }
         if !gated || mode == PermissionMode::Yolo {
-            return Ok(());
+            return Ok(Decided::Allowed);
         }
         if !final_check && granted(&self.grants.lock().unwrap(), op) {
-            return Ok(());
+            return Ok(Decided::Allowed);
         }
         if mode == PermissionMode::Manual {
             return self
-                .ask(op, "manual permission mode".into(), None, cancel)
+                .ask(op, "manual permission mode".into(), None, None, cancel)
                 .await;
         }
         if !final_check && self.proven_read(op) {
-            return Ok(());
+            return Ok(Decided::Allowed);
         }
         let cached = self
             .prechecks
@@ -1336,24 +1453,39 @@ impl SessionGate {
             .map(|(_, review)| review);
         let verdict = match cached {
             Some(review) => review,
-            None => self.sidecar(op, cancel).await,
+            None => self.sidecar(op, cancel).await.0,
         };
-        self.final_checks.lock().unwrap().remove(&key);
         if cancel.is_cancelled() {
             bail!("cancelled");
         }
-        match verdict {
-            Ok(verdict) if matches!(verdict.verdict, Verdict::Safe | Verdict::Improve) => Ok(()),
-            Ok(verdict) if mode == PermissionMode::Unattended => {
-                bail!("permission denied: {}", verdict.reason)
+        // The user took the decision over while the review ran.
+        if self.control.mode() == PermissionMode::Manual {
+            return Ok(Decided::Again);
+        }
+        let decided = match verdict {
+            Ok(verdict) if matches!(verdict.verdict, Verdict::Safe | Verdict::Improve) => {
+                Ok(Decided::Allowed)
             }
-            Err(failure) if mode == PermissionMode::Unattended => bail!(failure.0),
+            Ok(verdict) if mode == PermissionMode::Unattended => {
+                Err(anyhow::anyhow!("permission denied: {}", verdict.reason))
+            }
+            Err(failure) if mode == PermissionMode::Unattended => {
+                Err(anyhow::anyhow!(failure.reason))
+            }
             Ok(verdict) => {
-                self.ask(op, verdict.reason.clone(), Some(verdict), cancel)
+                self.ask(op, verdict.reason.clone(), Some(verdict), None, cancel)
                     .await
             }
-            Err(failure) => self.ask(op, failure.0, None, cancel).await,
+            Err(failure) => {
+                self.ask(op, failure.reason, None, failure.unavailable, cancel)
+                    .await
+            }
+        };
+        // A call decided again is still the checked substitute.
+        if !matches!(decided, Ok(Decided::Again)) {
+            self.final_checks.lock().unwrap().remove(&key);
         }
+        decided
     }
 }
 #[async_trait]

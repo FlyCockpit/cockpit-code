@@ -797,11 +797,13 @@ async fn consume(
             ),
             EngineEvent::AgentEvent {
                 breadcrumb, event, ..
-            } if !json => {
-                if let EngineEvent::ToolStart { call } = *event {
-                    eprintln!("[{breadcrumb}] {}", call.name);
+            } if !json => match *event {
+                EngineEvent::ToolStart { call } => eprintln!("[{breadcrumb}] {}", call.name),
+                EngineEvent::SafetyReview { phase, model, .. } if phase == "discovering" => {
+                    eprintln!("[{breadcrumb}] Discovering safety model… ({model})")
                 }
-            }
+                _ => {}
+            },
             EngineEvent::Text { delta } if !json => {
                 print!("{delta}");
                 io::stdout().flush()?;
@@ -829,6 +831,9 @@ async fn consume(
                 );
                 session.resolve_reviewer_guidance(&request.id, false)?;
             }
+            EngineEvent::SafetyReview { phase, model, .. } if !json && phase == "discovering" => {
+                eprintln!("Discovering safety model… ({model})")
+            }
             EngineEvent::ApprovalRequest { request } => {
                 // Only a real grant is offered; anything else can be allowed once.
                 let offered = request.grant_key.as_deref().map(|key| {
@@ -845,11 +850,16 @@ async fn consume(
                         .unwrap_or(""),
                     request.reason,
                     format_args!(
-                        "{}\nSession grant: {}",
+                        "{}\nSession grant: {}{}",
                         request.diff.as_deref().unwrap_or(""),
                         offered
                             .as_deref()
-                            .unwrap_or("none; this call can only be allowed once")
+                            .unwrap_or("none; this call can only be allowed once"),
+                        if request.safety_unavailable {
+                            "\nOr [r]etry the safety model, `model <provider/model>` for another one in this session, or switch to [m]anual approvals"
+                        } else {
+                            ""
+                        }
                     ),
                     if offered.is_some() {
                         "Allow [o]nce, [s]ession, or deny with feedback"
@@ -862,9 +872,29 @@ async fn consume(
                     Some(s) if offered.is_some() && (s == "s" || s == "session") => {
                         ApprovalDecision::Session
                     }
+                    Some(s) if request.safety_unavailable && (s == "r" || s == "retry") => {
+                        ApprovalDecision::Retry
+                    }
+                    // Either change makes the engine decide the call again.
+                    Some(s) if request.safety_unavailable && (s == "m" || s == "manual") => {
+                        session.set_mode(PermissionMode::Manual)?;
+                        continue;
+                    }
+                    Some(s) if request.safety_unavailable && s.starts_with("model ") => {
+                        match session.set_safety_model(s["model ".len()..].trim()) {
+                            Ok(()) => continue,
+                            Err(error) => {
+                                eprintln!("{error}");
+                                ApprovalDecision::Retry
+                            }
+                        }
+                    }
                     Some(feedback) => ApprovalDecision::Deny { feedback },
                     None => ApprovalDecision::Deny {
-                        feedback: "user unavailable: no controlling /dev/tty".into(),
+                        feedback: format!(
+                            "{}: user unavailable: no controlling /dev/tty",
+                            request.reason
+                        ),
                     },
                 };
                 resolve_tty_dialog(session.respond_approval(&request.id, decision))?;

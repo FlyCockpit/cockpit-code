@@ -159,6 +159,9 @@ pub(crate) struct Control {
     goal_clock: Mutex<goal_controller::GoalClock>,
     goal_progress: AtomicU64,
     discovery_pending: Mutex<std::collections::BTreeSet<String>>,
+    /// Safety models missing from a list that is not out of date, which were
+    /// looked for once more.
+    safety_discovered: Mutex<std::collections::BTreeSet<String>>,
 }
 /// Why an approval ends when the session switches to unattended.
 pub(crate) const UNATTENDED_DENIED: &str = "the session became unattended before the user answered";
@@ -167,6 +170,8 @@ pub(crate) struct PendingApproval {
     pub decision: oneshot::Sender<ApprovalDecision>,
     /// It asks the user in unattended sessions too.
     pub every_mode: bool,
+    /// The unavailable safety model that left the call to the user.
+    pub safety: Option<String>,
 }
 #[derive(Default)]
 struct TitleWork {
@@ -791,7 +796,11 @@ impl Session {
             }
         }
         let lsp_servers = journal.settings.lsp_servers.clone().unwrap_or_default();
-        if let Some(id) = &exclusive::safety(&journal.settings) {
+        let safety = exclusive::safety(&journal.settings);
+        if let Some(id) = safety.as_ref()
+            // A review waits for a model that is still to be discovered.
+            && !discovery::pending_model(&store, id)
+        {
             permissions::validate_model(&store, id)?;
         }
         let config = Arc::new(Mutex::new(store.clone()));
@@ -847,6 +856,7 @@ impl Session {
             goal_clock: Mutex::default(),
             goal_progress: AtomicU64::new(0),
             discovery_pending: Mutex::default(),
+            safety_discovered: Mutex::default(),
         });
         control.watch_reviewer_guidance(&cwd)?;
         control.restore_guidance_requests()?;
@@ -919,6 +929,9 @@ impl Session {
         };
         session.watch_mail_turns();
         session.refresh_discovery();
+        if let Some(id) = &safety {
+            session.control.discover_safety(id);
+        }
         Ok(session)
     }
     fn apply_options(&self, options: SessionOptions) -> Result<(), EngineError> {
@@ -1104,7 +1117,9 @@ impl Session {
         }
         let id = id.into();
         permissions::validate_model(&self.config.lock().unwrap(), &id)?;
-        self.control.setting("safetyModel", serde_json::json!(id))
+        self.control.setting("safetyModel", serde_json::json!(id))?;
+        self.control.retry_reviews();
+        Ok(())
     }
     pub fn safety_model(&self) -> Option<String> {
         exclusive::safety(&self.settings())
@@ -4467,6 +4482,7 @@ mod tests {
             PendingApproval {
                 decision,
                 every_mode: false,
+                safety: None,
             },
         );
         // The snapshot cannot replace a directory; the journal append succeeds.

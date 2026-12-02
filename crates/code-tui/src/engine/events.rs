@@ -4,7 +4,9 @@ use super::convert::{
     structured_items, usage_view, user_wire,
 };
 use super::text::{strip_ctx, strip_guidance, summary_text};
-use super::views::{AgentView, ApprovalView, EventRx, LocalRun, QuestionView, ReplayItem, UiEvent};
+use super::views::{
+    AgentView, ApprovalView, EventRx, LocalRun, QuestionView, ReplayItem, ReviewWait, UiEvent,
+};
 use super::{goal, terminal, tree};
 use code_engine::Session;
 use code_engine::schema::{EngineEvent, EventEnvelope, HistoryEvent};
@@ -276,7 +278,11 @@ pub(super) fn translate(event: EngineEvent) -> Option<UiEvent> {
             call_id,
             model,
             elapsed: elapsed_ms.map(std::time::Duration::from_millis),
-            queued: phase == "queued",
+            waiting: match phase.as_str() {
+                "discovering" => Some(ReviewWait::Discovery),
+                "queued" => Some(ReviewWait::Slot),
+                _ => None,
+            },
             result: (phase == "finished").then(|| {
                 let verdict = verdict.unwrap_or_else(|| "error".into());
                 (verdict == "safe", verdict, reason.unwrap_or_default())
@@ -373,6 +379,7 @@ pub(super) fn translate(event: EngineEvent) -> Option<UiEvent> {
             reason: request.reason,
             grant_key: request.grant_key,
             grant_scope: request.grant_scope,
+            safety_unavailable: request.safety_unavailable,
             verdict: request.sidecar_verdict.map(|v| {
                 let why = request
                     .sidecar_reason

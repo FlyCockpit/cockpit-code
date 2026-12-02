@@ -1,5 +1,6 @@
 //! How often, and how concurrently, operations reach the safety reviewer.
 #![cfg(unix)]
+mod discovery;
 use super::*;
 use crate::{
     Session,
@@ -22,6 +23,9 @@ struct Setup<'a> {
     timeout_secs: u64,
     /// `selfEvaluateWrites` of the agents' model.
     candidates: usize,
+    /// The safety provider's discover command (`$1` is the fixture directory)
+    /// instead of static models.
+    discover: Option<&'a str>,
 }
 impl Default for Setup<'_> {
     fn default() -> Self {
@@ -34,6 +38,7 @@ impl Default for Setup<'_> {
             safety_limit: None,
             timeout_secs: 60,
             candidates: 1,
+            discover: None,
         }
     }
 }
@@ -42,6 +47,7 @@ struct Reviewed {
     root: PathBuf,
     session: Session,
     gate: Arc<dyn PermissionGate>,
+    safety: String,
     /// The agents' model. Scheduler slots are shared by the whole process, so
     /// each fixture has its own provider ids.
     main: String,
@@ -82,6 +88,13 @@ impl Reviewed {
                 "argv":["sh", "-c", format!("cat > /dev/null; {script}"), "adapter", "{messagesFile}", base, "{model}"],
                 "output":"jsonl",
             }, "models":{"m":model, "safe":model}});
+            if name == "safety"
+                && let Some(script) = setup.discover
+            {
+                value["models"] = json!({});
+                value["command"]["discover"] =
+                    json!({"argv":["sh", "-c", script, "discover", base]});
+            }
             if let Some(limit) = limit {
                 value["maxConcurrentContexts"] = json!(limit);
             }
@@ -104,6 +117,7 @@ impl Reviewed {
             root,
             session,
             gate,
+            safety,
             main,
         }
     }

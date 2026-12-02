@@ -250,9 +250,13 @@ pub fn end_text(name: &str, output: &str, is_error: bool) -> Option<String> {
 pub const ALLOW_ONCE: &str = "allow-once";
 pub const ALLOW_SESSION: &str = "allow-session";
 pub const DENY: &str = "deny";
+pub const RETRY: &str = "retry-safety-model";
+pub const MANUAL: &str = "manual-approvals";
 
 /// Allow once, allow for this session (only when the engine offers a session
-/// grant key; wrappers and compound commands are once-only) and deny.
+/// grant key; wrappers and compound commands are once-only) and deny. Without
+/// its safety model also retrying and manual mode; the `safety_model` option
+/// picks another one. These allow nothing, so they are no `allow_*` kinds.
 pub fn approval_options(req: &ApprovalRequest) -> Vec<Value> {
     let mut options =
         vec![json!({"optionId": ALLOW_ONCE, "name": "Allow once", "kind": "allow_once"})];
@@ -264,6 +268,14 @@ pub fn approval_options(req: &ApprovalRequest) -> Vec<Value> {
         }));
     }
     options.push(json!({"optionId": DENY, "name": "Deny", "kind": "reject_once"}));
+    if req.safety_unavailable {
+        for (id, name) in [
+            (RETRY, "Retry the safety model"),
+            (MANUAL, "Switch to manual approvals"),
+        ] {
+            options.push(json!({"optionId": id, "name": name, "kind": "reject_once"}));
+        }
+    }
     options
 }
 
@@ -274,6 +286,7 @@ pub fn approval_decision(result: &Value) -> ApprovalDecision {
     match (outcome["outcome"].as_str(), outcome["optionId"].as_str()) {
         (Some("selected"), Some(ALLOW_ONCE)) => ApprovalDecision::Once,
         (Some("selected"), Some(ALLOW_SESSION)) => ApprovalDecision::Session,
+        (Some("selected"), Some(RETRY)) => ApprovalDecision::Retry,
         (Some("selected"), _) => ApprovalDecision::Deny {
             feedback: "denied by the user (ACP client)".into(),
         },
@@ -281,6 +294,11 @@ pub fn approval_decision(result: &Value) -> ApprovalDecision {
             feedback: "approval cancelled by the ACP client".into(),
         },
     }
+}
+
+/// Whether the user chose manual mode instead of deciding this call.
+pub fn manual_approvals(result: &Value) -> bool {
+    result["outcome"]["optionId"] == MANUAL
 }
 
 /// Breadcrumb, job, target, reason and sidecar verdict as Markdown.
@@ -299,6 +317,9 @@ pub fn approval_details(req: &ApprovalRequest) -> String {
     }
     if !req.reason.is_empty() {
         lines.push(format!("Reason: {}", req.reason));
+    }
+    if req.safety_unavailable {
+        lines.push("Retry, choose another safety model in the session options, or switch to manual approvals.".into());
     }
     if let Some(verdict) = &req.sidecar_verdict {
         let mut s = format!("Safety review: **{verdict}**");

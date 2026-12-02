@@ -623,7 +623,12 @@ pub struct QuestionAnswer {
 pub enum ApprovalDecision {
     Once,
     Session,
-    Deny { feedback: String },
+    Deny {
+        feedback: String,
+    },
+    /// Decide the call again as the session is now; a missing safety model
+    /// is discovered again first.
+    Retry,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -654,6 +659,11 @@ pub struct ApprovalRequest {
     /// For shell grants, the directory the grant is limited to.
     #[serde(default)]
     pub grant_scope: Option<String>,
+    /// The safety model was discovered and is not available. `Retry` runs its
+    /// discovery again; choosing another safety model or manual mode also
+    /// decides the call again.
+    #[serde(default)]
+    pub safety_unavailable: bool,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -900,7 +910,8 @@ pub enum EngineEvent {
         agent_id: String,
         breadcrumb: String,
         model: String,
-        /// `queued` (waiting for its model slot), `started` or `finished`.
+        /// `discovering` (the safety model is not known yet), `queued`
+        /// (waiting for its model slot), `started` or `finished`.
         phase: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         verdict: Option<String>,

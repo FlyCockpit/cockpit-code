@@ -93,10 +93,12 @@ impl Control {
     pub(crate) fn user_terminals_enabled(&self) -> bool {
         self.terminals.enabled.load(Ordering::Acquire)
     }
-    pub(crate) fn unattended(&self) -> bool {
+    pub(crate) fn mode(&self) -> code_config::PermissionMode {
         let mode = self.journal.lock().unwrap().settings.mode;
         mode.unwrap_or_else(|| self.config.lock().unwrap().config().permissions.mode)
-            == code_config::PermissionMode::Unattended
+    }
+    pub(crate) fn unattended(&self) -> bool {
+        self.mode() == code_config::PermissionMode::Unattended
     }
     /// Run `commit`, which changes the mode. If that makes the session
     /// unattended, close every user terminal and refuse the approvals only the
@@ -111,6 +113,8 @@ impl Control {
         // Not the result: a failure can follow the change taking effect.
         let result = commit();
         if !self.unattended() {
+            drop(approvals);
+            self.retry_reviews();
             return result;
         }
         let open = self.terminals.user.lock().unwrap().clone();

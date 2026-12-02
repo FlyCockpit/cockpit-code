@@ -1089,7 +1089,13 @@ impl App {
         if matches!(mode, Mode::Auto | Mode::Unattended)
             && let Some(sm) = self.engine.safety_model()
         {
-            mode_text = format!("{mode_text} · {}", self.model_label(Some(&sm)));
+            mode_text = match self.engine.safety_discovering() {
+                Some(true) => format!("{mode_text} · Discovering safety model…"),
+                Some(false) => {
+                    format!("{mode_text} · {} unavailable", self.model_label(Some(&sm)))
+                }
+                None => format!("{mode_text} · {}", self.model_label(Some(&sm))),
+            };
         }
         push(
             &mut spans,
