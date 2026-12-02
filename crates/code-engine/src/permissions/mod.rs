@@ -678,6 +678,26 @@ const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
 #[derive(Debug, thiserror::Error)]
 #[error("safety review timed out")]
 struct TimedOut;
+/// Runs `work`, which obeys `stop`, until `deadline` or an interrupt. A
+/// stopped call gets a moment to record its usage, then dropping it kills
+/// whatever is left of it.
+async fn bounded<T>(
+    work: impl Future<Output = T>,
+    cancel: &CancellationToken,
+    stop: &CancellationToken,
+    deadline: tokio::time::Instant,
+) -> Result<T> {
+    tokio::pin!(work);
+    let why = tokio::select! {
+        biased;
+        done = &mut work => return Ok(done),
+        _ = cancel.cancelled() => anyhow::anyhow!("cancelled"),
+        _ = tokio::time::sleep_until(deadline) => TimedOut.into(),
+    };
+    stop.cancel();
+    let _ = tokio::time::timeout(CANCEL_GRACE, &mut work).await;
+    Err(why)
+}
 /// The review of one prepared operation.
 type Review = std::result::Result<SafetyVerdict, ReviewFailure>;
 /// Why a review gave no verdict, in the words the agent or user sees.
@@ -875,23 +895,7 @@ impl SessionGate {
             started,
             &stop,
         );
-        tokio::pin!(check);
-        let ended: Result<_> = tokio::select! {
-            biased;
-            verdict = &mut check => Ok(verdict),
-            _ = cancel.cancelled() => Err(anyhow::anyhow!("cancelled")),
-            _ = tokio::time::sleep_until(deadline) => Err(TimedOut.into()),
-        };
-        let verdict = match ended {
-            Ok(verdict) => verdict?,
-            Err(why) => {
-                // A moment to record the usage so far; dropping the review
-                // then kills a command provider's process group.
-                stop.cancel();
-                let _ = tokio::time::timeout(CANCEL_GRACE, &mut check).await;
-                return Err(why);
-            }
-        };
+        let verdict = bounded(check, cancel, &stop, deadline).await??;
         let verdict: SafetyVerdict = serde_json::from_value(verdict)
             .map_err(|_| anyhow::anyhow!("reviewer returned invalid verdict"))?;
         let approval_id = uuid::Uuid::new_v4().to_string();
@@ -1141,20 +1145,18 @@ impl SessionGate {
         };
         if matches!(verdict.verdict, Verdict::Improve) {
             self.final_checks.lock().unwrap().insert(call_key(op));
-            let selected = tokio::time::timeout_at(
-                deadline,
-                crate::variations::select(
-                    &self.control,
-                    &snapshot,
-                    op,
-                    snapshot.config().permissions.auto_variations,
-                    &verdict.hint,
-                    &verdict.focuses,
-                    "improve",
-                    cancel,
-                ),
-            )
-            .await;
+            let stop = cancel.child_token();
+            let selection = crate::variations::select(
+                &self.control,
+                &snapshot,
+                op,
+                snapshot.config().permissions.auto_variations,
+                &verdict.hint,
+                &verdict.focuses,
+                "improve",
+                &stop,
+            );
+            let selected = bounded(selection, cancel, &stop, deadline).await;
             if cancel.is_cancelled() {
                 bail!("cancelled");
             }

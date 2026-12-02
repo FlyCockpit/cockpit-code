@@ -426,9 +426,9 @@ impl ProcessGroup {
             libc::kill(-(self.0 as i32), signal);
         }
     }
-    async fn stop(&self, child: &mut tokio::process::Child) {
+    async fn stop(&self, child: &mut tokio::process::Child, grace: Duration) {
         self.signal(libc::SIGINT);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + grace;
         loop {
             let _ = child.try_wait();
             #[cfg(unix)]
@@ -819,7 +819,12 @@ pub(super) async fn attempt(
             retry_after_secs: None,
         }),
         Err(error) => {
-            group.stop(&mut child).await;
+            // A tool call waits for a review; nothing it wrote is kept.
+            let grace = match request.kind.as_str() {
+                "safety" | "improve" => Duration::ZERO,
+                _ => Duration::from_secs(5),
+            };
+            group.stop(&mut child, grace).await;
             Err(error)
         }
     };

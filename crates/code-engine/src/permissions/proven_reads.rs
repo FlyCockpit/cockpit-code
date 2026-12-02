@@ -31,9 +31,12 @@ pub(super) fn directory(op: &PreparedOperation) -> Option<Directory> {
     let path = op.target.as_deref()?;
     let dir = if path.is_dir() { path } else { path.parent()? };
     let home = std::env::var_os("HOME").and_then(|home| std::fs::canonicalize(home).ok());
-    let hidden = path
-        .file_name()
-        .is_some_and(|name| name.to_string_lossy().starts_with('.'));
+    let is_hidden = |path: &Path| {
+        path.file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+    };
+    let requested = op.requested.arguments["path"].as_str().unwrap_or(".");
+    let hidden = is_hidden(path) || is_hidden(Path::new(requested));
     (matches!(op.call.name.as_str(), "read" | "grep" | "glob")
         && !hidden
         && !names_credential(op)
@@ -240,7 +243,7 @@ fn reads_only(
             // Another repository's configuration can make git run programs.
             if program == "git"
                 && !same_repository(cwd, agent_cwd, root)
-                && !plain_repository(c, cwd)
+                && !plain_repository(c, cwd, agent_cwd, root)
             {
                 return false;
             }
@@ -305,15 +308,21 @@ fn letters(arg: &str, allowed: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| allowed.contains(c)))
 }
 
-/// No directory from `cwd` up to the agent's cwd (or the session root) starts
-/// a repository of its own, so git reads the configuration it reads there.
-fn same_repository(cwd: &Path, agent_cwd: &Path, root: &Path) -> bool {
+/// The directories from `cwd` up to, not including, the agent's cwd (or the
+/// session root) it lies in.
+fn below<'a>(cwd: &'a Path, agent_cwd: &'a Path, root: &'a Path) -> impl Iterator<Item = &'a Path> {
     let base = if cwd.starts_with(agent_cwd) {
         agent_cwd
     } else {
         root
     };
-    cwd.ancestors().take_while(|dir| *dir != base).all(|dir| {
+    cwd.ancestors().take_while(move |dir| *dir != base)
+}
+
+/// None of those directories starts a repository of its own, so git reads the
+/// configuration it reads in the agent's cwd or the session root.
+fn same_repository(cwd: &Path, agent_cwd: &Path, root: &Path) -> bool {
+    below(cwd, agent_cwd, root).all(|dir| {
         // `HEAD`: a bare repository is its own directory.
         [".git", "HEAD"]
             .iter()
@@ -323,7 +332,12 @@ fn same_repository(cwd: &Path, agent_cwd: &Path, root: &Path) -> bool {
 
 /// A git command that reads only objects and refs, in a nested repository
 /// whose own configuration sets nothing beyond what a plain clone writes.
-fn plain_repository(c: &classify::SimpleCommandInfo, cwd: &Path) -> bool {
+fn plain_repository(
+    c: &classify::SimpleCommandInfo,
+    cwd: &Path,
+    agent_cwd: &Path,
+    root: &Path,
+) -> bool {
     /// Keys a plain clone writes, per section; none makes git run anything.
     const KEYS: &[(&str, &[&str])] = &[
         (
@@ -349,10 +363,10 @@ fn plain_repository(c: &classify::SimpleCommandInfo, cwd: &Path) -> bool {
         return false;
     }
     let marked = |dir: &Path, name: &str| std::fs::symlink_metadata(dir.join(name)).is_ok();
-    let Some(top) = cwd
-        .ancestors()
-        .find(|dir| marked(dir, ".git") || marked(dir, "HEAD"))
-    else {
+    // Exactly one marker: git passes over an invalid one to the next.
+    let mut tops =
+        below(cwd, agent_cwd, root).filter(|dir| marked(dir, ".git") || marked(dir, "HEAD"));
+    let (Some(top), None) = (tops.next(), tops.next()) else {
         return false;
     };
     let git = top.join(".git");

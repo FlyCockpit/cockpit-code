@@ -466,6 +466,8 @@ fn layout() -> (tempfile::TempDir, PathBuf, PathBuf) {
         "[log]\n\tshowSignature = true\n[gpg]\n\tprogram = ./x\n",
     );
     repository("hidden", "[user]\n\tname = a\\\n[core] fsmonitor = ./x\n");
+    // A configuration-only decoy below a repository: git finds the outer one.
+    repository("evil/decoy", "");
     repository("promisor", "[remote \"origin\"]\n\tpromisor = true\n");
     std::fs::create_dir_all(root.join("linked")).unwrap();
     std::fs::write(root.join("linked/.git"), "gitdir: ../evil/.git\n").unwrap();
@@ -668,6 +670,7 @@ fn anything_not_proven_read_only_fails_closed() {
         format!("cd {abs}/nested && git diff"),
         format!("cd {abs}/evil && git log"),
         format!("cd {abs}/evil/deep && git branch -a"),
+        format!("cd {abs}/evil/decoy && git log"),
         format!("cd {abs}/linked && git log"),
         format!("cd {abs}/hidden && git log"),
         format!("cd {abs}/promisor && git show"),
@@ -870,6 +873,7 @@ async fn a_safe_outside_read_covers_its_directory_and_tool_for_the_session() {
         std::fs::write(outside.join(name), "text\n").unwrap();
     }
     std::os::unix::fs::symlink(outside.join("key.pem"), outside.join("link.txt")).unwrap();
+    std::os::unix::fs::symlink(outside.join("one.txt"), outside.join(".npmrc")).unwrap();
     let mut expected = 0;
     for (tools, name, path, reviewed) in [
         (&tools, "read", "one.txt", true),
@@ -881,6 +885,7 @@ async fn a_safe_outside_read_covers_its_directory_and_tool_for_the_session() {
         (&tools, "glob", "", false),
         (&tools, "read", ".hidden", true),
         (&tools, "read", ".hidden", true),
+        (&tools, "read", ".npmrc", true),
         (&tools, "read", "key.pem", true),
         (&tools, "read", "key.pem", true),
         (&tools, "read", "link.txt", true),
@@ -916,5 +921,27 @@ async fn a_reviewer_that_only_reads_is_stopped() {
     );
     // Three rounds of reads, then one chance to answer.
     assert_eq!(s.reviews(), 4);
+    s.session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_timed_out_review_keeps_the_usage_it_reported() {
+    let s = Reviewed::new(Setup {
+        script: r#"trap '' INT; printf '%s\n' '{"type":"usage","inputTokens":1234,"outputTokens":5}'; sleep 60"#,
+        timeout_secs: 1,
+        ..Default::default()
+    });
+    let started = std::time::Instant::now();
+    let out = run(&s.agent("child", "a"), "bash", json!({"command":"touch x"})).await;
+    assert!(out.output.contains("timed out after 1s"), "{}", out.output);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let usage = s.session.control.journal.lock().unwrap().histories["child"]
+        .iter()
+        .filter_map(|event| match event {
+            HistoryEvent::Usage { usage } => usage.tokens.input_tokens,
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(usage, [1234]);
     s.session.shutdown().await.unwrap();
 }
