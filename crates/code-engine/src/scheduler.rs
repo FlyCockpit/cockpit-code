@@ -60,6 +60,13 @@ struct Entry {
     parent: Option<String>,
     parked: bool,
     inflight: bool,
+    /// Competes with its descendants for slots instead of yielding to them.
+    ahead: bool,
+}
+impl Entry {
+    fn eligible(&self) -> bool {
+        !self.parked && (self.ahead || self.blockers.is_empty())
+    }
 }
 #[derive(Default)]
 struct Queue {
@@ -228,6 +235,7 @@ impl Scheduler {
                 parent,
                 parked: false,
                 inflight: false,
+                ahead: false,
             },
         );
         q.fifo.push_back(id.clone());
@@ -240,6 +248,25 @@ impl Scheduler {
             scheduler: self.clone(),
             id,
         }
+    }
+    /// From now on `id` takes the next free slot rather than yielding to its descendants:
+    /// a user's message waits for its calls.
+    pub fn go_ahead(&self, id: &str) {
+        let id = self.key(id);
+        let mut q = self.shared.queue.lock().unwrap();
+        match q.entries.get_mut(&id) {
+            Some(entry) if !entry.ahead => {
+                entry.ahead = true;
+                if entry.held {
+                    return;
+                }
+            }
+            _ => return,
+        }
+        q.fifo.retain(|i| i != &id);
+        q.fifo.push_front(id);
+        drop(q);
+        self.shared.changed.notify_waiters();
     }
     /// Temporarily let an owner service a scope request ahead of its descendants.
     /// This yields reservations; the requester is parked only by an explicit wait.
@@ -438,7 +465,7 @@ impl Scheduler {
                 let target = entry.target.clone();
                 let display = entry.display.clone();
                 let kind = entry.kind;
-                let eligible = !entry.parked && entry.blockers.is_empty();
+                let eligible = entry.eligible();
                 if eligible && !q.fifo.iter().any(|i| i == id) {
                     q.fifo.push_back(id.into());
                 }
@@ -454,9 +481,7 @@ impl Scheduler {
                         (_, Kind::Review) => true,
                         _ => *at < position,
                     })
-                    .filter(|(_, e)| {
-                        !e.parked && e.blockers.is_empty() && e.target.overlaps(&target)
-                    })
+                    .filter(|(_, e)| e.eligible() && e.target.overlaps(&target))
                     .count();
                 let capacity = target
                     .0
@@ -501,7 +526,7 @@ impl Scheduler {
                 .entries
                 .get_mut(&key)
                 .ok_or_else(|| EngineError::bad("context reservation ended"))?;
-            if entry.held && entry.blockers.is_empty() && !entry.parked {
+            if entry.held && entry.eligible() {
                 entry.inflight = true;
                 return Ok(InFlight {
                     scheduler: self.clone(),

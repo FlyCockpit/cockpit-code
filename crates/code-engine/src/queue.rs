@@ -3,6 +3,7 @@ use crate::{Control, Session, State, schema::*};
 use code_config::QueueClass;
 use serde::{Deserialize, Serialize};
 use tokio::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct QueuedMessage {
@@ -157,6 +158,29 @@ impl Control {
         self.queue.lock().unwrap().entries.iter().any(|e| {
             e.message.agent == agent && (next_turn || e.message.class != QueueClass::NextTurn)
         })
+    }
+    /// Waits for `agent`'s context slot. A message for it stops it yielding to its
+    /// descendants for the rest of its run.
+    pub(crate) async fn acquire_boundary(
+        &self,
+        agent: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(), EngineError> {
+        let acquire = self.scheduler.acquire(agent, cancel);
+        tokio::pin!(acquire);
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.has_queued(agent, false) {
+                self.scheduler.go_ahead(agent);
+            }
+            tokio::select! {
+                biased;
+                result = &mut acquire => return result,
+                _ = &mut changed => {},
+            }
+        }
     }
     pub(crate) fn has_interrupt(&self, agent: &str) -> bool {
         self.queue

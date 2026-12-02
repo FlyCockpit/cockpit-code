@@ -2845,8 +2845,7 @@ async fn run(
         }
         state
             .control
-            .scheduler
-            .acquire(&state.agent_id, cancel)
+            .acquire_boundary(&state.agent_id, cancel)
             .await?;
         if !final_turn && state.control.discussing(&state.agent_id) {
             continue;

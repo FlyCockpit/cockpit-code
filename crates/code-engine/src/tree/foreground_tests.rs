@@ -78,9 +78,12 @@ struct Scene {
 }
 impl Scene {
     fn new(config: Value) -> Self {
-        let mut config = config;
+        Self::limited(config, usize::MAX)
+    }
+    /// A scene on a provider with `contexts` slots.
+    fn limited(mut config: Value, contexts: usize) -> Self {
         // Context slots are shared by every session of the process, by provider name,
-        // and a limit (the command default is 1) makes a parent yield to its children.
+        // and a limit makes a parent yield to its children.
         let provider = format!("p{}", uuid::Uuid::new_v4().simple());
         config["defaultModel"] = json!(format!("{provider}/m"));
         config["permissions"] = json!({"mode":"yolo"});
@@ -91,7 +94,7 @@ impl Scene {
         std::fs::create_dir_all(&providers).unwrap();
         std::fs::write(
             providers.join(format!("{provider}.json")),
-            json!({"type":"command","maxConcurrentContexts":usize::MAX,
+            json!({"type":"command","maxConcurrentContexts":contexts,
                 "command":{"argv":["sh","-c",ADAPTER,calls,"{messagesFile}"],"output":"jsonl"},
                 "models":{"m":{"capabilities":{"output":["text"],"tools":true}}}})
             .to_string(),
@@ -438,5 +441,47 @@ async fn a_message_reaches_a_root_waiting_on_parallel_children() {
     assert_eq!(call.count("CHAT"), 1);
     assert!(call.count("report-of-A") >= 1);
     call.text("all done");
+    scene.session.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_goes_ahead_of_children_sharing_one_context_slot() {
+    let scene = Scene::limited(steer_at_once(), 1);
+    let _turn = scene.session.send("ROOT-START");
+    scene
+        .call("ROOT-START", 1)
+        .await
+        .tools(&[task("a", "KID-A"), task("b", "KID-B")]);
+    let first = until("a child's call", || {
+        ["KID-A", "KID-B"]
+            .into_iter()
+            .find(|kid| scene.dir(kid, 1).join("reply").exists())
+    })
+    .await;
+    let child = scene.call(first, 1).await;
+    scene
+        .session
+        .queue_message("root", "CHAT", QueueClass::Steer)
+        .unwrap();
+    until("root at its boundary", || {
+        let j = scene.session.control.journal.lock().unwrap();
+        j.agents["root"].status.starts_with("queued").then_some(())
+    })
+    .await;
+    // The call in flight keeps the slot; then the message goes before both children.
+    child.tools(&[("look", "read", json!({"path":"missing"}))]);
+    let root = scene.call("ROOT-START", 2).await;
+    let second = if first == "KID-A" { "KID-B" } else { "KID-A" };
+    assert!(!scene.dir(first, 2).exists() && !scene.dir(second, 1).exists());
+    assert_eq!(root.count("CHAT"), 1);
+    // So do the turn's later calls: it can act on the message while children work.
+    root.tools(&[("list", "agents", json!({"action":"list"}))]);
+    scene.call(second, 1).await.text("report-of-second");
+    let (root, child) = tokio::join!(
+        async { scene.call("ROOT-START", 3).await.text("chatting") },
+        async { scene.call(first, 2).await.text("report-of-first") }
+    );
+    let ((), ()) = (root, child);
+    scene.finished(first, "done").await;
     scene.session.shutdown().await.unwrap();
 }
