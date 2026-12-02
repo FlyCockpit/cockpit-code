@@ -888,6 +888,7 @@ pub enum EngineEvent {
         agent_id: String,
         breadcrumb: String,
         model: String,
+        /// `queued` (waiting for its model slot), `started` or `finished`.
         phase: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         verdict: Option<String>,

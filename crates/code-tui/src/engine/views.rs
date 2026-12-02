@@ -376,6 +376,8 @@ pub enum UiEvent {
     SafetyReview {
         call_id: String,
         model: String,
+        /// Waiting for its model slot.
+        queued: bool,
         result: Option<(bool, String, String)>,
         elapsed: Option<std::time::Duration>,
     },

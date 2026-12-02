@@ -1340,7 +1340,9 @@ impl AcpSession {
                 elapsed_ms,
                 ..
             } => {
-                let note = if phase == "started" {
+                let note = if phase == "queued" {
+                    format!("Reviewing with {model}: queued…")
+                } else if phase == "started" {
                     format!("Reviewing with {model}…")
                 } else if verdict.as_deref() == Some("timeout") {
                     format!("Safety review ({model}): {}", reason.unwrap_or_default())

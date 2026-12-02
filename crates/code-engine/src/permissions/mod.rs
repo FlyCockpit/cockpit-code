@@ -90,6 +90,8 @@ pub(crate) struct SessionGate {
     libraries: Mutex<crate::reviewer::Libraries>,
     prechecks: Mutex<HashMap<CallKey, (String, Review)>>,
     final_checks: Mutex<BTreeSet<CallKey>>,
+    /// Files outside the session root whose read was judged safe.
+    safe_reads: Mutex<HashMap<SafeRead, String>>,
 }
 impl SessionGate {
     /// Some means a proven artifact read. An artifact write always fails before mode/grants.
@@ -145,6 +147,7 @@ impl SessionGate {
             libraries: Mutex::default(),
             prechecks: Mutex::default(),
             final_checks: Mutex::default(),
+            safe_reads: Mutex::default(),
         }
     }
 }
@@ -672,6 +675,12 @@ type Review = std::result::Result<SafetyVerdict, ReviewFailure>;
 /// Why a review gave no verdict, in the words the agent or user sees.
 #[derive(Clone, Debug)]
 struct ReviewFailure(String);
+/// An agent and a file it may keep reading while the file stays unchanged.
+type SafeRead = (String, PathBuf);
+fn safe_read(op: &PreparedOperation) -> Option<SafeRead> {
+    let path = op.target.as_ref().filter(|path| !credential_path(path))?;
+    (op.call.name == "read").then(|| (op.agent_id.clone(), path.clone()))
+}
 /// Call ids come from providers and may repeat across agents.
 type CallKey = (String, String, String);
 fn call_key(op: &PreparedOperation) -> CallKey {
@@ -707,7 +716,25 @@ impl SessionGate {
         }
         let root = self.control.journal.lock().unwrap().header.cwd.clone();
         let root = std::fs::canonicalize(&root).unwrap_or(root);
-        proven_reads::file(op, &root) || proven_reads::shell(op, &root)
+        proven_reads::file(op, &root)
+            || proven_reads::shell(op, &root)
+            || safe_read(op).is_some_and(|key| {
+                let seen = self.safe_reads.lock().unwrap().get(&key).cloned();
+                seen.is_some() && seen == crate::subscriptions::file_signature(&key.1)
+            })
+    }
+    /// The next pages of a file judged safe to read need no review, until it
+    /// changes. `before` is its signature when the review began.
+    fn remember_safe_read(&self, op: &PreparedOperation, before: Option<String>) {
+        if let Some(key) = safe_read(op)
+            && let Some(before) = before
+        {
+            let mut reads = self.safe_reads.lock().unwrap();
+            if reads.len() >= 256 {
+                reads.clear();
+            }
+            reads.insert(key, before);
+        }
     }
     /// Keeps the review of `op` for its authorization.
     fn remember(&self, op: &PreparedOperation, review: Review) {
@@ -732,19 +759,22 @@ impl SessionGate {
                     phase: phase.into(),
                     verdict,
                     reason,
-                    elapsed_ms: (phase != "started").then(|| started.elapsed().as_millis() as u64),
+                    elapsed_ms: (phase == "finished").then(|| started.elapsed().as_millis() as u64),
                 },
             );
         };
-        review("started", None, None);
+        review("queued", None, None);
+        let running = std::sync::Once::new();
+        let on_start = || running.call_once(|| review("started", None, None));
         let safety_only = self.final_checks.lock().unwrap().contains(&call_key(op));
         // Everything a review waits for counts: project guidance, the model's
         // slot and every request. Dropping the review at the deadline kills a
         // command provider's process group.
         let limit = self.review_timeout();
+        let before = safe_read(op).and_then(|(_, p)| crate::subscriptions::file_signature(&p));
         let result = tokio::time::timeout(
             limit,
-            self.sidecar_request(op, cancel, id.as_deref(), safety_only),
+            self.sidecar_request(op, cancel, id.as_deref(), safety_only, &on_start),
         )
         .await;
         let timed_out = || format!("safety review timed out after {}s", limit.as_secs());
@@ -754,6 +784,9 @@ impl SessionGate {
             Err(_) => (Some("timeout".into()), timed_out()),
         };
         review("finished", verdict, Some(reason));
+        if matches!(&result, Ok(Ok(v)) if matches!(v.verdict, Verdict::Safe)) {
+            self.remember_safe_read(op, before);
+        }
         match result {
             Ok(result) => result.map_err(|_| ReviewFailure("safety model unavailable".into())),
             Err(_) => Err(ReviewFailure(timed_out())),
@@ -769,6 +802,7 @@ impl SessionGate {
         cancel: &CancellationToken,
         id: Option<&str>,
         safety_only: bool,
+        started: &(dyn Fn() + Sync),
     ) -> Result<SafetyVerdict> {
         let snapshot = self.config.lock().unwrap().clone();
         let id = id.ok_or_else(|| anyhow::anyhow!("safety model unavailable"))?;
@@ -844,6 +878,7 @@ impl SessionGate {
                 context,
                 &op.agent_id,
                 safety_only,
+                started,
                 cancel,
             ) => verdict?,
         };

@@ -1847,11 +1847,12 @@ impl App {
             UiEvent::SafetyReview {
                 call_id,
                 model,
+                queued,
                 result,
                 elapsed,
             } => {
                 let label = self.model_label(Some(&model));
-                self.transcript.review(&call_id, label, result, elapsed);
+                self.transcript.review(&call_id, label, queued, result, elapsed);
             }
             UiEvent::ToolEnd {
                 id,
@@ -2317,6 +2318,7 @@ impl App {
             UiEvent::SafetyReview {
                 call_id,
                 model,
+                queued,
                 result,
                 elapsed,
             } => {
@@ -2324,7 +2326,7 @@ impl App {
                     .catalog
                     .get(&model)
                     .map_or(model.clone(), |m| m.label.clone());
-                tr.review(&call_id, label, result, elapsed);
+                tr.review(&call_id, label, queued, result, elapsed);
             }
             UiEvent::ToolEnd {
                 id,

@@ -145,6 +145,12 @@ fn reads_only(
             if program == "git" && !same_repository(cwd, agent_cwd, root) {
                 return false;
             }
+            // `git branch` with an operand creates or changes one.
+            if program == "git" && c.args.first().is_some_and(|arg| arg == "branch") {
+                return c.args[1..]
+                    .iter()
+                    .all(|arg| BRANCH_LISTING.contains(&arg.as_str()));
+            }
             static_simple(c, cwd, readable)
                 && (program != "rg" || search_is_clean(c, cwd, agent_cwd))
         }
@@ -177,6 +183,18 @@ fn prints_lines(
                     .is_ok_and(|path| readable(&path))
         })
 }
+
+/// Options of `git branch` that only list.
+const BRANCH_LISTING: &[&str] = &[
+    "-a",
+    "-r",
+    "-v",
+    "-vv",
+    "-l",
+    "--list",
+    "--all",
+    "--show-current",
+];
 
 /// `-` and letters of `allowed` only.
 fn letters(arg: &str, allowed: &str) -> bool {

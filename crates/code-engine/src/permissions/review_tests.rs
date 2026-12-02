@@ -472,6 +472,7 @@ fn read_only_lists_are_proven() {
         "cd sub; cat x 2>/dev/null || echo none".to_owned(),
         "git log --oneline -5 | head -3".to_owned(),
         "git log | head".to_owned(),
+        "git branch -a -vv; git branch --show-current".to_owned(),
         "git status --porcelain; git diff --stat".to_owned(),
         "git show -n1 --name-status 2>&1 | tail -20".to_owned(),
         "grep -n pat ../f.txt | sort -rn | uniq -c | wc -l".to_owned(),
@@ -584,6 +585,9 @@ fn anything_not_proven_read_only_fails_closed() {
         "git --paginate log".to_owned(),
         "git commit".to_owned(),
         "git branch x".to_owned(),
+        "git branch -a x".to_owned(),
+        "git branch -D x".to_owned(),
+        "git branch -v --edit-description".to_owned(),
         "sed -n 1p -i ../f.txt".to_owned(),
         "sed -n '1,2p;w out' ../f.txt".to_owned(),
         "sed -n 1e ../f.txt".to_owned(),
@@ -810,5 +814,45 @@ async fn waiting_for_a_model_slot_counts_against_the_deadline() {
         out.output
     );
     assert_eq!(s.reviews(), 0);
+    s.session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn pages_of_one_unchanged_outside_file_are_reviewed_once() {
+    let s = Reviewed::new(Setup::default());
+    let (tools, other) = (s.agent("child", "a"), s.agent("other", "a"));
+    let outside = s.temp.path().canonicalize().unwrap().join("outside.txt");
+    std::fs::write(&outside, "one\ntwo\n").unwrap();
+    let page = |offset: usize| json!({"path":outside, "offset":offset, "limit":1});
+    for offset in [1, 2] {
+        assert!(!run(&tools, "read", page(offset)).await.is_error);
+        assert_eq!(s.reviews(), 1);
+    }
+    // Another agent, another tool and a changed file are reviewed again.
+    run(&other, "read", page(1)).await;
+    assert_eq!(s.reviews(), 2);
+    run(&tools, "grep", json!({"pattern":"o", "path":outside})).await;
+    assert_eq!(s.reviews(), 3);
+    std::fs::write(&outside, "changed\n").unwrap();
+    run(&tools, "read", page(1)).await;
+    assert_eq!(s.reviews(), 4);
+    s.session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_reviewer_that_only_reads_is_stopped() {
+    let s = Reviewed::new(Setup {
+        script: r#"printf '%s\n' '{"type":"tool_call","id":"r","name":"read","arguments":{"path":"a.txt"}}' '{"type":"done","stopReason":"tool_use"}'; exit 0"#,
+        ..Default::default()
+    });
+    std::fs::write(s.root.join("a/a.txt"), "a\n").unwrap();
+    let out = run(&s.agent("child", "a"), "bash", json!({"command":"touch x"})).await;
+    assert!(
+        out.output.contains("safety model unavailable"),
+        "{}",
+        out.output
+    );
+    // Three rounds of reads, then one chance to answer.
+    assert_eq!(s.reviews(), 4);
     s.session.shutdown().await.unwrap();
 }

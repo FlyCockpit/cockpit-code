@@ -276,7 +276,8 @@ pub(super) fn translate(event: EngineEvent) -> Option<UiEvent> {
             call_id,
             model,
             elapsed: elapsed_ms.map(std::time::Duration::from_millis),
-            result: (phase != "started").then(|| {
+            queued: phase == "queued",
+            result: (phase == "finished").then(|| {
                 let verdict = verdict.unwrap_or_else(|| "error".into());
                 (verdict == "safe", verdict, reason.unwrap_or_default())
             }),

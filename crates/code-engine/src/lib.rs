@@ -179,23 +179,39 @@ impl Control {
         request: &model::PreparedRequest,
         cancel: &CancellationToken,
     ) -> Result<model::Completion, EngineError> {
+        let (owner, display) = Self::auxiliary_owner(request);
+        let _slot = self
+            .scheduler
+            .short_named(&owner, &display, model, cancel)
+            .await?;
+        self.check_owner()?;
+        self.auxiliary_unscheduled(model, request, cancel).await
+    }
+    /// One request of a safety review; `started` runs once it has its slot.
+    async fn review_request(
+        &self,
+        model: &model::Model,
+        request: &model::PreparedRequest,
+        started: &(dyn Fn() + Sync),
+        cancel: &CancellationToken,
+    ) -> Result<model::Completion, EngineError> {
+        let (owner, display) = Self::auxiliary_owner(request);
+        let _slot = self
+            .scheduler
+            .review(&owner, &display, model, cancel)
+            .await?;
+        started();
+        self.auxiliary_unscheduled(model, request, cancel).await
+    }
+    /// The agent an auxiliary request yields for, and its name in the queue.
+    fn auxiliary_owner(request: &model::PreparedRequest) -> (String, String) {
         let owner = scopes::execution_owner(&request.agent_id);
         let display = if owner == request.agent_id {
             request.agent_id.clone()
         } else {
             format!("scope-aux:{}", request.agent_id)
         };
-        let _slot = if request.kind == "safety" {
-            self.scheduler
-                .review(&owner, &display, model, cancel)
-                .await?
-        } else {
-            self.scheduler
-                .short_named(&owner, &display, model, cancel)
-                .await?
-        };
-        self.check_owner()?;
-        self.auxiliary_unscheduled(model, request, cancel).await
+        (owner, display)
     }
     async fn auxiliary_unscheduled(
         &self,

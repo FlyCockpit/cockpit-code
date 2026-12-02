@@ -481,7 +481,11 @@ pub(super) fn render_tool(
             .unwrap_or_default();
         match &r.result {
             None => tail.push(Span::styled(
-                format!("  reviewing with {}…", r.model),
+                if r.queued {
+                    format!("  review queued for {}…", r.model)
+                } else {
+                    format!("  reviewing with {}…", r.model)
+                },
                 Style::default().fg(t.link),
             )),
             Some((true, _, _)) => tail.push(Span::styled(
@@ -1124,6 +1128,33 @@ pub(super) fn full_output(output: &str) -> Option<(u64, u64, std::path::PathBuf)
 mod tests {
     use super::*;
     use crate::transcript::Transcript;
+
+    #[test]
+    fn a_review_shows_its_queue_wait_latency_and_timeout() {
+        let shown = |queued, result: Option<(bool, &str, &str)>, secs: Option<f64>| {
+            let mut tr = Transcript::default();
+            let args = serde_json::json!({"command": "make"});
+            tr.tool_start("call".into(), "bash".into(), args);
+            let result = result.map(|(safe, v, r)| (safe, v.to_string(), r.to_string()));
+            let elapsed = secs.map(Duration::from_secs_f64);
+            assert!(tr.review("call", "m".into(), queued, result, elapsed));
+            let last = tr.len() - 1;
+            let rows = tr[last].render(120, 0);
+            rows.lines.iter().map(|l| l.to_string()).collect::<String>()
+        };
+        assert!(shown(true, None, None).contains("review queued for m…"));
+        assert!(shown(false, None, None).contains("reviewing with m…"));
+        let safe = shown(false, Some((true, "safe", "fine")), Some(4.2));
+        assert!(safe.contains("✓ safe · reviewed in 4.2s"), "{safe}");
+        let unsafe_ = shown(false, Some((false, "unsafe", "no")), Some(0.3));
+        assert!(
+            unsafe_.contains("unsafe: no · reviewed in 300ms"),
+            "{unsafe_}"
+        );
+        let late = shown(false, Some((false, "timeout", "x")), Some(60.0));
+        assert!(late.contains("✗ review timed out"), "{late}");
+        assert!(!late.contains("reviewing"), "{late}");
+    }
 
     #[test]
     fn criteria_ids_render_on_character_boundaries() {

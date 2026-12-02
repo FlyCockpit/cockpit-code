@@ -312,7 +312,7 @@ impl View {
                 verdict,
                 model,
                 ..
-            } if agent.is_some() && phase != "started" => {
+            } if agent.is_some() && phase == "finished" => {
                 let (id, crumb) = agent.unwrap();
                 if let Some(task) = task_of(self, id) {
                     let line = format!(

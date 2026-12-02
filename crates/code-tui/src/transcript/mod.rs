@@ -49,6 +49,8 @@ pub struct ChildLink {
 #[derive(Clone)]
 pub struct Review {
     pub model: String,
+    /// Waiting for its model slot.
+    pub queued: bool,
     /// None while the review runs; then (safe, verdict, reason).
     pub result: Option<(bool, String, String)>,
     /// How long the finished review took.
@@ -797,6 +799,7 @@ impl Transcript {
         &mut self,
         id: &str,
         model: String,
+        queued: bool,
         result: Option<(bool, String, String)>,
         elapsed: Option<Duration>,
     ) -> bool {
@@ -811,6 +814,7 @@ impl Transcript {
         e.update_tool(|t| {
             t.review = Some(Review {
                 model,
+                queued,
                 result,
                 elapsed,
             });
