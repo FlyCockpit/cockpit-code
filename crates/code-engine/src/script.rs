@@ -37,8 +37,12 @@ impl Default for ScriptLimits {
 }
 #[derive(Debug)]
 pub enum ScriptProgress {
-    Call { tool: String, args: Value },
-    Complete(Value),
+    Call {
+        tool: String,
+        args: Value,
+    },
+    /// The final value, or why it has no JSON form.
+    Complete(Result<Value>),
 }
 /// A backend owns the suspended VM. All host calls are serviced outside this trait.
 /// No backend may invoke tools, filesystem or network directly.
@@ -98,9 +102,55 @@ impl PrintWriterCallback for Printer<'_> {
         Ok(())
     }
 }
-fn json_value(value: ObjectRef<'_>, depth: usize) -> Result<Value> {
+const JSON_HINT: &str = "None or a JSON-compatible value (dict, list, str, number, bool)";
+/// Why a script value is not JSON, and where inside the value.
+struct NotJson {
+    path: String,
+    what: String,
+}
+impl NotJson {
+    fn new(what: impl Into<String>) -> Self {
+        Self {
+            path: String::new(),
+            what: what.into(),
+        }
+    }
+    fn inside(mut self, key: impl std::fmt::Display) -> Self {
+        self.path.insert_str(0, &format!("[{key}]"));
+        self
+    }
+    fn final_value(self) -> anyhow::Error {
+        let Self { path, what } = self;
+        if path.is_empty() {
+            return anyhow::anyhow!(
+                "the script's final expression evaluated to {what}, which can't be returned; end with {JSON_HINT}"
+            );
+        }
+        anyhow::anyhow!(
+            "the script's final expression evaluated to a value containing {what} at {path}, which can't be returned; end with {JSON_HINT}"
+        )
+    }
+    fn argument(self, tool: &str, argument: impl std::fmt::Display) -> anyhow::Error {
+        let Self { path, what } = self;
+        anyhow::anyhow!(
+            "{tool} argument {argument}{path} is {what}, which can't be passed to a tool; pass {JSON_HINT}"
+        )
+    }
+}
+fn describe(value: ObjectRef<'_>) -> String {
+    match value.type_name() {
+        "function" | "builtin_function_or_method" => "a function".into(),
+        // Values without a host form (script functions, iterators) arrive as their repr.
+        "repr" if value.py_repr().contains("<function") => "a function".into(),
+        "repr" => "an object without a JSON form".into(),
+        "cycle" => "a cyclic value".into(),
+        "type" => "a class".into(),
+        name => format!("a value of type {name}"),
+    }
+}
+fn json_value(value: ObjectRef<'_>, depth: usize) -> Result<Value, NotJson> {
     if depth > 64 {
-        bail!("script value is cyclic or exceeds 64 levels");
+        return Err(NotJson::new("a cyclic value or more than 64 levels"));
     }
     if value.type_name() == "NoneType" {
         return Ok(Value::Null);
@@ -113,21 +163,28 @@ fn json_value(value: ObjectRef<'_>, depth: usize) -> Result<Value> {
     }
     if let Some(v) = value.as_float() {
         if !v.is_finite() {
-            bail!("script values must be finite JSON numbers");
+            return Err(NotJson::new("a number that is not finite"));
         }
         return Ok(json!(v));
     }
     if let Some(v) = value.as_str() {
         return Ok(json!(v));
     }
-    if let Some(pairs) = value.pairs() {
+    // Class types and modules also have pairs: their attributes.
+    if !matches!(value.type_name(), "type" | "module")
+        && let Some(pairs) = value.pairs()
+    {
         let mut out = serde_json::Map::new();
         for (k, v) in pairs {
+            let key = k.as_str().ok_or_else(|| {
+                NotJson::new(format!(
+                    "a dict with the non-string key {}",
+                    k.py_repr().chars().take(80).collect::<String>()
+                ))
+            })?;
             out.insert(
-                k.as_str()
-                    .ok_or_else(|| anyhow::anyhow!("tool arguments require string dict keys"))?
-                    .into(),
-                json_value(v, depth + 1)?,
+                key.into(),
+                json_value(v, depth + 1).map_err(|e| e.inside(json!(key)))?,
             );
         }
         return Ok(Value::Object(out));
@@ -136,11 +193,12 @@ fn json_value(value: ObjectRef<'_>, depth: usize) -> Result<Value> {
         return Ok(Value::Array(
             items
                 .into_iter()
-                .map(|v| json_value(v, depth + 1))
-                .collect::<Result<_>>()?,
+                .enumerate()
+                .map(|(n, v)| json_value(v, depth + 1).map_err(|e| e.inside(n)))
+                .collect::<Result<_, _>>()?,
         ));
     }
-    bail!("script value {} is not JSON-compatible", value.type_name())
+    Err(NotJson::new(describe(value)))
 }
 fn monty_value(value: Value) -> MontyObject {
     match value {
@@ -232,8 +290,7 @@ impl MontyRuntime {
             match progress {
                 RunProgress::Complete(value) => {
                     return Ok(ScriptProgress::Complete(
-                        json_value(value.as_ref(), 0)
-                            .unwrap_or_else(|_| json!(value.as_ref().py_repr())),
+                        json_value(value.as_ref(), 0).map_err(NotJson::final_value),
                     ));
                 }
                 RunProgress::FunctionCall(call) if self.blocked_dir(&call.function_name) => {
@@ -255,17 +312,17 @@ impl MontyRuntime {
                     }
                     let mut args = serde_json::Map::new();
                     for (k, v) in call.args.kwargs() {
-                        args.insert(
-                            k.as_str()
-                                .ok_or_else(|| anyhow::anyhow!("keyword name must be a string"))?
-                                .into(),
-                            json_value(v, 0)?,
-                        );
+                        let key = k
+                            .as_str()
+                            .ok_or_else(|| anyhow::anyhow!("keyword name must be a string"))?;
+                        let value = json_value(v, 0).map_err(|e| e.argument(&tool, key))?;
+                        args.insert(key.into(), value);
                     }
                     let positional = call
                         .args
                         .args()
-                        .map(|v| json_value(v, 0))
+                        .enumerate()
+                        .map(|(n, v)| json_value(v, 0).map_err(|e| e.argument(&tool, n + 1)))
                         .collect::<Result<Vec<_>>>()?;
                     if !positional.is_empty() {
                         let keys: &[&str] = match tool.as_str() {
@@ -508,6 +565,13 @@ impl State {
             active_model: self.active_model.clone(),
         }
     }
+    /// Guidance for writes a script made outlives the script's error.
+    fn append_guidance(&self, text: &mut String) {
+        for notice in self.guidance_notices.lock().unwrap().drain(..) {
+            text.push('\n');
+            text.push_str(&notice);
+        }
+    }
     /// A nested script run whose tool calls report `call_id` as their parent call.
     fn for_script_call(&self, job_id: Option<String>, call_id: &str) -> Self {
         let mut nested = self.for_script(job_id.clone());
@@ -614,14 +678,24 @@ pub(crate) async fn execute(
             } else {
                 "failed"
             };
-            let report = result.unwrap_or_else(|e| format!("Error: {e}"));
+            let mut report = result.unwrap_or_else(|e| format!("Error: {e}"));
+            nested.append_guidance(&mut report);
             let _ = control.finish_job(&worker.id, status, report, None);
         });
         *job.task.lock().await = Some(task);
         Ok(json!({"jobId":job.id,"status":"running"}).to_string())
     } else {
         let nested = state.for_script_call(state.job_id.clone(), &call.id);
-        run(&nested, code, limits, cancel, barrier, tx, None).await
+        let mut result = run(&nested, code, limits, cancel, barrier, tx, None).await;
+        if let Err(error) = &mut result {
+            if state.script_depth > 0 {
+                let notices = std::mem::take(&mut *nested.guidance_notices.lock().unwrap());
+                state.guidance_notices.lock().unwrap().extend(notices);
+            } else {
+                nested.append_guidance(&mut error.message);
+            }
+        }
+        result
     }
 }
 async fn run(
@@ -712,13 +786,13 @@ async fn run(
             return Err(EngineError::cancelled());
         }
         match progress {
-            Err(e) => {
+            Err(e) | Ok(ScriptProgress::Complete(Err(e))) => {
                 return Err(EngineError::bad(format!(
                     "{e}\n{}",
                     tools::cap(&output.text)
                 )));
             }
-            Ok(ScriptProgress::Complete(value)) => {
+            Ok(ScriptProgress::Complete(Ok(value))) => {
                 if let Some(job) = &output.job {
                     let _ = job.append(format!("\nResult: {value}\n").as_bytes());
                 }
@@ -1292,6 +1366,139 @@ mod tests {
             for code in ["tools.list(limit=3)", "tools.list('read')"] {
                 assert!(run_code(&state, code).await.is_err(), "{code}");
             }
+        }
+        session.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn non_json_values_say_what_they_are_and_what_to_do() {
+        let (temp, store) = crate::test_support::store(json!({}));
+        let session =
+            crate::Session::create(store, temp.path().to_owned(), Default::default()).unwrap();
+        {
+            let state = session.state.lock().await;
+            let hint = "end with None or a JSON-compatible value (dict, list, str, number, bool)";
+            for (code, what) in [
+                ("read", "evaluated to a function, which can't be returned"),
+                (
+                    "def f():\n    pass\nf",
+                    "evaluated to a function, which can't be returned",
+                ),
+                (
+                    "lambda: 1",
+                    "evaluated to a function, which can't be returned",
+                ),
+                ("len", "evaluated to a function, which can't be returned"),
+                ("iter([1])", "evaluated to an object without a JSON form,"),
+                ("b'x'", "evaluated to a value of type bytes,"),
+                ("type(tools)", "evaluated to a class,"),
+                ("x = []\nx.append(x)\nx", "a cyclic value"),
+                ("float('nan')", "evaluated to a number that is not finite,"),
+                (
+                    "{'a': [1, read]}",
+                    "evaluated to a value containing a function at [\"a\"][1], which",
+                ),
+                (
+                    "{1: 'x'}",
+                    "evaluated to a dict with the non-string key 1, which",
+                ),
+                (
+                    "{'a': {1: 'x'}}",
+                    "containing a dict with the non-string key 1 at [\"a\"], which",
+                ),
+            ] {
+                let error = run_code(&state, &format!("print('before')\n{code}"))
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error.starts_with("the script's final expression"),
+                    "{error}"
+                );
+                assert!(error.contains(what), "{code}: {error}");
+                assert!(error.contains(hint), "{code}: {error}");
+                assert!(error.ends_with("\nbefore\n"), "{code}: {error}");
+            }
+            for (code, what) in [
+                ("read(path=read)", "read argument path is a function,"),
+                (
+                    "grep(pattern='x', path=[1, len])",
+                    "grep argument path[1] is a function,",
+                ),
+                (
+                    "tools.describe(len)",
+                    "tools.describe argument 1 is a function,",
+                ),
+            ] {
+                let error = run_code(&state, &format!("print('before')\n{code}"))
+                    .await
+                    .unwrap_err();
+                assert!(error.contains(what), "{code}: {error}");
+                assert!(
+                    error.contains("pass None or a JSON-compatible value"),
+                    "{error}"
+                );
+                assert!(error.ends_with("\nbefore\n"), "{code}: {error}");
+            }
+            let ok = run_code(&state, "{'a': [1, 2.5, None, True, (1, 2)]}")
+                .await
+                .unwrap();
+            assert_eq!(ok["value"], json!({"a":[1,2.5,null,true,[1,2]]}));
+        }
+        session.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_fork_keeps_its_own_errors_and_its_recorded_call() {
+        let temp = tempfile::tempdir().unwrap();
+        let reader = crate::read_only::ReadOnly::new(temp.path().to_owned());
+        let functions = [crate::hidden_fork::ForkFunction {
+            name: "record".into(),
+            description: String::new(),
+            call: Arc::new(|_, _| Ok(json!({}))),
+        }];
+        let run = async |code: &str| {
+            reader
+                .fork_script(
+                    &json!({"code":code}),
+                    0,
+                    &functions,
+                    &CancellationToken::new(),
+                )
+                .await
+                .map_err(|e| e.message)
+        };
+        let (output, called) = run("record()\nrecord").await.unwrap();
+        assert!(called && output.contains("\"value\":null"), "{output}");
+        let error = run("print('before')\nrecord").await.unwrap_err();
+        assert!(error.contains("evaluated to a function"), "{error}");
+        assert!(error.ends_with("\nbefore\n"), "{error}");
+        let error = run("print('before')\nread(path=read)").await.unwrap_err();
+        assert!(
+            error.contains("read argument path is a function"),
+            "{error}"
+        );
+        assert!(error.ends_with("\nbefore\n"), "{error}");
+        let error = run("dir()").await.unwrap_err();
+        assert!(!error.contains("tools.list"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn script_errors_keep_guidance_notices() {
+        let (temp, store) = crate::test_support::store(json!({}));
+        let session =
+            crate::Session::create(store, temp.path().to_owned(), Default::default()).unwrap();
+        {
+            let state = session.state.lock().await;
+            let nested = state.for_script(None);
+            nested
+                .guidance_notices
+                .lock()
+                .unwrap()
+                .push("notice".into());
+            let mut text = "error".to_owned();
+            nested.append_guidance(&mut text);
+            assert_eq!(text, "error\nnotice");
+            assert!(nested.guidance_notices.lock().unwrap().is_empty());
         }
         session.shutdown().await.unwrap();
     }

@@ -324,7 +324,14 @@ impl ReadOnly {
                 return Err(EngineError::cancelled());
             }
             match progress {
+                Ok(ScriptProgress::Complete(Err(error))) if !called => {
+                    return Err(EngineError::bad(format!(
+                        "{error}\n{}",
+                        String::from_utf8_lossy(&output.0)
+                    )));
+                }
                 Ok(ScriptProgress::Complete(value)) => {
+                    let value = value.unwrap_or(Value::Null);
                     return Ok((
                         json!({"stdout":String::from_utf8_lossy(&output.0),"value":value})
                             .to_string(),
@@ -374,7 +381,12 @@ impl ReadOnly {
                     .await
                     .map_err(|e| EngineError::bad(e.to_string()))?;
                 }
-                Err(error) => return Err(EngineError::bad(format!("{error}. {ALLOWED}"))),
+                Err(error) => {
+                    return Err(EngineError::bad(format!(
+                        "{error}. {ALLOWED}\n{}",
+                        String::from_utf8_lossy(&output.0)
+                    )));
+                }
             }
         }
         Err(EngineError::bad(format!(

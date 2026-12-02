@@ -532,6 +532,8 @@ impl HiddenFork {
                 }
                 match progress {
                     Ok(ScriptProgress::Complete(value)) if called => {
+                        // The function already ran; a value without a JSON form is not a failure.
+                        let value = value.unwrap_or(Value::Null);
                         return Ok(if capture {
                             json!({"stdout":String::from_utf8_lossy(&output.bytes),"value":value})
                         } else {
