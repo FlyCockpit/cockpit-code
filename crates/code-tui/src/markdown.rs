@@ -181,9 +181,10 @@ struct Emitter {
     current: Vec<Span<'static>>,
     style_stack: Vec<Style>,
     code: Option<Highlighter>,
-    in_block_quote: bool,
+    quote: Option<Quote>,
     list_stack: Vec<Option<u64>>,
-    /// Hanging indent (indent + marker width) of each open list item.
+    /// Hanging indent (indent + marker width) of each open list item, inside
+    /// the quote for items opened in one.
     item_hangs: Vec<usize>,
     /// The next flushed line starts with its item's marker.
     item_first: bool,
@@ -196,6 +197,17 @@ struct Emitter {
     table: Option<TableState>,
     /// The open link: its target and the text seen so far.
     link: Option<(String, String)>,
+}
+
+/// The outermost open block quote: its bar starts every row inside it.
+struct Quote {
+    /// The bar, under the text of the item the quote sits in.
+    bar: Vec<Span<'static>>,
+    /// Quotes open inside it, which share its bar.
+    nested: usize,
+    /// Lists and items open around it.
+    lists: usize,
+    items: usize,
 }
 
 #[derive(Default)]
@@ -282,7 +294,7 @@ impl Emitter {
             }
             Tag::BlockQuote(_) => {
                 self.flush_line();
-                self.in_block_quote = true;
+                self.open_quote();
             }
             Tag::CodeBlock(kind) => {
                 self.flush_line();
@@ -301,7 +313,7 @@ impl Emitter {
                     meta.buttons
                         .push((x as u16, (x + b.label().width()) as u16, b));
                 }
-                self.lines.push((Line::from(spans), meta));
+                self.push(Line::from(spans), meta);
                 self.codes.push(String::new());
                 self.code = Some(Highlighter::new(&lang));
             }
@@ -349,7 +361,8 @@ impl Emitter {
             }
             Tag::Item => {
                 self.flush_line();
-                let depth = self.list_stack.len().saturating_sub(1);
+                let outside = self.quote.as_ref().map_or(0, |q| q.lists);
+                let depth = self.list_stack.len().saturating_sub(outside + 1);
                 let indent = "  ".repeat(depth);
                 let marker = match self.list_stack.last_mut() {
                     Some(Some(n)) => {
@@ -392,8 +405,8 @@ impl Emitter {
                 self.flush_line_then_blank();
             }
             TagEnd::BlockQuote(_) => {
-                self.in_block_quote = false;
-                self.flush_line_then_blank();
+                self.flush_line();
+                self.close_quote();
             }
             TagEnd::CodeBlock => {
                 self.flush_line();
@@ -403,11 +416,7 @@ impl Emitter {
             TagEnd::List(_) => {
                 self.list_stack.pop();
                 self.list_widths.pop();
-                if self.list_stack.is_empty() {
-                    self.flush_line_then_blank();
-                } else {
-                    self.flush_line();
-                }
+                self.flush_line_then_blank();
             }
             TagEnd::Table => {
                 if let Some(table) = self.table.take() {
@@ -482,19 +491,24 @@ impl Emitter {
             }
             let t = theme();
             let gutter = Span::styled("│ ", Style::default().fg(t.dim));
-            for raw in s.split_inclusive('\n') {
-                let line = raw.strip_suffix('\n').unwrap_or(raw);
-                let expanded = expand_tabs(line, 0);
-                let mut spans = vec![gutter.clone()];
-                spans.extend(hl.line(&expanded, Style::default()));
+            let rows: Vec<Vec<Span>> = s
+                .split_inclusive('\n')
+                .map(|raw| {
+                    let line = raw.strip_suffix('\n').unwrap_or(raw);
+                    let mut spans = vec![gutter.clone()];
+                    spans.extend(hl.line(&expand_tabs(line, 0), Style::default()));
+                    spans
+                })
+                .collect();
+            for spans in rows {
                 // A wrapped code line keeps the fence gutter.
-                self.lines.push((
+                self.push(
                     Line::from(spans),
                     Meta {
                         cont: vec![gutter.clone()],
                         ..Meta::gutter(2)
                     },
-                ));
+                );
             }
             return;
         }
@@ -537,14 +551,14 @@ impl Emitter {
 
     fn horizontal_rule(&mut self) {
         self.flush_line();
-        let w = self.width.clamp(1, 40);
-        self.lines.push((
+        let w = self.width.saturating_sub(self.bar_width()).clamp(1, 40);
+        self.push(
             Line::from(Span::styled(
                 "─".repeat(w),
                 Style::default().fg(theme().rule),
             )),
             Meta::skip(),
-        ));
+        );
         self.blank();
     }
 
@@ -585,10 +599,8 @@ impl Emitter {
         if column_count == 0 {
             return;
         }
-        // A table inside a block quote keeps the quote bar on every row.
-        let bar = if self.in_block_quote { 2 } else { 0 };
-        let widths = table_column_widths(&table, column_count, self.width.saturating_sub(bar));
-        let first = self.lines.len();
+        let available = self.width.saturating_sub(self.bar_width());
+        let widths = table_column_widths(&table, column_count, available);
         self.push_border("┌", "┬", "┐", &widths);
         for (idx, row) in table.rows.iter().enumerate() {
             if idx > 0 && !table.rows[idx - 1].is_header {
@@ -600,13 +612,6 @@ impl Emitter {
             }
         }
         self.push_border("└", "┴", "┘", &widths);
-        if bar > 0 {
-            let quote = Span::styled("▌ ", Style::default().fg(theme().fog));
-            for (line, meta) in &mut self.lines[first..] {
-                line.spans.insert(0, quote.clone());
-                meta.gutter += 2;
-            }
-        }
         if self.buttons {
             let t = theme();
             let n = self.tables.len().saturating_sub(1);
@@ -628,7 +633,7 @@ impl Emitter {
                     .map(|&(a, b, x)| (a + used as u16, b + used as u16, x))
                     .collect();
             } else {
-                self.lines.push(row);
+                self.push(row.0, row.1);
             }
         }
     }
@@ -643,10 +648,10 @@ impl Emitter {
                 junction
             });
         }
-        self.lines.push((
+        self.push(
             Line::from(Span::styled(text, Style::default().fg(theme().rule))),
             Meta::skip(),
-        ));
+        );
     }
 
     /// A blank line between body rows: a row whose tallest cell fills every
@@ -658,7 +663,7 @@ impl Emitter {
             spans.push(Span::raw(" ".repeat(width + 2)));
             spans.push(border.clone());
         }
-        self.lines.push((Line::from(spans), Meta::skip()));
+        self.push(Line::from(spans), Meta::skip());
     }
 
     fn push_table_row(&mut self, row: &TableRow, alignments: &[Alignment], widths: &[usize]) {
@@ -696,69 +701,104 @@ impl Emitter {
                 spans.push(Span::raw(" ".repeat(rp + 1)));
                 spans.push(Span::styled("│", border));
             }
-            self.lines.push((
+            self.push(
                 Line::from(spans),
                 Meta {
                     table: true,
                     ..Meta::default()
                 },
-            ));
+            );
         }
+    }
+
+    fn open_quote(&mut self) {
+        if let Some(quote) = &mut self.quote {
+            quote.nested += 1;
+            return;
+        }
+        let mut bar = vec![];
+        if let Some(&hang) = self.item_hangs.last() {
+            bar.push(Span::raw(" ".repeat(hang)));
+        }
+        bar.push(Span::styled("▌ ", Style::default().fg(theme().fog)));
+        self.quote = Some(Quote {
+            bar,
+            nested: 0,
+            lists: self.list_stack.len(),
+            items: self.item_hangs.len(),
+        });
+    }
+
+    fn close_quote(&mut self) {
+        let Some(quote) = &mut self.quote else { return };
+        if quote.nested > 0 {
+            quote.nested -= 1;
+            return;
+        }
+        // The bar ends with the last text row, not on the blank line after it.
+        if matches!(self.lines.last(), Some((l, _)) if l.spans == quote.bar) {
+            self.lines.pop();
+        }
+        self.quote = None;
+        if self.list_stack.is_empty() {
+            self.blank();
+        }
+    }
+
+    /// Columns the open quote's bar takes.
+    fn bar_width(&self) -> usize {
+        self.quote
+            .as_ref()
+            .map_or(0, |q| crate::rows::width(&q.bar))
+    }
+
+    /// Add a row, with the open quote's bar on it and its wraps.
+    fn push(&mut self, mut line: Line<'static>, mut meta: Meta) {
+        let shift = self.bar_width() as u16;
+        if let Some(quote) = &self.quote {
+            line.spans.splice(0..0, quote.bar.iter().cloned());
+            meta.cont.splice(0..0, quote.bar.iter().cloned());
+            meta.gutter += shift;
+            for (start, end, _) in &mut meta.buttons {
+                *start += shift;
+                *end += shift;
+            }
+        }
+        self.lines.push((line, meta));
     }
 
     fn flush_line(&mut self) {
         if self.current.is_empty() {
             return;
         }
-        let spans = std::mem::take(&mut self.current);
-        let mut lead: Vec<Span<'static>> = vec![];
-        let mut cont: Vec<Span<'static>> = vec![];
+        let mut spans = std::mem::take(&mut self.current);
+        let mut meta = Meta::default();
         // List text wraps under its marker; later lines of an item (a
         // second paragraph, a hard break) align with it too.
-        if let Some(&hang) = self.item_hangs.last() {
+        let outside = self.quote.as_ref().map_or(0, |q| q.items);
+        if let Some(&hang) = self.item_hangs[outside..].last() {
+            let indent = Span::raw(" ".repeat(hang));
             if !self.item_first {
-                lead.push(Span::raw(" ".repeat(hang)));
+                spans.insert(0, indent.clone());
+                meta.gutter = hang as u16;
             }
-            cont.push(Span::raw(" ".repeat(hang)));
+            meta.cont.push(indent);
             self.item_first = false;
         }
-        let line = if self.in_block_quote {
-            let bar = Span::styled("▌ ", Style::default().fg(theme().fog));
-            lead.push(bar.clone());
-            cont.push(bar);
-            let gutter = crate::rows::width(&lead);
-            lead.extend(spans.into_iter().map(|s| {
-                let style = Style::default()
-                    .fg(theme().fog)
-                    .add_modifier(Modifier::ITALIC)
-                    .patch(s.style);
-                s.style(style)
-            }));
-            (Line::from(lead), gutter)
-        } else {
-            let gutter = crate::rows::width(&lead);
-            lead.extend(spans);
-            (Line::from(lead), gutter)
-        };
-        self.lines.push((
-            line.0,
-            Meta {
-                gutter: line.1 as u16,
-                cont,
-                ..Meta::default()
-            },
-        ));
+        self.push(Line::from(spans), meta);
     }
 
     fn blank(&mut self) {
-        if !matches!(self.lines.last(), Some((l, _)) if l.spans.is_empty()) {
-            self.lines.push((Line::default(), Meta::default()));
+        let bar = self.quote.as_ref().map_or(&[][..], |q| &q.bar);
+        if !matches!(self.lines.last(), Some((l, _)) if l.spans.is_empty() || l.spans == bar) {
+            self.push(Line::default(), Meta::default());
         }
     }
 
     fn flush_line_then_blank(&mut self) {
         self.flush_line();
-        if self.list_stack.is_empty() {
+        let outside = self.quote.as_ref().map_or(0, |q| q.lists);
+        if self.list_stack.len() == outside {
             self.blank();
         }
     }
@@ -957,5 +997,135 @@ mod tests {
         let two = shown("| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |", 40);
         let kept = one.rsplit_once('\n').unwrap().0;
         assert!(two.starts_with(kept), "{two}");
+    }
+
+    #[test]
+    fn quote_paragraphs_share_one_unbroken_bar() {
+        assert_eq!(
+            shown("before\n\n> one two three four\n>\n> five\n\nafter", 14),
+            "before\n\n▌ one two\n▌ three four\n▌\n▌ five\n\nafter"
+        );
+    }
+
+    #[test]
+    fn quoted_bullets_hang_under_their_text_with_one_bar() {
+        assert_eq!(
+            shown(
+                "> intro\n>\n> - one two three four\n>   - five six seven eight\n> - nine",
+                16
+            ),
+            "\
+▌ intro
+▌
+▌ • one two
+▌   three four
+▌   • five six
+▌     seven
+▌     eight
+▌ • nine"
+        );
+    }
+
+    #[test]
+    fn quoted_numbers_hang_under_their_text_with_one_bar() {
+        assert_eq!(
+            shown("> 9. one two three\n> 10. four five six", 14),
+            "▌  9. one two\n▌     three\n▌ 10. four\n▌     five six"
+        );
+    }
+
+    #[test]
+    fn quote_text_is_upright_and_keeps_inline_styles() {
+        let rows = render("> plain **bold** *slanted* `code`", 60);
+        let t = theme();
+        let style = |text: &str| {
+            let spans = rows[0].spans.iter();
+            spans
+                .clone()
+                .find(|s| s.content.trim() == text)
+                .unwrap()
+                .style
+        };
+        assert_eq!(style("▌"), Style::default().fg(t.fog));
+        assert_eq!(style("plain"), Style::default());
+        assert_eq!(style("bold"), Style::default().add_modifier(Modifier::BOLD));
+        assert_eq!(
+            style("slanted"),
+            Style::default().add_modifier(Modifier::ITALIC)
+        );
+        assert_eq!(style("code"), Style::default().fg(t.code_fg).bg(t.code_bg));
+    }
+
+    #[test]
+    fn narrow_quote_wraps_inside_its_bar() {
+        assert_eq!(
+            shown("> one **two** three\n>\n> - four five", 9),
+            "▌ one\n▌ two\n▌ three\n▌\n▌ • four\n▌   five"
+        );
+    }
+
+    #[test]
+    fn quoted_code_and_tables_keep_the_bar() {
+        assert_eq!(
+            shown(
+                "> a\n>\n> ```sh\n> ls\n> ```\n>\n> | a |\n> |---|\n> | 1 |\n> | 2 |",
+                20
+            ),
+            "\
+▌ a
+▌
+▌ ╭ sh
+▌ │ ls
+▌
+▌ ┌───┐
+▌ │ a │
+▌ ├───┤
+▌ │ 1 │
+▌ │   │
+▌ │ 2 │
+▌ └───┘"
+        );
+    }
+
+    #[test]
+    fn a_quote_in_a_list_item_sits_under_its_text() {
+        assert_eq!(
+            shown("- item\n  > one two three\n  > - four five six\n- next", 14),
+            "\
+• item
+  ▌ one two
+  ▌ three
+  ▌
+  ▌ • four
+  ▌   five six
+• next"
+        );
+    }
+
+    #[test]
+    fn quote_paragraphs_in_a_list_item_share_one_unbroken_bar() {
+        assert_eq!(
+            shown("- item\n  > first\n  >\n  > second\n- next", 20),
+            "• item\n  ▌ first\n  ▌\n  ▌ second\n• next"
+        );
+    }
+
+    #[test]
+    fn a_nested_quote_leaves_the_outer_bar_on() {
+        assert_eq!(shown("> a\n>\n> > b\n>\n> c", 20), "▌ a\n▌\n▌ b\n▌\n▌ c");
+    }
+
+    #[test]
+    fn quote_bars_are_not_copied() {
+        assert_eq!(plain("> a\n>\n> - b\n\nc"), "a\n\n• b\n\nc");
+    }
+
+    #[test]
+    fn a_quoted_copy_button_is_where_it_shows() {
+        let md = render_md("> ```sh\n> ls\n> ```", 40, true);
+        let (line, meta) = &md.rows[0];
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        let start = text.chars().position(|c| c == 'y').unwrap() - 3;
+        assert_eq!(meta.buttons[0].0 as usize, start, "{text}");
     }
 }
