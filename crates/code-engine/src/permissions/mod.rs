@@ -251,8 +251,9 @@ fn command_in_scope(operation: &PreparedOperation, scope: &Path) -> bool {
         .contains('/')
         .then(|| c.normalized_program.clone());
     let mut words: Vec<String> = std::iter::once(".".to_owned()).chain(program).collect();
+    let roots = root_forms(&operation.cwd, scope);
     for arg in &c.args {
-        let Some(parts) = scope_words(arg) else {
+        let Some(parts) = scope_words(arg, &roots) else {
             return false;
         };
         words.extend(parts);
@@ -304,8 +305,11 @@ fn command_in_scope(operation: &PreparedOperation, scope: &Path) -> bool {
 /// separators, any character other than a letter, digit, `.` or `/`
 /// (`file:///x`, `@.env`, `f=<x`, `merge /etc/x`, rsync's `._/etc/x`,
 /// curl's `@x;type=t` and `x#frag`); a segment after `file:` also as an
-/// absolute path. None (fail closed) for a word with too many separators.
-fn scope_words(word: &str) -> Option<Vec<String>> {
+/// absolute path. A path that starts with a spelling of the scope itself is
+/// split from there on only, and kept whole as well: `-` and `_` in the
+/// scope's own directories name nothing outside it. None (fail closed) for a
+/// word with too many separators.
+fn scope_words(word: &str, roots: &[String]) -> Option<Vec<String>> {
     /// More separators in one word than this fails closed.
     const MAX_SEPARATORS: usize = 32;
     let mut forms = vec![word.to_owned()];
@@ -318,6 +322,15 @@ fn scope_words(word: &str) -> Option<Vec<String>> {
     }
     let mut words = vec![];
     for form in &forms {
+        let relative = relative_to_root(form, roots);
+        if let Some((_, path)) = &relative {
+            // Whole: the path, and each longer value it may be the end of
+            // (`-fabc/x` may be `-f abc/x`).
+            let longer = path_candidates(form).filter(|c| c.len() > path.len());
+            words.extend(longer.map(str::to_owned));
+            words.push(path.clone());
+        }
+        let form = relative.as_ref().map_or(form, |(form, _)| form);
         for candidate in path_candidates(form) {
             let separators: Vec<(usize, char)> = candidate
                 .char_indices()
@@ -349,6 +362,59 @@ fn scope_words(word: &str) -> Option<Vec<String>> {
     words.sort();
     words.dedup();
     Some(words)
+}
+/// The absolute spellings of the approved directory: symlinks resolved, as
+/// the agent's cwd names it, and without macOS's `/private`.
+fn root_forms(cwd: &Path, scope: &Path) -> Vec<String> {
+    let public = scope
+        .strip_prefix("/private")
+        .ok()
+        .map(|rest| Path::new("/").join(rest));
+    let mut forms: Vec<String> = [Some(scope.to_owned()), Some(cwd.to_owned()), public]
+        .into_iter()
+        .flatten()
+        .filter(|form| std::fs::canonicalize(form).is_ok_and(|real| real == scope))
+        .filter_map(|form| form.to_str().map(str::to_owned))
+        .filter(|form| form.len() > 1)
+        // Only `-` and `_`: other separators end a path for some programs
+        // (`#` in a URL).
+        .filter(|form| {
+            form.chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '/' | '-' | '_'))
+        })
+        .collect();
+    forms.sort();
+    forms.dedup();
+    forms
+}
+/// `word` with the first path in it that starts with one of `roots` made
+/// relative to that root, and that path as spelled: the word itself, the
+/// value after the first `=` or attached to a short option, each also after
+/// `file:`. The root must end at a separator: `/x/repo-2` is not `/x/repo`.
+fn relative_to_root(word: &str, roots: &[String]) -> Option<(String, String)> {
+    path_candidates(word).find_map(|candidate| {
+        let before = &word[..word.len() - candidate.len()];
+        // Only an option or variable name may stand before the path: with
+        // anything else (`-f../x`) it is not the path the program opens.
+        let name = before.trim_start_matches('-');
+        let name = name.strip_suffix('=').unwrap_or(name);
+        if !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            return None;
+        }
+        // `file:/x` and `file:///x` name `/x`.
+        let path = candidate
+            .strip_prefix("file:")
+            .map_or(candidate, |rest| rest.strip_prefix("//").unwrap_or(rest));
+        let rest = roots.iter().find_map(|root| {
+            let rest = path.strip_prefix(root.as_str())?;
+            (rest.is_empty() || rest.starts_with('/')).then_some(rest)
+        })?;
+        let rest = rest.trim_start_matches('/');
+        Some((format!("{before}{rest}"), path.to_owned()))
+    })
 }
 /// `%XX` escapes decoded once; anything else is kept. None when the bytes
 /// are not UTF-8: the program would open a name this check cannot see.

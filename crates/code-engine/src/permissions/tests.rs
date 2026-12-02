@@ -897,8 +897,9 @@ fn nested_expansions_are_analyzed_in_linear_work() {
 /// `repo/in` links to a directory inside it.
 fn grant_scope_layout() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
-    let cwd = root.join("repo");
+    // `-` and `_` separate paths inside a word, so the root has both.
+    let root = temp.path().canonicalize().unwrap().join("grant-scope_1");
+    let cwd = root.join("my-repo_1");
     std::fs::create_dir_all(cwd.join("sub")).unwrap();
     std::fs::create_dir_all(cwd.join(".ssh")).unwrap();
     std::fs::write(cwd.join("README.md"), "inside").unwrap();
@@ -1207,4 +1208,93 @@ fn key_material_programs_never_receive_session_grants() {
         assert_eq!(command_key(&op), None, "{command}");
         assert_eq!(grant(&op), None, "{command}");
     }
+}
+
+#[test]
+fn session_grants_cover_absolute_paths_inside_a_root_with_separators() {
+    let (_temp, root, cwd) = grant_scope_layout();
+    for sibling in ["my-repo_1-evil", "my-repo", "my-repo_"] {
+        std::fs::create_dir_all(root.join(sibling)).unwrap();
+        std::fs::write(root.join(sibling).join("x.txt"), "x").unwrap();
+    }
+    let alias = root.join("alias-of_repo");
+    std::os::unix::fs::symlink(&cwd, &alias).unwrap();
+    let (abs, parent) = (cwd.display(), root.display());
+    for command in [
+        format!("cat {abs}/README.md"),
+        format!("cat {abs}/sub/../README.md"),
+        format!("cat {abs}/in/notes.txt"),
+        format!("ls {abs}"),
+        format!("ls {abs}/"),
+        format!("cat file://{abs}/README.md"),
+        format!("cat file:{abs}/README.md"),
+        format!("rg --file={abs}/README.md x"),
+        format!("rg -f{abs}/README.md x"),
+        format!("cat {abs}/%52EADME.md"),
+        format!("cat {abs}/sub/notes.txt {abs}/README.md"),
+    ] {
+        assert!(scoped_grant_covers(&command, &cwd, &cwd), "{command}");
+    }
+    for command in [
+        format!("cat {abs}-evil/x.txt"),
+        format!("cat {parent}/my-repo/x.txt"),
+        format!("cat {parent}/my-repo_/x.txt"),
+        format!("rg --file={abs}-evil/x.txt x"),
+        format!("cat {abs}/../outside.txt"),
+        format!("cat {abs}/%2e%2e/outside.txt"),
+        format!("cat {abs}/sub/../../outside.txt"),
+        format!("cat {abs}/out/outside.txt"),
+        format!("cat {abs}/leak"),
+        format!("cat {abs}/.env"),
+        format!("cat {abs}/.env.local"),
+        format!("cat {abs}/.ssh/id_rsa"),
+        format!("cat file://{abs}/../outside.txt"),
+        format!("cat file://{abs}/.env"),
+        format!("rg --file={abs}/../outside.txt x"),
+        format!("cat {abs}/a:/etc/passwd"),
+        format!("cat {abs}/a,{parent}/outside.txt"),
+        format!("cat {abs}:{parent}/outside.txt"),
+        format!("cat {abs}/README.md {parent}/outside.txt"),
+        format!("cat file://host{abs}/README.md"),
+        // Relative paths that only contain the root's spelling.
+        format!("rg -f..{abs}/README.md x"),
+        format!("rg -f.{abs}/../../outside.txt x"),
+        format!("rg --file=..{abs}/README.md x"),
+        format!("rg -f../x={abs}/README.md x"),
+        // `out` links outside, and may be the value's start.
+        format!("rg -fout{abs}/README.md x"),
+        format!("cat {parent}"),
+    ] {
+        assert!(!scoped_grant_covers(&command, &cwd, &cwd), "{command}");
+    }
+    // The directory as the agent's cwd spells it (macOS: /var, /private/var).
+    let mut op = bash(&format!("cat {}/README.md", alias.display()), &alias, None);
+    let grants = BTreeSet::from([Grant {
+        key: "bash:cat:".into(),
+        scope: Some(cwd.clone()),
+    }]);
+    assert!(granted(&grants, &op));
+    op = bash(&format!("cat {abs}/README.md"), &alias, None);
+    assert!(granted(&grants, &op));
+    op = bash(
+        &format!("cat {}/../outside.txt", alias.display()),
+        &alias,
+        None,
+    );
+    assert!(!granted(&grants, &op));
+    let forms = root_forms(&alias, &cwd);
+    for form in [&alias, &cwd] {
+        assert!(forms.contains(&form.display().to_string()), "{forms:?}");
+    }
+    for form in root_forms(&cwd, &cwd) {
+        let op = bash(&format!("cat {form}/README.md"), &cwd, None);
+        assert!(granted(&grants, &op), "{form}");
+    }
+    // `#` starts a fragment in a URL: curl would open what is before it.
+    let odd = root.join("id_rsa#repo_1");
+    std::fs::create_dir_all(&odd).unwrap();
+    std::fs::write(odd.join("README.md"), "inside").unwrap();
+    assert!(root_forms(&odd, &odd).is_empty());
+    let command = format!("curl 'file://{}/README.md'", odd.display());
+    assert!(!scoped_grant_covers(&command, &odd, &odd));
 }
