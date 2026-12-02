@@ -6,6 +6,7 @@ mod goal;
 mod layout;
 mod mention;
 mod mouse;
+mod pages;
 mod panels;
 mod queue;
 mod search;
@@ -30,7 +31,7 @@ use crate::pager::{self, Pager};
 use crate::picker::{self, Picker, fmt_tokens};
 use crate::questions::{self, QDialog};
 use crate::theme::theme;
-use crate::transcript::{Level, Transcript, entry::Kind};
+use crate::transcript::{Level, PageKey, Transcript, entry::Kind};
 use crate::ui::{self, Hits, ScrollId, StatusSeg, Target};
 use crate::wrap::{truncate, wrap_lines};
 use goal::{EditPurpose, GoalAction, GoalPrompt};
@@ -337,8 +338,8 @@ pub struct App {
     goal: Option<GoalView>,
     /// A goal action waiting for root to be idle.
     deferred_goal: Option<GoalAction>,
-    /// An older context being read for scroll-back: agent, number.
-    older_job: Option<(String, u32, std::sync::mpsc::Receiver<Vec<ReplayItem>>)>,
+    /// A page being read for scrollback.
+    older_job: Option<pages::PageJob>,
     /// Skills invocable as slash commands, read at open and turn end.
     skills: Vec<crate::engine::SkillView>,
     /// The last keystroke (typing restarts the idle timer).
@@ -724,47 +725,22 @@ impl App {
         }
     }
 
-    /// Near the top of a transcript with contexts still on disk, read
-    /// the next older one in the background; insert it when it arrives,
-    /// keeping the rows on screen where they are.
-    fn poll_older(&mut self) -> bool {
-        if let Some((agent, n, rx)) = &self.older_job {
-            let items = match rx.try_recv() {
-                Ok(items) => items,
-                Err(std::sync::mpsc::TryRecvError::Empty) => return false,
-                Err(_) => vec![],
-            };
-            let (agent, n) = (agent.clone(), *n);
-            self.older_job = None;
-            let mut sub = Transcript::default();
-            fill(&mut sub, items, &self.tree, &agent);
-            let on_screen = self.layout.locate(self.layout.top);
-            let viewing = self.view.clone().unwrap_or_else(|| "root".into()) == agent;
-            let Some(tr) = self.transcript_of(&agent) else {
-                return true;
-            };
-            let before = tr.len();
-            tr.insert_earlier(n, sub);
-            let delta = tr.len() as isize - before as isize;
-            if viewing
-                && self.scroll.is_some()
-                && let Some((e, row)) = on_screen
-            {
-                self.anchor_req = Some(((e as isize + delta).max(0) as usize, row, 0));
+    /// Read earlier history near the view, one page at a time.
+    fn poll_pages(&mut self) -> bool {
+        match self.take_page() {
+            Some(read) => {
+                if let (Some((at, entries)), Overlay::Menu(menu)) = (read.split, &mut self.overlay)
+                    && menu.entry > at
+                    // A composer chip's menu has no entry.
+                    && menu.entry < self.layout.starts.len()
+                {
+                    menu.entry = menu.entry - 1 + entries;
+                }
+                self.search_loaded(read.split);
+                true
             }
-            if viewing && self.search.is_some() {
-                // The section went in at index 1, below the "on disk" row.
-                self.search_loaded((delta.max(0) as usize).max(1));
-            }
-            return true;
+            None => self.read_near_page(),
         }
-        let near_top = self.layout.top < self.layout.view_h.max(1) * 2;
-        if near_top && let Some((agent, n)) = self.view_transcript().take_older() {
-            let rx = self.engine.load_context(&agent, n);
-            self.older_job = Some((agent, n, rx));
-            return true;
-        }
-        false
     }
 
     /// Tell the engine whether the frontend is idle; it compacts root
@@ -900,9 +876,10 @@ impl App {
         if self.tick.is_multiple_of(10) {
             self.idle_tick();
         }
-        if self.poll_older() {
+        if self.poll_pages() {
             changed = true;
         }
+        self.unload_pages(self.focus.as_ref().map(|f| f.entry));
         // The engine's usage cache is read without I/O; a second is fresh enough.
         if self.tick.is_multiple_of(10) || matches!(self.overlay, Overlay::Usage(_)) {
             let fresh = self.engine.provider_usage();
@@ -1109,6 +1086,9 @@ impl App {
         self.mcp_check_until = Some(Instant::now() + Duration::from_secs(15));
         self.mcp_problems.clear();
         self.older_job = None;
+        self.anchor_req = None;
+        self.layout = Layout::default();
+        self.search = None;
         self.skills = self.engine.skills();
         for v in self.engine.agents() {
             self.tree.add(v, false);
@@ -1121,15 +1101,9 @@ impl App {
         for u in replay.usage {
             self.record_usage(u);
         }
-        let earlier = replay.earlier.len() + replay.older.len();
-        if !replay.older.is_empty() {
-            self.transcript.push_older("root", replay.older);
-        }
-        for items in replay.earlier {
-            let mut sub = Transcript::default();
-            fill(&mut sub, items, &self.tree, "root");
-            self.transcript.push_earlier(sub);
-        }
+        let earlier = replay.older.len();
+        self.transcript
+            .push_older("root", replay.older, replay.context);
         let resumed = !replay.current.is_empty() || earlier > 0;
         fill(&mut self.transcript, replay.current, &self.tree, "root");
         // Show the context meter at once, before the first send.
@@ -2138,10 +2112,8 @@ impl App {
                     }
                 }
             }
-            UiEvent::Compacted(summary) => {
-                // The summary is committed to the old context, then repeated as
-                // the head of the new one; show it once.
-                if self.compacting && self.transcript.compacted(summary) {
+            UiEvent::Compacted { summary, at } => {
+                if self.transcript.compacted("root", summary, at) {
                     self.warned = false;
                     self.scroll = None;
                 }
@@ -2418,8 +2390,9 @@ impl App {
             UiEvent::ReplyEnd => tr.end_reply(),
             UiEvent::Partial { status, text } => tr.partial(partial_text(&status, &text)),
             // The summary closes the old context and heads the new one; show it once.
-            UiEvent::Compacted(summary) => {
-                if tr.compacted(summary) && a.compacting {
+            UiEvent::Compacted { summary, at } => {
+                tr.end_compacting();
+                if tr.compacted(&a.view.id, summary, at) && a.compacting {
                     tr.compacting();
                 }
             }
@@ -2832,6 +2805,15 @@ impl App {
 
     /// Open a subagent's transcript (`root` returns to the root view).
     fn open_view(&mut self, id: &str) {
+        if id != "root" && self.tree.index(id).is_none() {
+            return self.hint("unknown agent");
+        }
+        if self.view.as_deref().unwrap_or("root") != id {
+            self.view_transcript().unload_pages(|_| true);
+            self.close_search(true);
+            self.anchor_req = None;
+            self.layout = Layout::default();
+        }
         self.restore_queue_edit(true);
         self.queue_focus = None;
         self.queue_scroll = 0;
@@ -2846,9 +2828,7 @@ impl App {
             self.view = None;
             return;
         }
-        let Some(i) = self.tree.index(id) else {
-            return self.hint("unknown agent");
-        };
+        let i = self.tree.index(id).unwrap();
         if !self.tree.agents[i].loaded {
             let context = self.engine.resume_agent_context(id);
             self.tree.agents[i].ctx = (context.used, context.window);
@@ -2858,14 +2838,7 @@ impl App {
             let replay = self.engine.replay_agent(id, false);
             let mut tr = Transcript::default();
             tr.adopt_reasoning(&self.transcript);
-            if !replay.older.is_empty() {
-                tr.push_older(id, replay.older);
-            }
-            for items in replay.earlier {
-                let mut sub = Transcript::default();
-                fill(&mut sub, items, &self.tree, "root");
-                tr.push_earlier(sub);
-            }
+            tr.push_older(id, replay.older, replay.context);
             fill(&mut tr, replay.current, &self.tree, id);
             let a = &mut self.tree.agents[i];
             a.transcript = tr;
@@ -5027,7 +5000,7 @@ const HELP: &str = "**Keys**
 | shift+tab | cycle permission mode (manual → auto → unattended → yolo) |
 | ctrl+e | cycle effort |
 | ctrl+r | show or hide reasoning |
-| ctrl+f (cmd+f where the terminal reports Super through the kitty keyboard protocol) | find in the transcript: enter older match, shift+enter newer; ↑ / ↓ always step; after enter, k / j step too (any other key edits the query again); tab keeps the position, esc restores the view; earlier contexts on disk load as you go |
+| ctrl+f (cmd+f where the terminal reports Super through the kitty keyboard protocol) | find in the transcript and loaded pages: enter older match, shift+enter newer; ↑ / ↓ always step; after enter, k / j step too (any other key edits the query again); tab keeps the position, esc restores the view; earlier contexts on disk load as you go |
 | @ | complete a path: one directory at a time (`@src/`, `@~/`, `@../`, `@/abs/`), or a fuzzy search of the project for a bare `@name`; ↑↓ select, tab/enter complete, esc close |
 | !command | run a shell command in this directory; its output shows here and is never sent to the model (the viewed agent is told the command, exit code, duration and output size, and can ask you to paste it) |
 | alt+↑ / alt+↓ | previous / next of your messages (anchors it: fork here · copy) |
@@ -5102,7 +5075,7 @@ fn fork_approval(a: &ApprovalView) -> bool {
 mod tests {
     use super::*;
     use crate::engine::test_support::{self, TestDir};
-    use crate::engine::{AgentView, QAnswer, QItem, QKind, QueueClass, Queued};
+    use crate::engine::{AgentView, QAnswer, QItem, QKind, QueueClass, Queued, SummaryAt};
 
     fn app() -> (TestDir, App) {
         let (dir, engine, rx) = test_support::engine();
@@ -6237,6 +6210,310 @@ echo '{{"type":"done","stopReason":"end_turn"}}'"#,
                 .any(|k| matches!(k, Kind::Compacted(_)))
         );
         assert!(!app.running && !app.compacting && app.pending_switch.is_none());
+        assert!(app.transcript.kinds().any(|k| matches!(
+            k,
+            Kind::Page {
+                context: 1,
+                entries: None,
+                ..
+            }
+        )));
+        assert!(
+            !app.transcript
+                .kinds()
+                .any(|k| matches!(k, Kind::Earlier(_)))
+        );
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 30)).unwrap();
+        app.scroll = Some(0);
+        settle_pages(&mut app, &mut term).await;
+        assert!(held_page_entries(&app) > 0);
+        app.scroll = Some(0);
+        term.draw(|f| app.draw(f)).unwrap();
+        assert!(screen_text(&term).contains("ROOT-START"));
+    }
+
+    fn held_page_entries(app: &App) -> usize {
+        app.transcript
+            .kinds()
+            .map(|kind| match kind {
+                Kind::Page {
+                    entries: Some(entries),
+                    ..
+                } => entries.len(),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    fn screen_rows(term: &ratatui::Terminal<ratatui::backend::TestBackend>) -> Vec<String> {
+        let buffer = term.backend().buffer();
+        buffer
+            .content()
+            .chunks(buffer.area.width as usize)
+            // Without the scrollbar's column.
+            .map(|row| {
+                row[..row.len() - 1]
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect()
+            })
+            .collect()
+    }
+
+    async fn settle_pages(
+        app: &mut App,
+        term: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
+    ) {
+        for _ in 0..8000 {
+            term.draw(|f| app.draw(f)).unwrap();
+            let changed = app.poll_pages();
+            app.unload_pages(None);
+            if app.search.is_none() {
+                assert!(
+                    held_page_entries(app) <= 1000,
+                    "too much page history retained"
+                );
+            }
+            if !changed && app.older_job.is_none() && app.anchor_req.is_none() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        panic!("page read did not settle");
+    }
+
+    #[tokio::test]
+    async fn resumed_scrollback_pages_both_directions_with_bounded_memory() {
+        let (_dir, engine, rx) = test_support::paged_session(10_000).await;
+        let mut app = App::new(engine, rx, None);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 30)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(held_page_entries(&app), 0);
+        assert!(app.transcript.kinds().any(|k| matches!(
+            k,
+            Kind::Page {
+                context: 1,
+                entries: None,
+                part: None,
+                ..
+            }
+        )));
+        assert!(screen_text(&term).contains("current-079"));
+        let mut oldest = false;
+        for _ in 0..6000 {
+            app.scroll_by(-24);
+            settle_pages(&mut app, &mut term).await;
+            if screen_text(&term).contains("history-00000") {
+                oldest = true;
+                break;
+            }
+        }
+        assert!(oldest, "did not reach the oldest entry");
+        assert!(held_page_entries(&app) > 0);
+        let mut newest = false;
+        for _ in 0..6000 {
+            app.scroll_by(24);
+            settle_pages(&mut app, &mut term).await;
+            if screen_text(&term).contains("current-079") {
+                newest = true;
+                break;
+            }
+        }
+        assert!(newest, "did not reach the newest entry");
+        assert!(app.transcript.kinds().any(|k| matches!(
+            k,
+            Kind::Page {
+                part: Some((0, 100)),
+                entries: None,
+                ..
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn a_page_split_and_eviction_keep_rows_below_it_in_place() {
+        let (_dir, engine, rx) = test_support::paged_session(350).await;
+        let mut app = App::new(engine, rx, None);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 30)).unwrap();
+        app.scroll = Some(0);
+        term.draw(|f| app.draw(f)).unwrap();
+        let visible = |term: &ratatui::Terminal<ratatui::backend::TestBackend>| {
+            screen_rows(term)
+                .into_iter()
+                .enumerate()
+                .filter(|(_, row)| row.contains("current-") || row.contains("compacted · summary"))
+                .collect::<Vec<_>>()
+        };
+        let before = visible(&term);
+        assert!(!before.is_empty());
+        settle_pages(&mut app, &mut term).await;
+        assert_eq!(visible(&term), before);
+        assert_eq!(held_page_entries(&app), 50);
+        assert!(app.transcript.kinds().any(|k| matches!(
+            k,
+            Kind::Page {
+                part: Some((3, 4)),
+                entries: Some(_),
+                ..
+            }
+        )));
+
+        // Move far enough below that page to evict it while still scrolled.
+        for i in 0..180 {
+            app.transcript.push(Kind::User(format!("tail-{i}")));
+        }
+        app.scroll = Some(app.layout.total + 100);
+        term.draw(|f| app.draw(f)).unwrap();
+        let before = screen_rows(&term);
+        app.unload_pages(None);
+        assert_eq!(held_page_entries(&app), 0);
+        assert!(app.anchor_req.is_some());
+        term.draw(|f| app.draw(f)).unwrap();
+        let after = screen_rows(&term);
+        // The bottom position indicator changes its count, the content stays put.
+        let area = app.layout.area;
+        for y in area.y..area.bottom().saturating_sub(1) {
+            assert_eq!(before[y as usize], after[y as usize]);
+        }
+    }
+
+    #[tokio::test]
+    async fn find_reads_pages_until_the_older_text_is_found() {
+        let (_dir, engine, rx) = test_support::paged_session(305).await;
+        let mut app = App::new(engine, rx, None);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 30)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        app.open_search();
+        app.search.as_mut().unwrap().query = "history-00003".into();
+        app.search_run(true);
+        assert!(app.search.as_ref().unwrap().matches.is_empty());
+        app.search_key(key(KeyCode::Enter));
+        settle_pages(&mut app, &mut term).await;
+        let search = app.search.as_ref().unwrap();
+        assert!(!search.loading);
+        assert_eq!(search.matches.len(), 1);
+        assert!(search.cur.is_some());
+        assert!(screen_text(&term).contains("history-00003"));
+        // Find keeps every page it read until the bar closes.
+        assert_eq!(held_page_entries(&app), 305);
+        app.tree.add(
+            AgentView {
+                id: "child".into(),
+                parent: "root".into(),
+                role: "worker".into(),
+                model: None,
+                status: "done".into(),
+                task: String::new(),
+                background: false,
+                created: String::new(),
+                call_id: None,
+            },
+            true,
+        );
+        app.open_view("child");
+        assert_eq!(held_page_entries(&app), 0);
+    }
+
+    #[tokio::test]
+    async fn find_reads_an_intervening_page_before_an_already_loaded_older_match() {
+        let (_dir, engine, rx) = test_support::paged_session(350).await;
+        let mut app = App::new(engine, rx, None);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 30)).unwrap();
+        app.scroll = Some(0);
+        settle_pages(&mut app, &mut term).await;
+        assert!(app.start_page(0));
+        settle_pages(&mut app, &mut term).await;
+        assert!(app.transcript[0].loaded_page());
+        assert!(app.transcript.page_on_disk(2));
+        app.open_search();
+        app.search.as_mut().unwrap().query = "history-".into();
+        app.search_run(true);
+        let s = app.search.as_mut().unwrap();
+        // The oldest match of the newest page, with a loaded older page above.
+        s.cur = s.matches.iter().position(|m| m.0 == 3);
+        assert!(s.cur.is_some());
+        app.search_key(key(KeyCode::Enter));
+        assert!(app.search.as_ref().unwrap().loading);
+        settle_pages(&mut app, &mut term).await;
+        let s = app.search.as_ref().unwrap();
+        assert_eq!(s.matches[s.cur.unwrap()].0, 2);
+        assert!(screen_text(&term).contains("history-00299"));
+    }
+
+    #[tokio::test]
+    async fn child_compaction_releases_its_fold_and_switching_away_unloads_its_pages() {
+        let (_dir, mut app) = app();
+        app.tree.add(
+            AgentView {
+                id: "child".into(),
+                parent: "root".into(),
+                role: "worker".into(),
+                model: None,
+                status: "running".into(),
+                task: String::new(),
+                background: false,
+                created: String::new(),
+                call_id: None,
+            },
+            true,
+        );
+        app.child_event("child", UiEvent::Text("old child reply".into()));
+        app.agent_status("child", "compacting");
+        app.child_event(
+            "child",
+            UiEvent::Compacted {
+                summary: "child summary".into(),
+                at: Some(SummaryAt {
+                    context: 7,
+                    head: false,
+                }),
+            },
+        );
+        assert!(
+            app.tree
+                .get("child")
+                .unwrap()
+                .transcript
+                .kinds()
+                .any(|k| matches!(k, Kind::Earlier(_)))
+        );
+        app.child_event(
+            "child",
+            UiEvent::Compacted {
+                summary: "child summary".into(),
+                at: Some(SummaryAt {
+                    context: 8,
+                    head: true,
+                }),
+            },
+        );
+        let tr = &mut app.tree.get_mut("child").unwrap().transcript;
+        assert_eq!(tr.len(), 2);
+        assert!(tr.page_on_disk(0));
+        assert!(matches!(tr[0].kind(), Kind::Page { context: 7, .. }));
+        assert!(matches!(tr[1].kind(), Kind::Compacted(s) if s == "child summary"));
+        let mut page = Transcript::default();
+        page.append_text("old child reply");
+        tr.load_page(0, Some((0, 1, page)));
+        app.open_view("child");
+        assert!(app.view_transcript()[0].loaded_page());
+        app.open_view("root");
+        assert!(!app.tree.get("child").unwrap().transcript[0].loaded_page());
+    }
+
+    #[tokio::test]
+    async fn unreadable_page_is_retained_and_not_retried() {
+        let (_dir, mut app) = app();
+        app.transcript.clear();
+        app.transcript.push_older("root", vec![999], 1000);
+        app.transcript.push(Kind::User("current".into()));
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 30)).unwrap();
+        app.scroll = Some(0);
+        settle_pages(&mut app, &mut term).await;
+        assert_eq!(app.transcript.len(), 2);
+        assert!(screen_text(&term).contains("unreadable"));
+        assert!(!app.poll_pages());
+        assert!(app.older_job.is_none());
     }
 
     fn screen_text(term: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {

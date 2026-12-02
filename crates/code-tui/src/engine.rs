@@ -46,15 +46,93 @@ pub use tree::{AgentDone, DecisionView, Review, TreeRow, agent_filters};
 pub use views::QOption;
 pub use views::{
     AgentView, ApprovalChoice, ApprovalView, ChangeView, EventRx, Exclusive, GuidanceSel,
-    GuidanceView, JobView, Launch, LocalRun, LockInfo, Mode, OpenError, PruneView, QAnswer, QItem,
-    QKind, QuestionView, QueueClass, QueueOutcome, Queued, Replay, ReplayItem, ReviewWait,
-    ScopeChoice, ScopeView, SkillView, Target, Totals, UiEvent, Usage, age, alive, answers_text,
-    fmt_cost, status_text,
+    GuidanceView, JobView, Launch, LocalRun, LockInfo, Mode, OpenError, PageData, PruneView,
+    QAnswer, QItem, QKind, QuestionView, QueueClass, QueueOutcome, Queued, Replay, ReplayItem,
+    ReviewWait, ScopeChoice, ScopeView, SkillView, SummaryAt, Target, Totals, UiEvent, Usage, age,
+    alive, answers_text, fmt_cost, status_text,
 };
 use views::{ForkCandidate, McpView, ResumeContext, SessionRow};
 
 fn err(e: EngineError) -> String {
     e.message
+}
+
+/// Items of one scrollback page.
+const PAGE_ITEMS: usize = 100;
+
+/// `items` in pages of about [`PAGE_ITEMS`]. What updates a call's row (its result, script
+/// records and move) goes with the call, however much later it was recorded.
+fn pages(items: Vec<ReplayItem>) -> Vec<Vec<ReplayItem>> {
+    let mut rows: Vec<Vec<ReplayItem>> = vec![];
+    // The row and id of the call that shows each call.
+    let mut calls = std::collections::HashMap::<String, (usize, String)>::new();
+    for mut item in items {
+        let row = match &mut item {
+            ReplayItem::ToolCall { id, .. } => {
+                calls.insert(id.clone(), (rows.len(), id.clone()));
+                None
+            }
+            ReplayItem::ToolResult { id, .. } | ReplayItem::Moved { id, .. } => {
+                calls.get(id).map(|(row, _)| *row)
+            }
+            ReplayItem::ScriptCall { parent, call, .. } => {
+                let owner = parent.as_ref().and_then(|id| calls.get(id)).cloned();
+                // A script inside a script shows its calls on the outer one's row.
+                owner.map(|(row, id)| {
+                    *parent = Some(id.clone());
+                    calls.insert(call.id.clone(), (row, id));
+                    row
+                })
+            }
+            _ => None,
+        };
+        match row {
+            Some(row) => rows[row].push(item),
+            None => rows.push(vec![item]),
+        }
+    }
+    let mut pages: Vec<Vec<ReplayItem>> = vec![];
+    for row in rows.into_iter().flat_map(row_parts) {
+        match pages.last_mut().filter(|page| page.len() < PAGE_ITEMS) {
+            Some(page) => page.extend(row),
+            None => pages.push(row),
+        }
+    }
+    pages
+}
+
+/// A call's row, or for a script with very many calls several rows that share them out.
+fn row_parts(row: Vec<ReplayItem>) -> Vec<Vec<ReplayItem>> {
+    let records = |item: &&ReplayItem| matches!(item, ReplayItem::ScriptCall { .. });
+    if row.iter().filter(records).count() <= PAGE_ITEMS {
+        return vec![row];
+    }
+    let mut items = row.into_iter();
+    let head = items.next();
+    let (records, updates): (Vec<_>, Vec<_>) =
+        items.partition(|item| matches!(item, ReplayItem::ScriptCall { .. }));
+    // A call's start and its end stay on one part.
+    let mut calls: Vec<Vec<ReplayItem>> = vec![];
+    let mut at = std::collections::HashMap::new();
+    for record in records {
+        let ReplayItem::ScriptCall { call, .. } = &record else {
+            continue;
+        };
+        let i = *at.entry(call.id.clone()).or_insert(calls.len());
+        match calls.get_mut(i) {
+            Some(call) => call.push(record),
+            None => calls.push(vec![record]),
+        }
+    }
+    calls
+        .chunks(PAGE_ITEMS / 2)
+        .map(|part| {
+            let mut out: Vec<_> = head.iter().cloned().collect();
+            out.extend(part.iter().flatten().cloned());
+            out.extend(updates.iter().cloned());
+            out
+        })
+        .collect()
 }
 
 /// Parse `<session>[@<agent>:<context>:<line>]`, as the headless `--fork`.
@@ -333,8 +411,7 @@ impl Engine {
 
     /// Transcript of one agent from its context files.
     pub fn replay_agent(&self, agent: &str, with_usage: bool) -> Replay {
-        // Only the current context and the one before it are read and
-        // laid out; older ones stay on disk until scrolled to.
+        // Finished contexts stay on disk until scrolled to.
         let mut out = Replay::default();
         if with_usage {
             out.usage = self
@@ -353,30 +430,37 @@ impl Engine {
                 .unwrap_or_default()
         };
         if let Some(newest) = numbers.pop() {
+            out.context = newest;
             out.current = read(newest);
-        }
-        if let Some(prev) = numbers.pop() {
-            let items = read(prev);
-            if !items.is_empty() {
-                out.earlier.push(items);
-            }
         }
         out.older = numbers;
         out
     }
 
-    /// Read one older context in the background (scroll-back).
-    pub fn load_context(&self, agent: &str, n: u32) -> std_mpsc::Receiver<Vec<ReplayItem>> {
+    /// Read a stable page off the UI thread; None selects the last page.
+    pub fn load_page(
+        &self,
+        agent: &str,
+        context: u32,
+        part: Option<usize>,
+    ) -> std_mpsc::Receiver<PageData> {
         let (tx, rx) = std_mpsc::channel();
         let session = self.session.clone();
         let assets = self.assets_dir();
         let agent = agent.to_string();
         std::thread::spawn(move || {
-            let items = session
-                .read_transcript_context(&agent, n)
-                .map(|events| replay_items(&agent, &events, &assets))
-                .unwrap_or_default();
-            let _ = tx.send(items);
+            let Ok(events) = session.read_transcript_context(&agent, context) else {
+                return;
+            };
+            let items = replay_items(&agent, &events, &assets);
+            let mut pages = pages(items);
+            let of = pages.len();
+            let part = part.unwrap_or_else(|| of.saturating_sub(1));
+            if of > 0 && part >= of {
+                return;
+            }
+            let items = pages.get_mut(part).map(std::mem::take).unwrap_or_default();
+            let _ = tx.send(PageData { part, of, items });
         });
         rx
     }
@@ -1466,6 +1550,71 @@ pub(crate) mod test_support {
         (engine, rx)
     }
 
+    /// A resumed session with a large completed journal and a small current one.
+    pub(crate) async fn paged_session(items: usize) -> (TestDir, Engine, EventRx) {
+        use std::io::Write;
+        let (dir, mut engine, _) = engine();
+        engine.rename("paged history").unwrap();
+        let id = engine.session_id();
+        engine.close().await;
+        let contexts = dir
+            .0
+            .join("data/sessions")
+            .join(&id)
+            .join("agents/root/contexts");
+        let mut sequence = 0;
+        let mut write_context = |number: u32, events: Vec<HistoryEvent>| {
+            let file = std::fs::File::create(contexts.join(format!("{number:04}.jsonl"))).unwrap();
+            let mut file = std::io::BufWriter::new(file);
+            for event in events {
+                sequence += 1;
+                let envelope = EventEnvelope {
+                    version: 1,
+                    id: format!("event-{sequence}"),
+                    session_id: id.clone(),
+                    agent_id: "root".into(),
+                    turn_id: None,
+                    attempt_id: None,
+                    sequence,
+                    ts: "2026-01-01T00:00:00Z".into(),
+                    event,
+                };
+                serde_json::to_writer(&mut file, &envelope).unwrap();
+                file.write_all(b"\n").unwrap();
+            }
+        };
+        let mut old: Vec<_> = (0..items)
+            .map(|i| HistoryEvent::User {
+                text: format!("history-{i:05}"),
+                attachments: vec![],
+            })
+            .collect();
+        old.push(HistoryEvent::Compaction {
+            summary: "saved summary".into(),
+        });
+        write_context(1, old);
+        let mut current = vec![HistoryEvent::Compaction {
+            summary: "saved summary".into(),
+        }];
+        current.extend((0..80).map(|i| HistoryEvent::User {
+            text: format!("current-{i:03}"),
+            attachments: vec![],
+        }));
+        write_context(2, current);
+        let directories = Directories {
+            config: dir.0.join("config"),
+            data: dir.0.join("data"),
+            cache: dir.0.join("cache"),
+        };
+        let (mut engine, _) = at(directories, dir.0.clone());
+        let rx = match engine.switch(Target::Resume(id)) {
+            Ok(rx) => rx,
+            Err(OpenError::Other(e)) => panic!("resume paged session: {e}"),
+            Err(OpenError::Locked(_)) => panic!("paged session is still locked"),
+        };
+        (dir, engine, rx)
+    }
+
     pub(crate) fn engine() -> (TestDir, Engine, EventRx) {
         engine_with(None)
     }
@@ -1519,6 +1668,146 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn replay_leaves_finished_contexts_on_disk_and_reads_stable_pages() {
+        let (_dir, engine, _) = test_support::paged_session(205).await;
+        let replay = engine.replay();
+        assert_eq!(replay.older, [1]);
+        assert_eq!(replay.current.len(), 81);
+        let last = engine
+            .load_page("root", 1, None)
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!((last.part, last.of, last.items.len()), (2, 3, 5));
+        assert!(matches!(&last.items[0], ReplayItem::User(text, _) if text == "history-00200"));
+        let first = engine
+            .load_page("root", 1, Some(0))
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(
+            (first.part, first.of, first.items.len()),
+            (0, 3, PAGE_ITEMS)
+        );
+        assert!(matches!(&first.items[0], ReplayItem::User(text, _) if text == "history-00000"));
+        assert!(
+            engine
+                .load_page("root", 99, None)
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_calls_updates_stay_on_its_page_and_pages_stay_small() {
+        let call = |id: &str| ReplayItem::ToolCall {
+            id: id.into(),
+            name: "script".into(),
+            args: serde_json::json!({}),
+        };
+        let result = |id: &str| ReplayItem::ToolResult {
+            id: id.into(),
+            output: String::new(),
+            is_error: false,
+            details: Default::default(),
+        };
+        let record = |n: usize| ReplayItem::ScriptCall {
+            parent: Some("job".into()),
+            call: ToolCall {
+                id: format!("inner-{n}"),
+                name: "read".into(),
+                arguments: serde_json::json!({}),
+                complete: true,
+            },
+            result: None,
+        };
+        let mut items = vec![call("job"), call("b"), result("job")];
+        // A background script reports while 10,000 other entries come in.
+        for i in 0..10_000 {
+            items.push(ReplayItem::Notice(format!("{i}")));
+            if i % 1000 == 0 {
+                items.push(record(i));
+            }
+        }
+        items.extend([
+            ReplayItem::Moved {
+                id: "b".into(),
+                reason: "steer".into(),
+            },
+            result("b"),
+        ]);
+        let total = items.len();
+        let pages = pages(items);
+        assert_eq!(pages.iter().map(Vec::len).sum::<usize>(), total);
+        assert!(pages.iter().all(|page| page.len() <= PAGE_ITEMS));
+        let updates = |page: &[ReplayItem]| {
+            page.iter()
+                .filter(|item| !matches!(item, ReplayItem::Notice(_)))
+                .count()
+        };
+        assert_eq!(updates(&pages[0]), 15);
+        assert!(pages[1..].iter().all(|page| updates(page) == 0));
+        // A script with very many calls, one inside another, takes several bounded rows.
+        let inner = |id: String, parent: &str| ReplayItem::ScriptCall {
+            parent: Some(parent.into()),
+            call: ToolCall {
+                id,
+                name: "read".into(),
+                arguments: serde_json::json!({}),
+                complete: true,
+            },
+            result: None,
+        };
+        let mut items = vec![call("a"), inner("b".into(), "a")];
+        for i in 0..5000 {
+            items.push(inner(format!("c{i}"), "b"));
+            items.push(inner(format!("c{i}"), "b"));
+        }
+        items.push(result("a"));
+        let parts = super::pages(items);
+        assert!(parts.len() > 50);
+        let mut ids = std::collections::HashSet::new();
+        for page in &parts {
+            assert!(page.len() <= 2 * PAGE_ITEMS);
+            assert!(matches!(&page[0], ReplayItem::ToolCall { id, .. } if id == "a"));
+            assert!(matches!(page.last(), Some(ReplayItem::ToolResult { id, .. }) if id == "a"));
+            for item in page {
+                if let ReplayItem::ScriptCall { parent, call, .. } = item {
+                    assert_eq!(parent.as_deref(), Some("a"));
+                    ids.insert(call.id.clone());
+                }
+            }
+        }
+        assert_eq!(ids.len(), 5001);
+        // A repeated id belongs to the latest call before it.
+        let again = super::pages(vec![call("x"), result("x"), call("x"), result("x")]);
+        assert!(matches!(again[0][1], ReplayItem::ToolResult { .. }));
+        assert!(super::pages(vec![]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn empty_and_unreadable_journals_have_different_page_results() {
+        let (dir, engine, _) = test_support::paged_session(1).await;
+        let path = dir
+            .0
+            .join("data/sessions")
+            .join(engine.session_id())
+            .join("agents/root/contexts/0001.jsonl");
+        std::fs::write(&path, "").unwrap();
+        let empty = engine
+            .load_page("root", 1, None)
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(empty.of, 0);
+        assert!(empty.items.is_empty());
+        std::fs::write(&path, "broken record\n").unwrap();
+        assert!(
+            engine
+                .load_page("root", 1, None)
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .is_err()
+        );
+    }
 
     #[test]
     fn queued_attachment_survives_composer_edit_and_replay() {

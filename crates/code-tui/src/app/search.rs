@@ -3,8 +3,8 @@
 //! rows, Enter/↑ to the older match, Shift+Enter/↓ to the newer one.
 //! ↑/↓ always step; once Enter committed the query, k/j step too. Tab
 //! (or a click) keeps the position; Esc restores the view. Collapsed
-//! earlier contexts are searched too (a match expands its section), and
-//! stepping past the oldest match loads the next context still on disk.
+//! earlier contexts and loaded pages are searched too. Stepping older
+//! reads intervening pages from disk before moving to a more distant match.
 use super::App;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -87,6 +87,9 @@ impl App {
     /// Recompute matches; `jump` selects the newest one and shows it.
     pub(super) fn search_run(&mut self, jump: bool) {
         let Some(s) = &mut self.search else { return };
+        if jump {
+            s.loading = false;
+        }
         let q = s.query.to_lowercase();
         let width = s.width.max(8);
         let tick = self.tick;
@@ -126,79 +129,68 @@ impl App {
         s.goto = Some((e, line));
     }
 
-    /// One match older (`up`) or newer. Past the oldest, load the next
-    /// context on disk and continue there.
+    /// Step through loaded matches, reading any intervening page first.
     fn search_step(&mut self, up: bool) {
-        let Some(s) = &mut self.search else { return };
-        if s.matches.is_empty() && !up {
+        let Some(s) = &self.search else { return };
+        if s.query.is_empty() {
             return;
         }
-        match s.cur {
-            Some(c) if up && c > 0 => s.cur = Some(c - 1),
-            Some(c) if !up && c + 1 < s.matches.len() => s.cur = Some(c + 1),
-            _ if up => {
-                if self.search_load_older() {
-                    return;
-                }
-                let n = self.search.as_ref().map_or(0, |s| s.matches.len());
-                return self.hint(if n == 0 {
-                    "no matches"
-                } else {
-                    "oldest match · nothing older on disk"
-                });
-            }
-            _ => return self.hint("newest match"),
-        }
-        self.search_show();
-    }
-
-    /// Start loading the next older context; true when one is loading.
-    fn search_load_older(&mut self) -> bool {
-        if self.older_job.is_some() {
-            if let Some(s) = &mut self.search {
-                s.loading = true;
-            }
-            return true;
-        }
-        let Some((agent, n)) = self.view_transcript().take_older() else {
-            return false;
+        let next = match s.cur {
+            Some(c) if up => c.checked_sub(1),
+            Some(c) if c + 1 < s.matches.len() => Some(c + 1),
+            None if up => s.matches.len().checked_sub(1),
+            _ => None,
         };
-        let rx = self.engine.load_context(&agent, n);
-        self.older_job = Some((agent, n, rx));
-        if let Some(s) = &mut self.search {
-            s.loading = true;
+        if up {
+            let before = s.cur.and_then(|c| s.matches.get(c)).map(|m| m.0);
+            let after = next.and_then(|c| s.matches.get(c)).map(|m| m.0);
+            let tr = self.view_transcript();
+            let before = before.unwrap_or(tr.len());
+            let page = (0..before)
+                .rev()
+                .find(|&i| after.is_none_or(|a| i > a) && tr.page_on_disk(i));
+            if let Some(i) = page {
+                if self.older_job.is_none() {
+                    self.start_page(i);
+                }
+                self.search.as_mut().unwrap().loading = true;
+                return;
+            }
         }
-        true
+        if let Some(c) = next {
+            self.search.as_mut().unwrap().cur = Some(c);
+            self.search_show();
+        } else {
+            self.hint(if !up {
+                "newest match"
+            } else if self.search.as_ref().unwrap().matches.is_empty() {
+                "no matches"
+            } else {
+                "oldest match · nothing older on disk"
+            });
+        }
     }
 
-    /// An older context arrived (`added` entries at the top): search again
-    /// and step to the newest match inside it, or keep loading.
-    pub(super) fn search_loaded(&mut self, added: usize) {
+    /// Recompute after a split, keeping indices and the current match aligned.
+    pub(super) fn search_loaded(&mut self, split: Option<(usize, usize)>) {
         let Some(s) = &mut self.search else { return };
-        if !s.loading {
-            // Indices moved; keep the same match.
-            let cur = s.cur.and_then(|c| s.matches.get(c)).copied();
-            self.search_run(false);
-            if let (Some(s), Some((e, l))) = (&mut self.search, cur) {
-                s.cur = s.matches.iter().position(|m| *m == (e + added, l));
-            }
-            return;
-        }
+        let shift = |e: usize| match split {
+            Some((at, replacements)) if e > at => e - 1 + replacements,
+            _ => e,
+        };
+        let cur = s
+            .cur
+            .and_then(|c| s.matches.get(c))
+            .map(|&(e, l)| (shift(e), l));
+        s.opened.iter_mut().for_each(|e| *e = shift(*e));
+        s.goto = s.goto.map(|(e, l)| (shift(e), l));
+        let loading = s.loading;
         s.loading = false;
-        s.opened.iter_mut().for_each(|e| *e += added);
         self.search_run(false);
         let s = self.search.as_mut().unwrap();
-        // Entries 0..=added hold the "on disk" row and the new section.
-        match s.matches.iter().rposition(|(e, _)| *e <= added) {
-            Some(c) => {
-                s.cur = Some(c);
-                self.search_show();
-            }
-            None => {
-                if !self.search_load_older() {
-                    self.hint("oldest match · nothing older on disk");
-                }
-            }
+        s.cur = cur.and_then(|m| s.matches.iter().position(|&found| found == m));
+        if loading {
+            self.search_step(true);
         }
     }
 

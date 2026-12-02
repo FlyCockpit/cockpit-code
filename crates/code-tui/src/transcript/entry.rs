@@ -32,11 +32,12 @@ pub enum Kind {
     Compacted(String),
     /// An earlier, compacted context window, collapsed by default.
     Earlier(Vec<Entry>),
-    /// Older context files still on disk: the agent and their
-    /// numbers, oldest first; loaded one at a time when scrolled to.
-    Older {
+    /// A stable slice of an earlier context journal, loaded near the view.
+    Page {
         agent: String,
-        contexts: Vec<u32>,
+        context: u32,
+        part: Option<(usize, usize)>,
+        entries: Option<Vec<Entry>>,
         loading: bool,
     },
     /// A question answered through its fork: question id, summary.
@@ -46,6 +47,9 @@ pub enum Kind {
         summary: String,
     },
 }
+
+/// A page's agent, context and, once the context was read, its part.
+pub type PageKey = (String, u32, Option<usize>);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Key {
@@ -100,6 +104,7 @@ pub struct Entry {
     /// turn's first segment, then only after a minute since the last shown).
     show_ts: bool,
     rev: u64,
+    unreadable: bool,
     cache: Option<(Key, Rendered)>,
     /// The row count of a dropped cache: far off-screen entries keep
     /// only their height until they come back into view.
@@ -119,6 +124,7 @@ impl Entry {
             anchored: false,
             box_scroll: None,
             rev: 0,
+            unreadable: false,
             cache: None,
             height: None,
         }
@@ -147,12 +153,9 @@ impl Entry {
         }
         self.render(width, tick).lines.len()
     }
-    /// Drop the wrapped and highlighted rows of a rendered entry, keeping
-    /// the height. An entry that is not rendered is left alone.
+    /// Drop cached rows here and in history children, keeping their heights.
     pub fn trim(&mut self) {
-        if self.cache.is_some() {
-            self.evict();
-        }
+        self.evict();
     }
     /// Drop this entry's rows and those of every earlier-context entry inside
     /// it, rendered or not (an uncached wrapper can hold cached children).
@@ -160,7 +163,12 @@ impl Entry {
         if let Some((k, r)) = self.cache.take() {
             self.height = Some((k, r.lines.len()));
         }
-        if let Kind::Earlier(children) = &mut self.kind {
+        if let Kind::Earlier(children)
+        | Kind::Page {
+            entries: Some(children),
+            ..
+        } = &mut self.kind
+        {
             children.iter_mut().for_each(Entry::evict);
         }
     }
@@ -210,7 +218,7 @@ impl Entry {
         matches!(&self.kind, Kind::Tool(t) if t.output.is_none() || t.review.as_ref().is_some_and(|r| r.result.is_none()))
             || matches!(&self.kind, Kind::Pending(p) if p.abandoned.is_none())
             || matches!(self.kind, Kind::Compacting(_))
-            || matches!(self.kind, Kind::Older { loading: true, .. })
+            || matches!(self.kind, Kind::Page { loading: true, .. })
     }
     /// Compact one-line rows: no blank separator between neighbours. The
     /// state never depends on `expanded`, so toggling never moves a header.
@@ -231,10 +239,9 @@ impl Entry {
             // Earlier contexts stack as one list of headers.
             && !(self.is_history() && prev.is_history())
     }
-    /// An earlier context or the "older contexts on disk" row: the headers
-    /// that stack at the top of a transcript.
+    /// History sections stack at the top of a transcript.
     pub(super) fn is_history(&self) -> bool {
-        matches!(self.kind, Kind::Earlier(_) | Kind::Older { .. })
+        matches!(self.kind, Kind::Earlier(_) | Kind::Page { .. })
     }
     pub fn render(&mut self, width: usize, tick: usize) -> &Rendered {
         let key = self.key(width);
@@ -242,12 +249,21 @@ impl Entry {
         let fresh = !self.running() && matches!(&self.cache, Some((k, _)) if *k == key);
         if !fresh {
             // An expanded earlier context renders from its children's caches.
-            if self.expanded
-                && let Kind::Earlier(children) = &mut self.kind
-            {
-                for c in children.iter_mut() {
-                    c.render(width.saturating_sub(4), tick);
+            match &mut self.kind {
+                Kind::Earlier(children) if self.expanded => {
+                    for c in children {
+                        c.render(width.saturating_sub(4), tick);
+                    }
                 }
+                Kind::Page {
+                    entries: Some(children),
+                    ..
+                } => {
+                    for c in children {
+                        c.render(width.saturating_sub(4), tick);
+                    }
+                }
+                _ => {}
             }
             let (rows, boxinfo) = self.draw_stamped(width, tick);
             let (lines, meta) = rows.into_iter().unzip();
@@ -425,7 +441,7 @@ impl Entry {
     pub(super) fn is_conversation(&self) -> bool {
         matches!(
             self.kind,
-            Kind::User(_) | Kind::Assistant(_) | Kind::Earlier(_) | Kind::Older { .. }
+            Kind::User(_) | Kind::Assistant(_) | Kind::Earlier(_) | Kind::Page { .. }
         )
     }
     pub(super) fn is_compacted(&self, summary: &str) -> bool {
@@ -610,39 +626,77 @@ impl Entry {
         self.anchored
     }
 
-    // ---- older contexts on disk -------------------------------------
-
-    /// Older context `n` was loaded: the "on disk" row forgets it. Some
-    /// with whether none are left; None when this is not that row.
-    pub(super) fn older_loaded(&mut self, n: u32) -> Option<bool> {
-        let Kind::Older {
-            contexts, loading, ..
-        } = &mut self.kind
-        else {
-            return None;
-        };
-        contexts.retain(|c| *c != n);
-        *loading = false;
-        let empty = contexts.is_empty();
-        self.touch();
-        Some(empty)
-    }
-    /// The next older context to load, marking the row as loading.
-    pub(super) fn take_older(&mut self) -> Option<(String, u32)> {
-        match &mut self.kind {
-            Kind::Older {
+    /// A page's agent, context and part.
+    pub(super) fn page_key(&self) -> Option<PageKey> {
+        match &self.kind {
+            Kind::Page {
                 agent,
-                contexts,
-                loading,
-            } if !*loading => {
-                let n = *contexts.last()?;
-                *loading = true;
-                self.rev += 1;
-                Some((agent.clone(), n))
-            }
+                context,
+                part,
+                ..
+            } => Some((agent.clone(), *context, part.map(|p| p.0))),
             _ => None,
         }
     }
+    /// A page that can still be read (a failed read is not retried).
+    pub(super) fn page_on_disk(&self) -> bool {
+        !self.unreadable && matches!(self.kind, Kind::Page { entries: None, .. })
+    }
+    pub(super) fn page_loading(&self) -> bool {
+        matches!(self.kind, Kind::Page { loading: true, .. })
+    }
+    pub(super) fn start_page(&mut self) {
+        if let Kind::Page { loading, .. } = &mut self.kind {
+            *loading = true;
+            self.touch();
+        }
+    }
+    pub(super) fn fail_page(&mut self) {
+        if let Kind::Page { loading, .. } = &mut self.kind {
+            *loading = false;
+            self.unreadable = true;
+            self.touch();
+        }
+    }
+    /// Drop a loaded page's entries; false when it has none.
+    pub(super) fn unload_page(&mut self) -> bool {
+        if let Kind::Page { entries, .. } = &mut self.kind
+            && entries.take().is_some()
+        {
+            self.touch();
+            self.cache = None;
+            self.height = None;
+            return true;
+        }
+        false
+    }
+}
+
+/// Expanded history uses one gutter and no child actions.
+fn history_rows(entries: &[Entry], width: usize, tick: usize) -> Vec<Row> {
+    let t = theme();
+    let mut out = vec![];
+    let gutter = Span::styled("  ┃ ", Style::default().fg(t.rule));
+    for (i, e) in entries.iter().enumerate() {
+        if i > 0 && !(e.is_row() && entries[i - 1].is_row()) {
+            out.push((Line::from(gutter.clone()), Meta::gutter(4)));
+        }
+        for (l, m) in e.rows(width.saturating_sub(4), tick) {
+            let mut spans = vec![gutter.clone()];
+            spans.extend(l.spans);
+            out.push((
+                Line::from(spans).style(l.style),
+                Meta {
+                    gutter: m.gutter + 4,
+                    buttons: vec![],
+                    header: false,
+                    boxed: false,
+                    ..m
+                },
+            ));
+        }
+    }
+    out
 }
 
 fn has_body(t: &Tool) -> bool {
@@ -1015,28 +1069,35 @@ impl Entry {
                 }
                 out
             }
-            Kind::Older {
-                contexts, loading, ..
+            Kind::Page {
+                context,
+                part,
+                entries,
+                loading,
+                ..
             } => {
-                let n = contexts.len();
-                let text = if *loading {
-                    format!(
-                        "  {} loading earlier context…",
-                        SPINNER[tick % SPINNER.len()]
-                    )
-                } else {
-                    format!(
-                        "  ⋯ {n} earlier context{} on disk · scroll up to load",
-                        if n == 1 { "" } else { "s" }
-                    )
-                };
-                vec![(
+                let mut text = format!("  ⋯ earlier context {context}");
+                if entries.is_none() {
+                    text.push_str(" · on disk");
+                }
+                if let Some((i, of)) = part
+                    && *of > 1
+                {
+                    text.push_str(&format!(" · part {}/{of}", i + 1));
+                }
+                if *loading {
+                    text.push_str(&format!(" · {} loading…", SPINNER[tick % SPINNER.len()]));
+                } else if self.unreadable {
+                    text.push_str(" · unreadable");
+                }
+                let mut out = vec![(
                     Line::from(Span::styled(text, Style::default().fg(t.dim))),
-                    Meta {
-                        skip: true,
-                        ..Meta::default()
-                    },
-                )]
+                    Meta::skip(),
+                )];
+                if let Some(entries) = entries {
+                    out.extend(history_rows(entries, width, tick));
+                }
+                out
             }
             Kind::Earlier(entries) => {
                 let users = entries
@@ -1061,26 +1122,7 @@ impl Entry {
                     },
                 )];
                 if self.expanded {
-                    let gutter = Span::styled("  ┃ ", Style::default().fg(t.rule));
-                    for (i, e) in entries.iter().enumerate() {
-                        if i > 0 && !(e.is_row() && entries[i - 1].is_row()) {
-                            out.push((Line::from(gutter.clone()), Meta::gutter(4)));
-                        }
-                        for (l, m) in e.rows(width.saturating_sub(4), tick) {
-                            let mut spans = vec![gutter.clone()];
-                            spans.extend(l.spans);
-                            out.push((
-                                Line::from(spans).style(l.style),
-                                Meta {
-                                    gutter: m.gutter + 4,
-                                    buttons: vec![],
-                                    header: false,
-                                    boxed: false,
-                                    ..m
-                                },
-                            ));
-                        }
-                    }
+                    out.extend(history_rows(entries, width, tick));
                 }
                 out
             }
@@ -1238,9 +1280,49 @@ fn render_card(card: &Card, expanded: bool, width: usize) -> Vec<Row> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn page_entries_are_sealed_and_trim_reaches_children() {
+        let mut tr = super::super::Transcript::default();
+        tr.push_older("root", vec![1], 2);
+        let mut page = super::super::Transcript::default();
+        page.append_text("finished reply");
+        tr.load_page(0, Some((0, 1, page)));
+        let entry = &mut tr[0];
+        let Kind::Page {
+            entries: Some(children),
+            ..
+        } = &mut entry.kind
+        else {
+            panic!()
+        };
+        assert!(children[0].done && children[0].turn_last);
+        children[0].render(76, 0);
+        assert!(children[0].cache.is_some());
+        assert!(entry.cache.is_none());
+        entry.trim();
+        let Kind::Page {
+            entries: Some(children),
+            ..
+        } = &entry.kind
+        else {
+            panic!()
+        };
+        assert!(children[0].cache.is_none());
+        assert!(children[0].height.is_some());
+    }
+
     impl Entry {
         pub(crate) fn kind(&self) -> &Kind {
             &self.kind
+        }
+        pub(crate) fn loaded_page(&self) -> bool {
+            matches!(
+                self.kind,
+                Kind::Page {
+                    entries: Some(_),
+                    ..
+                }
+            )
         }
     }
 }

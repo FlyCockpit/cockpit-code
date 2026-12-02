@@ -5,7 +5,8 @@ use super::convert::{
 };
 use super::text::{strip_ctx, strip_guidance, summary_text};
 use super::views::{
-    AgentView, ApprovalView, EventRx, LocalRun, QuestionView, ReplayItem, ReviewWait, UiEvent,
+    AgentView, ApprovalView, EventRx, LocalRun, QuestionView, ReplayItem, ReviewWait, SummaryAt,
+    UiEvent,
 };
 use super::{goal, terminal, tree};
 use code_engine::Session;
@@ -164,6 +165,7 @@ pub(super) fn replay_items(
 /// Translate the long-lived session subscription into frontend events.
 pub(super) fn subscribe(session: &Session, assets: PathBuf) -> EventRx {
     let mut rx = session.subscribe();
+    let session = session.clone();
     let health = session.clone();
     tokio::spawn(async move {
         health.mcp_health_check().await;
@@ -190,7 +192,20 @@ pub(super) fn subscribe(session: &Session, assets: PathBuf) -> EventRx {
                     _ => {}
                 }
             }
-            if let Some(event) = translate(event)
+            let at = match compaction(&event) {
+                Some((agent, id)) => summary_at(&session, agent, id).await,
+                None => None,
+            };
+            let mut translated = translate(event);
+            if let Some(UiEvent::Compacted { at: known, .. }) =
+                translated.as_mut().map(|event| match event {
+                    UiEvent::Child { event, .. } => &mut **event,
+                    event => event,
+                })
+            {
+                *known = at;
+            }
+            if let Some(event) = translated
                 && tx.send(event).is_err()
             {
                 break;
@@ -198,6 +213,39 @@ pub(super) fn subscribe(session: &Session, assets: PathBuf) -> EventRx {
         }
     });
     out
+}
+
+/// The agent and event id of a compaction's summary.
+fn compaction(event: &EngineEvent) -> Option<(String, String)> {
+    match event {
+        EngineEvent::Committed { envelope } => {
+            matches!(envelope.event, HistoryEvent::Compaction { .. })
+                .then(|| (envelope.agent_id.clone(), envelope.id.clone()))
+        }
+        EngineEvent::AgentEvent { event, .. } => compaction(event),
+        _ => None,
+    }
+}
+
+/// Where `agent`'s journal has the summary with event id `id`.
+async fn summary_at(session: &Session, agent: String, id: String) -> Option<SummaryAt> {
+    let session = session.clone();
+    tokio::task::spawn_blocking(move || {
+        session
+            .context_numbers(&agent)
+            .into_iter()
+            .rev()
+            .find_map(|context| {
+                let events = session.read_context(&agent, context).ok()?;
+                let at = events.iter().position(|e| e.id == id)?;
+                // A context starts with its prompt and a notice, then the summary.
+                let head = context > 1 && at < 3;
+                Some(SummaryAt { context, head })
+            })
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 pub(super) fn translate(event: EngineEvent) -> Option<UiEvent> {
@@ -422,11 +470,17 @@ pub(super) fn translate(event: EngineEvent) -> Option<UiEvent> {
             },
             HistoryEvent::Goal { .. } => UiEvent::ContractChanged(envelope.agent_id),
             HistoryEvent::Compaction { summary } if envelope.agent_id == "root" => {
-                UiEvent::Compacted(summary_text(&summary))
+                UiEvent::Compacted {
+                    summary: summary_text(&summary),
+                    at: None,
+                }
             }
             HistoryEvent::Compaction { summary } => UiEvent::Child {
                 id: envelope.agent_id,
-                event: Box::new(UiEvent::Compacted(summary_text(&summary))),
+                event: Box::new(UiEvent::Compacted {
+                    summary: summary_text(&summary),
+                    at: None,
+                }),
             },
             HistoryEvent::SettingChange { .. } => UiEvent::SettingsChanged,
             HistoryEvent::Approval { id, .. } => UiEvent::ApprovalResolved(id),

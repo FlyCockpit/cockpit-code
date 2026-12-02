@@ -512,7 +512,10 @@ pub enum UiEvent {
         agent: String,
         roadblock: RoadblockView,
     },
-    Compacted(String),
+    Compacted {
+        summary: String,
+        at: Option<SummaryAt>,
+    },
     Claimed(String),
     Partial {
         status: String,
@@ -773,12 +776,28 @@ pub enum ReplayItem {
     CompactSuggested(u64, u64, u64),
 }
 
-/// A resumed transcript: earlier (compacted) context windows and the current one.
+/// Where the journal has a summary: the context file, and whether it heads it (the context
+/// before is complete then) or closes it.
+#[derive(Clone, Copy, Debug)]
+pub struct SummaryAt {
+    pub context: u32,
+    pub head: bool,
+}
+
+/// One stable page of replay items from a completed context.
+pub struct PageData {
+    pub part: usize,
+    pub of: usize,
+    pub items: Vec<ReplayItem>,
+}
+
+/// A resumed transcript: current context and older journals still on disk.
 #[derive(Default)]
 pub struct Replay {
-    /// Context files older than `earlier`, not loaded.
+    /// Older context numbers, oldest first.
     pub older: Vec<u32>,
-    pub earlier: Vec<Vec<ReplayItem>>,
+    /// The number of the current context.
+    pub context: u32,
     pub current: Vec<ReplayItem>,
     pub usage: Vec<Usage>,
 }

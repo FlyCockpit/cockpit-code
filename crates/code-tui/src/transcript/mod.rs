@@ -9,10 +9,11 @@
 mod calls;
 pub mod entry;
 
-use crate::engine::{FileEdit, ReviewWait, ToolCall, ToolResultData, ToolResultDetails};
+use crate::engine::{FileEdit, ReviewWait, SummaryAt, ToolCall, ToolResultData, ToolResultDetails};
 use crate::rows::{Meta, Row};
 use crate::theme::theme;
 use calls::{partial_field, pending_key};
+pub use entry::PageKey;
 use entry::{Clip, Entry, Kind, Stream};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
@@ -183,6 +184,8 @@ pub struct Transcript {
     /// Bumped whenever entries are removed or reordered (selections and
     /// anchors by index become invalid).
     pub generation: u64,
+    /// The number of the context the entries below the pages belong to; 0 when not known.
+    context: u32,
 }
 
 impl std::ops::Index<usize> for Transcript {
@@ -198,6 +201,25 @@ impl std::ops::IndexMut<usize> for Transcript {
     }
 }
 
+/// A page of an earlier context; without `entries` it is on disk.
+fn page(
+    agent: &str,
+    context: u32,
+    part: Option<(usize, usize)>,
+    entries: Option<Vec<Entry>>,
+) -> Entry {
+    Entry::new(
+        Kind::Page {
+            agent: agent.into(),
+            context,
+            part,
+            entries,
+            loading: false,
+        },
+        false,
+    )
+}
+
 impl Transcript {
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -211,6 +233,7 @@ impl Transcript {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.attempt_start = 0;
+        self.context = 0;
         self.generation += 1;
     }
     pub fn push(&mut self, kind: Kind) {
@@ -219,22 +242,32 @@ impl Transcript {
         self.entries.push(Entry::new(kind, expanded));
         self.decide_stamp(self.entries.len() - 1);
     }
-    /// The "older contexts on disk" row of a resumed session: `contexts`
-    /// of `agent`, oldest first.
-    pub fn push_older(&mut self, agent: &str, contexts: Vec<u32>) {
-        self.entries.push(Entry::new(
-            Kind::Older {
-                agent: agent.to_string(),
-                contexts,
-                loading: false,
-            },
-            false,
-        ));
+    /// A replay: one on-disk page per earlier context, oldest first; the entries of context
+    /// `current` follow.
+    pub fn push_older(&mut self, agent: &str, contexts: Vec<u32>, current: u32) {
+        let pages = contexts.into_iter().map(|n| page(agent, n, None, None));
+        self.entries.extend(pages);
+        self.context = current;
     }
-    /// A replayed earlier context window, collapsed.
-    pub fn push_earlier(&mut self, earlier: Transcript) {
-        self.entries
-            .push(Entry::new(Kind::Earlier(earlier.entries), false));
+    /// The context before the one `summary` heads is complete on disk: a page takes the place
+    /// of everything above the summary's divider that is not one.
+    fn page_fold(&mut self, agent: &str, context: u32, summary: String) {
+        self.fold(summary.clone());
+        let Some(divider) = self.entries.iter().rposition(|e| e.is_compacted(&summary)) else {
+            return;
+        };
+        let pages = self.entries.iter().take_while(|e| e.page_key().is_some());
+        let first = pages.count();
+        if first < divider {
+            let page = page(agent, context, None, None);
+            self.entries.splice(first..divider, [page]);
+            self.attempt_start = if self.attempt_start > divider {
+                self.attempt_start - divider + first + 1
+            } else {
+                self.attempt_start.min(first + 1)
+            };
+            self.generation += 1;
+        }
     }
     /// For entry `i`: see [`Entry::decide_stamp`].
     fn decide_stamp(&mut self, i: usize) {
@@ -301,16 +334,25 @@ impl Transcript {
             .flatten()
             .collect()
     }
-    /// A compaction finished with `summary`: everything so far folds into
-    /// an earlier context under a "compacted" divider. The summary closes
-    /// the old context and heads the new one; false (and nothing changes)
-    /// when it is that repeat.
-    pub fn compacted(&mut self, summary: String) -> bool {
-        if self
-            .entries
-            .last()
-            .is_some_and(|e| e.is_compacted(&summary))
-        {
+    /// A compaction finished with `summary`: everything so far folds into an earlier context
+    /// under a "compacted" divider. The summary closes the old context and then heads the new
+    /// one, and only then is the old one complete on disk. False (and nothing changes) for what
+    /// is shown already.
+    pub fn compacted(&mut self, agent: &str, summary: String, at: Option<SummaryAt>) -> bool {
+        match at {
+            // A replay has shown it.
+            Some(at) if at.context < self.context => false,
+            Some(at) if at.head && at.context == self.context => false,
+            Some(at) if at.head => {
+                self.page_fold(agent, at.context - 1, summary);
+                self.context = at.context;
+                false
+            }
+            _ => self.fold(summary),
+        }
+    }
+    fn fold(&mut self, summary: String) -> bool {
+        if self.entries.iter().any(|e| e.is_compacted(&summary)) {
             return false;
         }
         self.fold_earlier();
@@ -379,32 +421,58 @@ impl Transcript {
             e.collapse();
         }
     }
-    /// A loaded older context goes in just below the "on disk" row,
-    /// above the contexts loaded before it.
-    pub fn insert_earlier(&mut self, n: u32, earlier: Transcript) {
-        let Some(empty) = self.entries.first_mut().and_then(|e| e.older_loaded(n)) else {
+    /// Mark page `at` as being read; None when there is nothing to read.
+    pub fn start_page(&mut self, at: usize) -> Option<PageKey> {
+        let e = self.entries.get_mut(at).filter(|e| e.page_on_disk())?;
+        e.start_page();
+        e.page_key()
+    }
+    pub fn page_on_disk(&self, at: usize) -> bool {
+        self.entries.get(at).is_some_and(Entry::page_on_disk)
+    }
+    /// Where the page being read is.
+    pub fn loading_page(&self, key: &PageKey) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|e| e.page_loading() && e.page_key().as_ref() == Some(key))
+    }
+    /// Store what was read for page `at`: part `part` of `of`. A whole context becomes `of`
+    /// pages. None: it could not be read.
+    pub fn load_page(&mut self, at: usize, read: Option<(usize, usize, Transcript)>) {
+        let Some((agent, context, known)) = self.entries[at].page_key() else {
             return;
         };
-        if !earlier.entries.is_empty() {
-            self.entries
-                .insert(1, Entry::new(Kind::Earlier(earlier.entries), false));
-            if self.attempt_start >= 1 {
-                self.attempt_start += 1;
-            }
+        let Some((part, of, mut read)) = read else {
+            return self.entries[at].fail_page();
+        };
+        read.seal();
+        let mut loaded = Some(read.entries);
+        if known.is_some() {
+            self.entries[at] = page(&agent, context, Some((part, of)), loaded);
+            return;
         }
-        if empty {
-            self.entries.remove(0);
-            self.attempt_start = self.attempt_start.saturating_sub(1);
+        let pages = (0..of).map(|i| {
+            let entries = if i == part { loaded.take() } else { None };
+            page(&agent, context, Some((i, of)), entries)
+        });
+        self.entries.splice(at..=at, pages);
+        if self.attempt_start > at {
+            self.attempt_start = self.attempt_start - 1 + of;
         }
         self.generation += 1;
     }
-    /// The next older context to load, marking the row as loading.
-    pub fn take_older(&mut self) -> Option<(String, u32)> {
-        self.entries.first_mut()?.take_older()
+    /// Drop the loaded pages that `far` selects; the first one's index.
+    pub fn unload_pages(&mut self, far: impl Fn(usize) -> bool) -> Option<usize> {
+        let mut first = None;
+        for (i, e) in self.entries.iter_mut().enumerate() {
+            if far(i) && e.unload_page() {
+                first.get_or_insert(i);
+            }
+        }
+        first
     }
     /// Fold everything since the last fold into one collapsed "earlier
-    /// context" section. The contexts folded before (and the "on disk" row)
-    /// stay where they are, as headers of their own: each one still opens.
+    /// context" section. Existing history sections stay above it.
     fn fold_earlier(&mut self) {
         self.seal();
         let headers = self.entries.iter().take_while(|e| e.is_history()).count();
@@ -1176,19 +1244,15 @@ mod tests {
     #[test]
     fn each_compaction_adds_an_earlier_context_that_opens() {
         let mut tr = Transcript::default();
-        tr.push(Kind::Older {
-            agent: "root".into(),
-            contexts: vec![1],
-            loading: false,
-        });
+        tr.push_older("root", vec![1], 2);
         for round in ["first", "second"] {
             tr.push(Kind::User(round.into()));
             tr.append_text("reply");
             tr.end_reply();
-            tr.compacted(format!("summary {round}"));
+            tr.compacted("root", format!("summary {round}"), None);
         }
         let top: Vec<&Kind> = tr.kinds().collect();
-        assert!(matches!(top[0], Kind::Older { .. }));
+        assert!(matches!(top[0], Kind::Page { .. }));
         let earlier: Vec<usize> = (0..top.len())
             .filter(|&i| matches!(top[i], Kind::Earlier(_)))
             .collect();
@@ -1207,54 +1271,137 @@ mod tests {
         for i in earlier {
             assert!(tr.entry_mut(i).unwrap().toggle());
         }
-        // The on-disk row still leads, so loading the older context works.
-        tr.insert_earlier(
-            1,
-            Transcript {
-                entries: vec![Entry::new(Kind::Assistant("old".into()), false)],
-                ..Transcript::default()
-            },
-        );
-        assert_eq!(
-            tr.kinds().filter(|k| matches!(k, Kind::Earlier(_))).count(),
-            3
-        );
     }
 
     #[test]
-    fn loading_earlier_context_preserves_attempt_boundary() {
-        for empty in [false, true] {
-            for started in [false, true] {
-                let mut tr = Transcript::default();
-                tr.push(Kind::Older {
-                    agent: "root".into(),
-                    contexts: if empty { vec![1] } else { vec![1, 2] },
-                    loading: true,
-                });
-                if started {
-                    tr.begin_attempt();
-                }
-                tr.append_text("failed retry");
-                tr.insert_earlier(
-                    1,
-                    Transcript {
-                        entries: vec![Entry::new(Kind::Assistant("old reply".into()), false)],
-                        ..Transcript::default()
-                    },
+    fn pages_split_load_and_unload_without_changing_the_attempt() {
+        for of in [0usize, 1, 3] {
+            let mut tr = Transcript::default();
+            tr.push_older("root", vec![1], 2);
+            tr.begin_attempt();
+            tr.append_text("failed retry");
+            let generation = tr.generation;
+            let mut page = Transcript::default();
+            page.append_text("old reply");
+            tr.load_page(0, Some((of.saturating_sub(1), of, page)));
+            assert_eq!(tr.attempt_start, of);
+            assert!(tr.generation > generation);
+            assert_eq!(tr.len(), of + 1);
+            if of > 0 {
+                assert!(tr[of - 1].loaded_page());
+                assert!(!tr[of - 1].selectable());
+                let Kind::Page {
+                    entries: Some(entries),
+                    part,
+                    ..
+                } = tr[of - 1].kind()
+                else {
+                    panic!()
+                };
+                assert_eq!(*part, Some((of - 1, of)));
+                assert_eq!(entries.len(), 1);
+                let rows = tr[of - 1].render(80, 0);
+                assert!(
+                    rows.lines
+                        .iter()
+                        .any(|l| l.to_string().contains("old reply"))
                 );
-                assert_eq!(
-                    tr.attempt_start,
-                    if started {
-                        if empty { 1 } else { 2 }
-                    } else {
-                        0
-                    }
-                );
-                tr.stream_reset();
-                assert!(!tr.kinds().any(|k| matches!(k, Kind::Assistant(_))));
-                assert!(tr.kinds().any(|k| matches!(k, Kind::Earlier(_))));
+                assert!(tr[of - 1].unload_page());
+                assert!(!tr[of - 1].loaded_page());
+                assert!(tr.page_on_disk(of - 1));
+                let mut page = Transcript::default();
+                page.append_text("old reply again");
+                let generation = tr.generation;
+                tr.load_page(of - 1, Some((of - 1, of, page)));
+                assert_eq!(tr.generation, generation);
+                assert_eq!(tr.attempt_start, of);
+                assert!(tr[of - 1].loaded_page());
             }
+            tr.stream_reset();
+            assert_eq!(tr.len(), of);
         }
+    }
+
+    #[test]
+    fn completed_compaction_drops_the_fold_but_keeps_the_marker() {
+        let mut tr = Transcript::default();
+        tr.push(Kind::User("old prompt".into()));
+        tr.append_text("old reply");
+        let closes = |context| {
+            Some(SummaryAt {
+                context,
+                head: false,
+            })
+        };
+        let heads = |context| {
+            Some(SummaryAt {
+                context,
+                head: true,
+            })
+        };
+        assert!(tr.compacted("root", "summary".into(), closes(1)));
+        assert!(matches!(tr[0].kind(), Kind::Earlier(_)));
+        // A notice may come between the two copies of the summary.
+        tr.notice(Level::Message, "from a child");
+        assert!(!tr.compacted("root", "summary".into(), heads(2)));
+        assert!(!tr.compacted("root", "summary".into(), heads(2)));
+        assert_eq!(tr[0].page_key(), Some(("root".into(), 1, None)));
+        assert!(matches!(tr[1].kind(), Kind::Compacted(s) if s == "summary"));
+        tr.begin_attempt();
+        tr.append_text("new reply");
+        tr.stream_reset();
+        assert_eq!(tr.len(), 3);
+
+        // A context started anew has one copy only.
+        tr.compacted("root", "fresh start".into(), heads(3));
+        assert_eq!(tr[1].page_key(), Some(("root".into(), 2, None)));
+        assert!(matches!(tr[2].kind(), Kind::Compacted(s) if s == "fresh start"));
+        assert_eq!(tr.len(), 3);
+
+        // Events of compactions that a replay already shows change nothing.
+        let mut replayed = Transcript::default();
+        replayed.push_older("root", vec![1, 2], 3);
+        replayed.push(Kind::Compacted("second".into()));
+        replayed.push(Kind::User("new prompt".into()));
+        for (summary, at) in [
+            ("first", closes(1)),
+            ("first", heads(2)),
+            ("second", closes(2)),
+            ("second", heads(3)),
+        ] {
+            assert!(!replayed.compacted("root", summary.into(), at));
+        }
+        assert_eq!(replayed.len(), 4);
+        // One read between a summary's two copies has the context that it closes.
+        let mut between = Transcript::default();
+        between.push_older("root", vec![], 1);
+        between.push(Kind::User("old prompt".into()));
+        between.push(Kind::Compacted("first".into()));
+        assert!(!between.compacted("root", "first".into(), closes(1)));
+        assert!(!between.compacted("root", "first".into(), heads(2)));
+        assert_eq!(between[0].page_key(), Some(("root".into(), 1, None)));
+        assert_eq!(between.len(), 2);
+
+        let mut empty = Transcript::default();
+        empty.compacted("root", "summary".into(), closes(1));
+        empty.compacted("root", "summary".into(), heads(2));
+        assert_eq!(empty.len(), 1);
+    }
+
+    #[test]
+    fn unreadable_pages_stop_loading_without_losing_the_placeholder() {
+        let mut tr = Transcript::default();
+        tr.push_older("root", vec![1], 2);
+        let key = tr.start_page(0).unwrap();
+        assert_eq!(tr.loading_page(&key), Some(0));
+        tr.load_page(0, None);
+        assert_eq!(tr.loading_page(&key), None);
+        assert!(tr.start_page(0).is_none());
+        assert!(
+            tr[0].render(80, 0).lines[0]
+                .to_string()
+                .contains("unreadable")
+        );
     }
 
     #[test]
