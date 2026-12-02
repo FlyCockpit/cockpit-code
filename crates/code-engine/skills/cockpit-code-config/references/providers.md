@@ -100,6 +100,12 @@ placed in a provider with `"type": "openai-responses"` and `"baseUrl": "https://
 
 If unsure, write one model, run `cockpit-code doctor --probe <id>`, and use a suggested type. When several dialects are accepted, prefer the vendor's native one (Messages for Anthropic models, Responses for OpenAI reasoning models) and ask the user if it is unclear.
 
+Media budget: when the images and other media in a request exceed 4 MiB as base64 (or
+what leaves the whole request under 5 MiB), the older ones are replaced for good by a note
+with their name and time (the newest three stay if they fit half of that). A request rejected as too large (HTTP 413, or a command provider's
+`context_overflow`) loses its older media, then is compacted, and is sent again in the same
+turn; the provider's limit shrinks for the rest of the process. Compaction keeps no media.
+
 Idle compaction (TUI/ACP only, root only): provider defaults and model overrides
 `autocompactAtIdle` (optional positive seconds), `autocompactAtIdleMinPercent`
 (default 30, 0–100), `cacheTtlSecs` (positive, default 300). Prefer an idle delay

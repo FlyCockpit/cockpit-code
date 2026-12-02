@@ -151,7 +151,10 @@ fn switch_text(from: &str, to: &str, reason: &str) -> String {
 }
 
 fn retry_text(attempt: usize, delay_ms: u64, reason: Option<&str>) -> String {
-    let base = format!("retry {attempt} in {:.1}s", delay_ms as f64 / 1000.0);
+    let base = match delay_ms {
+        0 => format!("retry {attempt}"),
+        _ => format!("retry {attempt} in {:.1}s", delay_ms as f64 / 1000.0),
+    };
     match reason.map(str::trim).filter(|r| !r.is_empty()) {
         Some(r) => format!("{base} · {}", truncate(r, 100)),
         None => base,

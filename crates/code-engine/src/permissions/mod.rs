@@ -1309,7 +1309,8 @@ impl SessionGate {
                 .unwrap_or(1);
             let deadline = tokio::time::Instant::now() + self.review_timeout();
             let stop = cancel.child_token();
-            let selection = crate::variations::select(
+            // Boxed: the future is large, and tool calls run deep in the stack.
+            let selection = Box::pin(crate::variations::select(
                 &self.control,
                 &snapshot,
                 op,
@@ -1318,7 +1319,7 @@ impl SessionGate {
                 &[],
                 "self_eval",
                 &stop,
-            );
+            ));
             let selected = bounded(selection, cancel, &stop, deadline).await;
             if cancel.is_cancelled() {
                 bail!("cancelled");
@@ -1360,7 +1361,7 @@ impl SessionGate {
         if matches!(verdict.verdict, Verdict::Improve) {
             self.final_checks.lock().unwrap().insert(call_key(op));
             let stop = cancel.child_token();
-            let selection = crate::variations::select(
+            let selection = Box::pin(crate::variations::select(
                 &self.control,
                 &snapshot,
                 op,
@@ -1369,7 +1370,7 @@ impl SessionGate {
                 &verdict.focuses,
                 "improve",
                 &stop,
-            );
+            ));
             let selected = bounded(selection, cancel, &stop, deadline).await;
             if cancel.is_cancelled() {
                 bail!("cancelled");

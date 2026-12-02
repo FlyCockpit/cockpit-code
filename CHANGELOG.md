@@ -14,6 +14,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Subagents in tree or flat layouts, and autonomous `/goal` runs with spending, time and token limits and an optional review panel.
 - Permission modes `manual`, `auto`, `unattended` and `yolo`, with a configurable safety model for the automatic modes.
 - A private scratch directory per session, deleted when it closes, where the agent may write without approval (reviewed as usual if it lies inside the session directory); writes to `/tmp` and the system temporary directory follow the rules for the session directory.
+- Requests keep their image bytes small: older images are replaced by a short note, and a request the provider rejects as too large (HTTP 413 included) is trimmed or compacted and sent again in the same turn.
 - MCP servers over stdio, HTTP and SSE; LSP navigation and diagnostics through locally installed language servers; persistent sessions with resume, fork, compact and prune; PTY background jobs and user terminals.
 - ACP clients can send a session system prompt (`systemPrompt`, `append` or `override` mode) on `session/new`. It is stored with the session, so load, resume and forks keep it.
 - A sandboxed Python `script` tool, web search and fetch, skills from `~/.agents/skills`, and file attachments.

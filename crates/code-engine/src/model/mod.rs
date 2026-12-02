@@ -977,7 +977,9 @@ fn classify(status: u16, body: &str) -> EngineError {
         ]
         .iter()
         .any(|s| lower.contains(s));
-    let kind = if lower.contains("authentication_error") || lower.contains("invalid_api_key") {
+    let kind = if status == 413 {
+        ErrorKind::ContextOverflow
+    } else if lower.contains("authentication_error") || lower.contains("invalid_api_key") {
         ErrorKind::Auth
     } else if usage_limited {
         ErrorKind::Billing
@@ -1010,6 +1012,7 @@ fn classify(status: u16, body: &str) -> EngineError {
                 ErrorKind::Billing => "billing or usage limit reached",
                 ErrorKind::Network => "network unavailable",
                 ErrorKind::RateLimit => "rate limited",
+                ErrorKind::ContextOverflow if status == 413 => "request too large",
                 ErrorKind::ContextOverflow =>
                     "context limit reached; compact or start a new session",
                 ErrorKind::BadRequest => "request rejected (check provider/model configuration)",
@@ -1754,8 +1757,28 @@ mod tests {
     use futures_util::StreamExt;
 
     #[test]
+    fn http_413_is_a_request_too_large_whatever_its_body_says() {
+        for body in [
+            "",
+            r#"{"error":{"type":"invalid_request_error","message":"Payload"}}"#,
+            r#"{"error":{"type":"request_too_large"}}"#,
+            r#"{"error":{"type":"authentication_error","message":"usage limit"}}"#,
+        ] {
+            let error = super::classify(413, body);
+            assert_eq!(
+                error.kind,
+                crate::schema::ErrorKind::ContextOverflow,
+                "{body}"
+            );
+            assert_eq!(error.message, "provider HTTP 413: request too large");
+            assert!(!error.retryable);
+        }
+    }
+
+    #[test]
     fn json_and_sse_error_predicates_accept_null_errors() {
         use super::*;
+
         let body: Value =
             serde_json::from_str(r#"{"status":"completed","error":null,"output":[]}"#).unwrap();
         assert!(!is_provider_error(&body));

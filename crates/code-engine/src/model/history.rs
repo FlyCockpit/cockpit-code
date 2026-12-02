@@ -308,13 +308,13 @@ pub(super) fn responses_history(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::super::Model;
     use super::*;
 
     const WIRES: [&str; 4] = ["anthropic", "openai-chat", "openai-responses", "command"];
 
-    fn model(wire: &str, prefill: bool) -> Model {
+    pub(crate) fn model(wire: &str, prefill: bool) -> Model {
         let mut provider = json!({"type":wire,"promptCaching":"off"});
         if wire == "command" {
             provider["command"] = json!({"argv":["true"],"output":"jsonl"});

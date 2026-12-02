@@ -36,6 +36,7 @@ mod loop_guard;
 pub mod lsp_defaults;
 mod mail;
 pub mod mcp;
+mod media_budget;
 pub mod model;
 mod outputs;
 mod pages;
@@ -131,6 +132,8 @@ pub(crate) struct Control {
     scope_applies: Mutex<HashMap<String, (Arc<CommitBarrier>, CancellationToken)>>,
     idle: Mutex<idle::IdleState>,
     compact_suggestion: Mutex<Option<(String, bool)>>,
+    /// Bytes a request may have, by provider that rejected a larger one.
+    request_limits: Mutex<std::collections::BTreeMap<String, u64>>,
     config: Arc<Mutex<ConfigStore>>,
     pub journal: Mutex<Journal>,
     usage: Arc<usage::Cache>,
@@ -836,6 +839,7 @@ impl Session {
             scope_applies: Mutex::default(),
             idle: Mutex::default(),
             compact_suggestion: Mutex::default(),
+            request_limits: Mutex::default(),
             config: config.clone(),
             usage,
             exclusive_policy,
@@ -2917,6 +2921,7 @@ async fn run(
     let mut criteria_warned = false;
     let mut empty_report_warned = false;
     let mut final_turn = false;
+    let mut recovery = media_budget::Recovery::default();
     loop {
         if !final_turn && state.control.is_finalizing(&state.agent_id) {
             state
@@ -3018,10 +3023,13 @@ async fn run(
         )?;
         let requested_focus = state.compact_request.lock().unwrap().take();
         if let Some(focus) = requested_focus {
-            compact(state, focus, tx, cancel).await?;
+            Box::pin(compact(state, focus, tx, cancel)).await?;
         }
         definitions = state.definitions();
         let mut request = state.prepare(&model, &definitions, &state.history())?;
+        if state.fit_media_budget(&model, &request)? {
+            request = state.prepare(&model, &definitions, &state.history())?;
+        }
         if state.agent_id != "root" && !model.command_latest() {
             let threshold = state
                 .model_settings()
@@ -3048,17 +3056,24 @@ async fn run(
                         )
                 })
             {
-                compact(state, None, tx, cancel).await?;
+                Box::pin(compact(state, None, tx, cancel)).await?;
                 request = state.prepare(&model, &definitions, &state.history())?;
             }
         }
         if state.budget_notice(&request, &model)? {
             request = state.prepare(&model, &definitions, &state.history())?;
         }
-        state.meter(&request, &model)?;
-        if state.suggest_root_compaction(&model)? {
+        let mut fits = state.meter(&request, &model);
+        if fits.is_ok() && state.suggest_root_compaction(&model)? {
             request = state.prepare(&model, &definitions, &state.history())?;
-            state.meter(&request, &model)?;
+            fits = state.meter(&request, &model);
+        }
+        if let Err(error) = fits {
+            recovery = state.recover_overflow(recovery, &error, &model, &request)?;
+            if recovery == media_budget::Recovery::Compacted {
+                compact_overflow(state, &error, tx, cancel).await?;
+            }
+            continue;
         }
         if final_turn {
             request.disable_tools()?;
@@ -3217,8 +3232,16 @@ async fn run(
                 state.continuing = false;
                 continue;
             }
+            Err(error) if !cancel.is_cancelled() && error.kind == ErrorKind::ContextOverflow => {
+                recovery = state.recover_overflow(recovery, &error, &model, &request)?;
+                if recovery == media_budget::Recovery::Compacted {
+                    compact_overflow(state, &error, tx, cancel).await?;
+                }
+                continue;
+            }
             Err(error) => return Err(error),
         };
+        recovery = Default::default();
         if completion.stop_reason == "interrupted" {
             if !completion.text.is_empty() {
                 state.control.commit(
@@ -4024,6 +4047,23 @@ fn compaction_git_status(cwd: &std::path::Path) -> tokio::process::Command {
     command
 }
 
+/// Compacts because a request failed with `error`.
+async fn compact_overflow(
+    state: &mut State,
+    error: &EngineError,
+    tx: &EventSender,
+    cancel: &CancellationToken,
+) -> Result<(), EngineError> {
+    // Boxed: its future would otherwise be part of every run's.
+    match Box::pin(compact(state, None, tx, cancel)).await {
+        Err(failure) if !cancel.is_cancelled() => {
+            let why = format!("automatic compaction failed: {}", failure.message);
+            Err(media_budget::overflow(error, &why))
+        }
+        result => result.map(|_| ()),
+    }
+}
+
 async fn compact(
     state: &mut State,
     focus: Option<String>,
@@ -4044,7 +4084,8 @@ async fn compact(
     let window = model.context_window().unwrap_or(65536);
     model.reserve_output(model.output_reservation().min((window / 8).max(256)));
 
-    let history = state.history();
+    let mut history = state.history();
+    state.without_media(&mut history);
     let latest = history.iter().rposition(|e| match e {
         HistoryEvent::User {..} => true,
         HistoryEvent::SystemReminder {text} => injection::body(text).unwrap_or(text).starts_with("Latest unanswered"),
@@ -4060,120 +4101,158 @@ async fn compact(
             event => event.clone(),
         }) }
     });
-    let tail_start = compaction::tail_start(&history, window / 4);
-    // Its older prompt contexts would win over the new one on resume.
-    let mut tail = history[tail_start..].to_vec();
-    tail.retain(|e| !matches!(e, HistoryEvent::PromptContext { .. }));
+    // Bytes can be scarcer than tokens.
+    let max_bytes = state.control.request_limit(&model.provider_id);
+    let mut tail_start = compaction::tail_start(&history, window / 4, max_bytes / 4);
+    let mut focus = focus.unwrap_or_else(|| "all unfinished work".into());
+    let focused = focus.clone();
+    let mut shortenings = 0;
     state.control.agent_status(&state.agent_id, "compacting")?;
-    let brief = compaction::draft(
-        state,
-        &model,
-        &history[..tail_start],
-        focus.as_deref(),
-        tx,
-        cancel,
-    )
-    .await?;
-    let facts = progress::facts(&state.control, &state.agent_id);
-    let git = compaction_git_status(&state.cwd).output();
-    let git = tokio::select! {
-        _ = cancel.cancelled() => return Err(EngineError::cancelled()),
-        result = tokio::time::timeout(std::time::Duration::from_secs(3), git) => {
-            match result {
-                Ok(Ok(output)) if output.status.success() => {
-                    let text = String::from_utf8_lossy(&output.stdout);
-                    format!("Git: {}; dirty entries: {}", text.lines().next().unwrap_or("unknown branch"), text.lines().skip(1).count())
+    let (summary, events, context, active_model) = loop {
+        // Its older prompt contexts would win over the new one on resume.
+        let mut tail = history[tail_start..].to_vec();
+        tail.retain(|e| !matches!(e, HistoryEvent::PromptContext { .. }));
+        let brief = compaction::draft(
+            state,
+            &model,
+            &history[..tail_start],
+            Some(&focus),
+            tx,
+            cancel,
+        )
+        .await?;
+        let facts = progress::facts(&state.control, &state.agent_id);
+        let git = compaction_git_status(&state.cwd).output();
+        let git = tokio::select! {
+            _ = cancel.cancelled() => return Err(EngineError::cancelled()),
+            result = tokio::time::timeout(std::time::Duration::from_secs(3), git) => {
+                match result {
+                    Ok(Ok(output)) if output.status.success() => {
+                        let text = String::from_utf8_lossy(&output.stdout);
+                        format!("Git: {}; dirty entries: {}", text.lines().next().unwrap_or("unknown branch"), text.lines().skip(1).count())
+                    }
+                    _ => "Git: unavailable (not a repository, timeout, or command error)".into(),
                 }
-                _ => "Git: unavailable (not a repository, timeout, or command error)".into(),
+            }
+        };
+        let appendix = format!("Deterministic journal appendix:\n{facts}\n{git}");
+        // Keep a bounded appendix and an explicit history pointer if unusually large.
+        let appendix_limit = (window / 10).max(128);
+        let mut appendix_end = appendix.len();
+        while model::count_tokens(&appendix.as_bytes()[..appendix_end]) > appendix_limit {
+            appendix_end = appendix_end * 3 / 4;
+            while !appendix.is_char_boundary(appendix_end) {
+                appendix_end -= 1;
             }
         }
-    };
-    let appendix = format!("Deterministic journal appendix:\n{facts}\n{git}");
-    // Keep a bounded appendix and an explicit history pointer if unusually large.
-    let appendix_limit = (window / 10).max(128);
-    let mut appendix_end = appendix.len();
-    while model::count_tokens(&appendix.as_bytes()[..appendix_end]) > appendix_limit {
-        appendix_end = appendix_end * 3 / 4;
-        while !appendix.is_char_boundary(appendix_end) {
-            appendix_end -= 1;
-        }
-    }
-    let appendix = if appendix_end < appendix.len() {
-        format!(
-            "{}\n[Appendix abbreviated; complete facts remain in earlier context history.]\n{git}",
-            &appendix[..appendix_end]
-        )
-    } else {
-        appendix
-    };
-    let footer = session_tools::earlier_context_footer(
-        &state.control.journal.lock().unwrap(),
-        &state.agent_id,
-    );
-    let footer = state.control.tool_names(&state.agent_id).rewrite(&footer);
-    let summary = format!("{brief}\n\n{appendix}\n\n{footer}");
-    state.freeze_context()?;
-    let mut context = state.context_state.frozen.as_ref().unwrap().clone();
-    let id = state.model()?.id();
-    let retooled = state
-        .control
-        .retool(&state.agent_id, Some(&id), &mut context);
-    let prompt = if retooled.is_some() {
-        "only the tool section of the session system prompt changed"
-    } else {
-        "the session system prompt is unchanged"
-    };
-    let mut events = vec![
-        HistoryEvent::PromptContext {
-            context: Box::new(context.clone()),
-        },
-        HistoryEvent::SystemReminder {
+        let appendix = if appendix_end < appendix.len() {
+            format!(
+                "{}\n[Appendix abbreviated; complete facts remain in earlier context history.]\n{git}",
+                &appendix[..appendix_end]
+            )
+        } else {
+            appendix
+        };
+        let footer = session_tools::earlier_context_footer(
+            &state.control.journal.lock().unwrap(),
+            &state.agent_id,
+        );
+        let footer = state.control.tool_names(&state.agent_id).rewrite(&footer);
+        let summary = format!("{brief}\n\n{appendix}\n\n{footer}");
+        state.freeze_context()?;
+        let mut context = state.context_state.frozen.as_ref().unwrap().clone();
+        let id = state.model()?.id();
+        let retooled = state
+            .control
+            .retool(&state.agent_id, Some(&id), &mut context);
+        let prompt = if retooled.is_some() {
+            "only the tool section of the session system prompt changed"
+        } else {
+            "the session system prompt is unchanged"
+        };
+        let mut events = vec![
+            HistoryEvent::PromptContext {
+                context: Box::new(context.clone()),
+            },
+            HistoryEvent::SystemReminder {
+                text: format!(
+                    "cwd: {}. Scratch directory: {}. Continue from this compacted context; {prompt}.",
+                    state.cwd.display(),
+                    state.control.spaces.scratch().display()
+                ),
+            },
+            HistoryEvent::Compaction {
+                summary: summary.clone(),
+            },
+        ];
+        events.extend(retooled);
+        let contract = state.control.contract(&state.agent_id);
+        events.push(HistoryEvent::Goal {
+            contract: contract.clone(),
+        });
+        events.push(HistoryEvent::SystemReminder {
             text: format!(
-                "cwd: {}. Scratch directory: {}. Continue from this compacted context; {prompt}.",
-                state.cwd.display(),
-                state.control.spaces.scratch().display()
+                "Your current contract (authoritative after compaction): {}",
+                serde_json::to_string(&contract).unwrap()
             ),
-        },
-        HistoryEvent::Compaction {
-            summary: summary.clone(),
-        },
-    ];
-    events.extend(retooled);
-    let contract = state.control.contract(&state.agent_id);
-    events.push(HistoryEvent::Goal {
-        contract: contract.clone(),
-    });
-    events.push(HistoryEvent::SystemReminder {
-        text: format!(
-            "Your current contract (authoritative after compaction): {}",
-            serde_json::to_string(&contract).unwrap()
-        ),
-    });
-    events.push(HistoryEvent::SystemReminder {
-        text: state.control.decision_context(&state.agent_id),
-    });
-    events.push(HistoryEvent::SystemReminder {
-        text: state.control.background_snapshot(&state.agent_id),
-    });
-    events.push(HistoryEvent::SystemReminder {
-        text: state.control.scope_context_snapshot(&state.agent_id),
-    });
-    let latest_in_tail =
-        latest.is_some() && tail.iter().any(|e| matches!(e, HistoryEvent::User { .. }));
-    if !latest_in_tail && let Some(latest) = latest {
-        events.push(latest);
-    }
-    events.extend(tail);
-    let active_model = state.model()?;
-    // Sized with the new tools, which replace the old ones only once rotated.
-    let mut planner = state.for_script(None);
-    planner.context_state.frozen = Some(context.clone());
-    let final_request = planner.prepare(&active_model, &planner.definitions(), &events)?;
-    if active_model.budget_full(final_request.input_estimate) {
-        return Err(EngineError::bad(
-            "compacted summary, whole-exchange tail and authoritative criteria do not fit; current context retained",
-        ));
-    }
+        });
+        events.push(HistoryEvent::SystemReminder {
+            text: state.control.decision_context(&state.agent_id),
+        });
+        events.push(HistoryEvent::SystemReminder {
+            text: state.control.background_snapshot(&state.agent_id),
+        });
+        events.push(HistoryEvent::SystemReminder {
+            text: state.control.scope_context_snapshot(&state.agent_id),
+        });
+        let latest_in_tail =
+            latest.is_some() && tail.iter().any(|e| matches!(e, HistoryEvent::User { .. }));
+        if !latest_in_tail && let Some(latest) = latest.clone() {
+            events.push(latest);
+        }
+        let tail_len = tail.len();
+        events.extend(tail);
+        let active_model = state.model()?;
+        // Sized with the new tools, which replace the old ones only once rotated.
+        let mut planner = state.for_script(None);
+        planner.context_state.frozen = Some(context.clone());
+        let final_request = planner.prepare(&active_model, &planner.definitions(), &events)?;
+        if active_model.budget_full(final_request.input_estimate) {
+            return Err(EngineError::bad(
+                "compacted summary, whole-exchange tail and authoritative criteria do not fit; current context retained",
+            ));
+        }
+        // Rejected drafts lower the limit.
+        let max_bytes = state.control.request_limit(&model.provider_id);
+        if final_request.body.len() as u64 <= max_bytes || shortenings == 2 {
+            // The limit is below what was rejected, so a little more may still do.
+            break (summary, events, context, active_model);
+        }
+        // Again without a tail, and with a handoff that fits what else is sent.
+        let mut rest = events[..events.len() - tail_len].to_vec();
+        if latest_in_tail {
+            rest.extend(latest.clone());
+        }
+        for event in &mut rest {
+            if let HistoryEvent::Compaction { summary } = event {
+                summary.drain(..brief.len());
+            }
+        }
+        let fixed = planner
+            .prepare(&active_model, &planner.definitions(), &rest)?
+            .body
+            .len() as u64;
+        // The next request starts with a few notices more.
+        let room = max_bytes.saturating_sub(fixed + 4096);
+        if room == 0 {
+            break (summary, events, context, active_model);
+        }
+        shortenings += 1;
+        // Escapes take bytes too; the second time, ask for half.
+        let bound = room * 9 / 10 / shortenings;
+        tail_start = history.len();
+        focus = format!("{focused}. Keep the whole handoff under {bound} bytes");
+    };
     state
         .control
         .commit(&state.agent_id, HistoryEvent::Compaction { summary })?;

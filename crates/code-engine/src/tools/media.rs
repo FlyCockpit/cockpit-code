@@ -110,6 +110,11 @@ async fn run(
     }
     let assets = state.control.journal.lock().unwrap().dir.join("assets");
     let mut source_attachment = None;
+    let mut name = args["path"]
+        .as_str()
+        .and_then(|p| std::path::Path::new(p).file_stem()?.to_str())
+        .unwrap_or("image")
+        .to_owned();
     let target = if let Some(raw) = args["path"].as_str() {
         Some(state.tools.resolve_path(raw)?)
     } else if let Some(id) = args["attachment"].as_str() {
@@ -140,6 +145,9 @@ async fn run(
         }
         let attachment = found.into_values().next().unwrap();
         let target = assets.join(&attachment.path);
+        if let Some((stem, _)) = attachment.name.rsplit_once('.') {
+            name = stem.into();
+        }
         source_attachment = Some(attachment);
         Some(target)
     } else {
@@ -218,7 +226,7 @@ async fn run(
             tokio::task::spawn_blocking(move || transform(&bytes, &args)).await??;
         (
             bytes,
-            "image.png".into(),
+            format!("{}.png", name.replace(char::is_control, "")),
             "image/png".into(),
             format!(" ({width}×{height} pixels)"),
         )

@@ -1820,6 +1820,7 @@ mod tests {
                 path: "image.png".into(),
                 name: "image.png".into(),
                 mime_type: "image/png".into(),
+                placeholder: None,
             }],
             class: code_config::QueueClass::NextTurn,
         };

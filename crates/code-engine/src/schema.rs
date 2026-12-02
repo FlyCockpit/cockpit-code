@@ -82,6 +82,9 @@ pub struct Attachment {
     pub path: String,
     pub name: String,
     pub mime_type: String,
+    /// Text sent instead of the bytes once they were dropped from the context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -179,6 +182,10 @@ pub enum HistoryEvent {
     ToolMedia {
         id: String,
         inputs: Vec<MediaInput>,
+    },
+    /// Media dropped from the context: asset path to the text that stands for it.
+    MediaShed {
+        placeholders: std::collections::BTreeMap<String, String>,
     },
     ToolResult {
         id: String,
@@ -674,6 +681,35 @@ pub struct ContextMeter {
     pub source: String,
     pub warning: bool,
 }
+impl HistoryEvent {
+    /// Attachments this event adds to the model's context.
+    pub(crate) fn attachments_mut(&mut self) -> Box<dyn Iterator<Item = &mut Attachment> + '_> {
+        fn attachment(input: &mut MediaInput) -> Option<&mut Attachment> {
+            match input {
+                MediaInput::Attachment { attachment } => Some(attachment),
+                MediaInput::Url { .. } => None,
+            }
+        }
+        match self {
+            HistoryEvent::User { attachments, .. } => Box::new(attachments.iter_mut()),
+            HistoryEvent::ToolResult { details, .. } => {
+                Box::new(details.media.iter_mut().filter_map(attachment))
+            }
+            _ => Box::new(std::iter::empty()),
+        }
+    }
+}
+/// Records the text that stands for each named attachment from now on.
+pub(crate) fn drop_media(
+    history: &mut [HistoryEvent],
+    placeholders: &std::collections::BTreeMap<String, String>,
+) {
+    for attachment in history.iter_mut().flat_map(HistoryEvent::attachments_mut) {
+        if attachment.placeholder.is_none() {
+            attachment.placeholder = placeholders.get(&attachment.path).cloned();
+        }
+    }
+}
 /// The single reducer used by live commits, resume, snapshots and fork.
 pub fn reduce(history: &mut Vec<HistoryEvent>, event: &HistoryEvent) {
     match event {
@@ -715,6 +751,7 @@ pub fn reduce(history: &mut Vec<HistoryEvent>, event: &HistoryEvent) {
             history: replacement,
             ..
         } => *history = replacement.clone(),
+        HistoryEvent::MediaShed { placeholders } => drop_media(history, placeholders),
         HistoryEvent::CallUpdate { call, .. } => {
             for h in history.iter_mut().rev() {
                 if let HistoryEvent::Assistant {

@@ -488,6 +488,19 @@ fn text(state: &mut State, delta: &str, tx: &EventSender) -> Result<()> {
     Ok(())
 }
 
+/// The wrapped provider's HTTP 413, which caps a request's bytes.
+pub(crate) fn is_too_large(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    [
+        "http 413",
+        "status 413",
+        "413 payload too large",
+        "request too large",
+        "request entity too large",
+    ]
+    .iter()
+    .any(|s| message.contains(s))
+}
 fn event(
     v: &Value,
     model: &Target<'_>,
@@ -567,13 +580,17 @@ fn event(
                 Some("auth") => ErrorKind::Auth,
                 Some("rate_limit") => ErrorKind::RateLimit,
                 Some("context_overflow") => ErrorKind::ContextOverflow,
+                None | Some("bad_request" | "unavailable") if is_too_large(string("message")?) => {
+                    ErrorKind::ContextOverflow
+                }
                 Some("bad_request") => ErrorKind::BadRequest,
                 _ => ErrorKind::Unavailable,
             };
             return Err(EngineError {
                 kind,
                 message: string("message")?.into(),
-                retryable: v["retryable"].as_bool().unwrap_or(false),
+                retryable: kind != ErrorKind::ContextOverflow
+                    && v["retryable"].as_bool().unwrap_or(false),
                 retry_after_secs: v["retryAfterSecs"].as_u64(),
             });
         }
@@ -880,6 +897,10 @@ pub(super) async fn attempt(
         && !stderr_tail.is_empty()
     {
         let diagnostic = String::from_utf8_lossy(&stderr_tail);
+        if error.kind == ErrorKind::Unavailable && is_too_large(&diagnostic) {
+            error.kind = ErrorKind::ContextOverflow;
+            error.retryable = false;
+        }
         error.message.push_str(&format!("\nstderr: {diagnostic}"));
     }
     if let Err(error) = &mut result {
@@ -925,6 +946,18 @@ pub(super) async fn attempt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wrapped_http_413_is_recognized() {
+        for (message, expected) in [
+            ("request too large (HTTP 413)", true),
+            ("Upstream status 413", true),
+            ("Request Entity Too Large", true),
+            ("field 413 is invalid", false),
+        ] {
+            assert_eq!(is_too_large(message), expected, "{message}");
+        }
+    }
 
     #[test]
     fn notices_are_user_messages_and_fill_message_only_when_nothing_else_is_new() {

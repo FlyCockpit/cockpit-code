@@ -874,6 +874,7 @@ async fn command_provider(
                     path: stored,
                     name: name.into(),
                     mime_type: crate::attachments::mime_type(name).into(),
+                    placeholder: None,
                 });
             }
             anyhow::Ok(attachments)

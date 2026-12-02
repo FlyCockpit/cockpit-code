@@ -134,6 +134,10 @@ pub(crate) fn read(root: Option<&Path>, attachment: &Attachment) -> Result<Vec<u
     }
     std::fs::read(path).map_err(|_| EngineError::bad("could not read session attachment"))
 }
+/// UTF-8 attachments are inlined as text.
+pub(crate) fn sent_as_text(bytes: &[u8]) -> bool {
+    sniff_media(bytes).is_none() && std::str::from_utf8(bytes).is_ok()
+}
 pub(crate) fn validate(
     capabilities: &Capabilities,
     history: &[HistoryEvent],
@@ -152,6 +156,9 @@ pub(crate) fn validate(
         };
         for input in inputs {
             let (kind, name) = match input {
+                MediaInput::Attachment { attachment } if attachment.placeholder.is_some() => {
+                    continue;
+                }
                 MediaInput::Attachment { attachment } => (
                     content_modality(&attachment, &read(root, &attachment)?),
                     attachment.name,
@@ -354,6 +361,7 @@ pub(crate) fn store(
         path,
         name,
         mime_type: mime_type.into(),
+        placeholder: None,
     };
     let mut journal = control.journal.lock().unwrap();
     let dest = journal.dir.join("assets").join(&attachment.path);
@@ -408,8 +416,15 @@ pub(crate) fn media_blocks(
     Ok(out)
 }
 
+fn placeholder(input: &MediaInput) -> Option<&str> {
+    match input {
+        MediaInput::Attachment { attachment } => attachment.placeholder.as_deref(),
+        MediaInput::Url { .. } => None,
+    }
+}
 /// Keep a batch's native tool results contiguous. Media becomes a linked user
-/// input only after all results, before the next conversational message.
+/// input only after all results, before the next conversational message. Dropped media
+/// is the text that stands for it.
 pub(crate) fn expand_tool_media(history: &[HistoryEvent]) -> Vec<HistoryEvent> {
     let mut out = vec![];
     let mut pending = vec![];
@@ -426,12 +441,39 @@ pub(crate) fn expand_tool_media(history: &[HistoryEvent]) -> Vec<HistoryEvent> {
         if let HistoryEvent::ToolResult { id, details, .. } = event
             && !details.media.is_empty()
         {
-            pending.push(HistoryEvent::ToolMedia {
-                id: id.clone(),
-                inputs: details.media.clone(),
-            });
+            let (dropped, inputs): (Vec<_>, Vec<_>) = details
+                .media
+                .iter()
+                .cloned()
+                .partition(|input| placeholder(input).is_some());
+            if !dropped.is_empty() {
+                let lines: Vec<_> = dropped.iter().filter_map(placeholder).collect();
+                pending.push(HistoryEvent::User {
+                    text: format!("Media returned by tool call {id}:\n{}", lines.join("\n")),
+                    attachments: vec![],
+                });
+            }
+            if !inputs.is_empty() {
+                pending.push(HistoryEvent::ToolMedia {
+                    id: id.clone(),
+                    inputs,
+                });
+            }
         }
-        out.push(event.clone());
+        let mut event = event.clone();
+        match &mut event {
+            HistoryEvent::User { text, attachments } => attachments.retain(|attachment| {
+                if let Some(placeholder) = &attachment.placeholder {
+                    text.push_str(&format!("\n{placeholder}"));
+                }
+                attachment.placeholder.is_none()
+            }),
+            HistoryEvent::ToolResult { details, .. } => {
+                details.media.retain(|input| placeholder(input).is_none())
+            }
+            _ => {}
+        }
+        out.push(event);
     }
     out.append(&mut pending);
     out

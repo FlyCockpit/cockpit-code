@@ -211,6 +211,8 @@ cancelled assistant event without executable tool calls. `timeoutSecs` bounds th
 whole process/pipe lifecycle. Exit 0 requires valid completion, 75 is retryable,
 other codes fail unless a structured error supplied retry behavior. Supported
 error kinds are `auth`, `rate_limit`, `context_overflow`, `bad_request`, `unavailable`.
+Use `context_overflow` for an upstream HTTP 413 too. The engine then leaves older media
+out, or compacts, and sends the request again in the same turn.
 Retries use the engine's existing backoff and emit separate usage attempts.
 
 ## Discovery and live diagnosis
