@@ -17,6 +17,9 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) const ALLOWED: &str =
     "Allowed actions: read, grep, glob, and script using only read, grep, glob.";
+/// What a script of these agents can call; the agents' own description names
+/// tools they do not have.
+const SCRIPT: &str = "Batch/filter reads in bounded Monty Python; each VM starts fresh. Functions, with keyword arguments: read(path=...), grep(pattern=...,path=...), glob(pattern=...,path=...). At most 32 calls. No imports, top-level return, other tools or background; set only `code`. Print bounded answers.";
 #[derive(Clone)]
 pub(crate) struct Receipt {
     pub path: PathBuf,
@@ -144,7 +147,9 @@ impl ReadOnly {
             .into_iter()
             .filter(|t| matches!(t.name.as_str(), "read" | "grep" | "glob"))
             .collect::<Vec<_>>();
-        defs.push(crate::script::definition());
+        let mut script = crate::script::definition();
+        script.description = SCRIPT.into();
+        defs.push(script);
         defs
     }
     pub fn with_web(mut self, web: WebAccess) -> Self {
@@ -488,5 +493,24 @@ impl CheckAccess {
             },
         )?;
         Ok(json!({"passed":!result.is_error,"outputTail":result.output.chars().rev().take(4096).collect::<String>().chars().rev().collect::<String>()}).to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_restricted_script_advertises_only_what_it_binds() {
+        let script = ReadOnly::definitions()
+            .into_iter()
+            .find(|d| d.name == "script")
+            .unwrap();
+        for absent in ["tools.", "mcp", "store(", "skills", "web_", "jobId"] {
+            assert!(!script.description.contains(absent), "{absent}");
+        }
+        for bound in ["read(", "grep(", "glob("] {
+            assert!(script.description.contains(bound), "{bound}");
+        }
     }
 }
