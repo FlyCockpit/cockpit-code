@@ -111,7 +111,7 @@ Use grep for repository text and code for syntax. Tool overrides must name a cur
 
 Code outline uses name/symbol_kind filters and 1-based offset/next_offset pages (default 40, max 100 items, 5000 item bytes). Large limit values do not bypass the byte bound. Impact limit defaults 20/max 200, bounds nested lists and total response bytes; inspect counts/truncated. History query/get keeps literal agent records and adds sourceAgent metadata. These are tool behaviors, not configuration switches.
 
-Discovery accepts `tools.search(query='semantic references', limit=3)` (ranked results, default 10/max 100) and `tools.describe(name='lsp')`. `mcp.search`/`mcp.describe` alias the same allowed catalog. They do not execute a file search: use the configured grep name with pattern/path/glob. Renames remain callable through their canonical aliases; disabled/flat-forbidden schemas stay unavailable.
+Discovery accepts `tools.list()` (name and one-line summary of every callable tool, including `mcp.<server>.<tool>`, no limit; `dir()` is blocked), `tools.search(query='semantic references', limit=3)` (ranked results, default 10/max 100) and `tools.describe(name='lsp')`. `mcp.search`/`mcp.describe` alias the same allowed catalog. They do not execute a file search: use the configured grep name with pattern/path/glob. Renames remain callable through their canonical aliases; disabled/flat-forbidden schemas stay unavailable.
 
 ### Interactive engine tools
 

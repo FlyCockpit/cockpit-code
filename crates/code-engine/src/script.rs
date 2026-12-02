@@ -204,7 +204,19 @@ impl Namespace {
         MontyObject::class_instance(class, id, attrs)
     }
 }
+fn dir_blocked() -> MontyException {
+    MontyException::new(
+        ExcType::NameError,
+        Some("dir() is unavailable in script; use tools.list() for every callable tool or tools.search(query='...') to find one".into()),
+    )
+}
 impl MontyRuntime {
+    /// `dir` reaches the host as an unknown function unless a tool is renamed to it.
+    /// Forks have no `tools.list`, so they keep their own unknown-name errors.
+    fn blocked_dir(&self, name: &str) -> bool {
+        let loaded = |tool| self.functions.iter().any(|f| f.name == tool);
+        name == "dir" && loaded("tools.list") && !loaded("dir")
+    }
     fn progress(
         &mut self,
         mut progress: RunProgress,
@@ -223,6 +235,16 @@ impl MontyRuntime {
                         json_value(value.as_ref(), 0)
                             .unwrap_or_else(|_| json!(value.as_ref().py_repr())),
                     ));
+                }
+                RunProgress::FunctionCall(call) if self.blocked_dir(&call.function_name) => {
+                    let mut printer = Printer {
+                        output,
+                        cancel: &self.cancel,
+                    };
+                    progress = call.resume(
+                        ExtFunctionResult::Error(dir_blocked()),
+                        PrintWriter::Callback(&mut printer),
+                    )?;
                 }
                 RunProgress::FunctionCall(call) => {
                     let mut tool = call.function_name.clone();
@@ -247,6 +269,7 @@ impl MontyRuntime {
                         .collect::<Result<Vec<_>>>()?;
                     if !positional.is_empty() {
                         let keys: &[&str] = match tool.as_str() {
+                            "tools.list" => &[],
                             "tools.search" | "mcp.search" => &["query"],
                             "tools.describe" | "mcp.describe" => &["name"],
                             "answer_question" => &["questionId", "answers", "summary"],
@@ -272,14 +295,16 @@ impl MontyRuntime {
                     });
                 }
                 RunProgress::NameLookup(lookup) => {
+                    let result = if lookup.object_id().is_none() && self.blocked_dir(&lookup.name) {
+                        NameLookupResult::Error(dir_blocked())
+                    } else {
+                        NameLookupResult::Undefined
+                    };
                     let mut printer = Printer {
                         output,
                         cancel: &self.cancel,
                     };
-                    progress = lookup.resume(
-                        NameLookupResult::Undefined,
-                        PrintWriter::Callback(&mut printer),
-                    )?;
+                    progress = lookup.resume(result, PrintWriter::Callback(&mut printer))?;
                 }
                 RunProgress::OsCall(call) => {
                     let mut printer = Printer {
@@ -359,7 +384,7 @@ impl ScriptRuntime for MontyRuntime {
 }
 
 pub(crate) fn definition() -> ToolDefinition {
-    ToolDefinition { name:"script".into(),description:"Batch/filter harness calls in bounded Monty Python; each VM starts fresh; store(key,value)/load(key) retain agent-local JSON between calls (1 MiB, 1024 keys; cleared at agent end/restart). Use bash for OS commands. No host imports/packages or top-level return. Functions use keyword arguments; action tools have methods. Known tool: call directly or inspect tools.describe(name=...) for its schema. tools.search(query=...) returns a list of dicts; tools.describe returns a dict with schema. grep(pattern=...) searches files. mcp.search/describe are discovery aliases. Extensions: graph for relationship shortlists, context_pack for scoped maps, change_impact for explicit diff impact, available lsp for semantic identity, web_search/web_fetch for external pages, models for unfamiliar child models, decide/decisions for lasting choices. Native code finds definitions/outlines; history recovers exchanges. Inspect a schema with tools.describe(name='graph'), then call graph(kind='deps',path='src/main.ts'). Batch/filter before printing bounded answers; skills.search/read finds/reads skills. MCP: mcp.SERVER.TOOL(...). Inner calls retain permissions. background returns jobId for jobs output/wait/kill; CPU/call budgets exclude approval waits. Canonical names remain aliases.".into(),schema:json!({"type":"object","properties":{"code":{"type":"string"},"background":{"type":"boolean"},"cpuSecs":{"type":"integer","minimum":1},"maxCalls":{"type":"integer","minimum":1}},"required":["code"],"additionalProperties":false}) }
+    ToolDefinition { name:"script".into(),description:"Batch/filter harness calls in bounded Monty Python; each VM starts fresh; store(key,value)/load(key) retain agent-local JSON between calls (1 MiB, 1024 keys; cleared at agent end/restart). Use bash for OS commands. No host imports/packages or top-level return. Functions use keyword arguments; action tools have methods. Known tool: call directly or inspect tools.describe(name=...) for its schema. tools.list() returns name/summary of every callable tool (dir() is blocked); tools.search(query=...) returns a list of dicts; tools.describe returns a dict with schema. grep(pattern=...) searches files. mcp.search/describe are discovery aliases. Extensions: graph for relationship shortlists, context_pack for scoped maps, change_impact for explicit diff impact, available lsp for semantic identity, web_search/web_fetch for external pages, models for unfamiliar child models, decide/decisions for lasting choices. Native code finds definitions/outlines; history recovers exchanges. Inspect a schema with tools.describe(name='graph'), then call graph(kind='deps',path='src/main.ts'). Batch/filter before printing bounded answers; skills.search/read finds/reads skills. MCP: mcp.SERVER.TOOL(...). Inner calls retain permissions. background returns jobId for jobs output/wait/kill; CPU/call budgets exclude approval waits. Canonical names remain aliases.".into(),schema:json!({"type":"object","properties":{"code":{"type":"string"},"background":{"type":"boolean"},"cpuSecs":{"type":"integer","minimum":1},"maxCalls":{"type":"integer","minimum":1}},"required":["code"],"additionalProperties":false}) }
 }
 fn definitions(state: &State) -> Vec<ToolDefinition> {
     state.available_definitions()
@@ -401,12 +426,16 @@ fn functions(defs: &[ToolDefinition], names: &crate::tool_names::Names) -> Vec<H
         }
     }
     functions.push(HostFunction {
+        name: "tools.list".into(),
+        description: "List every tool this agent can call (native, script-only and mcp.SERVER.TOOL) as name/summary dicts, without a limit: tools.list().".into(),
+    });
+    functions.push(HostFunction {
         name: "tools.search".into(),
-        description: "Discover allowed tools only: tools.search(query='semantic references', limit=10) returns a list of name/description dicts. Does not search files; use grep(pattern=...) for repository text.".into(),
+        description: "Discover allowed tools only (tools.list() returns all of them): tools.search(query='semantic references', limit=10) returns a list of name/description dicts. Does not search files; use grep(pattern=...) for repository text.".into(),
     });
     functions.push(HostFunction {
         name: "tools.describe".into(),
-        description: "Inspect one allowed schema with tools.describe(name='...'), then call that function with keyword arguments.".into(),
+        description: "Inspect one allowed schema with tools.describe(name='...') (names come from tools.list() or tools.search), then call that function with keyword arguments.".into(),
     });
     // Unambiguous metadata aliases, never direct MCP tool execution.
     functions.push(HostFunction {
@@ -430,6 +459,26 @@ fn functions(defs: &[ToolDefinition], names: &crate::tool_names::Names) -> Vec<H
         functions.push(HostFunction { name: "load".into(), description: "load(key): copy this agent's stored JSON value; None if missing. Python locals do not persist.".into() });
     }
     functions
+}
+/// The first sentence of a description, on one line of about 160 characters.
+/// MCP descriptions keep a short untrusted marker instead of the full notice.
+fn summary(description: &str) -> String {
+    if let Some(text) = description.strip_prefix(crate::mcp::protocol::UNTRUSTED_NOTICE) {
+        return format!("(untrusted) {}", summary(text))
+            .trim_end()
+            .to_owned();
+    }
+    let text = description.trim().lines().next().unwrap_or_default();
+    let end = text
+        .match_indices(". ")
+        .map(|(at, _)| at + 1)
+        .find(|end| !text[..*end].ends_with("e.g.") && !text[..*end].ends_with("i.e."))
+        .unwrap_or(text.len());
+    let sentence = &text[..end];
+    match sentence.char_indices().nth(160) {
+        None => sentence.to_owned(),
+        Some(_) => sentence.chars().take(159).chain(['…']).collect(),
+    }
 }
 impl State {
     pub(crate) fn for_script(&self, job_id: Option<String>) -> Self {
@@ -629,7 +678,7 @@ async fn run(
             Err(e) => {
                 catalog.push(ToolDefinition {
                     name: format!("mcp.{}", server.name),
-                    description: e.to_string(),
+                    description: format!("(unavailable) {e}"),
                     schema: Value::Null,
                 });
             }
@@ -774,6 +823,25 @@ async fn run(
         }
     }
 }
+/// Whether the root may call a canonical tool name while it drafts a goal.
+fn drafting_allows(name: &str) -> bool {
+    matches!(
+        name.split('.').next().unwrap_or(name),
+        "read"
+            | "read_image"
+            | "read_video"
+            | "grep"
+            | "glob"
+            | "history"
+            | "models"
+            | "agents"
+            | "decisions"
+            | "criteria"
+            | "script"
+            | "skills"
+            | "tools"
+    )
+}
 #[allow(clippy::too_many_arguments)]
 async fn dispatch(
     state: &State,
@@ -821,11 +889,9 @@ async fn dispatch(
             agents.insert(state.agent_id.clone(), values);
             return Ok(Value::Null);
         }
-        if state.agent_id=="root" && state.control.goal_state().is_some_and(|g|g.phase=="drafting") {
-            let base=name.split('.').next().unwrap_or(name);
-            if !matches!(base,"read"|"read_image"|"read_video"|"grep"|"glob"|"history"|"models"|"agents"|"decisions"|"criteria"|"script"|"skills"|"tools") {
-                bail!("Goal drafting is read-only; MCP, bash, write/edit and task calls are unavailable. Use read, grep, glob, history, models or criteria draft actions.");
-            }
+        let drafting = state.agent_id=="root" && state.control.goal_state().is_some_and(|g|g.phase=="drafting");
+        if drafting && !drafting_allows(name) {
+            bail!("Goal drafting is read-only; MCP, bash, write/edit and task calls are unavailable. Use read, grep, glob, history, models or criteria draft actions.");
         }
         if name == "skills.search" || name == "skills.read" {
             let context = state
@@ -872,7 +938,7 @@ async fn dispatch(
             }
             return Ok(json!({"name":skill.name,"path":skill.path,"content":result.output}));
         }
-        if name == "tools.search" || name == "tools.describe" {
+        if matches!(name, "tools.list" | "tools.search" | "tools.describe") {
             let call = ToolCall {
                 id: call_id.into(),
                 name: name.into(),
@@ -883,6 +949,23 @@ async fn dispatch(
                 .gate
                 .authorize(&state.metadata_operation(call, None), cancel)
                 .await?;
+            if name == "tools.list" {
+                if args.as_object().is_some_and(|args| !args.is_empty()) {
+                    bail!("tools.list() takes no arguments; use tools.search(query='...') to filter");
+                }
+                // The helpers below stay callable while drafting.
+                let mut tools = defs
+                    .iter()
+                    .filter(|d| !drafting || drafting_allows(names.canonical(&d.name)))
+                    .map(|d| (d.name.clone(), summary(&d.description)))
+                    .collect::<Vec<_>>();
+                for helper in functions(&[], &names) {
+                    if !tools.iter().any(|(name, _)| *name == helper.name) {
+                        tools.push((helper.name, summary(&helper.description)));
+                    }
+                }
+                return Ok(tools.into_iter().map(|(name, summary)| json!({"name":name,"summary":summary})).collect());
+            }
             let text_route = defs.iter().find(|d| names.canonical(&d.name) == "grep")
                 .map(|d| format!("For repository text call {}(pattern='...', path='...', glob='...').", d.name))
                 .unwrap_or_else(|| "No repository text tool is available to this agent.".into());
@@ -1088,6 +1171,153 @@ mod tests {
                 .unwrap_err();
                 assert!(error.contains("Tool unavailable:"));
             }
+        }
+        session.shutdown().await.unwrap();
+    }
+
+    async fn run_code(state: &State, code: &str) -> Result<Value, String> {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let call = ToolCall {
+            id: "s".into(),
+            name: "script".into(),
+            arguments: json!({"code": code}),
+            complete: true,
+        };
+        execute(
+            state,
+            &call,
+            &CancellationToken::new(),
+            Arc::new(CommitBarrier::default()),
+            &tx,
+        )
+        .await
+        .map(|result| serde_json::from_str(&result).unwrap())
+        .map_err(|e| e.message)
+    }
+
+    #[test]
+    fn summary_is_one_short_sentence() {
+        assert_eq!(
+            summary("Ask for input, e.g. a password. Never share it.\nMore."),
+            "Ask for input, e.g. a password."
+        );
+        assert_eq!(summary("First line\nsecond. line"), "First line");
+        assert_eq!(summary(""), "");
+        assert_eq!(summary(&"é".repeat(161)).chars().count(), 160);
+        assert_eq!(
+            summary(&format!(
+                "{} Read a page. More.",
+                crate::mcp::protocol::UNTRUSTED_NOTICE
+            )),
+            "(untrusted) Read a page."
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tools_list_returns_every_callable_tool_and_survives_a_broken_mcp_server() {
+        let (temp, store) = crate::test_support::store(json!({}));
+        let mcps = store.directories().config.join("mcps");
+        std::fs::create_dir_all(&mcps).unwrap();
+        let tools = (0..120)
+            .map(|n| json!({"name":format!("t{n}"),"description":"Read a page. More.","inputSchema":{}}))
+            .collect::<Vec<_>>();
+        let server = format!(
+            "read -r a; echo '{}'; read -r b; read -r c; echo '{}'; read -r d",
+            json!({"jsonrpc":"2.0","id":1,"result":{}}),
+            json!({"jsonrpc":"2.0","id":2,"result":{"tools":tools}}),
+        );
+        for (name, args) in [("good", server.as_str()), ("bad", "exit 1")] {
+            std::fs::write(
+                mcps.join(format!("{name}.json")),
+                json!({"transport":"stdio","command":"sh","args":["-c",args],"enabledByDefault":true})
+                    .to_string(),
+            )
+            .unwrap();
+        }
+        let store = code_config::ConfigStore::load(store.directories()).unwrap();
+        let session =
+            crate::Session::create(store, temp.path().to_owned(), Default::default()).unwrap();
+        {
+            let state = session.state.lock().await;
+            let result = run_code(&state, "tools.list()").await.unwrap();
+            let listed = result["value"].as_array().unwrap();
+            let names = listed
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            for definition in state.available_definitions() {
+                assert!(
+                    names.contains(&definition.name.as_str()),
+                    "{}",
+                    definition.name
+                );
+            }
+            for name in [
+                "read",
+                "script",
+                "graph",
+                "skills.read",
+                "store",
+                "tools.describe",
+                "mcp.good.t119",
+            ] {
+                assert!(names.contains(&name), "{name}");
+            }
+            for tool in listed {
+                let summary = tool["summary"].as_str().unwrap();
+                assert!(!summary.is_empty() && !summary.contains('\n'), "{tool}");
+            }
+            assert!(
+                listed
+                    .contains(&json!({"name":"mcp.good.t0","summary":"(untrusted) Read a page."}))
+            );
+            let bad = listed
+                .iter()
+                .find(|tool| tool["name"] == "mcp.bad")
+                .unwrap();
+            assert!(
+                bad["summary"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("(unavailable) ")
+            );
+            assert_eq!(
+                names.len(),
+                names
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+            );
+            for code in ["tools.list(limit=3)", "tools.list('read')"] {
+                assert!(run_code(&state, code).await.is_err(), "{code}");
+            }
+        }
+        session.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dir_is_blocked_and_points_to_tools_list() {
+        let (temp, store) = crate::test_support::store(json!({}));
+        let session =
+            crate::Session::create(store, temp.path().to_owned(), Default::default()).unwrap();
+        {
+            let state = session.state.lock().await;
+            for code in ["dir()", "dir(tools)", "f = dir"] {
+                let error = run_code(&state, &format!("print('before')\n{code}"))
+                    .await
+                    .unwrap_err();
+                assert!(error.contains("tools.list()"), "{code}: {error}");
+                assert!(error.contains("tools.search"), "{code}: {error}");
+                assert!(error.ends_with("before\n"), "{code}: {error}");
+            }
+            let caught = run_code(
+                &state,
+                "try:\n    dir()\nexcept NameError:\n    print('caught')",
+            )
+            .await
+            .unwrap();
+            assert_eq!(caught["stdout"], "caught\n");
         }
         session.shutdown().await.unwrap();
     }

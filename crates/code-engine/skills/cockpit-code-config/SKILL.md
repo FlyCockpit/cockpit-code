@@ -98,7 +98,7 @@ Use grep for repository text and code for syntax. `tools.search(query=...)` disc
 
 Core includes native code (19 root / 21 tree child / 15 flat child tools before disables (plus terminal when the interactive frontend opts in)). Graph, context_pack and change_impact are script-only in every profile.
 
-Monty discovery is `tools.search(query=..., limit=10)` / `tools.describe(name=...)`; `mcp.search/describe` are metadata aliases. File text uses grep(pattern=...), including any configured rename. Discovery never exposes disabled or role-forbidden schemas.
+Monty discovery is `tools.list()` (name and one-line summary of every callable tool, no limit) / `tools.search(query=..., limit=10)` / `tools.describe(name=...)`; `mcp.search/describe` are metadata aliases. File text uses grep(pattern=...), including any configured rename. Discovery never exposes disabled or role-forbidden schemas.
 
 Interactive bash parameters are `tty` (default false) and `yieldMs` (0–30000 ms, PTY default 1000). `background:true` yields immediately. Running commands return jobId and paged output; native `jobs {action:"input", jobId, chars}` / Monty `jobs.input(...)` sends stdin or polls with empty chars. Per-tool overrides (`tools.<name>`) may rename bash/jobs and describe these parameters without changing their types. Existing frozen sessions keep their historical schemas; start a new session for these additions.
 

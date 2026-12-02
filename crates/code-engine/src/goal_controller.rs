@@ -1025,6 +1025,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tools_list_omits_tools_refused_while_drafting() {
+        let (temp, store) = crate::test_support::store(json!({}));
+        let session = Session::create(store, temp.path().to_owned(), Default::default()).unwrap();
+        let mut run = draft();
+        run.phase = "drafting".into();
+        session.control.save_goal(run).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let call = ToolCall {
+            id: "s".into(),
+            name: "script".into(),
+            arguments: json!({"code":"[t['name'] for t in tools.list()]"}),
+            complete: true,
+        };
+        {
+            let state = session.state.lock().await;
+            let output = crate::script::execute(
+                &state,
+                &call,
+                &CancellationToken::new(),
+                Default::default(),
+                &tx,
+            )
+            .await
+            .unwrap();
+            let result: serde_json::Value = serde_json::from_str(&output).unwrap();
+            let names = result["value"].as_array().unwrap();
+            for name in ["read", "script", "store"] {
+                assert!(names.contains(&json!(name)), "{name}");
+            }
+            for name in ["write", "bash", "task"] {
+                assert!(!names.contains(&json!(name)), "{name}");
+            }
+        }
+        session.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn cleared_draft_rejects_stale_approval_and_cancellation() {
         let (temp, store) = crate::test_support::store(json!({}));
         let session = Session::create(store, temp.path().to_owned(), Default::default()).unwrap();
