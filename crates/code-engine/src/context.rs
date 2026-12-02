@@ -384,16 +384,6 @@ impl FrozenContext {
     pub(crate) fn skill(&self, name: &str) -> Option<&Skill> {
         self.skills.iter().find(|s| s.name == name)
     }
-    /// Some frozen tool surface includes the interactive user terminal.
-    pub(crate) fn offers_user_terminal(&self) -> bool {
-        self.model_catalogs
-            .values()
-            .chain(self.model_tools.values())
-            .chain(self.offered_catalog.iter())
-            .chain(self.offered_tools.iter())
-            .flatten()
-            .any(|d| d.schema["x-cockpit-user-terminal"] == true)
-    }
     /// The shared prompt or this role's instructions already say `text`.
     pub(crate) fn prompt_contains(&self, text: &str) -> bool {
         self.shared_prompt.contains(text) || self.role_prompt.contains(text)

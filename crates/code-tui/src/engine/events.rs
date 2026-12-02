@@ -409,6 +409,7 @@ pub(super) fn translate(event: EngineEvent) -> Option<UiEvent> {
                 event: Box::new(UiEvent::Compacted(summary_text(&summary))),
             },
             HistoryEvent::SettingChange { .. } => UiEvent::SettingsChanged,
+            HistoryEvent::Approval { id, .. } => UiEvent::ApprovalResolved(id),
             ref other => UiEvent::Tree {
                 row: tree::tree_row(other)?,
                 agent: envelope.agent_id,

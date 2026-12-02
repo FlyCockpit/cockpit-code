@@ -127,21 +127,23 @@ impl Session {
                 crate::permissions::validate_model(&snapshot, id)?;
             }
         }
-        let mut changes = vec![("exclusive".into(), serde_json::json!(exclusive))];
-        if let Some(ex) = &exclusive {
-            changes.push(("model".into(), serde_json::json!(ex.model)));
-            changes.push(("effort".into(), serde_json::Value::Null));
-            if ex.safety.is_none() {
-                let mode = self
-                    .settings()
-                    .mode
-                    .unwrap_or(snapshot.config().permissions.mode);
-                if matches!(mode, PermissionMode::Auto | PermissionMode::Unattended) {
-                    changes.push(("mode".into(), serde_json::json!(PermissionMode::Manual)));
+        self.control.change_mode(|| {
+            let mut changes = vec![("exclusive".into(), serde_json::json!(exclusive))];
+            if let Some(ex) = &exclusive {
+                changes.push(("model".into(), serde_json::json!(ex.model)));
+                changes.push(("effort".into(), serde_json::Value::Null));
+                if ex.safety.is_none() {
+                    let mode = self
+                        .settings()
+                        .mode
+                        .unwrap_or(snapshot.config().permissions.mode);
+                    if matches!(mode, PermissionMode::Auto | PermissionMode::Unattended) {
+                        changes.push(("mode".into(), serde_json::json!(PermissionMode::Manual)));
+                    }
                 }
             }
-        }
-        self.control.settings_batch(changes)?;
+            self.control.settings_batch(changes)
+        })?;
         self.control
             .mcp
             .set_enabled(&enabled_mcps(&self.settings(), &snapshot));

@@ -148,6 +148,11 @@ impl View {
             .push((request, tokio::time::Instant::now() + DEFER));
     }
 
+    /// Drops a deferred approval that was decided meanwhile.
+    pub(crate) fn undefer(&mut self, id: &str) {
+        self.deferred.retain(|(request, _)| request.id != id);
+    }
+
     /// When the oldest deferred approval stops waiting.
     pub(crate) fn deferred_deadline(&self) -> Option<tokio::time::Instant> {
         self.deferred.first().map(|(_, at)| *at)
@@ -358,6 +363,9 @@ mod tests {
             "tool":"bash", "requested":{}, "resolved":{}, "reason":"approval"
         }))
         .unwrap();
+        view.defer(request.clone());
+        view.undefer("a");
+        assert!(view.deferred_deadline().is_none());
         view.defer(request);
         assert!(view.deferred_deadline().is_some() && !view.has_call("call"));
         let matched = view.tool_started(&out, "s", "call", vec![]);

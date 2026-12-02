@@ -86,6 +86,34 @@ impl State {
             self.control
                 .commit(&self.agent_id, HistoryEvent::SettingNoticed { key, value })?;
         }
+        self.deliver_terminal()
+    }
+    /// The frozen tool list keeps the user terminal; say when its use changes.
+    fn deliver_terminal(&self) -> Result<(), EngineError> {
+        const KEY: &str = "terminal";
+        let usable = !self.control.unattended();
+        let journal = self.control.journal.lock().unwrap();
+        let known = journal.setting_known(&self.agent_id, KEY) != Some(&json!(false));
+        drop(journal);
+        if usable == known || !self.offers_user_terminal() {
+            return Ok(());
+        }
+        let text = if usable {
+            "The user terminal tool is re-enabled: the session is no longer unattended."
+        } else {
+            "The user terminal tool is disabled: the session is now unattended. Calls to it will be refused."
+        };
+        self.control.commit(
+            &self.agent_id,
+            HistoryEvent::SystemReminder { text: text.into() },
+        )?;
+        self.control.commit(
+            &self.agent_id,
+            HistoryEvent::SettingNoticed {
+                key: KEY.into(),
+                value: json!(usable),
+            },
+        )?;
         Ok(())
     }
 }

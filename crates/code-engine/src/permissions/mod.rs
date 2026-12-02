@@ -859,11 +859,18 @@ impl SessionGate {
         let offered = grant(op).filter(|_| !force_once);
         let id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
-        self.control
-            .approvals
-            .lock()
-            .unwrap()
-            .insert(id.clone(), tx);
+        self.control.approvals.lock().unwrap().insert(
+            id.clone(),
+            crate::PendingApproval {
+                decision: tx,
+                every_mode: force_once,
+            },
+        );
+        // A later switch finds it in `approvals`; an earlier one shows here.
+        if !force_once && self.control.unattended() {
+            self.control.approvals.lock().unwrap().remove(&id);
+            bail!("permission denied: {}", crate::UNATTENDED_DENIED);
+        }
         let request = ApprovalRequest {
             call_id: op.call.id.clone(),
             parent_call_id: op.parent_call_id.clone(),

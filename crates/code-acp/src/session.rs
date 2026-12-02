@@ -43,6 +43,13 @@ struct Pending {
     safety: Option<String>,
 }
 
+/// A permission request in flight. Dropping it ends the wait.
+struct Asking {
+    call_id: String,
+    synthetic: bool,
+    _wait: tokio::sync::oneshot::Sender<()>,
+}
+
 #[derive(Default)]
 struct State {
     inflight: Option<Value>,
@@ -59,6 +66,8 @@ struct State {
     asked: HashSet<String>,
     /// Real tool calls whose ACP permission request is still unresolved.
     approving: HashSet<String>,
+    /// Approvals the client is being asked for, by approval id.
+    asking: std::collections::HashMap<String, Asking>,
     /// Calls from `approving` that reached a terminal status before their
     /// approval callback ran. Both sets are updated, and terminal updates are
     /// published, under this lock, so an approval never overwrites a terminal
@@ -891,9 +900,25 @@ impl AcpSession {
             "session/request_permission",
             &params,
         );
+        let (wait, mut decided) = tokio::sync::oneshot::channel();
+        self.state.lock().unwrap().asking.insert(
+            req.id.clone(),
+            Asking {
+                call_id: call_id.clone(),
+                synthetic,
+                _wait: wait,
+            },
+        );
         let this = self.clone();
         tokio::spawn(async move {
-            let decision = match this.out.request("session/request_permission", params).await {
+            let reply = tokio::select! {
+                reply = this.out.request("session/request_permission", params) => reply,
+                _ = &mut decided => return,
+            };
+            if this.state.lock().unwrap().asking.remove(&req.id).is_none() {
+                return;
+            }
+            let decision = match reply {
                 Ok(result) => mapping::approval_decision(&result),
                 Err(e) => ApprovalDecision::Deny {
                     feedback: format!("user unavailable: {}", e.message),
@@ -901,6 +926,14 @@ impl AcpSession {
             };
             this.resolve_approval(&req, decision, synthetic, &call_id);
         });
+    }
+
+    /// The engine decided an approval the client was still being asked for.
+    fn retire_approval(&self, id: &str) {
+        let asking = self.state.lock().unwrap().asking.remove(id);
+        if let Some(asking) = asking {
+            self.approval_status(&asking.call_id, asking.synthetic, false);
+        }
     }
 
     fn resolve_approval(
@@ -1368,6 +1401,10 @@ impl AcpSession {
             }
             EngineEvent::Committed { envelope } => match envelope.event {
                 HistoryEvent::Goal { .. } if envelope.agent_id == "root" => self.plan(v),
+                HistoryEvent::Approval { id, .. } => {
+                    v.undefer(&id);
+                    self.retire_approval(&id);
+                }
                 HistoryEvent::Compaction { summary } if envelope.agent_id == "root" => {
                     self.message(&format!("\n\n_Context compacted._\n\n{summary}\n\n"))
                 }
@@ -1788,6 +1825,31 @@ mod tests {
                 assert!(acp.state.lock().unwrap().approving.is_empty());
             }
         }
+        acp.session.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_approval_the_engine_decided_stops_asking_the_client() {
+        let (root, acp, mut frames) = approval_session(false);
+        let cwd = root.0.clone();
+        let mut view = View::default();
+        let req: ApprovalRequest = serde_json::from_value(json!({
+            "id":"a", "callId":"call", "agentId":"child", "breadcrumb":"child",
+            "tool":"bash", "requested":{}, "resolved":{}, "reason":"approval"
+        }))
+        .unwrap();
+        acp.event(
+            &mut view,
+            &cwd,
+            EngineEvent::ApprovalRequest { request: req },
+        );
+        assert_eq!(next_status(&mut frames), "pending");
+        tokio::task::yield_now().await;
+        assert!(frames.try_recv().unwrap().contains("request_permission"));
+        acp.retire_approval("a");
+        assert_eq!(next_status(&mut frames), "failed");
+        tokio::task::yield_now().await;
+        assert_eq!(acp.out.waiting(), 0);
         acp.session.shutdown().await.unwrap();
     }
 

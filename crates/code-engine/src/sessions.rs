@@ -570,6 +570,10 @@ pub(crate) struct Journal {
     settings_told: BTreeMap<String, BTreeMap<String, Value>>,
 }
 impl Journal {
+    /// The value of `key` that `agent` was last told or started from.
+    pub(crate) fn setting_known(&self, agent: &str, key: &str) -> Option<&Value> {
+        self.settings_told.get(agent)?.get(key)
+    }
     /// The settings that `changed` (given the value `agent` knows) finds a new
     /// effective value for.
     pub(crate) fn setting_notices(

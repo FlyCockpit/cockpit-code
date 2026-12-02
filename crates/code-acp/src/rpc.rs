@@ -60,6 +60,17 @@ pub struct Out {
     closed: AtomicBool,
 }
 
+/// Removes an outbound request when its wait ends.
+struct Registered<'a> {
+    out: &'a Out,
+    id: u64,
+}
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        self.out.pending.lock().unwrap().remove(&self.id);
+    }
+}
+
 impl Out {
     pub fn new(tx: mpsc::UnboundedSender<String>) -> Self {
         Self {
@@ -133,13 +144,15 @@ impl Out {
             }
             pending.insert(id, tx);
         }
-        if let Err(error) =
-            self.write(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
-        {
-            self.pending.lock().unwrap().remove(&id);
-            return Err(error);
-        }
+        // Answered, refused or given up on: it leaves the registry.
+        let _registered = Registered { out: self, id };
+        self.write(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
         rx.await.unwrap_or_else(|_| Err(RpcError::closed()))
+    }
+
+    #[cfg(test)]
+    pub fn waiting(&self) -> usize {
+        self.pending.lock().unwrap().len()
     }
 
     /// Route a response frame to its waiting request; unknown ids are ignored.

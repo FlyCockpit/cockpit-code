@@ -433,6 +433,8 @@ pub enum UiEvent {
         estimate: bool,
     },
     Approval(ApprovalView),
+    /// An approval was decided, by the user or by the engine.
+    ApprovalResolved(String),
     Question(QuestionView),
     Answered(String),
     /// Project reviewer guidance needs the user's trust.

@@ -1747,31 +1747,32 @@ impl App {
             ApprovalChoice::Session => "allowed for session".to_string(),
             ApprovalChoice::Deny(f) => format!("denied: {f}"),
         };
-        let (tool, agent) = self
-            .prompts
-            .iter()
-            .find_map(|p| match p {
-                Prompt::Approval(a) if a.id == id => Some((a.tool.clone(), a.agent.clone())),
-                _ => None,
-            })
-            .unzip();
-        self.remove_prompt(id);
-        // Its row's timer resumes, unless another approval of the agent waits.
-        if let Some(agent) = agent
-            && !self
-                .prompts
-                .iter()
-                .any(|p| matches!(p, Prompt::Approval(a) if a.agent == agent))
-            && let Some(tr) = self.transcript_of(&agent)
-        {
-            tr.approval_done();
-        }
+        let tool = self.end_approval(id);
         match self.engine.respond(id, choice) {
             Ok(()) => self
                 .transcript
                 .notice(Level::Info, format!("{} {label}", tool.unwrap_or_default())),
             Err(e) => self.transcript.notice(Level::Error, e),
         }
+    }
+
+    /// Forget a decided approval; its tool, if it was still waiting here.
+    fn end_approval(&mut self, id: &str) -> Option<String> {
+        let (tool, agent) = self.prompts.iter().find_map(|p| match p {
+            Prompt::Approval(a) if a.id == id => Some((a.tool.clone(), a.agent.clone())),
+            _ => None,
+        })?;
+        self.remove_prompt(id);
+        // Its row's timer resumes, unless another approval of the agent waits.
+        if !self
+            .prompts
+            .iter()
+            .any(|p| matches!(p, Prompt::Approval(a) if a.agent == agent))
+            && let Some(tr) = self.transcript_of(&agent)
+        {
+            tr.approval_done();
+        }
+        Some(tool)
     }
 
     // ---- engine events -------------------------------------------------
@@ -1960,6 +1961,10 @@ impl App {
                 } else {
                     self.prompts.push_back(Prompt::Approval(a));
                 }
+            }
+            UiEvent::ApprovalResolved(id) => {
+                self.end_approval(&id);
+                self.drop_stale_dialog();
             }
             UiEvent::Question(q) => {
                 let known = self
@@ -2556,15 +2561,6 @@ impl App {
             while matches!(next, Mode::Auto | Mode::Unattended) {
                 next = next.next();
             }
-        }
-        // A session that froze the private terminal tool cannot become
-        // unattended: the cycle passes over it, with a hint.
-        if next == Mode::Unattended
-            && let Err(e) = self.engine.set_mode(next)
-        {
-            next = next.next();
-            self.set_mode(next);
-            return self.hint(format!("{e} · skipped to {}", next.as_str()));
         }
         self.set_mode(next);
     }
@@ -5535,6 +5531,20 @@ mod tests {
             app.overlay,
             Overlay::Dialog(_, DialogPurpose::Approval(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn an_approval_the_engine_decided_leaves_the_screen() {
+        let (_dir, mut app) = app();
+        app.prompts.push_back(Prompt::Approval(approval("root")));
+        app.next_prompt();
+        app.on_engine(Some(UiEvent::ApprovalResolved("other".into())));
+        assert!(matches!(
+            app.overlay,
+            Overlay::Dialog(_, DialogPurpose::Approval(_))
+        ));
+        app.on_engine(Some(UiEvent::ApprovalResolved("approval".into())));
+        assert!(app.prompts.is_empty() && matches!(app.overlay, Overlay::None));
     }
 
     #[test]

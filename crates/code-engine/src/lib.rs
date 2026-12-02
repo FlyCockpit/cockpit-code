@@ -128,7 +128,7 @@ pub(crate) struct Control {
     config: Arc<Mutex<ConfigStore>>,
     pub journal: Mutex<Journal>,
     usage: Arc<usage::Cache>,
-    pub approvals: Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>,
+    pub approvals: Mutex<HashMap<String, PendingApproval>>,
     claimed_emitted: AtomicBool,
     front: Mutex<Option<EventSender>>,
     subscribers: Mutex<Vec<EventSender>>,
@@ -153,6 +153,14 @@ pub(crate) struct Control {
     goal_clock: Mutex<goal_controller::GoalClock>,
     goal_progress: AtomicU64,
     discovery_pending: Mutex<std::collections::BTreeSet<String>>,
+}
+/// Why an approval ends when the session switches to unattended.
+pub(crate) const UNATTENDED_DENIED: &str = "the session became unattended before the user answered";
+/// An approval waiting for the user.
+pub(crate) struct PendingApproval {
+    pub decision: oneshot::Sender<ApprovalDecision>,
+    /// It asks the user in unattended sessions too.
+    pub every_mode: bool,
 }
 #[derive(Default)]
 struct TitleWork {
@@ -1057,15 +1065,10 @@ impl Session {
         exclusive::safety(&self.settings())
     }
     pub fn set_mode(&self, mode: PermissionMode) -> Result<(), EngineError> {
-        // The tool list is fixed at the first message; an interactive
-        // frontend's includes the user terminal, which unattended leaves out.
-        if mode == PermissionMode::Unattended && self.control.has_frozen_terminal() {
-            return Err(EngineError::bad(
-                "unattended needs a new session: this one's tools were fixed at its first message and include the user terminal, which unattended leaves out; start a new session and choose unattended before sending anything",
-            ));
-        }
-        exclusive::check_mode(&self.settings(), mode)?;
-        self.control.setting("mode", serde_json::json!(mode))
+        self.control.change_mode(|| {
+            exclusive::check_mode(&self.settings(), mode)?;
+            self.control.setting("mode", serde_json::json!(mode))
+        })
     }
     pub fn set_mcps(&self, mcps: std::collections::BTreeSet<String>) -> Result<(), EngineError> {
         if self.coordinator.lock().unwrap().closing {
@@ -1136,6 +1139,7 @@ impl Session {
             .unwrap()
             .remove(id)
             .ok_or_else(|| EngineError::bad("approval is not pending"))?
+            .decision
             .send(decision)
             .map_err(|_| EngineError::bad("approval caller ended"))
     }
@@ -1871,6 +1875,12 @@ impl State {
         definitions
     }
     /// Frozen allowed capabilities, including extensions omitted from native tools.
+    /// This agent's frozen tools include the user terminal, usable or not.
+    fn offers_user_terminal(&self) -> bool {
+        self.available_definitions()
+            .iter()
+            .any(|d| d.schema["x-cockpit-user-terminal"] == true)
+    }
     fn available_definitions(&self) -> Vec<tools::ToolDefinition> {
         if let Some(context) = &self.context_state.frozen {
             let id = self.model().map(|m| m.id()).unwrap_or_default();
@@ -2086,14 +2096,12 @@ impl State {
         self.control.deliver_subscriptions(&self.agent_id)?;
         self.control.deliver_growth(&self.agent_id)?;
         self.freeze_context()?;
-        if self
-            .available_definitions()
-            .iter()
-            .any(|d| d.schema["x-cockpit-user-terminal"] == true)
-            && !self.control.user_terminal_allowed()
+        if self.offers_user_terminal()
+            && !self.control.user_terminals_enabled()
+            && !self.control.unattended()
         {
             return Err(EngineError::bad(
-                "this frozen session requires an interactive terminal frontend; headless, ACP and unattended use require a new session",
+                "this frozen session requires an interactive terminal frontend; headless and ACP use require unattended mode or a new session",
             ));
         }
         let context = self.context_state.frozen.as_ref().unwrap();
@@ -4152,86 +4160,98 @@ mod tests {
         session.shutdown().await.unwrap();
     }
 
-    /// Unattended is refused only once the first message froze a tool list
-    /// with the user terminal in it: not before that, and not in a session
-    /// whose frontend never offered terminals.
-    #[cfg(unix)]
+    /// Switching to unattended refuses what waits for the user, except what
+    /// asks in every mode.
     #[tokio::test]
-    async fn unattended_is_refused_only_after_a_frozen_user_terminal_tool() {
-        async fn hi(session: &Session) {
-            let mut turn = session.send("hi");
-            while let Some(event) = turn.recv().await {
-                if let EngineEvent::TurnEnd { .. } = event {
-                    break;
-                }
+    async fn unattended_refuses_pending_approvals() {
+        let (temp, store) = crate::test_support::store(serde_json::json!({}));
+        let cwd = temp.path().canonicalize().unwrap();
+        let session = Session::create(store, cwd.clone(), Default::default()).unwrap();
+        let mut events = session.subscribe();
+        let ask = |name: &str, arguments, target| {
+            let call = ToolCall {
+                id: name.into(),
+                name: name.into(),
+                arguments,
+                complete: true,
+            };
+            let operation = tools::PreparedOperation::metadata(call, cwd.clone(), target);
+            let gate = session.gate.clone();
+            tokio::spawn(async move {
+                let cancel = CancellationToken::new();
+                gate.authorize(&operation, &cancel).await
+            })
+        };
+        let bash = ask("bash", serde_json::json!({"command":"touch x"}), None);
+        while let Some(event) = events.recv().await {
+            if let EngineEvent::ApprovalRequest { .. } = event {
+                break;
             }
         }
-        let temp = tempfile::tempdir().unwrap();
-        let config = temp.path().join("config");
-        std::fs::create_dir_all(config.join("providers")).unwrap();
-        std::fs::write(
-            config.join("config.json"),
-            serde_json::json!({"defaultModel":"p/m", "skillsDirs":[]}).to_string(),
-        )
-        .unwrap();
-        let script = r#"printf '%s\n' '{"type":"text","delta":"ok"}' '{"type":"done","stopReason":"end_turn"}'"#;
-        std::fs::write(
-            config.join("providers/p.json"),
-            serde_json::json!({"type":"command", "command":{"argv":["sh", "-c", format!("cat > /dev/null; {script}")], "output":"jsonl"},
-                "models":{"m":{"capabilities":{"output":["text"], "tools":true}}}})
-            .to_string(),
-        )
-        .unwrap();
-        let store = || {
-            code_config::ConfigStore::load(code_config::Directories {
-                config: config.clone(),
-                data: temp.path().join("data"),
-                cache: temp.path().join("cache"),
-            })
-            .unwrap()
-        };
-        let new = |terminals: bool| {
-            let session =
-                Session::create(store(), temp.path().to_owned(), Default::default()).unwrap();
-            if terminals {
-                session.enable_user_terminals().unwrap();
-            }
-            session
-        };
-        // A frontend with terminals, before its first message: allowed.
-        let session = new(true);
+        // Queued behind it, so it asks only after the switch.
+        let queued = ask("bash", serde_json::json!({"command":"touch y"}), None);
         session.set_mode(PermissionMode::Unattended).unwrap();
+        // Switching straight back does not revive what was refused.
         session.set_mode(PermissionMode::Manual).unwrap();
-        // After it (no terminal ever opened): the tool list offers one.
-        hi(&session).await;
-        assert!(session.control.has_frozen_terminal());
-        let refused = session.set_mode(PermissionMode::Unattended).unwrap_err();
+        let error = bash.await.unwrap().unwrap_err().to_string();
+        assert!(error.contains(UNATTENDED_DENIED), "{error}");
+        session.set_mode(PermissionMode::Unattended).unwrap();
+        let error = queued.await.unwrap().unwrap_err().to_string();
         assert!(
-            refused
-                .message
-                .starts_with("unattended needs a new session: ")
-                && refused.message.contains("include the user terminal")
-                && refused
-                    .message
-                    .ends_with("choose unattended before sending anything"),
-            "{}",
-            refused.message
+            error.contains(UNATTENDED_DENIED) || error.contains("safety model unavailable"),
+            "{error}"
         );
-        session.shutdown().await.unwrap();
-        // Unattended chosen before the first message: the frozen list has no
-        // terminal, and the mode can be left and chosen again.
-        let session = new(true);
+        assert!(session.control.approvals.lock().unwrap().is_empty());
+        let guidance = ask(
+            "write",
+            serde_json::json!({}),
+            Some(cwd.join(".cockpit-code/reviewer-guidance.md")),
+        );
+        let id = loop {
+            if let Some(EngineEvent::ApprovalRequest { request }) = events.recv().await
+                && request.tool == "write"
+            {
+                break request.id;
+            }
+        };
         session.set_mode(PermissionMode::Unattended).unwrap();
-        hi(&session).await;
-        assert!(!session.control.has_frozen_terminal());
+        tokio::task::yield_now().await;
+        session
+            .respond_approval(
+                &id,
+                ApprovalDecision::Deny {
+                    feedback: "no".into(),
+                },
+            )
+            .unwrap();
+        let error = guidance.await.unwrap().unwrap_err().to_string();
+        assert!(error.contains("no"), "{error}");
+        session.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_settings_snapshot_still_refuses_pending_approvals() {
+        let (temp, store) = crate::test_support::store(serde_json::json!({}));
+        let session = Session::create(store, temp.path().to_owned(), Default::default()).unwrap();
         session.set_mode(PermissionMode::Manual).unwrap();
-        session.set_mode(PermissionMode::Unattended).unwrap();
-        session.shutdown().await.unwrap();
-        // A frontend without terminals (headless, ACP): never refused.
-        let session = new(false);
-        hi(&session).await;
-        assert!(!session.control.has_frozen_terminal());
-        session.set_mode(PermissionMode::Unattended).unwrap();
+        let (decision, decided) = oneshot::channel();
+        session.control.approvals.lock().unwrap().insert(
+            "a".into(),
+            PendingApproval {
+                decision,
+                every_mode: false,
+            },
+        );
+        // The snapshot cannot replace a directory; the journal append succeeds.
+        let dir = session.control.journal.lock().unwrap().dir.clone();
+        std::fs::remove_file(dir.join("settings.json")).unwrap();
+        std::fs::create_dir_all(dir.join("settings.json/x")).unwrap();
+        session.set_mode(PermissionMode::Unattended).unwrap_err();
+        assert!(session.control.unattended());
+        assert!(matches!(
+            decided.await,
+            Ok(ApprovalDecision::Deny { feedback }) if feedback == UNATTENDED_DENIED
+        ));
         session.shutdown().await.unwrap();
     }
 
