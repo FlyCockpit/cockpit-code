@@ -136,9 +136,20 @@ fn validate_parent(path: &Path, expected: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 fn read_content(path: &Path) -> Result<Option<Vec<u8>>, EngineError> {
-    use std::io::Read;
-    match std::fs::File::open(path) {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    // Nonblocking, so a FIFO left at the path cannot hang a review.
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path);
+    match opened {
         Ok(file) => {
+            if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+                return Err(EngineError::bad(format!(
+                    "reviewer guidance {} is not a regular file",
+                    path.display()
+                )));
+            }
             let mut bytes = Vec::new();
             file.take(128 * 1024 + 1)
                 .read_to_end(&mut bytes)
@@ -515,7 +526,11 @@ impl Control {
             if !path.exists() {
                 return Ok(None);
             }
-            let Some(bytes) = read_content(&path)? else {
+            let file = path.clone();
+            let bytes = tokio::task::spawn_blocking(move || read_content(&file))
+                .await
+                .map_err(|e| EngineError::bad(e.to_string()))??;
+            let Some(bytes) = bytes else {
                 return Ok(None);
             };
             let content = String::from_utf8(bytes)

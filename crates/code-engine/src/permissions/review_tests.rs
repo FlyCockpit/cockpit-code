@@ -953,3 +953,20 @@ async fn a_timed_out_review_keeps_the_usage_it_reported() {
     assert_eq!(usage, [1234]);
     s.session.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_guidance_fifo_cannot_hang_a_review() {
+    let s = Reviewed::new(Setup::default());
+    std::fs::create_dir_all(s.root.join("a/.cockpit-code")).unwrap();
+    let guidance = s.root.join("a/.cockpit-code/reviewer-guidance.md");
+    let made = std::process::Command::new("mkfifo").arg(guidance).status();
+    assert!(made.unwrap().success());
+    let out = run(&s.agent("child", "a"), "bash", json!({"command":"touch x"})).await;
+    assert!(
+        out.output.contains("safety model unavailable"),
+        "{}",
+        out.output
+    );
+    assert_eq!(s.reviews(), 0);
+    s.session.shutdown().await.unwrap();
+}
