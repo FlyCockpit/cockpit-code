@@ -624,8 +624,19 @@ fn anything_not_proven_read_only_fails_closed() {
         "rg -f /etc/passwd x".to_owned(),
         "rg -L x".to_owned(),
         "rg -z x".to_owned(),
+        "rg -u x".to_owned(),
         "rg -uu x".to_owned(),
+        "rg -. x".to_owned(),
+        "rg --hidden x".to_owned(),
+        "rg --no-ignore x".to_owned(),
+        "rg --ignore-file=x x".to_owned(),
+        "rg -g .env x".to_owned(),
+        "RIPGREP_CONFIG_PATH=x rg x".to_owned(),
         "grep -r x .".to_owned(),
+        "grep -R x .".to_owned(),
+        "grep -nr x .".to_owned(),
+        "grep -drecurse x .".to_owned(),
+        "grep --recursive x .".to_owned(),
         "grep -f/etc/passwd x".to_owned(),
         "rg -A -- -f x".to_owned(),
         "rg x -m".to_owned(),
@@ -1097,6 +1108,13 @@ fn an_ignore_file_that_blocks_cannot_hang_a_proof() {
         let _temp = temp;
         shell_is_proven("rg needle ../b", &cwd, &root)
     }));
+    // A rule that could let a hidden credential in is not proven either.
+    let (_temp, root, cwd) = layout();
+    for name in ["b/deep/.rgignore", "b/.env"] {
+        std::fs::create_dir_all(root.join("b/deep")).unwrap();
+        std::fs::write(root.join(name), "!.env\n").unwrap();
+    }
+    assert!(!shell_is_proven("rg needle ../b", &cwd, &root));
     // One that never ends cannot hang it either.
     let (_temp, root, cwd) = layout();
     std::fs::create_dir_all(root.join("b")).unwrap();

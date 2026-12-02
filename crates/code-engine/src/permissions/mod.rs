@@ -3,6 +3,7 @@ pub mod classify;
 mod proven_reads;
 #[cfg(test)]
 mod review_tests;
+mod searched;
 #[cfg(test)]
 mod space_tests;
 #[cfg(test)]
@@ -599,7 +600,9 @@ fn static_simple(
     cwd: &Path,
     readable: &dyn Fn(&Path) -> bool,
 ) -> bool {
-    if !static_words(c) {
+    if !static_words(c)
+        || !searched::takes_no_options_from(&c.normalized_program, &|name| std::env::var_os(name))
+    {
         return false;
     }
     let resolver = crate::paths::Resolver::new(cwd.into());

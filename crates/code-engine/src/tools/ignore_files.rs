@@ -40,11 +40,36 @@ pub(crate) fn guard(walk: &mut WalkBuilder, root: &Path) -> Result<Arc<Mutex<Vec
 /// The first of the files the walker opens for `dir` that is no small regular
 /// file. Missing ones and directories end its read at once.
 fn unreadable(dir: &Path) -> Option<PathBuf> {
-    let blocks = |path: &Path| {
-        std::fs::metadata(path).is_ok_and(|m| !m.is_dir() && !(m.is_file() && m.len() <= MAX_BYTES))
+    opened_in(dir).into_iter().find(|path| blocks(path))
+}
+
+fn blocks(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| !m.is_dir() && !(m.is_file() && m.len() <= MAX_BYTES))
+}
+
+/// An ignore file's bytes, without ever blocking on it. None when there is
+/// nothing to read; an error when it is no small regular file.
+pub(crate) fn read_small(path: &Path) -> Result<Option<Vec<u8>>> {
+    use std::io::ErrorKind;
+    let path = match std::fs::canonicalize(path) {
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(None);
+        }
+        path => path?,
     };
+    if path.is_dir() {
+        return Ok(None);
+    }
+    if blocks(&path) {
+        bail!("ignore file {} is not a small regular file", path.display());
+    }
+    Ok(Some(read_bytes(&path)?))
+}
+
+/// The files the walker opens for `dir`.
+pub(crate) fn opened_in(dir: &Path) -> Vec<PathBuf> {
     let first_line = |path: &Path| {
-        let bytes = read_bytes(&std::fs::canonicalize(path).ok()?).ok()?;
+        let bytes = read_small(path).ok()??;
         let text = String::from_utf8_lossy(&bytes);
         text.lines().next().map(str::to_owned)
     };
@@ -55,16 +80,13 @@ fn unreadable(dir: &Path) -> Option<PathBuf> {
         // A linked worktree: `.git` names its directory, whose `commondir`
         // names the repository's. Relative names are the walker's own reading.
         files.push(git.clone());
-        if !blocks(&git)
-            && let Some(line) = first_line(&git)
+        if let Some(line) = first_line(&git)
             && let Some(git) = line.strip_prefix("gitdir: ")
         {
             let git = Path::new(git);
             let common = git.join("commondir");
             files.push(common.clone());
-            if !blocks(&common)
-                && let Some(line) = first_line(&common)
-            {
+            if let Some(line) = first_line(&common) {
                 let common = if line.starts_with('.') {
                     git.join(line)
                 } else {
@@ -76,5 +98,5 @@ fn unreadable(dir: &Path) -> Option<PathBuf> {
     } else {
         files.push(exclude(&git));
     }
-    files.into_iter().find(|path| blocks(path))
+    files
 }

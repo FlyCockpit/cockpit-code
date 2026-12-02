@@ -1,11 +1,9 @@
 //! Reads the gate proves harmless, so they need no model call in auto and
 //! unattended modes. Everything not proven here is reviewed.
-use super::{classify, credential_path, plain_word, static_simple, static_words};
+use super::{classify, credential_path, plain_word, searched, static_simple, static_words};
 use crate::{paths::Resolver, tools::PreparedOperation};
 use std::path::{Component, Path, PathBuf};
 
-/// More entries than this below a searched directory fails closed.
-const MAX_WALK: usize = 10_000;
 /// More commands, or possible working directories, than this fails closed.
 const MAX_COMMANDS: usize = 32;
 const MAX_CWDS: usize = 8;
@@ -18,7 +16,7 @@ pub(super) fn file(op: &PreparedOperation, root: &Path) -> bool {
     matches!(op.call.name.as_str(), "read" | "grep" | "glob")
         && path.starts_with(root)
         && !names_credential(op)
-        && (op.call.name != "grep" || searches_no_credentials(path))
+        && (op.call.name != "grep" || no_credentials_below(path))
 }
 
 /// A tool and a directory it reads in, directly: not what lies below it.
@@ -41,7 +39,7 @@ pub(super) fn directory(op: &PreparedOperation) -> Option<Directory> {
         && !names_credential(op)
         && dir.parent().is_some()
         && home.as_deref() != Some(dir)
-        && (op.call.name != "grep" || searches_no_credentials(path)))
+        && (op.call.name != "grep" || no_credentials_below(path)))
     .then(|| (op.call.name.clone(), dir.to_owned()))
 }
 
@@ -50,16 +48,6 @@ pub(super) fn directory(op: &PreparedOperation) -> Option<Directory> {
 fn names_credential(op: &PreparedOperation) -> bool {
     op.named().is_none_or(|path| credential_path(&path))
         || op.target.as_deref().is_some_and(credential_path)
-}
-
-/// What the grep tool walks: it prints contents.
-fn searches_no_credentials(path: &Path) -> bool {
-    no_credentials_below(
-        path,
-        ignore::WalkBuilder::new(path)
-            .hidden(true)
-            .require_git(false),
-    )
 }
 
 /// A list of read-only commands (see [`classify::plain_lists_in`]) that all stay
@@ -263,10 +251,7 @@ fn reads_only(
                     .all(|arg| BRANCH_LISTING.contains(&arg.as_str()));
             }
             static_simple(c, cwd, readable)
-                // A configuration file can add options, `--pre` among them.
-                && (program != "rg"
-                    || (std::env::var_os("RIPGREP_CONFIG_PATH").is_none()
-                        && search_is_clean(c, cwd, agent_cwd)))
+                && (program != "rg" || search_is_clean(c, cwd, agent_cwd))
         }
     }
 }
@@ -430,20 +415,11 @@ fn search_is_clean(c: &classify::SimpleCommandInfo, cwd: &Path, agent_cwd: &Path
                 .filter_map(|arg| resolver.resolve_literal(arg).ok()),
         )
         .filter(|path| !path.starts_with(agent_cwd) && path.is_dir())
-        .all(|path| no_credentials_below(&path, &mut ignore::WalkBuilder::new(&path)))
+        .all(|path| no_credentials_below(&path))
 }
 
-fn no_credentials_below(root: &Path, walk: &mut ignore::WalkBuilder) -> bool {
-    let Ok(refused) = crate::tools::ignore_files::guard(walk, root) else {
-        return false;
-    };
-    walk.build()
-        .take(MAX_WALK + 1)
-        .enumerate()
-        .all(|(index, entry)| {
-            index < MAX_WALK && entry.is_ok_and(|entry| !credential_path(entry.path()))
-        })
-        && refused.lock().unwrap().is_empty()
+fn no_credentials_below(root: &Path) -> bool {
+    searched::holds_no_credentials(root, &|name| std::env::var_os(name))
 }
 
 /// Options that only select or format output, beyond the shared allowlist.
