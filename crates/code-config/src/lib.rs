@@ -185,6 +185,8 @@ pub struct Config {
     pub script: ScriptConfig,
     /// Limits for the `generate` tool's provider output.
     pub generate: GenerateConfig,
+    /// How the `edit` tool matches text.
+    pub edit: EditConfig,
     pub lsp: lsp::LspConfig,
     pub benchmarks: BTreeMap<String, Benchmark>,
     pub system_prompt: Option<PathBuf>,
@@ -293,6 +295,7 @@ impl Default for Config {
             subagents: Subagents::default(),
             script: ScriptConfig::default(),
             generate: GenerateConfig::default(),
+            edit: EditConfig::default(),
             lsp: lsp::LspConfig::default(),
             benchmarks: BTreeMap::new(),
             system_prompt: None,
@@ -1640,6 +1643,20 @@ impl Default for GenerateConfig {
     fn default() -> Self {
         Self {
             max_output_bytes: 4 * 1024 * 1024 * 1024,
+        }
+    }
+}
+
+/// The `edit` tool's matching. Off, `old_string` must match exactly.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct EditConfig {
+    pub fuzzy_fallback: bool,
+}
+impl Default for EditConfig {
+    fn default() -> Self {
+        Self {
+            fuzzy_fallback: true,
         }
     }
 }

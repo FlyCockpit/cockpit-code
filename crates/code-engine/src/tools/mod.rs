@@ -61,6 +61,9 @@ pub struct PreparedOperation {
     bytes: Option<Vec<u8>>,
     #[serde(skip)]
     note: String,
+    /// The text a non-exact edit match replaces.
+    #[serde(skip)]
+    replaced: Option<String>,
 }
 impl PreparedOperation {
     pub(crate) fn expected_digest(&self) -> Option<String> {
@@ -117,6 +120,7 @@ impl PreparedOperation {
             expected: None,
             bytes: None,
             note: String::new(),
+            replaced: None,
         }
     }
     pub fn outside(&self) -> bool {
@@ -485,8 +489,8 @@ impl ToolBox {
             ),
             def(
                 "edit",
-                "Change a matching region in a previously read file; use write for whole-file replacement. Include unique old_string context; matching has a fuzzy fallback.",
-                json!({"path":path,"old_string":{"type":"string","x-cockpit-aliases":["oldString"]},"new_string":{"type":"string","x-cockpit-aliases":["newString"]},"replace_all":{"type":"boolean","x-cockpit-aliases":["replaceAll"]},"wait":{"type":"boolean","description":"Wait for an out-of-scope request; default false"}}),
+                "Change a matching region in a previously read file; use write for whole-file replacement. Include unique old_string context. If old_string is not found exactly, a fuzzy fallback may match similar text, and the result then shows the text it replaced. exact:true, or edit.fuzzyFallback:false in config.json, turns the fallback off.",
+                json!({"path":path,"old_string":{"type":"string","x-cockpit-aliases":["oldString"]},"new_string":{"type":"string","x-cockpit-aliases":["newString"]},"replace_all":{"type":"boolean","x-cockpit-aliases":["replaceAll"]},"exact":{"type":"boolean","description":"Match old_string exactly, without the fuzzy fallback; default false"},"wait":{"type":"boolean","description":"Wait for an out-of-scope request; default false"}}),
                 json!(["path", "old_string", "new_string"]),
             ),
             def(
@@ -641,6 +645,11 @@ impl ToolBox {
             let mut variation_notes = Vec::new();
             for improve in [false, true] {
                 if let Some((call, note)) = self.gate.revise(&prepared, improve, &cancel).await? {
+                    // Keeping the prepared call keeps what its match found.
+                    if call.arguments == prepared.call.arguments {
+                        variation_notes.push(note);
+                        continue;
+                    }
                     prepared = PreparedOperation::metadata(
                         call.clone(),
                         self.cwd.clone(),
@@ -740,7 +749,9 @@ impl ToolBox {
             Ok(if variation_notes.is_empty() {
                 output
             } else {
-                format!("{}\n{}", variation_notes.join("\n"), output)
+                // Bounded, to leave an edit's summary and replaced text room under the cap.
+                let notes = cap_at(&variation_notes.join("\n"), 1024);
+                format!("{notes}\n{output}")
             })
         }
         .await;
@@ -827,13 +838,24 @@ impl ToolBox {
                 .context("path is required")?,
         )
     }
+    /// Whether config.json leaves the fuzzy edit fallback on.
+    fn fuzzy_edits(&self) -> bool {
+        self.control
+            .upgrade()
+            .is_none_or(|c| c.config.lock().unwrap().config().edit.fuzzy_fallback)
+    }
     /// Dry-run the ordinary edit cascade against the already authorized source.
+    /// An exact call's alternatives stay exact.
     pub(crate) fn validate_combined_edit(
         op: &PreparedOperation,
         call: &mut ToolCall,
+        fuzzy: bool,
     ) -> Result<()> {
-        if call.name != "edit" {
+        if call.name != "edit" || call.arguments == op.call.arguments {
             return Ok(());
+        }
+        if op.call.arguments["exact"] == true {
+            call.arguments["exact"] = json!(true);
         }
         let resolver = crate::paths::Resolver::new(op.cwd.clone());
         let path = resolver.resolve(field(&call.arguments, "path")?)?;
@@ -848,12 +870,11 @@ impl ToolBox {
             body,
             target,
             call.arguments["replace_all"].as_bool().unwrap_or(false),
+            fuzzy && call.arguments["exact"] != true,
         )?
         .context("combined edit does not apply")?;
         let replacement = line_endings(field(&call.arguments, "new_string")?, &bytes);
         edit_match::replace_spans(body, &matched.spans, &replacement)?;
-        call.arguments["old_string"] = json!(matched.canonical);
-        call.arguments["new_string"] = json!(replacement);
         Ok(())
     }
     fn prepare_write(
@@ -884,19 +905,36 @@ impl ToolBox {
             let body = std::str::from_utf8(bytes).context("file is not UTF-8")?;
             let target = field(args, "old_string")?;
             let replacement = line_endings(field(args, "new_string")?, bytes);
+            let fuzzy_off = if args["exact"] == true {
+                Some("exact: true")
+            } else {
+                (!self.fuzzy_edits()).then_some("edit.fuzzyFallback: false in config.json")
+            };
             let matched = edit_match::find_match(
                 body,
                 target,
                 args["replace_all"].as_bool().unwrap_or(false),
+                fuzzy_off.is_none(),
             )?
             .with_context(|| {
+                let why = fuzzy_off
+                    .map(|by| format!(" exactly (fuzzy fallback is disabled by {by})"))
+                    .unwrap_or_default();
+                let crlf =
+                    if fuzzy_off.is_some() && body.contains("\r\n") && !target.contains("\r\n") {
+                        "; the file uses CRLF line endings"
+                    } else {
+                        ""
+                    };
                 format!(
-                    "old_string not found; nearest region:\n{}",
+                    "old_string not found{why}{crlf}; nearest region:\n{}",
                     cap(&edit_match::nearest_miss(body, target))
                 )
             })?;
             let result = edit_match::replace_spans(body, &matched.spans, &replacement)?;
             prepared.spans = matched.spans.iter().map(|span| json!({"start":span.start,"end":span.end,"old":&body[span.clone()],"new":replacement})).collect();
+            prepared.replaced =
+                (matched.stage != "exact").then(|| edit_match::replaced_text(body, &matched.spans));
             prepared.call.arguments["old_string"] = json!(matched.canonical);
             prepared.call.arguments["new_string"] = json!(replacement);
             (
@@ -999,8 +1037,13 @@ impl ToolBox {
             control.subscription_write_bytes(&self.agent_id, path, bytes)?;
             control.notice_parent_scope_write(&self.agent_id, path)?;
         }
+        let replaced = prepared
+            .replaced
+            .as_ref()
+            .map(|text| format!("\nreplaced text (differs from old_string):\n{text}"))
+            .unwrap_or_default();
         Ok(format!(
-            "{}: {} ({} bytes)",
+            "{}: {} ({} bytes){replaced}",
             prepared.note,
             path.display(),
             bytes.len()

@@ -36,6 +36,7 @@ Every key is optional. Unknown keys are ignored. A syntax error in `config.json`
 | `subagents.maxConcurrentChildren` | `4` | Per parent. |
 | `subagents.maxTotalAgents` | `null` | Live agents across the tree. |
 | `script.cpuSecs`, `script.maxCalls` | `10`, `1000` | Limits for the `script` tool. |
+| `edit.fuzzyFallback` | `true` | When `old_string` is not in the file exactly, `edit` may match similar text (whitespace, indentation, escapes, close blocks). A non-exact result names its match stage and shows the text it replaced, capped at 3 KiB. `false` requires an exact match for every edit; a single call can ask for that with the tool argument `exact: true`. |
 | `generate.maxOutputBytes` | `4294967296` (4 GiB) | Hard ceiling per `generate` output (raw provider response, decoded media, command `outputFile`). Output stays in memory up to 64 MiB (response) / 256 MiB (decoded media), then spills to a private temp file under the session directory; exceeding the ceiling fails the call. |
 | `benchmarks` | `{}` | Key → `{label, unit?, higherIsBetter}` (`higherIsBetter` defaults to true). Register every benchmark key used in provider files so `models rank` sorts the right way. |
 | `web.provider` | none | `firecrawl` \| `tinyfish`. Without it `web_search` errors and `web_fetch` does a plain HTTP GET. |

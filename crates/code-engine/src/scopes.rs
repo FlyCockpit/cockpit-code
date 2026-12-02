@@ -32,6 +32,9 @@ pub struct ScopeRequest {
     pub path: PathBuf,
     pub cwd: PathBuf,
     pub call: ToolCall,
+    /// An edit's `old_string` before matching, if the match changed it, so
+    /// applying repeats that match.
+    pub requested_old_string: Option<String>,
     pub expected_hash: Option<String>,
     pub job_id: Option<String>,
     pub parent_call_id: Option<String>,
@@ -365,6 +368,12 @@ impl Control {
                 path: path.clone(),
                 cwd: op.cwd.clone(),
                 call: op.call.clone(),
+                requested_old_string: op.requested.arguments["old_string"]
+                    .as_str()
+                    .filter(|old| {
+                        op.call.name == "edit" && op.call.arguments["old_string"] != **old
+                    })
+                    .map(str::to_owned),
                 expected_hash: op.expected_digest(),
                 job_id: op.job_id.clone(),
                 parent_call_id: op.parent_call_id.clone(),
@@ -658,10 +667,14 @@ async fn resolve(
                     .lock()
                     .unwrap()
                     .insert(request.id.clone(), (barrier.clone(), token.clone()));
+                let mut call = request.call.clone();
+                if let Some(old) = &request.requested_old_string {
+                    call.arguments["old_string"] = json!(old);
+                }
                 let mut output = SCOPE_EXECUTOR
                     .scope(
                         request.owner.clone(),
-                        tools.execute(request.call.clone(), token, barrier, &tx),
+                        tools.execute(call, token, barrier, &tx),
                     )
                     .await;
                 output.output.push_str(&control.check_reviewer_guidance(
@@ -1146,6 +1159,7 @@ mod tests {
                 arguments: json!({}),
                 complete: true,
             },
+            requested_old_string: None,
             expected_hash: None,
             job_id: None,
             parent_call_id: None,
@@ -1209,6 +1223,78 @@ mod tests {
                 .map_or(0, Vec::len),
             sequence
         );
+        session.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn applying_a_fuzzy_edit_repeats_the_requested_match() {
+        let (temp, store) = crate::test_support::store(json!({}));
+        let cwd = temp.path().canonicalize().unwrap();
+        let session = Session::create(store, cwd.clone(), Default::default()).unwrap();
+        {
+            let mut journal = session.control.journal.lock().unwrap();
+            let mut child = journal.agents["root"].clone();
+            child.agent_id = "child".into();
+            child.parent_id = Some("root".into());
+            journal.agents.insert("child".into(), child);
+            journal.contexts.insert("child".into(), 1);
+            journal.scopes.insert(
+                "child".into(),
+                AgentScope {
+                    paths: vec![cwd.join("owned")],
+                    exclusive: true,
+                    grants: BTreeMap::new(),
+                },
+            );
+        }
+        let file = cwd.join("f");
+        std::fs::write(&file, "a \nb\na  \nb\n").unwrap();
+        let gate: Arc<dyn PermissionGate> = Arc::new(crate::tools::YoloGate);
+        let tools = ToolBox::attached(cwd.clone(), gate.clone(), &session.control).fork_for_agent(
+            "child".into(),
+            "child".into(),
+            cwd,
+        );
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        for (name, arguments) in [
+            ("read", json!({"path":"f"})),
+            (
+                "edit",
+                json!({"path":"f","old_string":"a\nb","new_string":"x","replace_all":true}),
+            ),
+        ] {
+            let output = tools
+                .execute(
+                    ToolCall {
+                        id: name.into(),
+                        name: name.into(),
+                        arguments,
+                        complete: true,
+                    },
+                    CancellationToken::new(),
+                    Arc::default(),
+                    &tx,
+                )
+                .await;
+            assert!(!output.is_error, "{}", output.output);
+        }
+        let id = session.pending_scope_requests()[0].id.clone();
+        let request = resolve(
+            session.control.clone(),
+            gate,
+            Some("root"),
+            &id,
+            ScopeDecision::Apply,
+            &CancellationToken::new(),
+            Arc::default(),
+        )
+        .await
+        .unwrap();
+        let output = request.output.unwrap();
+        assert_eq!(request.status, "applied", "{output}");
+        assert!(output.contains("match stage line_trim"), "{output}");
+        assert!(output.contains("[1/2]\na \nb\n[2/2]\na  \nb"), "{output}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "x\nx\n");
         session.shutdown().await.unwrap();
     }
 }

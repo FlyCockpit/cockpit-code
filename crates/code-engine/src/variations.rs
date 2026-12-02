@@ -337,7 +337,8 @@ async fn validate_candidate(
         }
         crate::repair::repair(call, &definitions).map_err(EngineError::bad)?;
     }
-    crate::tools::ToolBox::validate_combined_edit(op, call)
+    let fuzzy = control.config.lock().unwrap().config().edit.fuzzy_fallback;
+    crate::tools::ToolBox::validate_combined_edit(op, call, fuzzy)
         .map_err(|e| EngineError::bad(e.to_string()))
 }
 

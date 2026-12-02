@@ -14,7 +14,13 @@ pub struct Match {
     pub spans: Vec<Range<usize>>,
     pub stage: &'static str,
 }
-pub fn find_match(file: &str, target: &str, replace_all: bool) -> Result<Option<Match>> {
+/// Without `fuzzy`, only stage 1 may match.
+pub fn find_match(
+    file: &str,
+    target: &str,
+    replace_all: bool,
+    fuzzy: bool,
+) -> Result<Option<Match>> {
     if target.is_empty() {
         return Err(invalid_input("`old_string` must not be empty"));
     }
@@ -39,6 +45,10 @@ pub fn find_match(file: &str, target: &str, replace_all: bool) -> Result<Option<
             },
             stage: "exact",
         }));
+    }
+
+    if !fuzzy {
+        return Ok(None);
     }
 
     // Stage 2 — line-trim.
@@ -349,6 +359,30 @@ fn char_counts(s: &str) -> std::collections::HashMap<char, usize> {
     m
 }
 
+/// The text a match replaces, for the result of a match that isn't exact.
+/// Long text keeps its start and end.
+pub fn replaced_text(file: &str, spans: &[Range<usize>]) -> String {
+    const LIMIT: usize = 3072;
+    if let [span] = spans {
+        return super::cap_at(&file[span.clone()], LIMIT);
+    }
+    // 40 bytes per occurrence are left for its label.
+    let each = (LIMIT / spans.len().max(1)).saturating_sub(40).max(256);
+    let parts: Vec<String> = spans
+        .iter()
+        .enumerate()
+        .map(|(i, span)| {
+            format!(
+                "[{}/{}]\n{}",
+                i + 1,
+                spans.len(),
+                super::cap_at(&file[span.clone()], each)
+            )
+        })
+        .collect();
+    super::cap_at(&parts.join("\n"), LIMIT)
+}
+
 /// Return the file region nearest to `target` (by char overlap), at
 /// most ~10 lines, for the "no match" error message.
 pub fn nearest_miss(file: &str, target: &str) -> String {
@@ -376,4 +410,238 @@ pub fn nearest_miss(file: &str, target: &str) -> String {
     };
     let end = (start + target_lines).min(file_lines.len());
     file_lines[start..end].concat()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        schema::ToolCall,
+        tools::{CommitBarrier, PreparedOperation, ToolBox, ToolOutput, YoloGate},
+    };
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    async fn run(tools: &ToolBox, name: &str, arguments: Value) -> ToolOutput {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        tools
+            .execute(
+                ToolCall {
+                    id: "call".into(),
+                    name: name.into(),
+                    arguments,
+                    complete: true,
+                },
+                CancellationToken::new(),
+                Arc::new(CommitBarrier::default()),
+                &tx,
+            )
+            .await
+    }
+    /// Writes `body` to `f`, reads it and edits it with `arguments`.
+    async fn edit(tools: &ToolBox, body: &str, mut arguments: Value) -> (ToolOutput, String) {
+        let path = tools.cwd.join("f");
+        std::fs::write(&path, body).unwrap();
+        assert!(!run(tools, "read", json!({"path":"f"})).await.is_error);
+        arguments["path"] = json!("f");
+        let output = run(tools, "edit", arguments).await;
+        (output, std::fs::read_to_string(path).unwrap())
+    }
+    fn plain() -> (tempfile::TempDir, ToolBox) {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = ToolBox::new(dir.path().to_owned(), Arc::new(YoloGate));
+        (dir, tools)
+    }
+
+    #[test]
+    fn only_the_exact_stage_matches_without_fuzzy() {
+        for (file, target) in [
+            ("a  \nb\n", "a\nb"),
+            ("a   b\n", "a b"),
+            ("    a\n  b\n", "  a\nb"),
+            ("say \"a\"\n", "say \\\"a\\\""),
+            ("start\none two\nend\n", "start\none twp\nend"),
+        ] {
+            let found = find_match(file, target, false, true).unwrap().unwrap();
+            assert_ne!(found.stage, "exact", "{target}");
+            assert!(find_match(file, target, false, false).unwrap().is_none());
+        }
+        let found = find_match("a b\n", "a b", false, false).unwrap().unwrap();
+        assert_eq!(found.stage, "exact");
+        assert!(find_match("a a", "a", false, false).is_err());
+    }
+
+    #[test]
+    fn replaced_text_keeps_the_start_and_end_of_long_matches() {
+        let long = format!("start{}end", "é".repeat(5000));
+        let shown = replaced_text(&long, std::slice::from_ref(&(0..long.len())));
+        assert!(shown.len() <= 3072 && shown.starts_with("start") && shown.ends_with("end"));
+        let body = format!("{long}{long}");
+        let shown = replaced_text(&body, &[0..long.len(), long.len()..body.len()]);
+        assert!(shown.len() <= 3072, "{}", shown.len());
+        assert!(shown.starts_with("[1/2]\nstart") && shown.ends_with("end"));
+        assert!(shown.contains("end\n[2/2]\nstart"));
+        let many: Vec<_> = (0..100).map(|i| i * 100..(i + 1) * 100).collect();
+        let shown = replaced_text(&"é".repeat(5000), &many);
+        assert!(shown.len() <= 3072 && shown.starts_with("[1/100]"));
+        assert!(shown.contains("[100/100]"));
+    }
+
+    #[tokio::test]
+    async fn a_fuzzy_result_shows_the_text_it_replaced() {
+        let (_dir, tools) = plain();
+        let args = json!({"old_string":"a\nb","new_string":"x"});
+        let (output, body) = edit(&tools, "a  \nb\n", args.clone()).await;
+        assert!(!output.is_error && output.output.contains("match stage line_trim"));
+        assert!(
+            output
+                .output
+                .ends_with("\nreplaced text (differs from old_string):\na  \nb"),
+            "{}",
+            output.output
+        );
+        assert_eq!(body, "x\n");
+        let (output, _) = edit(&tools, "a\nb\n", args).await;
+        assert!(output.output.contains("match stage exact"));
+        assert!(!output.output.contains("replaced text"));
+        let args = json!({"old_string":"a\nb","new_string":"x","replace_all":true});
+        let (output, body) = edit(&tools, "a \nb\na  \nb\n", args).await;
+        assert!(
+            output.output.ends_with("[1/2]\na \nb\n[2/2]\na  \nb"),
+            "{}",
+            output.output
+        );
+        assert_eq!(body, "x\nx\n");
+    }
+
+    /// Keeps every call and says so at length.
+    struct Wordy;
+    #[async_trait::async_trait]
+    impl crate::tools::PermissionGate for Wordy {
+        async fn revise(
+            &self,
+            op: &PreparedOperation,
+            improve: bool,
+            _cancel: &CancellationToken,
+        ) -> anyhow::Result<Option<(ToolCall, String)>> {
+            Ok(
+                (!improve && op.call.name == "edit")
+                    .then(|| (op.call.clone(), "why ".repeat(1500))),
+            )
+        }
+        async fn authorize(
+            &self,
+            _op: &PreparedOperation,
+            _cancel: &CancellationToken,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_long_variation_note_keeps_the_replaced_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = ToolBox::new(dir.path().to_owned(), Arc::new(Wordy));
+        let long = format!("start{}end", "x".repeat(5000));
+        let args = json!({"old_string":format!("{long}\nb"),"new_string":"y"});
+        let (output, body) = edit(&tools, &format!("{long}  \nb\n"), args).await;
+        assert!(!output.is_error && output.output.contains("match stage line_trim"));
+        assert!(
+            output
+                .output
+                .contains("\nreplaced text (differs from old_string):\nstart"),
+            "{}",
+            output.output
+        );
+        assert!(output.output.ends_with("end  \nb"));
+        assert_eq!(body, "y\n");
+    }
+
+    #[tokio::test]
+    async fn exact_calls_refuse_the_fuzzy_fallback() {
+        let (_dir, tools) = plain();
+        let args = json!({"old_string":"a\nb","new_string":"x","exact":true});
+        let (output, body) = edit(&tools, "a  \nb\n", args.clone()).await;
+        assert!(output.is_error);
+        assert!(
+            output.output.contains(
+                "not found exactly (fuzzy fallback is disabled by exact: true); nearest region:\na  \nb"
+            ),
+            "{}",
+            output.output
+        );
+        assert_eq!(body, "a  \nb\n");
+        let (output, _) = edit(&tools, "a\r\nb\r\n", args.clone()).await;
+        assert!(output.output.contains("uses CRLF line endings"));
+        let (output, body) = edit(&tools, "a\nb\n", args).await;
+        assert!(!output.is_error && output.output.contains("match stage exact"));
+        assert_eq!(body, "x\n");
+    }
+
+    #[tokio::test]
+    async fn the_global_setting_turns_the_fuzzy_fallback_off() {
+        for fuzzy in [true, false] {
+            let (temp, store) = crate::test_support::store(json!({"edit":{"fuzzyFallback":fuzzy}}));
+            let session =
+                crate::Session::create(store, temp.path().to_owned(), Default::default()).unwrap();
+            let tools =
+                ToolBox::attached(temp.path().to_owned(), Arc::new(YoloGate), &session.control);
+            // Forked tools follow the setting too, and no call can turn it back on.
+            let fork = tools.fork_for_agent("root".into(), "root".into(), temp.path().into());
+            for tools in [&tools, &fork] {
+                let args = json!({"old_string":"a\nb","new_string":"x","exact":false});
+                let (output, _) = edit(tools, "a  \nb\n", args).await;
+                assert_eq!(output.is_error, !fuzzy, "{}", output.output);
+                if !fuzzy {
+                    assert!(output.output.contains(
+                        "fuzzy fallback is disabled by edit.fuzzyFallback: false in config.json"
+                    ));
+                }
+            }
+            session.shutdown().await.unwrap();
+        }
+        assert!(code_config::Config::default().edit.fuzzy_fallback);
+    }
+
+    #[test]
+    fn the_exact_argument_survives_repair_and_variations() {
+        let definitions = ToolBox::definitions();
+        let mut call = ToolCall {
+            id: "call".into(),
+            name: "edit".into(),
+            arguments: json!({"path":"f","old_string":"a","new_string":"b","exact":true,"replace_all":null}),
+            complete: true,
+        };
+        crate::repair::repair(&mut call, &definitions).unwrap();
+        assert_eq!(call.arguments["exact"], true);
+        let edit = definitions.iter().find(|d| d.name == "edit").unwrap();
+        let strict = crate::wire_schema::for_responses(&edit.schema);
+        assert!(
+            strict["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("exact"))
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("f");
+        std::fs::write(&path, "a  \nb\n").unwrap();
+        let op = PreparedOperation::metadata(
+            call.clone(),
+            path.parent().unwrap().to_owned(),
+            Some(path.clone()),
+        );
+        call.arguments = json!({"path":path,"old_string":"a  ","new_string":"c"});
+        ToolBox::validate_combined_edit(&op, &mut call, true).unwrap();
+        assert_eq!(call.arguments["exact"], true);
+        let fuzzy = json!({"path":path,"old_string":"a\nb","new_string":"c"});
+        call.arguments = fuzzy.clone();
+        assert!(ToolBox::validate_combined_edit(&op, &mut call, true).is_err());
+        let mut loose = op;
+        loose.call.arguments["exact"] = json!(false);
+        call.arguments = fuzzy;
+        ToolBox::validate_combined_edit(&loose, &mut call, true).unwrap();
+        assert!(ToolBox::validate_combined_edit(&loose, &mut call, false).is_err());
+    }
 }
