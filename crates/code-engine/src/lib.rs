@@ -141,8 +141,8 @@ pub(crate) struct Control {
     described: Mutex<std::collections::BTreeSet<String>>,
     /// Held while a release is checked and recorded.
     releasing: Mutex<()>,
-    /// What helper models reported, by helper and asset path.
-    helper_reports: Mutex<std::collections::BTreeMap<(String, String), String>>,
+    /// Reports of helper models not in use yet, by agent and asset path.
+    helper_reports: Mutex<std::collections::BTreeMap<(String, String), media_helper::Report>>,
     request_limits: request_limits::RequestLimits,
     config: Arc<Mutex<ConfigStore>>,
     pub journal: Mutex<Journal>,
@@ -3235,7 +3235,7 @@ async fn run(
                     }
                     // Only for the model that needs them.
                     if !reports.is_empty() {
-                        state.drop_media(reports)?;
+                        state.drop_for_reports(reports)?;
                     }
                     selected = Some(candidate);
                     break;

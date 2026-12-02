@@ -17,6 +17,16 @@ pub(crate) fn tag(percent: u64, child: bool, compact_at: f64) -> String {
     let id = &uuid::Uuid::new_v4().simple().to_string()[..4];
     format!("\n<ctxPercentage id=\"{id}\">{percent}{hint}</ctxPercentage id=\"{id}\">")
 }
+/// `text` as it was sent, before its tag was appended.
+pub(crate) fn untagged(text: &str) -> &str {
+    let untag = || {
+        let (text, tag) = text.rsplit_once("\n<ctxPercentage id=\"")?;
+        let (id, _) = tag.split_once("\">")?;
+        tag.ends_with(&format!("</ctxPercentage id=\"{id}\">"))
+            .then_some(text)
+    };
+    untag().unwrap_or(text)
+}
 impl Control {
     pub(crate) fn context_tag(&self, agent: &str, incoming: &str) -> String {
         let names = self.tool_names(agent);
