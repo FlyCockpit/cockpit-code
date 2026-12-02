@@ -591,6 +591,9 @@ impl Emitter {
         let first = self.lines.len();
         self.push_border("┌", "┬", "┐", &widths);
         for (idx, row) in table.rows.iter().enumerate() {
+            if idx > 0 && !table.rows[idx - 1].is_header {
+                self.push_row_gap(&widths);
+            }
             self.push_table_row(row, &table.alignments, &widths);
             if row.is_header && table.rows.get(idx + 1).is_some() {
                 self.push_border("├", "┼", "┤", &widths);
@@ -644,6 +647,18 @@ impl Emitter {
             Line::from(Span::styled(text, Style::default().fg(theme().rule))),
             Meta::skip(),
         ));
+    }
+
+    /// A blank line between body rows: a row whose tallest cell fills every
+    /// line would otherwise run into the next one. Not copied.
+    fn push_row_gap(&mut self, widths: &[usize]) {
+        let border = Span::styled("│", Style::default().fg(theme().rule));
+        let mut spans = vec![border.clone()];
+        for width in widths {
+            spans.push(Span::raw(" ".repeat(width + 2)));
+            spans.push(border.clone());
+        }
+        self.lines.push((Line::from(spans), Meta::skip()));
     }
 
     fn push_table_row(&mut self, row: &TableRow, alignments: &[Alignment], widths: &[usize]) {
@@ -824,5 +839,123 @@ fn heading_depth(level: HeadingLevel) -> usize {
         HeadingLevel::H4 => 4,
         HeadingLevel::H5 => 5,
         HeadingLevel::H6 => 6,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rendered rows as text, without trailing spaces.
+    fn shown(src: &str, width: usize) -> String {
+        render(src, width)
+            .iter()
+            .map(|line| {
+                let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                text.trim_end().to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn one_line_table_rows_are_set_apart() {
+        assert_eq!(
+            shown("| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n| 5 | 6 |", 40),
+            "\
+┌───┬───┐
+│ a │ b │
+├───┼───┤
+│ 1 │ 2 │
+│   │   │
+│ 3 │ 4 │
+│   │   │
+│ 5 │ 6 │
+└───┴───┘"
+        );
+    }
+
+    #[test]
+    fn table_row_gap_follows_the_tallest_cell_in_the_last_column() {
+        assert_eq!(
+            shown(
+                "| # | is | why |\n|---|---|---|\n| 1 | x | one two three |\n| 2 | y | four five six |",
+                21
+            ),
+            "\
+┌───┬────┬──────────┐
+│ # │ is │ why      │
+├───┼────┼──────────┤
+│ 1 │ x  │ one two  │
+│   │    │ three    │
+│   │    │          │
+│ 2 │ y  │ four     │
+│   │    │ five six │
+└───┴────┴──────────┘"
+        );
+    }
+
+    #[test]
+    fn table_row_gap_follows_the_tallest_cell_in_a_middle_column() {
+        assert_eq!(
+            shown(
+                "| # | why | is |\n|---|---|---|\n| 1 | one two three | x |\n| 2 | four five six | y |",
+                21
+            ),
+            "\
+┌───┬──────────┬────┐
+│ # │ why      │ is │
+├───┼──────────┼────┤
+│ 1 │ one two  │ x  │
+│   │ three    │    │
+│   │          │    │
+│ 2 │ four     │ y  │
+│   │ five six │    │
+└───┴──────────┴────┘"
+        );
+    }
+
+    #[test]
+    fn narrow_table_keeps_its_row_gaps() {
+        assert_eq!(
+            shown("| a | b |\n|---|---|\n| abcd | xyz |\n| ef | g |", 11),
+            "\
+┌────┬────┐
+│ a  │ b  │
+├────┼────┤
+│ ab │ xy │
+│ cd │ z  │
+│    │    │
+│ ef │ g  │
+└────┴────┘"
+        );
+    }
+
+    #[test]
+    fn header_only_and_single_row_tables_have_no_gap() {
+        assert_eq!(
+            shown("| a | b |\n|---|---|", 40),
+            "┌───┬───┐\n│ a │ b │\n└───┴───┘"
+        );
+        assert_eq!(
+            shown("| a | b |\n|---|---|\n| 1 | 2 |", 40),
+            "┌───┬───┐\n│ a │ b │\n├───┼───┤\n│ 1 │ 2 │\n└───┴───┘"
+        );
+    }
+
+    #[test]
+    fn table_row_gaps_are_not_copied() {
+        assert_eq!(
+            plain("| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |"),
+            "a\tb\n1\t2\n3\t4"
+        );
+    }
+
+    #[test]
+    fn a_streamed_row_leaves_the_earlier_rows_in_place() {
+        let one = shown("| a | b |\n|---|---|\n| 1 | 2 |", 40);
+        let two = shown("| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |", 40);
+        let kept = one.rsplit_once('\n').unwrap().0;
+        assert!(two.starts_with(kept), "{two}");
     }
 }
