@@ -87,12 +87,16 @@ callable through Monty: `print(tools.search(query='lsp'))`, then
 `print(tools.describe(name='lsp'))` and call the described keyword function.
 The system prompt's tool section is generated from the agent's own frozen tools
 (role, depth, flat/tree, profile, renames and disabled tools): it lists the native
-tools and, when `script` is available, the script-only ones. Renamed or
+tools and, when `script` is available, the script-only ones (a script-only user
+terminal is announced by a notice instead). Renamed or
 disabled tools are renamed or left out there too.
 Core changes advertisement only. `enabled:false` removes both surfaces;
 flat-forbidden tools never return through discovery. Native definitions and the
 callable catalog freeze per session/role/model before its first request; resume,
-compaction, continuations and hidden forks preserve them. Start a new session
+compaction, continuations and hidden forks preserve them, except that a compacted
+or fresh cold context adds or removes the native user terminal by the current
+mode. Script discovery also hides the terminal while unattended and the web tools
+while exclusive `blockNetwork` is on. Start a new session
 to apply changed tiers/overrides. Keep full unless per-model comparison supports
 core; it is opt-in.
 Only name/description/parameter descriptions/enabled may change; shape is fixed.

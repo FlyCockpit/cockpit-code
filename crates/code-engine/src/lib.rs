@@ -1833,6 +1833,11 @@ impl State {
         }
         ModelSource::selected(&self.store, &self.model_settings())
     }
+    fn blocks_network(&self) -> bool {
+        let journal = self.control.journal.lock().unwrap();
+        let exclusive = journal.settings.exclusive.as_ref();
+        exclusive.is_some_and(|ex| ex.block_network)
+    }
     fn model_settings(&self) -> SessionSettings {
         let mut settings = self.control.journal.lock().unwrap().settings.clone();
         if self.agent_id != "root" && settings.exclusive.is_none() {
@@ -1976,7 +1981,7 @@ impl State {
         };
         tool_profiles::Available {
             lsp: self.control.lsp.available(),
-            terminal: self.control.user_terminal_allowed(),
+            terminal: self.control.user_terminals_enabled(),
             generate,
             web_search,
             remaining_depth: self.current_remaining_depth(),
@@ -2003,13 +2008,19 @@ impl State {
         }
         definitions
     }
-    /// Frozen allowed capabilities, including extensions omitted from native tools.
-    /// This agent's frozen tools include the user terminal, usable or not.
+    /// This agent's frozen catalog includes the user terminal, usable or not.
     fn offers_user_terminal(&self) -> bool {
         self.available_definitions()
             .iter()
-            .any(|d| d.schema["x-cockpit-user-terminal"] == true)
+            .any(tools::ToolDefinition::is_user_terminal)
     }
+    /// The user terminal is among this agent's native tools, usable or not.
+    fn native_user_terminal(&self) -> bool {
+        self.definitions()
+            .iter()
+            .any(tools::ToolDefinition::is_user_terminal)
+    }
+    /// Frozen allowed capabilities, including extensions omitted from native tools.
     fn available_definitions(&self) -> Vec<tools::ToolDefinition> {
         if let Some(context) = &self.context_state.frozen {
             let id = self.model().map(|m| m.id()).unwrap_or_default();
@@ -2040,7 +2051,15 @@ impl State {
             .as_ref()
             .map(|c| c.tool_profile(&id))
             .unwrap_or_else(|| tool_profiles::selected(&self.store.tool_profiles(), &id));
-        tool_profiles::native(catalog, profile, &self.tool_names())
+        let mut native = tool_profiles::native(catalog, profile, &self.tool_names());
+        self.hold_back_terminal(&mut native);
+        native
+    }
+    /// Tools frozen while unattended have the user terminal in their catalog only.
+    fn hold_back_terminal(&self, native: &mut Vec<tools::ToolDefinition>) {
+        if self.control.unattended() {
+            native.retain(|d| !d.is_user_terminal());
+        }
     }
     fn definitions(&self) -> Vec<tools::ToolDefinition> {
         self.context_state
@@ -2217,6 +2236,7 @@ impl State {
         let flat_child = self.control.flat_mode().then_some(child);
         let (mut native, mut catalog) =
             tool_profiles::surface(raw, overrides, profile, flat_child)?;
+        self.hold_back_terminal(&mut native);
         let names = tool_names::names(overrides);
         for tools in [&mut native, &mut catalog] {
             self.control.shells().describe(tools, &names);
@@ -2252,7 +2272,7 @@ impl State {
         self.control.deliver_subscriptions(&self.agent_id)?;
         self.control.deliver_growth(&self.agent_id)?;
         self.freeze_context()?;
-        if self.offers_user_terminal()
+        if self.native_user_terminal()
             && !self.control.user_terminals_enabled()
             && !self.control.unattended()
         {
@@ -3823,7 +3843,7 @@ fn execute_inner<'a>(
         let result:Result<String,EngineError>=async{
         state.control.check_owner()?;
         if tools::web::handles(&call.name) {
-            let blocked = state.model_settings().exclusive.as_ref().is_some_and(|ex| ex.block_network);
+            let blocked = state.blocks_network();
             let web = state.config.lock().unwrap().config().web.clone();
             return tools::web::execute(state.gate.as_ref(), state.metadata_operation(call.clone(), None), &web, blocked, &cancel)
                 .await
@@ -3924,6 +3944,7 @@ fn execute_inner<'a>(
             Ok(output) => ToolOutput {
                 details: Default::default(),
                 output: if state.script_depth > 0
+                    || call.name == "terminal" // bounded, and never in a file
                     || (call.name == "script"
                         && serde_json::from_str::<serde_json::Value>(&output)
                             .is_ok_and(|v| v["guidance"].is_array()))
@@ -4015,6 +4036,8 @@ async fn compact(
     state.pair_interrupted_calls()?;
     // The user's messages wait for a turn that answers them; mail it takes gets one after.
     state.drain_local_commands()?;
+    // Settings notices depend on the tools this agent knows.
+    state.freeze_context()?;
     state.deliver_settings()?;
     state.drain_mail(false)?;
     let mut model = state.model()?;
@@ -4038,7 +4061,9 @@ async fn compact(
         }) }
     });
     let tail_start = compaction::tail_start(&history, window / 4);
-    let tail = history[tail_start..].to_vec();
+    // Its older prompt contexts would win over the new one on resume.
+    let mut tail = history[tail_start..].to_vec();
+    tail.retain(|e| !matches!(e, HistoryEvent::PromptContext { .. }));
     state.control.agent_status(&state.agent_id, "compacting")?;
     let brief = compaction::draft(
         state,
@@ -4088,13 +4113,23 @@ async fn compact(
     let footer = state.control.tool_names(&state.agent_id).rewrite(&footer);
     let summary = format!("{brief}\n\n{appendix}\n\n{footer}");
     state.freeze_context()?;
+    let mut context = state.context_state.frozen.as_ref().unwrap().clone();
+    let id = state.model()?.id();
+    let retooled = state
+        .control
+        .retool(&state.agent_id, Some(&id), &mut context);
+    let prompt = if retooled.is_some() {
+        "only the tool section of the session system prompt changed"
+    } else {
+        "the session system prompt is unchanged"
+    };
     let mut events = vec![
         HistoryEvent::PromptContext {
-            context: Box::new(state.context_state.frozen.as_ref().unwrap().clone()),
+            context: Box::new(context.clone()),
         },
         HistoryEvent::SystemReminder {
             text: format!(
-                "cwd: {}. Scratch directory: {}. Continue from this compacted context; the session system prompt is unchanged.",
+                "cwd: {}. Scratch directory: {}. Continue from this compacted context; {prompt}.",
                 state.cwd.display(),
                 state.control.spaces.scratch().display()
             ),
@@ -4103,6 +4138,7 @@ async fn compact(
             summary: summary.clone(),
         },
     ];
+    events.extend(retooled);
     let contract = state.control.contract(&state.agent_id);
     events.push(HistoryEvent::Goal {
         contract: contract.clone(),
@@ -4129,7 +4165,10 @@ async fn compact(
     }
     events.extend(tail);
     let active_model = state.model()?;
-    let final_request = state.prepare(&active_model, &state.definitions(), &events)?;
+    // Sized with the new tools, which replace the old ones only once rotated.
+    let mut planner = state.for_script(None);
+    planner.context_state.frozen = Some(context.clone());
+    let final_request = planner.prepare(&active_model, &planner.definitions(), &events)?;
     if active_model.budget_full(final_request.input_estimate) {
         return Err(EngineError::bad(
             "compacted summary, whole-exchange tail and authoritative criteria do not fit; current context retained",
@@ -4144,6 +4183,7 @@ async fn compact(
         .lock()
         .unwrap()
         .rotate(&state.agent_id, events)?;
+    state.context_state.frozen = Some(context);
     for envelope in envelopes {
         state.control.emit(EngineEvent::Committed { envelope });
     }

@@ -759,9 +759,9 @@ async fn run(
             }
         }
     }
-    let mut discovery = defs.clone();
-    discovery.extend(catalog);
-    discovery.extend(skill_definitions());
+    let mut callable = defs.clone();
+    callable.extend(catalog);
+    callable.extend(skill_definitions());
     let mut runtime: Box<dyn ScriptRuntime> = Box::new(MontyRuntime::new(cancel.clone()));
     runtime
         .load_host_functions(hosts)
@@ -864,7 +864,7 @@ async fn run(
                 let mut details = ToolResultDetails::default();
                 let result = dispatch(
                     state,
-                    &discovery,
+                    &callable,
                     &tool,
                     &id,
                     args,
@@ -1024,6 +1024,14 @@ async fn dispatch(
                 .gate
                 .authorize(&state.metadata_operation(call, None), cancel)
                 .await?;
+            // As of this call: the mode and exclusive setting may have changed.
+            let terminal = state.control.user_terminal_allowed();
+            let offline = state.blocks_network();
+            let defs = defs
+                .iter()
+                .filter(|d| terminal || !d.is_user_terminal())
+                .filter(|d| !offline || !tools::web::handles(names.canonical(&d.name)))
+                .collect::<Vec<_>>();
             if name == "tools.list" {
                 if args.as_object().is_some_and(|args| !args.is_empty()) {
                     bail!("tools.list() takes no arguments; use tools.search(query='...') to filter");
@@ -1366,6 +1374,36 @@ mod tests {
             );
             for code in ["tools.list(limit=3)", "tools.list('read')"] {
                 assert!(run_code(&state, code).await.is_err(), "{code}");
+            }
+        }
+        session.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn discovery_hides_web_tools_while_the_network_is_blocked() {
+        let (temp, store) = crate::test_support::store(json!({"web":{"provider":"firecrawl"}}));
+        let session =
+            crate::Session::create(store, temp.path().to_owned(), Default::default()).unwrap();
+        for blocked in [false, true, false] {
+            session.control.journal.lock().unwrap().settings.exclusive =
+                blocked.then(|| crate::exclusive::Exclusive {
+                    model: "p/m".into(),
+                    safety: None,
+                    block_network: true,
+                });
+            let state = session.state.lock().await;
+            for web in ["web_search", "web_fetch"] {
+                for code in ["tools.list()", "tools.search(query='web', limit=100)"] {
+                    let result = run_code(&state, code).await.unwrap();
+                    let found = result["value"].as_array().unwrap();
+                    assert_eq!(found.iter().any(|t| t["name"] == web), !blocked, "{code}");
+                }
+                let describe = format!("tools.describe(name='{web}')");
+                assert_eq!(run_code(&state, &describe).await.is_err(), blocked);
+            }
+            if blocked {
+                let error = run_code(&state, "web_fetch(url='https://example.invalid')").await;
+                assert!(error.unwrap_err().contains("blocked by exclusive mode"));
             }
         }
         session.shutdown().await.unwrap();

@@ -642,8 +642,16 @@ fn seed_cold_context(
         (frozen, summary)
     };
     let mut events = Vec::new();
-    if let Some(frozen) = frozen {
+    if let Some(mut frozen) = frozen {
+        let mut retooled = None;
+        if let HistoryEvent::PromptContext { context } = &mut frozen {
+            let model = state.control.journal.lock().unwrap().agents[id]
+                .model
+                .clone();
+            retooled = state.control.retool(id, model.as_deref(), context);
+        }
         events.push(frozen);
+        events.extend(retooled);
     }
     events.push(HistoryEvent::Compaction { summary });
     let contract = state.control.contract(id);

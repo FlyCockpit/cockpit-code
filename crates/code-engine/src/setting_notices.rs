@@ -91,25 +91,43 @@ impl State {
         }
         self.deliver_terminal()
     }
-    /// The frozen tool list keeps the user terminal; say when its use changes.
+    /// The frozen catalog keeps the user terminal; say when its use changes.
     fn deliver_terminal(&self) -> Result<(), EngineError> {
         const KEY: &str = "terminal";
-        let usable = !self.control.unattended();
-        let journal = self.control.journal.lock().unwrap();
-        let known = journal.setting_known(&self.agent_id, KEY) != Some(&json!(false));
-        drop(journal);
-        if usable == known || !self.offers_user_terminal() {
+        // Tools not frozen yet, or not restored yet after a resume, come first.
+        if self.context_state.frozen.is_none() || !self.offers_user_terminal() {
             return Ok(());
         }
-        let text = if usable {
-            "The user terminal tool is re-enabled: the session is no longer unattended."
+        let native = self.native_user_terminal();
+        if !native && !self.has_tool("script") {
+            return Ok(());
+        }
+        let journal = self.control.journal.lock().unwrap();
+        // An agent told nothing knows the native tools it was given.
+        let known = journal
+            .setting_known(&self.agent_id, KEY)
+            .map_or(native, |known| known == true);
+        drop(journal);
+        let usable = self.control.user_terminal_allowed();
+        if usable == known {
+            return Ok(());
+        }
+        let text = if usable && native {
+            "The user terminal tool is re-enabled: the session is no longer unattended.".into()
+        } else if usable {
+            self.tool_names().rewrite(
+                "The user terminal tool is available through script as `terminal(...)`; `tools.describe(name='terminal')` returns its schema.",
+            )
+        } else if self.control.unattended() {
+            "The user terminal tool is disabled: the session is now unattended. Calls to it will be refused.".into()
+        } else if native {
+            // The boundary refuses such a session.
+            return Ok(());
         } else {
-            "The user terminal tool is disabled: the session is now unattended. Calls to it will be refused."
+            "The user terminal tool is disabled: there is no interactive terminal frontend. Calls to it will be refused.".into()
         };
-        self.control.commit(
-            &self.agent_id,
-            HistoryEvent::SystemReminder { text: text.into() },
-        )?;
+        self.control
+            .commit(&self.agent_id, HistoryEvent::SystemReminder { text })?;
         self.control.commit(
             &self.agent_id,
             HistoryEvent::SettingNoticed {

@@ -13,6 +13,12 @@ pub struct ToolDefinition {
 pub(crate) struct Names {
     pub names: BTreeMap<String, String>,
 }
+impl ToolDefinition {
+    /// The user terminal, whatever its configured name.
+    pub fn is_user_terminal(&self) -> bool {
+        self.schema["x-cockpit-user-terminal"] == true
+    }
+}
 impl Names {
     pub fn configured<'a>(&'a self, canonical: &'a str) -> &'a str {
         self.names

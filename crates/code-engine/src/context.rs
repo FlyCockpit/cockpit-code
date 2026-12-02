@@ -477,6 +477,50 @@ impl FrozenContext {
         }
         Ok(())
     }
+    /// Offers the user terminal natively to every model whose catalog has it, or
+    /// to none; returns whether that changed any native tools. All else stays.
+    pub(crate) fn offer_terminal(&mut self, offer: bool) -> bool {
+        let mut surfaces = self
+            .model_tools
+            .keys()
+            .filter_map(|model| Some((Some(model.clone()), self.catalog(model)?.clone())))
+            .collect::<Vec<_>>();
+        surfaces.extend(self.offered_catalog.clone().map(|catalog| (None, catalog)));
+        let mut changed = false;
+        for (model, catalog) in surfaces {
+            let id = model
+                .as_deref()
+                .or(self.tool_model.as_deref())
+                .unwrap_or("");
+            let names = crate::tool_names::names(&self.overrides(id));
+            let profile = self.tool_profile(id);
+            let native = match &model {
+                Some(model) => self.model_tools.get_mut(model),
+                None => self.offered_tools.as_mut(),
+            };
+            let Some(native) = native else { continue };
+            let had = native.iter().any(tools::ToolDefinition::is_user_terminal);
+            let at = catalog
+                .iter()
+                .position(tools::ToolDefinition::is_user_terminal);
+            if had == offer || (offer && at.is_none()) {
+                continue;
+            }
+            changed = true;
+            let Some(at) = at.filter(|_| offer) else {
+                native.retain(|tool| !tool.is_user_terminal());
+                continue;
+            };
+            // Native tools keep the catalog's order.
+            let before = native
+                .iter()
+                .filter(|tool| catalog[..at].iter().any(|c| c.name == tool.name))
+                .count();
+            let terminal = crate::tool_profiles::native(&catalog[at..=at], profile, &names);
+            native.splice(before..before, terminal);
+        }
+        changed
+    }
     /// Calls `remember` with each source file whose bytes still match the frozen hash;
     /// returns the frozen hashes as the first observation.
     pub(crate) fn observe_sources(

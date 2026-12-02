@@ -63,7 +63,11 @@ impl AgentTools<'_> {
     fn scripted(&self) -> impl Iterator<Item = &ToolDefinition> {
         let script = self.script().is_some();
         self.catalog.iter().filter(move |tool| {
-            script && self.usable(tool) && !self.native.iter().any(|n| n.name == tool.name)
+            script
+                && self.usable(tool)
+                && !self.native.iter().any(|n| n.name == tool.name)
+                // Follows the mode: a notice says when it is usable.
+                && !tool.is_user_terminal()
         })
     }
     fn usable(&self, tool: &ToolDefinition) -> bool {
