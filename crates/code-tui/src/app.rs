@@ -3480,6 +3480,13 @@ impl App {
                 }
                 result.map_err(|e| format!("default model not set: {e}"))
             }
+            picker::Action::SetDefaultSafety(id) => {
+                let result = self.engine.set_default_safety_model(&id);
+                if let Overlay::Picker(p) = &mut self.overlay {
+                    p.default_written(&id, &result);
+                }
+                result.map_err(|e| format!("default safety model not set: {e}"))
+            }
             picker::Action::ToggleModel(id) => self.engine.toggle_subagent_model(&id),
             picker::Action::ToggleProvider(p) => self.engine.toggle_subagent_provider(&p),
             picker::Action::SetSafety { id, close } => {
@@ -5030,7 +5037,7 @@ const HELP: &str = "**Keys**
 | ctrl+shift+c, /copy | copy the chat selection |
 | ctrl+g | edit the composer in $VISUAL / $EDITOR (paste chips expanded; attachments as `@path`) |
 | ctrl+v | attach the clipboard's image (pasting or dropping an image path, or typing `@path` then space, attaches a file too) |
-| ctrl+d (in /model) | make the selected model the default of new sessions (`defaultModel` in config.json) |
+| ctrl+d (in /model) | make the selected model the default of new sessions (`defaultModel` in config.json; in `/model safety` the safety model, `permissions.autoModel`) |
 | ctrl+r (in /model) | re-run model discovery for command providers |
 | /vim | vim keys in the composer: esc switches insert to normal; normal-mode esc clears input, then on an empty box stops the turn, i/a/o insert, v/V visual, d/c/y + motion or text object, p/P put |
 | pgup / pgdn, wheel | scroll (the wheel scrolls a thinking/result box under the pointer first); home / end jump (composer empty) |

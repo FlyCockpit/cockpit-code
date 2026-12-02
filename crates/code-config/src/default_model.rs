@@ -1,4 +1,4 @@
-//! Writes `defaultModel` into config.json, leaving every other byte as it is.
+//! Writes the default models into config.json, leaving every other byte as it is.
 use super::*;
 use std::{
     io::{Read, Write},
@@ -12,6 +12,13 @@ impl Directories {
     /// creating it if there is none. Atomic; an unreadable, invalid or
     /// read-only file is an error and stays untouched.
     pub fn set_default_model(&self, id: &str) -> Result<()> {
+        self.rewrite(|text| Some(with_member(text, "defaultModel", &id.into())))
+    }
+    /// Set `permissions.autoModel`, the same way.
+    pub fn set_default_safety_model(&self, id: &str) -> Result<()> {
+        self.rewrite(|text| with_auto_model(text, id))
+    }
+    fn rewrite(&self, change: impl FnOnce(&str) -> Option<String>) -> Result<()> {
         // The whole configuration has to load, with its prompt files.
         load(&self.config)?;
         let path = self.config.join("config.json");
@@ -41,7 +48,8 @@ impl Directories {
             }
             Err(e) => return Err(failed(e)),
         };
-        let text = with_default_model(old.as_ref().map_or("{}\n", |(text, _)| text), id);
+        let text = change(old.as_ref().map_or("{}\n", |(text, _)| text))
+            .ok_or_else(|| file_error(&path, "permissions is not an object"))?;
         replace(&target, &text, old.map(|(_, meta)| meta)).map_err(failed)
     }
 }
@@ -81,22 +89,34 @@ fn replace(target: &Path, text: &str, old: Option<fs::Metadata>) -> std::io::Res
     written
 }
 
-/// `text`, a valid JSON object, with its `defaultModel` set to `id`.
-fn with_default_model(text: &str, id: &str) -> String {
-    let id = serde_json::Value::from(id);
-    if let Some(value) = top_level_value(text, "defaultModel") {
-        return format!("{}{id}{}", &text[..value.start], &text[value.end..]);
+/// `text`, a valid configuration, with its `permissions.autoModel` set to
+/// `id`; None if `permissions` is not an object (the schema accepts an array).
+fn with_auto_model(text: &str, id: &str) -> Option<String> {
+    Some(match top_level_value(text, "permissions") {
+        Some(at) if !text[at.clone()].starts_with('{') => return None,
+        Some(at) => {
+            let permissions = with_member(&text[at.clone()], "autoModel", &id.into());
+            format!("{}{permissions}{}", &text[..at.start], &text[at.end..])
+        }
+        None => with_member(text, "permissions", &serde_json::json!({"autoModel": id})),
+    })
+}
+
+/// `text`, a valid JSON object, with its member `key` set to `new`.
+fn with_member(text: &str, key: &str, new: &serde_json::Value) -> String {
+    if let Some(value) = top_level_value(text, key) {
+        return format!("{}{new}{}", &text[..value.start], &text[value.end..]);
     }
     let open = text.find('{').map_or(0, |at| at + 1);
     let (head, rest) = text.split_at(open);
     let members = rest.trim_start();
     if members.starts_with('}') {
-        return format!("{head}\n  \"defaultModel\": {id}\n{members}");
+        return format!("{head}\n  \"{key}\": {new}\n{members}");
     }
     // A new first member, spaced like the old one.
     let space = &rest[..rest.len() - members.len()];
     let after = if space.is_empty() { " " } else { "" };
-    format!("{head}{space}\"defaultModel\": {id},{after}{rest}")
+    format!("{head}{space}\"{key}\": {new},{after}{rest}")
 }
 
 /// Where the value of `key` is in `text`, a valid JSON object.
@@ -193,8 +213,34 @@ mod tests {
                 "{\"a\":\"defaultModel\",\"default\\u004dodel\":\"p/m\"}",
             ),
         ] {
-            assert_eq!(with_default_model(before, "p/m"), after);
+            assert_eq!(with_member(before, "defaultModel", &"p/m".into()), after);
         }
+    }
+
+    #[test]
+    fn only_the_default_safety_model_changes() {
+        for (before, after) in [
+            ("{}", "{\n  \"permissions\": {\"autoModel\":\"p/m\"}\n}"),
+            (
+                r#"{"permissions":{"mode":"auto"}, "vim":true}"#,
+                r#"{"permissions":{"autoModel": "p/m", "mode":"auto"}, "vim":true}"#,
+            ),
+            (
+                r#"{"autoModel":1, "permissions": {"autoModel" : "q/n", "mode":"auto"}}"#,
+                r#"{"autoModel":1, "permissions": {"autoModel" : "p/m", "mode":"auto"}}"#,
+            ),
+        ] {
+            assert_eq!(with_auto_model(before, "p/m").unwrap(), after);
+        }
+        let array = Temp::new("default-array").with(r#"{"permissions":[]}"#);
+        array.0.set_default_safety_model("p/m").unwrap_err();
+        assert_eq!(array.read(), r#"{"permissions":[]}"#);
+        let temp = Temp::new("default-safety").with(r#"{"permissions":{"mode":"auto"}}"#);
+        temp.0.set_default_safety_model("p/m").unwrap();
+        let store = ConfigStore::load(temp.0.clone()).unwrap();
+        let permissions = &store.config().permissions;
+        assert_eq!(permissions.auto_model.as_deref(), Some("p/m"));
+        assert_eq!(permissions.mode, PermissionMode::Auto);
     }
 
     #[test]

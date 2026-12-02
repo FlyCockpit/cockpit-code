@@ -558,6 +558,16 @@ impl Engine {
         Ok(())
     }
 
+    /// Write `permissions.autoModel` to config.json and re-read it; open
+    /// sessions keep their safety model.
+    pub fn set_default_safety_model(&mut self, id: &str) -> Result<(), String> {
+        self.directories
+            .set_default_safety_model(id)
+            .map_err(|e| e.to_string())?;
+        self.reload().map_or(Ok(()), Err)?;
+        self.session.reload_configuration().map_err(err)
+    }
+
     fn settings(&self) -> SessionSettings {
         self.session.settings()
     }

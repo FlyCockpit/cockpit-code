@@ -34,6 +34,8 @@ pub enum Action {
     },
     /// Make this model the default of new sessions (config.json).
     SetDefault(String),
+    /// Make it the safety model of new sessions (in the safety picker).
+    SetDefaultSafety(String),
     /// Re-run discovery for every discovering provider.
     Refresh,
 }
@@ -398,7 +400,7 @@ impl Picker {
 
     fn mark_safety(&mut self) -> Action {
         if let Some(m) = self.current() {
-            if !m.chat_capable || !m.output.iter().all(|o| o == "text") && !m.output.is_empty() {
+            if !safety_capable(m) {
                 self.message = Some("the safety model must be a text model".into());
                 return Action::None;
             }
@@ -413,10 +415,15 @@ impl Picker {
     }
 
     fn set_default(&mut self) -> Action {
-        if self.choose_safety || self.heading.is_some() {
+        if self.heading.is_some() {
             return Action::None;
         }
+        let safety = self.choose_safety;
         match self.current() {
+            Some(m) if safety && !safety_capable(m) => {
+                self.message = Some("the safety model must be a text model".into());
+                Action::None
+            }
             Some(m) if !m.chat_capable => {
                 self.message = Some("the default model must output text".into());
                 Action::None
@@ -425,6 +432,7 @@ impl Picker {
                 self.message = Some("the model's provider is disabled".into());
                 Action::None
             }
+            Some(m) if safety => Action::SetDefaultSafety(m.id.clone()),
             Some(m) => Action::SetDefault(m.id.clone()),
             None => Action::None,
         }
@@ -433,6 +441,7 @@ impl Picker {
     /// Confirm Ctrl+D, or say why `id` did not become the default.
     pub fn default_written(&mut self, id: &str, result: &Result<(), String>) {
         self.message = Some(match result {
+            Ok(()) if self.choose_safety => format!("default safety model set to {id}"),
             Ok(()) => format!("default model set to {id}"),
             Err(e) => format!("default model not set: {e}"),
         });
@@ -658,7 +667,7 @@ impl Picker {
         } else {
             "esc clear"
         };
-        let default = if self.choose_safety || self.heading.is_some() {
+        let default = if self.heading.is_some() {
             ""
         } else {
             " · ^D default"
@@ -924,6 +933,10 @@ impl Picker {
     }
 }
 
+/// A text model, as a safety model must be.
+fn safety_capable(m: &ModelInfo) -> bool {
+    m.chat_capable && m.input.iter().any(|i| i == "text") && m.output.iter().all(|o| o == "text")
+}
 fn bench(m: &ModelInfo, key: &str) -> Option<f64> {
     m.benchmarks.iter().find(|(k, _)| k == key).map(|(_, v)| *v)
 }
@@ -1004,7 +1017,7 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_d_sets_the_default_only_where_a_session_model_is_picked() {
+    fn ctrl_d_sets_the_default_of_what_is_picked() {
         let ctrl_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
         let open = |m: ModelInfo, purpose| {
             let (disabled_models, disabled_providers) = Default::default();
@@ -1020,6 +1033,8 @@ mod tests {
         };
         let mut picker = open(model("a", "m"), Purpose::Use);
         assert!(matches!(picker.handle_key(ctrl_d), Action::SetDefault(id) if id == "a/m"));
+        let mut picker = open(model("a", "m"), Purpose::Safety);
+        assert!(matches!(picker.handle_key(ctrl_d), Action::SetDefaultSafety(id) if id == "a/m"));
         let media = ModelInfo {
             chat_capable: false,
             ..model("a", "m")
@@ -1029,9 +1044,9 @@ mod tests {
             ..model("a", "m")
         };
         for (m, purpose) in [
-            (media, Purpose::Use),
+            (media.clone(), Purpose::Use),
+            (media, Purpose::Safety),
             (off, Purpose::Use),
-            (model("a", "m"), Purpose::Safety),
             (model("a", "m"), Purpose::Exclusive("x".into())),
         ] {
             assert!(matches!(open(m, purpose).handle_key(ctrl_d), Action::None));
