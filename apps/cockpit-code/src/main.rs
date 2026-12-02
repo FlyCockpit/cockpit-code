@@ -271,6 +271,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         for (id, _) in store.mcps() {
             println!("mcp {id} (parsed)");
         }
+        println!("{}", store.config().web_search_status());
         for e in store.errors() {
             println!("skipped {e}");
         }

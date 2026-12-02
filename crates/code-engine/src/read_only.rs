@@ -157,7 +157,7 @@ impl ReadOnly {
         call: &ToolCall,
         cancel: &CancellationToken,
     ) -> Result<String, EngineError> {
-        let Some(web) = &self.web else {
+        let Some(web) = self.web.as_ref().filter(|_| self.available(&call.name)) else {
             return Err(EngineError::bad(ALLOWED));
         };
         let mut op = PreparedOperation::metadata(call.clone(), self.resolver.cwd.clone(), None);

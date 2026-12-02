@@ -259,6 +259,7 @@ mod tests {
                             lsp: extras,
                             terminal: extras,
                             generate: extras,
+                            web_search: extras,
                             remaining_depth,
                             child,
                         };

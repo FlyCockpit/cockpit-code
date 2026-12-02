@@ -1902,11 +1902,18 @@ impl State {
     }
     fn raw_definitions(&self) -> Vec<tools::ToolDefinition> {
         // Its own statement: the depth lookup below locks the config again.
-        let generate = tools::generate::offered(&self.config.lock().unwrap());
+        let (generate, web_search) = {
+            let config = self.config.lock().unwrap();
+            (
+                tools::generate::offered(&config),
+                config.config().offers_web_search(),
+            )
+        };
         tool_profiles::Available {
             lsp: self.control.lsp.available(),
             terminal: self.control.user_terminal_allowed(),
             generate,
+            web_search,
             remaining_depth: self.current_remaining_depth(),
             child: self.agent_id != "root",
         }
@@ -4258,6 +4265,77 @@ mod tests {
             assert!(request(n).contains(&placeholder), "{}", request(n));
             assert!(!request(n).contains(r#""content":"line"#));
         }
+    }
+
+    /// web_search is offered only with a web.provider, and a resumed session keeps its tools.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn web_search_is_offered_only_when_configured() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().canonicalize().unwrap();
+        let config = cwd.join("config");
+        std::fs::create_dir_all(config.join("providers")).unwrap();
+        let script = r#"cat > /dev/null; printf '%s\n' '{"type":"text","delta":"ok"}' '{"type":"done","stopReason":"end_turn"}'"#;
+        std::fs::write(
+            config.join("providers/p.json"),
+            serde_json::json!({"type":"command","command":{"argv":["sh","-c",script],"output":"jsonl"},
+                "models":{"m":{"capabilities":{"output":["text"],"tools":true}}}})
+            .to_string(),
+        )
+        .unwrap();
+        let store = |web: serde_json::Value| {
+            std::fs::write(
+                config.join("config.json"),
+                serde_json::json!({"defaultModel":"p/m","skillsDirs":[],"web":web}).to_string(),
+            )
+            .unwrap();
+            code_config::ConfigStore::load(code_config::Directories {
+                config: config.clone(),
+                data: cwd.join("data"),
+                cache: cwd.join("cache"),
+            })
+            .unwrap()
+        };
+        async fn offered(session: &Session) -> Vec<(String, String)> {
+            let mut turn = session.send("hi");
+            while !matches!(turn.recv().await, Some(EngineEvent::TurnEnd { .. }) | None) {}
+            let j = session.control.journal.lock().unwrap();
+            j.histories["root"]
+                .iter()
+                .find_map(|event| match event {
+                    HistoryEvent::PromptContext { context } => context.catalog("p/m"),
+                    _ => None,
+                })
+                .unwrap()
+                .iter()
+                .map(|d| (d.name.clone(), d.description.clone()))
+                .collect()
+        }
+        let search = serde_json::json!({"provider":"firecrawl"});
+        let session = Session::create(
+            store(serde_json::json!({})),
+            cwd.clone(),
+            Default::default(),
+        )
+        .unwrap();
+        let id = session.id();
+        let without = offered(&session).await;
+        assert!(without.iter().any(|(name, _)| name == "web_fetch"));
+        for (name, description) in &without {
+            assert!(
+                name != "web_search" && !description.contains("web_search"),
+                "{name}"
+            );
+        }
+        session.shutdown().await.unwrap();
+        let session =
+            Session::resume(store(search.clone()), &id, SessionOptions::default()).unwrap();
+        assert_eq!(offered(&session).await, without);
+        session.shutdown().await.unwrap();
+        let session = Session::create(store(search), cwd.clone(), Default::default()).unwrap();
+        let with = offered(&session).await;
+        assert!(with.iter().any(|(name, _)| name == "web_search"));
+        session.shutdown().await.unwrap();
     }
 
     /// Switching to unattended refuses what waits for the user, except what

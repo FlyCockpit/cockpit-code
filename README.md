@@ -29,7 +29,7 @@ Cockpit Code (`cockpit-code`) is a coding agent you can use in three ways. You c
 - **Sessions**: every session is saved to disk. Resume one with `--resume <id>` or `--continue`, fork it with `--fork <id>[@point]`, and list them with `cockpit-code sessions`. Compact or prune long histories from the TUI or the CLI.
 - **Shell and jobs**: commands run in pipes or a PTY, in bash (else sh) or another installed shell per call. Commands still running after 15 seconds (adjustable per call) become background jobs that you and the agent can inspect, send input to or kill.
 - **User terminals**: in the TUI, an agent can hand you a private terminal in a right-hand sidebar, for example to log in or type a password. Press `ctrl+]` to type in it and use `/terminal` to show or hide it. You decide what output, if any, the agent sees.
-- **Extras**: web search and fetch (Firecrawl or TinyFish), a sandboxed Python `script` tool for multi-step tool calls, skills from `~/.agents/skills`, file attachments such as images and PDFs (`--attach` in headless mode), vim keys, and themes.
+- **Extras**: web search (with a Firecrawl or TinyFish key) and fetch, a sandboxed Python `script` tool for multi-step tool calls, skills from `~/.agents/skills`, file attachments such as images and PDFs (`--attach` in headless mode), vim keys, and themes.
 
 ## How it works
 

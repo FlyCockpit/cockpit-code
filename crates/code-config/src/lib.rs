@@ -352,6 +352,23 @@ pub enum ModelRole {
 }
 
 impl Config {
+    /// Whether new agents are offered `web_search`.
+    pub fn offers_web_search(&self) -> bool {
+        self.web.provider.is_some()
+    }
+    /// Whether agents are offered `web_search`, and how to get it.
+    pub fn web_search_status(&self) -> String {
+        let provider = match self.web.provider {
+            None => return "web_search: not offered (no web.provider); to enable it, set web.provider (\"firecrawl\" or \"tinyfish\") and web.apiKey (\"${ENV_VAR}\") in config.json and start a new session".into(),
+            Some(WebProvider::Firecrawl) => "firecrawl",
+            Some(WebProvider::Tinyfish) => "tinyfish",
+        };
+        match self.web.api_key.as_deref().map(expand) {
+            None => format!("web_search: {provider} (no web.apiKey)"),
+            Some(Err(e)) => format!("web_search: {provider} (web.apiKey: {e})"),
+            Some(Ok(_)) => format!("web_search: {provider}"),
+        }
+    }
     /// Model selections to diagnose, with their config keys and effective roles.
     /// Unset selections are included so callers can explain missing defaults.
     pub fn model_assignments(&self) -> [(&'static str, Option<&str>, ModelRole); 2] {
@@ -1758,6 +1775,23 @@ fn validate_web(web: &WebConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_search_shows_how_to_enable_it() {
+        let status = |web: serde_json::Value| {
+            serde_json::from_value::<Config>(serde_json::json!({"web":web}))
+                .unwrap()
+                .web_search_status()
+        };
+        assert!(status(serde_json::json!({})).contains("set web.provider"));
+        assert_eq!(
+            status(serde_json::json!({"provider":"firecrawl"})),
+            "web_search: firecrawl (no web.apiKey)"
+        );
+        let key = |key| status(serde_json::json!({"provider":"tinyfish","apiKey":key}));
+        assert!(key("${COCKPIT_CODE_TEST_UNSET_KEY}").contains("(web.apiKey: "));
+        assert_eq!(key("${PATH}"), "web_search: tinyfish");
+    }
 
     #[test]
     fn the_review_deadline_is_bounded() {

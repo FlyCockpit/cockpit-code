@@ -25,6 +25,7 @@ pub(crate) struct Available {
     pub lsp: bool,
     pub terminal: bool,
     pub generate: bool,
+    pub web_search: bool,
     pub remaining_depth: Option<usize>,
     pub child: bool,
 }
@@ -36,6 +37,7 @@ impl Available {
         definitions.push(crate::script::definition());
         definitions.extend(crate::session_tools::definitions());
         definitions.extend(crate::tools::web::definitions());
+        definitions.retain(|d| d.name != "web_search" || self.web_search);
         if self.generate {
             definitions.push(crate::tools::generate::definition());
         }
@@ -128,7 +130,7 @@ pub(crate) fn add_hints(definitions: &mut [ToolDefinition]) {
                 "Need semantic navigation with a detected server? In script inspect tools.describe(name='lsp'), then call lsp(...); fall back once if unavailable."
             }
             "web_search" => {
-                "Need current external docs without a URL? In script inspect tools.describe(name='web_search'), then call web_search(...) and fetch a selected source; requires web.provider."
+                "Need current external docs without a URL? In script inspect tools.describe(name='web_search'), then call web_search(...) and fetch a selected source."
             }
             "web_fetch" => {
                 "Have a documentation/page URL? In script inspect tools.describe(name='web_fetch'), then call web_fetch(url=...); follow returned offsets."

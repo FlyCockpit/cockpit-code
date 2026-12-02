@@ -19,8 +19,14 @@ use tokio_util::sync::CancellationToken;
 const ALLOWED: &str = "Allowed actions: read, grep, glob, history, web_search, web_fetch, and script using those read-only functions plus answer_question(questionId, answers, summary).";
 /// The `/btw` side chat (a question fork with no question).
 const SIDE_ALLOWED: &str = "Allowed actions: read, grep, glob, history, web_search, web_fetch, and script using those read-only functions plus btw_list() (earlier /btw side chats of this session, including ones from before a compaction) and btw_search(chatId, query) (find specific information in one of them).";
-fn allowed(side: bool) -> &'static str {
-    if side { SIDE_ALLOWED } else { ALLOWED }
+/// Names `web_search` only if the author's frozen tools have it.
+fn allowed(side: bool, request: &PreparedRequest) -> String {
+    let text = if side { SIDE_ALLOWED } else { ALLOWED };
+    let search = request
+        .catalog()
+        .iter()
+        .any(|d| request.canonical_tool_name(&d.name) == "web_search");
+    text.replace("web_search, ", if search { "web_search, " } else { "" })
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -314,9 +320,10 @@ impl Session {
             model,
             author: checkpoint.request.clone(),
             tail: crate::injection::notice(format!(
-                "Discuss question set {} with the user: {}. This is a private interactive fork. {ALLOWED} All original tools and system instructions stay fixed; only the listed actions are permitted here. answer_question is available only inside script and closes this fork after delivering validated answers plus your short reasoning summary to the asker.",
+                "Discuss question set {} with the user: {}. This is a private interactive fork. {} All original tools and system instructions stay fixed; only the listed actions are permitted here. answer_question is available only inside script and closes this fork after delivering validated answers plus your short reasoning summary to the asker.",
                 q.id,
-                serde_json::to_string(&q.questions).unwrap()
+                serde_json::to_string(&q.questions).unwrap(),
+                allowed(false, &checkpoint.request)
             )),
             copies: 1,
             max_steps: None,
@@ -389,7 +396,8 @@ impl Session {
             model,
             author: checkpoint.request.clone(),
             tail: crate::injection::notice(format!(
-                "Side chat with the user (/btw). This is a private interactive fork: nothing said here reaches you or any other agent afterwards, and you must not try to continue the main task from here. Answer the user's side questions about this session or the project. {SIDE_ALLOWED} All original tools and system instructions stay fixed; only the listed actions are permitted here."
+                "Side chat with the user (/btw). This is a private interactive fork: nothing said here reaches you or any other agent afterwards, and you must not try to continue the main task from here. Answer the user's side questions about this session or the project. {} All original tools and system instructions stay fixed; only the listed actions are permitted here.",
+                allowed(true, &checkpoint.request)
             )),
             copies: 1,
             max_steps: None,
@@ -657,7 +665,7 @@ async fn converse(
             let question = control.question_by_call(&record.chat.question_id)?;
             let answer = ForkFunction {
                 name: "answer_question".into(),
-                description: ALLOWED.into(),
+                description: allowed(false, &record.request),
                 call: Arc::new(move |_, args| {
                     if args["questionId"] != question.id {
                         return Err("answer_question must name this fork's questionId".into());
@@ -746,8 +754,9 @@ async fn converse(
             )
             .await;
             let is_error = result.is_err();
-            let output =
-                result.unwrap_or_else(|e| format!("Error: {} {}", e.message, allowed(side)));
+            let output = result.unwrap_or_else(|e| {
+                format!("Error: {} {}", e.message, allowed(side, &record.request))
+            });
             let result = ToolResultData {
                 output: output.clone(),
                 is_error,
