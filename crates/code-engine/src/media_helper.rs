@@ -103,10 +103,7 @@ impl State {
             ),
             ..error
         };
-        if !self.control.model_allowed(&self.agent_id, id) {
-            let why = "the agent's model policy does not allow it";
-            return Err(failed(EngineError::bad(why)));
-        }
+        let mut model = self.helper(id, kind).map_err(failed)?;
         let known = (id.to_owned(), attachment.path.clone());
         let reported = self
             .control
@@ -117,16 +114,6 @@ impl State {
             .cloned();
         if let Some(report) = reported {
             return Ok(Some((attachment.path.clone(), report)));
-        }
-        let mut settings = self.model_settings();
-        settings.model = Some(id.into());
-        settings.effort = None;
-        let mut model = crate::build_model(&self.store, &settings).map_err(failed)?;
-        exclusive::check_model(&settings, &model).map_err(failed)?;
-        if !attachments::accepts(model.capabilities(), kind) {
-            return Err(failed(EngineError::bad(
-                "its capabilities.input does not include this type",
-            )));
         }
         model.stop_reasoning();
         let mut request = model

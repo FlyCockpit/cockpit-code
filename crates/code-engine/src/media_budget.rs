@@ -15,6 +15,8 @@ const MIN_BUDGET: u64 = 512 * 1024;
 const KEEP: usize = 3;
 /// The same after the provider rejected the request.
 const KEEP_REJECTED: usize = 2;
+/// How long the longest prompt cache (`promptCaching: 1h`) lives.
+const LONG_TTL: u64 = 3600;
 
 /// What was tried to make one request fit. A reply starts over.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -26,6 +28,8 @@ pub(crate) enum Recovery {
 }
 struct Item {
     attachment: Attachment,
+    /// Its event in the history.
+    event: usize,
     /// Size as base64 in the request.
     bytes: u64,
     /// The model replied since it was added.
@@ -46,6 +50,7 @@ fn items(history: &mut [HistoryEvent], assets: &std::path::Path) -> Vec<Item> {
             if !attachments::sent_as_text(&bytes) {
                 out.push(Item {
                     attachment: attachment.clone(),
+                    event: index,
                     bytes: (bytes.len() as u64).div_ceil(3) * 4,
                     seen: last_reply.is_some_and(|last| index < last),
                 });
@@ -100,18 +105,6 @@ pub(crate) fn overflow(error: &EngineError, why: &str) -> EngineError {
     }
 }
 impl Control {
-    /// Bytes a request to `provider` may have; without a limit until one is rejected.
-    pub(crate) fn request_limit(&self, provider: &str) -> u64 {
-        let limits = self.request_limits.lock().unwrap();
-        limits.get(provider).copied().unwrap_or(u64::MAX)
-    }
-    /// `provider` rejected `sent` bytes: later requests stay below that.
-    pub(crate) fn limit_requests(&self, provider: &str, sent: u64) {
-        let limit = sent / 4 * 3;
-        let mut limits = self.request_limits.lock().unwrap();
-        let known = limits.entry(provider.into()).or_insert(limit);
-        *known = limit.min(*known);
-    }
     /// Media bytes that `request`, with `media` bytes of it now, may carry.
     fn media_budget(
         &self,
@@ -120,7 +113,8 @@ impl Control {
         media: u64,
     ) -> u64 {
         let other = request_bytes(model, request, media).saturating_sub(media);
-        self.request_limit(&model.provider_id)
+        self.request_limits
+            .get(&model.id())
             .min(REQUEST_LIMIT)
             .saturating_sub(other)
             .clamp(MIN_BUDGET, BUDGET)
@@ -144,7 +138,7 @@ impl Control {
             })
             .unwrap_or_default();
         let (verb, again) = if item.seen {
-            ("viewed", "view it again if you need it")
+            ("viewed", "view it again if a detail is missing")
         } else {
             ("added", "you have not seen it; view it alone")
         };
@@ -169,20 +163,38 @@ impl State {
         drop_media(history, &placeholders);
     }
     /// Drops media above what the provider takes, down to half of it so that many later
-    /// requests keep the prefix. Media the model has not seen yet stays. Returns whether
-    /// `request` has to be prepared again.
+    /// requests keep the prefix. Once the provider's prompt cache has expired anyway, half
+    /// of that is enough to drop some. Media the model has not seen yet stays. Returns
+    /// whether `request` has to be prepared again.
     pub(crate) fn fit_media_budget(
         &mut self,
         model: &model::Model,
         request: &model::PreparedRequest,
     ) -> Result<bool, EngineError> {
         let items = self.media();
-        let images = items.iter().map(|item| &item.attachment);
-        self.control
-            .describe(&self.agent_id, model, &request.command_context, images);
         let total = bytes(&items);
         let budget = self.control.media_budget(model, request, total);
-        Ok(total > budget && self.shed(excess(&items, KEEP, budget / 2, true))? > 0)
+        let images = items.iter().map(|item| (&item.attachment, item.event));
+        self.describe_images(model, images, total >= budget / 2);
+        // What was in an earlier request had its chance to be described.
+        let seen: u64 = items.iter().filter(|i| i.seen).map(|i| i.bytes).sum();
+        let room = if seen > budget / 2 && self.cache_expired(model) {
+            budget / 4
+        } else if total > budget {
+            budget / 2
+        } else {
+            return Ok(false);
+        };
+        Ok(self.shed(excess(&items, KEEP, room, true))? > 0)
+    }
+    /// Whether the provider has forgotten this agent's last request.
+    fn cache_expired(&self, model: &model::Model) -> bool {
+        let mut ttl = model.config.cache_ttl_secs.unwrap_or(300);
+        if model.caching() == code_config::PromptCaching::OneHour {
+            ttl = ttl.max(LONG_TTL);
+        }
+        let journal = self.control.journal.lock().unwrap();
+        journal.idle_for(&self.agent_id, ttl)
     }
     fn media(&self) -> Vec<Item> {
         let assets = self.control.journal.lock().unwrap().dir.join("assets");
@@ -222,6 +234,7 @@ impl State {
         error: &EngineError,
         model: &model::Model,
         request: &model::PreparedRequest,
+        revision: &str,
     ) -> Result<Recovery, EngineError> {
         if tried == Recovery::Compacted {
             return Err(overflow(
@@ -233,7 +246,9 @@ impl State {
         let total = bytes(&items);
         if model::command::is_too_large(&error.message) {
             let sent = request_bytes(model, request, total);
-            self.control.limit_requests(&model.provider_id, sent);
+            self.control
+                .request_limits
+                .rejected(&model.id(), sent, revision);
         }
         if tried == Recovery::Untried {
             let budget = self.control.media_budget(model, request, total);
@@ -273,7 +288,7 @@ mod tests {
     /// rejects more than `limit` media bytes or `text` message bytes, and everything but compaction when it is 0.
     /// With `long` its first handoff is, and with `fill` a bounded one fills its bound. It describes images only if `describe` exists. Its other requests land in `requests/`, one file each.
     const ADAPTER: &str = r#"cat > /dev/null; cd "$0"
-if grep -q "Describe the attached image" "$1"; then [ -e describe ] && [ -n "$3" ] && grep -q "You describe images" "$4" || exit 1; printf '%s\n' '{"type":"text","delta":"A red\nchart."}' '{"type":"usage","inputTokens":7,"outputTokens":1}' '{"type":"done","stopReason":"end_turn"}'; exit; fi
+if grep -q "Describe the attached image" "$1"; then [ -e describe ] && [ -n "$3" ] && cat "$1" >> asked && grep -q "You describe images" "$4" || exit 1; printf '%s\n' '{"type":"text","delta":"A red\nchart."}' '{"type":"usage","inputTokens":7,"outputTokens":1}' '{"type":"done","stopReason":"end_turn"}'; exit; fi
 n=$(ls requests | wc -l); cp "$1" "requests/$(printf %03d "$n")"
 if [ "$(wc -c < "$1")" -gt "$(cat text 2>/dev/null || echo 1000000)" ] && ! { [ -e long ] && grep -q "TRANSCRIPT DATA" "$1"; }; then printf '%s\n' '{"type":"error","kind":"context_overflow","message":"request too large (HTTP 413)"}'; exit 1; fi
 if grep -q "TRANSCRIPT DATA" "$1"; then ls "$2" > compacted; if [ -e fill ] && grep -q "Keep the whole handoff" "$1"; then bound=$(sed 's/.*Keep the whole handoff under \([0-9]*\) .*/\1/' "$1"); printf '{"type":"text","delta":"Objective: %s\\nDecisions and constraints: d\\nCompleted work and evidence: c\\nFiles and important facts: f\\nUnfinished work and next steps: u"}\n{"type":"done","stopReason":"end_turn"}\n' "$(yes FILLED | head -c $((bound - 300)) | tr '\n' ' ')"; exit; fi; if [ -e long ] && ! grep -q "Keep the whole handoff" "$1"; then printf '{"type":"text","delta":"Objective: %s\\nDecisions and constraints: d\\nCompleted work and evidence: c\\nFiles and important facts: f\\nUnfinished work and next steps: u"}\n{"type":"done","stopReason":"end_turn"}\n' "$(yes PADDING | head -c 90000 | tr '\n' ' ')"; exit; fi; printf '%s\n' '{"type":"text","delta":"Objective: o\nDecisions and constraints: d\nCompleted work and evidence: c\nFiles and important facts: f\nUnfinished work and next steps: u"}' '{"type":"done","stopReason":"end_turn"}'; exit; fi
@@ -298,7 +313,7 @@ printf '%s\n' '{"type":"text","delta":"done"}' '{"type":"done","stopReason":"end
         std::fs::write(
             root.join("config/providers/p.json"),
             json!({"type":"command","command":{"argv":["sh","-c",ADAPTER,&root,"{messagesFile}","{attachmentsDir}","{permissionMode}","{systemPromptFile}"],"output":"jsonl"},
-                "models":{"m":{"capabilities":{"input":["text","image"],"output":["text"],"tools":true}}}})
+                "models":{"m":{"capabilities":{"input":["text","image"],"output":["text"],"tools":true}},"eyes":{"capabilities":{"input":["text","image"],"output":["text"]}}}})
             .to_string(),
         )
         .unwrap();
@@ -399,10 +414,13 @@ printf '%s\n' '{"type":"text","delta":"done"}' '{"type":"done","stopReason":"end
         turn(&current, vec![]).await;
         turn(&current, vec![]).await;
         let id = current.id();
+        let limit = current.control.request_limits.get("p/m");
         current.shutdown().await.unwrap();
         drop(current);
         let resumed = Session::resume(store(&root), &id, Default::default()).unwrap();
         turn(&resumed, vec![]).await;
+        assert_eq!(resumed.control.request_limits.get("p/m"), limit);
+        assert!(limit < u64::MAX);
         resumed.shutdown().await.unwrap();
         let sent = requests(&root);
         assert_eq!(sent.len(), 9);
@@ -450,30 +468,20 @@ printf '%s\n' '{"type":"text","delta":"done"}' '{"type":"done","stopReason":"end
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
         png.resize(1_200_000, 0);
         let mut images = vec![];
-        for _ in 0..3 {
+        for count in 1..=3 {
             let image = current.attach_bytes("shot.png", "image/png", &png).unwrap();
             images.push(image.clone());
             turn(&current, vec![image.clone()]).await;
-            let described = async {
-                while current.control.description(&image).is_none() {
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
-            };
-            tokio::time::timeout(std::time::Duration::from_secs(20), described)
-                .await
-                .unwrap();
+            // One image is less than half of the budget.
+            if count == 1 {
+                assert!(current.control.described.lock().unwrap().is_empty());
+                continue;
+            }
+            for image in &images {
+                described(&current, image).await;
+            }
         }
-        let history = current.control.journal.lock().unwrap().histories["root"].clone();
-        let usage: Vec<_> = history
-            .into_iter()
-            .filter_map(|event| match event {
-                HistoryEvent::Usage { usage } if usage.kind == "describe" => {
-                    usage.tokens.input_tokens
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(usage, [7, 7, 7]);
+        assert_eq!(describers(&current), ["p/m", "p/m", "p/m"]);
         // What is learned after a drop changes nothing.
         for image in &images {
             let event = HistoryEvent::MediaDescribed {
@@ -495,11 +503,138 @@ printf '%s\n' '{"type":"text","delta":"done"}' '{"type":"done","stopReason":"end
         turn(&resumed, vec![]).await;
         resumed.shutdown().await.unwrap();
         let sent = requests(root);
-        let shown = |r: &String| r.matches("): A red chart.; view it again").count();
+        let shown = |r: &String| {
+            r.matches("): A red chart.; view it again if a detail is missing")
+                .count()
+        };
         assert_eq!(sent.iter().map(shown).collect::<Vec<_>>(), [0, 0, 2, 2, 2]);
         assert!(sent.iter().all(|r| !r.contains("other")));
         assert_prefixes(&sent[..2]);
         assert_prefixes(&sent[2..]);
+    }
+
+    async fn described(session: &Session, image: &Attachment) {
+        let described = async {
+            while session.control.description(image).is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), described)
+            .await
+            .unwrap();
+    }
+    /// The models of the description calls.
+    fn describers(session: &Session) -> Vec<String> {
+        let journal = session.control.journal.lock().unwrap();
+        let usage = journal.histories["root"].iter().filter_map(|e| match e {
+            HistoryEvent::Usage { usage } if usage.kind == "describe" => Some(usage),
+            _ => None,
+        });
+        // A call that yields to another test's agent reports nothing.
+        usage
+            .filter(|usage| usage.tokens.input_tokens == Some(7))
+            .map(|usage| usage.model.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_helper_describes_every_image_for_its_purpose() {
+        let (_temp, root) = workspace(1 << 40);
+        std::fs::write(root.join("describe"), "").unwrap();
+        std::fs::write(
+            root.join("config/config.json"),
+            json!({"defaultModel":"p/m","skillsDirs":[],"permissions":{"mode":"yolo"},"helperModels":{"image":"p/eyes"}})
+                .to_string(),
+        )
+        .unwrap();
+        images(&root, 1);
+        let current = session(&root);
+        say(&current, "find the \"overlap\"", vec![]).await;
+        let image = {
+            let mut history = current.control.journal.lock().unwrap().histories["root"].clone();
+            let mut images = history.iter_mut().flat_map(HistoryEvent::attachments_mut);
+            images.next().unwrap().clone()
+        };
+        described(&current, &image).await;
+        assert_eq!(describers(&current), ["p/eyes"]);
+        let asked: Value =
+            serde_json::from_slice(&std::fs::read(root.join("asked")).unwrap()).unwrap();
+        let text = asked[0]["text"].as_str().unwrap();
+        let quoted = text.split("quoted as data:\n").nth(1).unwrap();
+        let quoted: Value = serde_json::from_str(quoted.lines().next().unwrap()).unwrap();
+        let request = quoted["userRequest"].as_str().unwrap();
+        assert!(request.starts_with("find the \"overlap\""), "{request}");
+        assert_eq!(quoted["toolCall"]["name"], "read_image");
+        let arguments = quoted["toolCall"]["arguments"].as_str().unwrap();
+        assert!(arguments.contains("e1.png"), "{arguments}");
+        current.shutdown().await.unwrap();
+    }
+
+    /// Half a budget of media is dropped once the cache has expired, not before.
+    #[tokio::test]
+    async fn an_expired_cache_is_used_to_drop_media() {
+        for resume in [false, true] {
+            let (_temp, root) = workspace(1 << 40);
+            let path = root.join("config/providers/p.json");
+            let mut provider: Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            provider["cacheTtlSecs"] = json!(1);
+            std::fs::write(&path, provider.to_string()).unwrap();
+            let mut current = session(&root);
+            let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+            png.resize(1_200_000, 0);
+            for _ in 0..2 {
+                let image = current.attach_bytes("shot.png", "image/png", &png).unwrap();
+                turn(&current, vec![image]).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+            for again in [resume, false, true] {
+                if again {
+                    let id = current.id();
+                    current.shutdown().await.unwrap();
+                    drop(current);
+                    current = Session::resume(store(&root), &id, Default::default()).unwrap();
+                }
+                turn(&current, vec![]).await;
+            }
+            let sent = requests(&root);
+            assert_eq!(
+                sent.iter().map(|r| dropped(r)).collect::<Vec<_>>(),
+                [0, 0, 1, 1, 1]
+            );
+            assert_prefixes(&sent[..2]);
+            assert_prefixes(&sent[2..]);
+            current.shutdown().await.unwrap();
+        }
+    }
+
+    /// A session fork repeats the conversation, so it keeps the cache alive.
+    #[tokio::test]
+    async fn a_session_fork_keeps_the_cache_alive() {
+        let (_temp, root) = workspace(1 << 40);
+        let path = root.join("config/providers/p.json");
+        let mut provider: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        provider["cacheTtlSecs"] = json!(1);
+        std::fs::write(&path, provider.to_string()).unwrap();
+        let current = session(&root);
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(1_200_000, 0);
+        for _ in 0..2 {
+            let image = current.attach_bytes("shot.png", "image/png", &png).unwrap();
+            turn(&current, vec![image]).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+        let expired = |session: &Session| {
+            let journal = session.control.journal.lock().unwrap();
+            journal.idle_for("root", 1)
+        };
+        assert!(expired(&current));
+        let id = current.id();
+        let fork = Session::fork(store(&root), &id, None, Default::default()).unwrap();
+        turn(&fork, vec![]).await;
+        assert!(!expired(&current));
+        fork.shutdown().await.unwrap();
+        current.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -591,7 +726,7 @@ printf '%s\n' '{"type":"text","delta":"done"}' '{"type":"done","stopReason":"end
         };
         let bounds: Vec<_> = sent.iter().filter_map(bound).collect();
         assert_eq!(bounds.len(), 1, "{bounds:?}");
-        let limit = current.control.request_limit("p");
+        let limit = current.control.request_limits.get("p/m");
         let last = current.control.journal.lock().unwrap().requests["root"]
             .request
             .body
@@ -618,7 +753,7 @@ printf '%s\n' '{"type":"text","delta":"done"}' '{"type":"done","stopReason":"end
         crate::compaction::draft(&mut state, &model, &history, None, &tx, &cancel)
             .await
             .unwrap();
-        let limit = current.control.request_limit("p");
+        let limit = current.control.request_limits.get("p/m");
         assert!((75_000..150_000).contains(&limit), "{limit}");
         drop(state);
         current.shutdown().await.unwrap();
@@ -673,6 +808,7 @@ elif [ -e rejected ]; then echo done; else touch rejected; echo "HTTP 413" >&2; 
                 mime_type: "image/png".into(),
                 placeholder: None,
             },
+            event: 0,
             bytes: 10,
             seen,
         };
@@ -701,8 +837,8 @@ elif [ -e rejected ]; then echo done; else touch rejected; echo "HTTP 413" >&2; 
         ] {
             request.body = vec![b' '; text as usize];
             if let Some(limit) = rejected {
-                let mut limits = state.control.request_limits.lock().unwrap();
-                limits.insert("p".into(), limit);
+                let limits = &state.control.request_limits;
+                limits.rejected("p/m", limit / 3 * 4, &limits.revision("p/m"));
             }
             // The wrapper adds a command provider's media to the body.
             assert_eq!(state.control.media_budget(&model, &request, mib), expected);
@@ -759,6 +895,8 @@ elif [ -e rejected ]; then echo done; else touch rejected; echo "HTTP 413" >&2; 
                 let request = model
                     .prepare_with_assets("s", &[], &history, "s", Some(assets.path().into()))
                     .unwrap();
+                // Two images count as tokens on every wire.
+                assert_eq!(request.input_estimate >= 8192, !expected, "{wire}");
                 let body = String::from_utf8(request.body).unwrap();
                 assert_eq!(
                     body.matches("[gone]").count(),

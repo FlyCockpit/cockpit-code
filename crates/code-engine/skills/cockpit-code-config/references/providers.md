@@ -104,11 +104,16 @@ If unsure, write one model, run `cockpit-code doctor --probe <id>`, and use a su
 
 Media budget: when the images and other media in a request exceed 4 MiB as base64 (or
 what leaves the whole request under 5 MiB), the older ones are replaced for good by a note
-with their name and time. What stays is the newest three if they fit half of that, at least the newest one, and whatever the model has not seen yet. A request rejected as too large (HTTP 413, or a command provider's
-`context_overflow`) loses its older media, then is compacted, and is sent again in the same
-turn; the session then keeps later requests to that provider smaller. Compaction keeps no media.
-Each image that enters a context is described once in the background by the agent's model
-(usage kind `describe`, on slots no agent needs); that description is what replaces it later.
+with their name and time. What stays is the newest three if they fit half of that, at least the newest one, and whatever the model has not seen yet. Once the prompt
+cache has expired (no reply for `cacheTtlSecs`; at least an hour with `promptCaching: 1h`),
+also across a resume, half of the budget is enough, and a quarter is kept. A request rejected
+as too large (HTTP 413, or a command provider's `context_overflow`) loses its older media,
+then is compacted, and is sent again in the same turn. The model's lower limit is kept in the
+cache directory (`request-limits/`) until its provider file changes. Compaction keeps no media.
+Images are described in the background for that note (usage kind `describe`, on slots no
+agent needs), with the user's request and the tool call that they were added for: every image
+by `helperModels.image` if the agent may use it, else by the agent's own model once media
+fill half of the budget.
 
 Idle compaction (TUI/ACP only, root only): provider defaults and model overrides
 `autocompactAtIdle` (optional positive seconds), `autocompactAtIdleMinPercent`

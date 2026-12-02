@@ -16,6 +16,7 @@ pub use exclusive::{Exclusive, ExclusiveSafety};
 mod guidance;
 pub mod guidance_library;
 pub mod guidance_selector;
+mod helper_model;
 mod hex;
 mod http_client;
 pub(crate) use http_client::http_client;
@@ -64,6 +65,7 @@ pub use question_chat::{ForkChatMessage, QuestionFork};
 mod read_only;
 mod repair;
 mod reporting;
+mod request_limits;
 mod retry;
 mod reviewer;
 mod scheduler;
@@ -138,8 +140,7 @@ pub(crate) struct Control {
     described: Mutex<std::collections::BTreeSet<String>>,
     /// What helper models reported, by helper and asset path.
     helper_reports: Mutex<std::collections::BTreeMap<(String, String), String>>,
-    /// Bytes a request may have, by provider that rejected a larger one.
-    request_limits: Mutex<std::collections::BTreeMap<String, u64>>,
+    request_limits: request_limits::RequestLimits,
     config: Arc<Mutex<ConfigStore>>,
     pub journal: Mutex<Journal>,
     usage: Arc<usage::Cache>,
@@ -847,7 +848,7 @@ impl Session {
             compact_suggestion: Mutex::default(),
             described: Mutex::default(),
             helper_reports: Mutex::default(),
-            request_limits: Mutex::default(),
+            request_limits: request_limits::RequestLimits::new(&store.directories()),
             config: config.clone(),
             usage,
             exclusive_policy,
@@ -3043,6 +3044,7 @@ async fn run(
         }
         Box::pin(state.read_for(&model, cancel)).await?;
         definitions = state.definitions();
+        let revision = state.control.request_limits.revision(&model.id());
         let mut request = state.prepare(&model, &definitions, &state.history())?;
         if state.fit_media_budget(&model, &request)? {
             request = state.prepare(&model, &definitions, &state.history())?;
@@ -3086,7 +3088,7 @@ async fn run(
             fits = state.meter(&request, &model);
         }
         if let Err(error) = fits {
-            recovery = state.recover_overflow(recovery, &error, &model, &request)?;
+            recovery = state.recover_overflow(recovery, &error, &model, &request, &revision)?;
             if recovery == media_budget::Recovery::Compacted {
                 compact_overflow(state, &error, tx, cancel).await?;
             }
@@ -3262,7 +3264,7 @@ async fn run(
                 continue;
             }
             Err(error) if !cancel.is_cancelled() && error.kind == ErrorKind::ContextOverflow => {
-                recovery = state.recover_overflow(recovery, &error, &model, &request)?;
+                recovery = state.recover_overflow(recovery, &error, &model, &request, &revision)?;
                 if recovery == media_budget::Recovery::Compacted {
                     compact_overflow(state, &error, tx, cancel).await?;
                 }
@@ -4136,7 +4138,7 @@ async fn compact(
         }) }
     });
     // Bytes can be scarcer than tokens.
-    let max_bytes = state.control.request_limit(&model.provider_id);
+    let max_bytes = state.control.request_limits.get(&model.id());
     let mut tail_start = compaction::tail_start(&history, window / 4, max_bytes / 4);
     let mut focus = focus.unwrap_or_else(|| "all unfinished work".into());
     let focused = focus.clone();
@@ -4257,7 +4259,7 @@ async fn compact(
             ));
         }
         // Rejected drafts lower the limit.
-        let max_bytes = state.control.request_limit(&model.provider_id);
+        let max_bytes = state.control.request_limits.get(&model.id());
         if final_request.body.len() as u64 <= max_bytes || shortenings == 2 {
             // The limit is below what was rejected, so a little more may still do.
             break (summary, events, context, active_model);

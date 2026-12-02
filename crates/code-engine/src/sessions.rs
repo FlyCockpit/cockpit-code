@@ -9,6 +9,7 @@ use std::{
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::fd::AsRawFd,
     path::{Path, PathBuf},
+    time::Duration,
 };
 use uuid::Uuid;
 type Result<T> = std::result::Result<T, EngineError>;
@@ -20,6 +21,29 @@ fn bad(e: impl std::fmt::Display) -> EngineError {
 }
 /// Session directories hold verbatim tool output (which can include secrets
 /// the agent read), so they are private to the owner.
+/// Key for conversations of any agent; no agent has it as its ID.
+const ANY_AGENT: &str = "";
+
+/// Time since boot, including sleep: unlike the wall clock, nobody sets it.
+fn boot_time() -> Option<Duration> {
+    #[cfg(unix)]
+    {
+        #[cfg(target_os = "linux")]
+        let clock = libc::CLOCK_BOOTTIME;
+        #[cfg(not(target_os = "linux"))]
+        let clock = libc::CLOCK_MONOTONIC;
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `time` is a valid timespec to write to.
+        if unsafe { libc::clock_gettime(clock, &mut time) } == 0 {
+            return Some(Duration::new(time.tv_sec as u64, time.tv_nsec as u32));
+        }
+    }
+    None
+}
+
 fn create_private_dir(path: &Path) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     fs::DirBuilder::new().mode(0o700).create(path).map_err(bad)
@@ -561,6 +585,8 @@ pub(crate) struct Journal {
     pub decisions: BTreeMap<String, crate::DecisionRecord>,
     /// What images show, by asset path.
     descriptions: BTreeMap<String, String>,
+    /// When each agent's conversation was last sent.
+    used: BTreeMap<String, (String, Option<Duration>)>,
     sequence: u64,
     pub turn_id: Option<String>,
     pub attempt_id: Option<String>,
@@ -676,6 +702,7 @@ impl Journal {
             growth_pending: BTreeMap::new(),
             decisions: BTreeMap::new(),
             descriptions: BTreeMap::new(),
+            used: BTreeMap::new(),
             sequence: 0,
             turn_id: None,
             attempt_id: None,
@@ -826,6 +853,7 @@ impl Journal {
                 growth_pending: BTreeMap::new(),
                 decisions: BTreeMap::new(),
                 descriptions: BTreeMap::new(),
+                used: BTreeMap::new(),
                 sequence: 0,
                 turn_id: None,
                 attempt_id: None,
@@ -877,6 +905,7 @@ impl Journal {
                         journal.decisions.entry(record.id.clone()).or_insert(record);
                     }
                     journal.metadata(&id, &envelope.event);
+                    journal.note_use(&id, &envelope, None);
                     journal
                         .agent_activity
                         .insert(id.clone(), envelope.ts.clone());
@@ -1195,6 +1224,7 @@ impl Journal {
         bytes.push(b'\n');
         append_context(&mut file, &bytes).map_err(bad)?;
         self.metadata(agent, &envelope.event);
+        self.note_use(agent, &envelope, boot_time());
         self.agent_activity
             .insert(agent.into(), envelope.ts.clone());
         if matches!(envelope.event, HistoryEvent::GoalState { .. })
@@ -1210,6 +1240,77 @@ impl Journal {
             &envelope.event,
         );
         Ok(envelope)
+    }
+    /// Notes what may have put `agent`'s conversation in its provider's prompt cache, at
+    /// `uptime` if it happens now.
+    fn note_use(&mut self, agent: &str, envelope: &EventEnvelope, uptime: Option<Duration>) {
+        let HistoryEvent::Usage { usage } = &envelope.event else {
+            return;
+        };
+        let agent = match usage.kind.as_str() {
+            "agent" => agent,
+            // Requests of their own.
+            "safety" | "compaction" | "thinking_summary" | "describe" | "helper" | "generate" => {
+                return;
+            }
+            // A fork repeats the conversation of an agent that it does not always name.
+            _ => ANY_AGENT,
+        };
+        self.used
+            .insert(agent.into(), (envelope.ts.clone(), uptime));
+    }
+    /// Whether nothing has sent `agent`'s conversation, as far as it goes, for `secs`.
+    pub fn idle_for(&self, agent: &str, secs: u64) -> bool {
+        let limit = Duration::from_secs(secs);
+        let idle = |agent| {
+            let (last, uptime) = self.used.get(agent)?;
+            let last = chrono::DateTime::parse_from_rfc3339(last).ok()?;
+            let idle = chrono::Utc::now() - last.with_timezone(&chrono::Utc);
+            let idle = idle.to_std().unwrap_or_default();
+            // The wall clock may have been set meanwhile.
+            Some(match (uptime, boot_time()) {
+                (Some(then), Some(now)) => idle.min(now.saturating_sub(*then)),
+                _ => idle,
+            })
+        };
+        idle(agent).is_some_and(|idle| idle > limit)
+            && idle(ANY_AGENT).is_none_or(|idle| idle > limit)
+            && self.related_idle().is_none_or(|idle| idle > limit)
+    }
+    /// Time since a session that shares history with this one, through session forks, was
+    /// last written.
+    fn related_idle(&self) -> Option<Duration> {
+        let root = self.dir.parent()?;
+        let source: BTreeMap<String, String> = fs::read_dir(root)
+            .ok()?
+            .filter_map(|entry| {
+                let path = entry.ok()?.path().join("session.json");
+                let header: SessionHeader = read_json(&path).ok()?;
+                Some((header.id, header.fork_of?.session_id))
+            })
+            .collect();
+        let origin = |id: &str| {
+            let mut id = id;
+            for _ in 0..source.len() {
+                match source.get(id) {
+                    Some(from) => id = from,
+                    None => break,
+                }
+            }
+            id.to_owned()
+        };
+        let own = origin(&self.header.id);
+        source
+            .keys()
+            .chain(source.values())
+            .filter(|id| **id != self.header.id && origin(id) == own)
+            .flat_map(|id| fs::read_dir(root.join(id).join("agents")))
+            .flatten()
+            .filter_map(|agent| fs::read_dir(agent.ok()?.path().join("contexts")).ok())
+            .flatten()
+            .filter_map(|file| file.ok()?.metadata().ok()?.modified().ok())
+            .max()
+            .map(|last| last.elapsed().unwrap_or_default())
     }
     /// What the image at this asset path shows, once described.
     pub fn description(&self, path: &str) -> Option<String> {

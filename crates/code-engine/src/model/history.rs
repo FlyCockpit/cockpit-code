@@ -1,5 +1,5 @@
 //! Rendering conversation history into each provider wire's message items.
-use super::{PreparedRequest, Result, command, count_request_tokens};
+use super::{PreparedRequest, Result, command, tokens::count_request_tokens};
 use crate::schema::*;
 use code_config::ProviderType;
 use serde_json::{Value, json};
@@ -96,7 +96,7 @@ pub(crate) fn append(
     next.body.extend_from_slice(b"]}");
     next.history_items += items.len();
     next.wants_input = wants_input;
-    next.input_estimate = count_request_tokens(&next.body);
+    next.input_estimate = count_request_tokens(next.wire, &next.body);
     Ok(next)
 }
 /// What goes to the provider: without declared prefill support no request ends with

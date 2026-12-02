@@ -316,7 +316,8 @@ pub(crate) async fn draft(
     // smaller chunks; original canonical history remains untouched throughout.
     let mut overflow_retries = 0;
     loop {
-        let max_bytes = state.control.request_limit(&model.provider_id);
+        let revision = state.control.request_limits.revision(&model.id());
+        let max_bytes = state.control.request_limits.get(&model.id());
         let parts = chunks(state, model, &source, focus, allowance, max_bytes)?;
         let mut summaries = vec![];
         let mut overflow = false;
@@ -326,7 +327,10 @@ pub(crate) async fn draft(
                 Err(e) if matches!(e.kind, ErrorKind::ContextOverflow) && overflow_retries < 3 => {
                     if model::command::is_too_large(&e.message) {
                         let sent = request(state, model, part, focus)?.body.len() as u64;
-                        state.control.limit_requests(&model.provider_id, sent);
+                        state
+                            .control
+                            .request_limits
+                            .rejected(&model.id(), sent, &revision);
                     }
                     overflow = true;
                     break;

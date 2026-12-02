@@ -2,6 +2,8 @@
 pub mod command;
 pub mod history;
 mod retry;
+mod tokens;
+pub use tokens::count_tokens;
 pub(crate) mod sse;
 use crate::{schema::*, think::ThinkSplitter, tools::ToolDefinition};
 use code_config::{
@@ -208,7 +210,7 @@ impl PreparedRequest {
                 .map_err(|_| EngineError::bad("reviewer serialization failed"))?,
         );
         self.body.push(b'}');
-        self.input_estimate = count_request_tokens(&self.body);
+        self.input_estimate = tokens::count_request_tokens(self.wire, &self.body);
         Ok(self)
     }
     /// Hidden forks must preserve both the complete author history and request options.
@@ -258,7 +260,7 @@ impl PreparedRequest {
         body.extend_from_slice(&self.body[self.prefix.len()..]);
         self.prefix = prefix;
         self.body = body;
-        self.input_estimate = count_request_tokens(&self.body);
+        self.input_estimate = tokens::count_request_tokens(self.wire, &self.body);
         Ok(true)
     }
     /// Bytes through the end of the author's last history item, excluding array/object closers.
@@ -602,7 +604,7 @@ impl Model {
                 .map_err(|_| EngineError::bad("history serialization failed"))?,
         );
         body.push(b'}');
-        let input_estimate = count_request_tokens(&body);
+        let input_estimate = tokens::count_request_tokens(self.provider.kind, &body);
         Ok(PreparedRequest {
             tool_aliases: BTreeMap::new(),
             input_estimate,
@@ -1688,69 +1690,6 @@ fn anthropic_budget(max_tokens: u64, effort: &str) -> Result<u64> {
     )
 }
 
-/// Binary payload size is not a text token count. Reserve media context until
-/// actual provider usage calibrates the session meter; keep request bytes intact.
-fn count_request_tokens(bytes: &[u8]) -> u64 {
-    let encoded = bytes
-        .windows(8)
-        .any(|w| w == b";base64," || w == b"\"base64\"")
-        || bytes
-            .windows(13)
-            .any(|w| w == b"\"input_audio\"" || w == b"\"input_video\"")
-        || bytes.windows(11).any(|w| w == b"\"video_url\"");
-    if !encoded {
-        return count_tokens(bytes);
-    }
-    let Ok(mut body) = serde_json::from_slice::<Value>(bytes) else {
-        return count_tokens(bytes);
-    };
-    fn strip(value: &mut Value, reservation: &mut u64) {
-        let kind = value["type"].as_str().unwrap_or("");
-        let binary = match kind {
-            "image" | "document" => value["source"]["type"] == "base64",
-            "input_image" | "image_url" | "input_file" | "file" | "input_audio" | "video_url"
-            | "input_video" => true,
-            _ => false,
-        };
-        if binary {
-            *reservation += if matches!(kind, "document" | "input_file" | "file") {
-                8192
-            } else if matches!(kind, "video_url" | "input_video") {
-                16384
-            } else {
-                4096
-            };
-            *value = json!({"type":kind,"data":"[binary attachment]"});
-            return;
-        }
-        match value {
-            Value::Array(items) => {
-                for item in items {
-                    strip(item, reservation);
-                }
-            }
-            Value::Object(fields) => {
-                for field in fields.values_mut() {
-                    strip(field, reservation);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut reservation = 0;
-    strip(&mut body, &mut reservation);
-    count_tokens(&serde_json::to_vec(&body).unwrap_or_default()) + reservation
-}
-
-/// Tokenizer fallback for local context additions; reported input calibrates the next meter.
-pub fn count_tokens(bytes: &[u8]) -> u64 {
-    static ENCODER: std::sync::OnceLock<tiktoken_rs::CoreBPE> = std::sync::OnceLock::new();
-    ENCODER
-        .get_or_init(|| tiktoken_rs::cl100k_base().expect("bundled cl100k vocabulary"))
-        .encode_with_special_tokens(&String::from_utf8_lossy(bytes))
-        .len() as u64
-}
-
 pub(crate) fn history_hash(history: &[HistoryEvent]) -> String {
     use sha2::{Digest, Sha256};
     crate::hex::hex(&Sha256::digest(
@@ -1760,7 +1699,6 @@ pub(crate) fn history_hash(history: &[HistoryEvent]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::count_tokens;
     use futures_util::StreamExt;
 
     #[test]
@@ -1854,14 +1792,6 @@ mod tests {
         let mut state = State::default();
         state.body(ProviderType::OpenaiChat, &body, &tx).unwrap();
         assert_eq!(state.calls.keys().copied().collect::<Vec<_>>(), vec![4, 7]);
-    }
-
-    #[test]
-    fn cl100k_token_counts_keep_bundled_encoding_and_special_tokens() {
-        assert_eq!(count_tokens(b""), 0);
-        assert_eq!(count_tokens(b"hello world"), 2);
-        assert_eq!(count_tokens(b"<|endoftext|>"), 1);
-        assert_eq!(count_tokens(&[0xff]), count_tokens("�".as_bytes()));
     }
 
     #[test]
