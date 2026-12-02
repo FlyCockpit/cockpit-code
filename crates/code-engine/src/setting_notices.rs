@@ -279,6 +279,44 @@ mod tests {
         session.shutdown().await.unwrap();
     }
 
+    #[tokio::test]
+    async fn a_changed_default_mode_is_told_once() {
+        let (temp, store) = store();
+        let file = store.directories().config.join("config.json");
+        let default = |mode: &str| {
+            let config = json!({"defaultModel":"p/m", "skillsDirs":[],
+                "permissions":{"mode":mode}});
+            std::fs::write(&file, config.to_string()).unwrap();
+        };
+        let session =
+            Session::create(store.clone(), temp.path().to_owned(), Default::default()).unwrap();
+        let id = session.id();
+        child(&session, "active", true);
+        let reload = |session: &Session, mode: &str| {
+            default(mode);
+            session.reload_configuration().unwrap();
+        };
+        reload(&session, "auto");
+        reload(&session, "manual");
+        assert!(told(&session, "root").await.is_empty());
+        reload(&session, "yolo");
+        let notice = "Session setting mode changed to \"yolo\"";
+        for agent in ["root", "active"] {
+            assert_eq!(told(&session, agent).await, [notice]);
+            assert!(told(&session, agent).await.is_empty());
+        }
+        assert!(session.settings().mode.is_none());
+        // With a mode of its own, the default does not matter to the session.
+        session.set_mode(PermissionMode::Yolo).unwrap();
+        reload(&session, "auto");
+        assert!(told(&session, "root").await.is_empty());
+        assert_eq!(session.control.mode(), PermissionMode::Yolo);
+        session.shutdown().await.unwrap();
+        let session = Session::resume(store, &id, SessionOptions::default()).unwrap();
+        assert!(told(&session, "active").await.is_empty());
+        session.shutdown().await.unwrap();
+    }
+
     #[test]
     fn an_undiscovered_models_effort_is_compared_once_discovered() {
         let (_dir, store) = store();

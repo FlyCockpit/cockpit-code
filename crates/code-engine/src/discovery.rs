@@ -29,11 +29,13 @@ impl Session {
     }
     /// Re-read the configuration files now instead of at the next turn.
     pub fn reload_configuration(&self) -> Result<(), EngineError> {
-        let mut config = self.control.config.lock().unwrap();
-        config
-            .reload_if_changed()
-            .map_err(|e| EngineError::bad(e.to_string()))?;
-        Ok(())
+        self.control
+            .replace_config(|shared| {
+                let mut next = shared.clone();
+                next.reload_if_changed()?;
+                Ok(next)
+            })
+            .map_err(|e| EngineError::bad(e.to_string()))
     }
     /// The providers being discovered now.
     pub fn discovering(&self) -> BTreeSet<String> {

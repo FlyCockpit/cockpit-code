@@ -1,5 +1,6 @@
 //! User-owned terminals. No job/spool/print/log path may receive these bytes.
 mod commands;
+mod mode;
 
 use crate::{Control, Session, State, schema::*, terminals::*, tools::ToolDefinition};
 use serde::Serialize;
@@ -183,50 +184,6 @@ impl Control {
             key: KEY.into(),
             value: known.unwrap_or(json!(native)),
         })
-    }
-    pub(crate) fn mode(&self) -> code_config::PermissionMode {
-        let mode = self.journal.lock().unwrap().settings.mode;
-        mode.unwrap_or_else(|| self.config.lock().unwrap().config().permissions.mode)
-    }
-    pub(crate) fn unattended(&self) -> bool {
-        self.mode() == code_config::PermissionMode::Unattended
-    }
-    /// Run `commit`, which changes the mode. If that makes the session
-    /// unattended, close every user terminal and refuse the approvals only the
-    /// user could give: nobody is there. Terminal starts and results, answers
-    /// and other mode changes hold these locks too, so none falls between.
-    pub(crate) fn change_mode(
-        self: &Arc<Self>,
-        commit: impl FnOnce() -> Result<(), EngineError>,
-    ) -> Result<(), EngineError> {
-        let mut work = self.terminals.work.lock().unwrap();
-        let mut approvals = self.approvals.lock().unwrap();
-        // Not the result: a failure can follow the change taking effect.
-        let result = commit();
-        if !self.unattended() {
-            drop(approvals);
-            self.retry_reviews();
-            return result;
-        }
-        let open = self.terminals.user.lock().unwrap().clone();
-        for terminal in open.values() {
-            terminal.state.lock().unwrap().forced = Some(FORCED.into());
-        }
-        for (_, approval) in approvals.extract_if(|_, approval| !approval.every_mode) {
-            let _ = approval.decision.send(ApprovalDecision::Deny {
-                feedback: crate::UNATTENDED_DENIED.into(),
-            });
-        }
-        // A shutdown closes them itself.
-        if !work.closing {
-            for (id, terminal) in open {
-                let control = self.clone();
-                work.tasks.push(terminal.runtime.spawn(async move {
-                    let _ = control.close_user_terminal(&id, None).await;
-                }));
-            }
-        }
-        result
     }
     fn terminal_changed(&self, id: &str, update: impl FnOnce(&mut TerminalInfo)) {
         let info = {
@@ -1273,6 +1230,46 @@ printf '%s\n' '{"type":"done","stopReason":"end_turn"}'"#;
                     .any(|m| m.contains("secret") || m.contains("userVerdict")),
             "{mail:?}"
         );
+        session.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unattended_default_mode_closes_open_terminals() {
+        if supported_shell().is_err() {
+            return;
+        }
+        let (temp, store) = store();
+        let file = store.directories().config.join("config.json");
+        let session = session(&store, &temp);
+        assert_eq!(turn(&session).await, None);
+        let mut state = session.state.lock().await;
+        for by_child in [true, false] {
+            let default = |mode: &str| {
+                let config = json!({"defaultModel":"p/m", "skillsDirs":[],
+                    "permissions":{"mode":mode}});
+                std::fs::write(&file, config.to_string()).unwrap();
+            };
+            default("manual");
+            session.reload_configuration().unwrap();
+            let arguments = json!({"prompt":"log in","share":"output","wait":"whenever"});
+            call(&state, "terminal", arguments).await.unwrap();
+            let open = || session.terminals().iter().any(|t| t.status == "running");
+            assert!(open());
+            default("unattended");
+            if by_child {
+                state.agent_id = "child".into();
+                state.reload().unwrap();
+                state.agent_id = "root".into();
+            } else {
+                session.reload_configuration().unwrap();
+            }
+            while open() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let error = call(&state, "terminal", json!({"prompt":"log in"})).await;
+            assert!(error.unwrap_err().contains(DISABLED));
+        }
+        drop(state);
         session.shutdown().await.unwrap();
     }
 

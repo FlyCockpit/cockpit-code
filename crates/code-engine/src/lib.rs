@@ -617,12 +617,20 @@ impl Control {
     }
     fn settings_batch(&self, changes: Vec<(String, serde_json::Value)>) -> Result<(), EngineError> {
         let store = self.config.lock().unwrap().clone();
+        self.settings_since(&store, changes)
+    }
+    /// `before`: the configuration agents know.
+    fn settings_since(
+        &self,
+        before: &ConfigStore,
+        changes: Vec<(String, serde_json::Value)>,
+    ) -> Result<(), EngineError> {
         let result = self
             .journal
             .lock()
             .unwrap()
             .change_settings(changes, |settings, key| {
-                setting_notices::known(settings, &store, key)
+                setting_notices::known(settings, before, key)
             });
         match result {
             Ok(envelopes) => {
@@ -1760,7 +1768,13 @@ fn build_model(
 }
 impl State {
     fn reload(&mut self) -> Result<(), EngineError> {
-        match self.store.reload_if_changed() {
+        let reloaded = self.control.replace_config(|shared| {
+            let reloaded = self.store.reload_if_changed();
+            // Background discovery reports to the shared one only.
+            self.store.adopt_failures(shared);
+            reloaded.map(|_| self.store.clone())
+        });
+        match reloaded {
             Ok(_) => self.context_state.reload_error = None,
             Err(error) => {
                 let frozen = self.context_state.frozen.is_some()
@@ -1777,12 +1791,6 @@ impl State {
                     self.context_state.reload_error = Some(message);
                 }
             }
-        }
-        {
-            let mut config = self.config.lock().unwrap();
-            // Background discovery reports to the shared one only.
-            self.store.adopt_failures(&config);
-            *config = self.store.clone();
         }
         self.control.usage.update_config(&self.store);
         freeze_strict_tools(&mut self.control.journal.lock().unwrap(), &self.store)?;
@@ -4675,6 +4683,69 @@ mod tests {
             .unwrap();
         let error = guidance.await.unwrap().unwrap_err().to_string();
         assert!(error.contains("no"), "{error}");
+        session.shutdown().await.unwrap();
+    }
+
+    /// A new default mode refuses what waits for the user, whoever reads it.
+    #[tokio::test]
+    async fn an_unattended_default_mode_refuses_pending_approvals() {
+        let (temp, store) = crate::test_support::store(serde_json::json!({}));
+        let file = store.directories().config.join("config.json");
+        let session = Session::create(store, temp.path().to_owned(), Default::default()).unwrap();
+        let mut state = session.state.lock().await;
+        let default = |mode: &str| {
+            let config = serde_json::json!({"skillsDirs":[], "permissions":{"mode":mode}});
+            std::fs::write(&file, config.to_string()).unwrap();
+        };
+        for by_child in [true, false] {
+            default("manual");
+            session.reload_configuration().unwrap();
+            let (decision, decided) = oneshot::channel();
+            let pending = PendingApproval {
+                decision,
+                every_mode: false,
+                safety: None,
+            };
+            let approvals = || session.control.approvals.lock().unwrap();
+            approvals().insert("a".into(), pending);
+            default("unattended");
+            if by_child {
+                state.agent_id = "child".into();
+                state.reload().unwrap();
+            } else {
+                session.reload_configuration().unwrap();
+            }
+            assert!(matches!(
+                decided.await,
+                Ok(ApprovalDecision::Deny { feedback }) if feedback == UNATTENDED_DENIED
+            ));
+        }
+        // What was read before another configuration was shared is read again.
+        default("manual");
+        state.reload().unwrap();
+        let old = session.configuration();
+        let mut reads = 0;
+        let control = &session.control;
+        let read = |shared: &ConfigStore| {
+            reads += 1;
+            if reads == 1 {
+                default("unattended");
+                session.reload_configuration().unwrap();
+                return Ok(old.clone());
+            }
+            Ok(shared.clone())
+        };
+        control.replace_config(read).unwrap();
+        assert!(reads == 2 && control.unattended());
+        // An agent that cannot read the files keeps what it has to itself.
+        default("manual");
+        state.reload().unwrap();
+        default("unattended");
+        session.reload_configuration().unwrap();
+        std::fs::write(&file, "{").unwrap();
+        state.reload().unwrap_err();
+        assert!(session.control.unattended());
+        drop(state);
         session.shutdown().await.unwrap();
     }
 
