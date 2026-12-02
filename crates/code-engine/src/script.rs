@@ -1005,7 +1005,7 @@ async fn dispatch(
                 arguments: json!({"path":skill.path,"limit":10000}),
                 complete: true,
             };
-            let result = crate::execute(state, call, cancel.clone(), barrier, tx, tokio::time::Instant::now()).await;
+            let result = crate::execute(state, call, cancel.clone(), barrier, tx).await;
             *details = result.details;
         if result.is_error {
                 bail!("{}", result.output);
@@ -1174,7 +1174,7 @@ async fn dispatch(
                 .authorize(&state.metadata_operation(call.clone(), None), cancel)
                 .await?;
         }
-        let result = crate::execute(state, call, cancel.clone(), barrier, tx, tokio::time::Instant::now()).await;
+        let result = crate::execute(state, call, cancel.clone(), barrier, tx).await;
         *details = result.details;
         if result.is_error {
             bail!("{}", result.output);

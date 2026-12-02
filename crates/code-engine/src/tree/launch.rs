@@ -783,7 +783,8 @@ async fn launch_child(
     } else {
         None
     };
-    state.tools.launched_run(&child);
+    let finished = CancellationToken::new();
+    state.tools.launched_run(finished.clone());
     state
         .control
         .runtime
@@ -1003,6 +1004,8 @@ async fn launch_child(
             *result = Some(Ok(
                 json!({"agentId":run_id,"status":status,"report":report,"transcript":transcript,"idleSeconds":idle_seconds,"context":result_context.as_ref().map(|c| &c.0),"contextReason":result_context.as_ref().map(|c| &c.1)}),
             ));
+            // Before the call can return: a batch must not see its slot as kept.
+            finished.cancel();
             run_handle.detached_for_question.load(Ordering::Acquire)
         };
         if detached {
@@ -1027,7 +1030,11 @@ async fn launch_child(
     if !state.tools.in_background() {
         state.control.settle_wait_status(&state.agent_id)?;
     }
-    let result = child.wait_foreground(state, &id, cancel).await;
+    let result = child
+        .wait_foreground(&state.control, &id, cancel, || {
+            state.tools.yield_to_question()
+        })
+        .await;
     state.tools.wait_child(false);
     if !state.tools.in_background() {
         state.control.settle_wait_status(&state.agent_id)?;

@@ -112,7 +112,6 @@ pub(crate) async fn read(
         cancel.clone(),
         barrier,
         tx,
-        tokio::time::Instant::now(),
     )
     .await;
     if output.is_error {

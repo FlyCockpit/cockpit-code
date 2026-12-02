@@ -1,6 +1,7 @@
 //! Real turns over scripted agents: each model call blocks until the test answers it, so
 //! the test alone decides the order in which parallel children act.
 use super::*;
+use code_config::QueueClass;
 use std::{io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
 
 const LIMIT: Duration = Duration::from_secs(30);
@@ -77,10 +78,7 @@ struct Scene {
 }
 impl Scene {
     fn new(config: Value) -> Self {
-        Self::limited(config, usize::MAX)
-    }
-    /// A scene on a provider with `contexts` slots.
-    fn limited(mut config: Value, contexts: usize) -> Self {
+        let mut config = config;
         // Context slots are shared by every session of the process, by provider name,
         // and a limit (the command default is 1) makes a parent yield to its children.
         let provider = format!("p{}", uuid::Uuid::new_v4().simple());
@@ -93,7 +91,7 @@ impl Scene {
         std::fs::create_dir_all(&providers).unwrap();
         std::fs::write(
             providers.join(format!("{provider}.json")),
-            json!({"type":"command","maxConcurrentContexts":contexts,
+            json!({"type":"command","maxConcurrentContexts":usize::MAX,
                 "command":{"argv":["sh","-c",ADAPTER,calls,"{messagesFile}"],"output":"jsonl"},
                 "models":{"m":{"capabilities":{"output":["text"],"tools":true}}}})
             .to_string(),
@@ -377,5 +375,68 @@ async fn finalizing_a_parent_releases_the_child_blocked_on_its_answer() {
     scene.call("KID-A", 3).await.text("report-of-A");
     let root = scene.call("ROOT-START", 2).await;
     assert_eq!(root.value("a")["report"], "report-of-A");
+    scene.session.shutdown().await.unwrap();
+}
+
+/// Steers move foreground calls at once, so no test waits on the clock.
+fn steer_at_once() -> Value {
+    json!({"steerBackgroundSecs":0,"steerMinWaitSecs":0})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_reaches_a_root_waiting_on_parallel_children() {
+    let scene = Scene::new(steer_at_once());
+    let root = || scene.session.queue_class("root", QueueClass::NextTurn);
+    assert_eq!(root(), QueueClass::NextTurn);
+    let _turn = scene.session.send("ROOT-START");
+    scene
+        .call("ROOT-START", 1)
+        .await
+        .tools(&[task("a", "KID-A"), task("b", "KID-B")]);
+    let (a, b) = tokio::join!(scene.call("KID-A", 1), scene.call("KID-B", 1));
+    assert_eq!(root(), QueueClass::Steer);
+    assert_eq!(
+        scene.session.queue_class("root", QueueClass::Interrupt),
+        QueueClass::Interrupt
+    );
+    scene.session.queue_message("root", "CHAT", root()).unwrap();
+    // Both children still run, and both calls have yielded.
+    let call = scene.call("ROOT-START", 2).await;
+    let (id_a, id_b) = (scene.child("KID-A").agent_id, scene.child("KID-B").agent_id);
+    for (value, id) in [(call.value("a"), &id_a), (call.value("b"), &id_b)] {
+        assert_eq!(value["status"], "running");
+        assert_eq!(value["agentId"], id.as_str());
+        assert!(value["jobId"].is_string());
+    }
+    assert_eq!(call.count("CHAT"), 1);
+    assert!(scene.session.queued_messages("root").is_empty());
+    assert_eq!(root(), QueueClass::NextTurn);
+    call.tools(&[
+        ("msg", "message", json!({"to":id_a,"text":"NUDGE"})),
+        (
+            "stop",
+            "agents",
+            json!({"action":"stop","id":id_b,"reason":"not needed"}),
+        ),
+    ]);
+    let call = scene.call("ROOT-START", 3).await;
+    drop(b);
+    assert_eq!(scene.child("KID-B").status, "killed");
+    assert_eq!(call.value("stop")["state"], "stopped");
+    a.tools(&[("look", "read", json!({"path":"missing"}))]);
+    let a = scene.call("KID-A", 2).await;
+    assert_eq!(a.count("NUDGE"), 1);
+    a.text("report-of-A");
+    scene.finished("KID-A", "done").await;
+    until("jobs", || {
+        let j = scene.session.control.journal.lock().unwrap();
+        j.jobs.values().all(|job| !job.running()).then_some(())
+    })
+    .await;
+    call.text("chatting");
+    let call = scene.call("ROOT-START", 4).await;
+    assert_eq!(call.count("CHAT"), 1);
+    assert!(call.count("report-of-A") >= 1);
+    call.text("all done");
     scene.session.shutdown().await.unwrap();
 }

@@ -15,7 +15,7 @@ pub(crate) struct Batch {
     slots: usize,
     tasks: Arc<Semaphore>,
     /// Slots of children that outlive their call: blocked on a question, or in the background.
-    kept: Mutex<Vec<(Arc<AgentRun>, OwnedSemaphorePermit)>>,
+    kept: Mutex<Vec<(CancellationToken, OwnedSemaphorePermit)>>,
     running: Mutex<usize>,
     short: Semaphore,
 }
@@ -52,10 +52,10 @@ impl Batch {
         let mut running = self.running.lock().unwrap();
         *running -= 1;
         let mut kept = self.kept.lock().unwrap();
-        if let (Some(permit), Some(child)) = (permit, launch.get()) {
-            kept.push((child.clone(), permit));
+        if let (Some(permit), Some(finished)) = (permit, launch.get()) {
+            kept.push((finished.clone(), permit));
         }
-        kept.retain(|(child, _)| child.unfinished());
+        kept.retain(|(finished, _)| !finished.is_cancelled());
         if *running == 0 && kept.len() == self.slots {
             self.tasks.close();
         }
@@ -72,7 +72,7 @@ impl Batch {
             self.kept
                 .lock()
                 .unwrap()
-                .retain(|(child, _)| child.unfinished());
+                .retain(|(finished, _)| !finished.is_cancelled());
             tokio::select! {
                 biased;
                 permit = &mut acquire => return permit.ok(),

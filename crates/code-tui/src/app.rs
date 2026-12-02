@@ -4944,7 +4944,7 @@ const HELP: &str = "**Keys**
 
 | key | action |
 |---|---|
-| enter | send (queued while a turn runs, with `queueDefault`: next turn) |
+| enter | send (queued while a turn runs, with `queueDefault`: next turn; steer while foreground tasks run) |
 | enter (empty composer) | escalate the newest queued message: next turn → steer → interrupt |
 | ctrl+↑ | select a queued message: ↑↓ move, s send now, t toggle next turn/steer, e edit, x cancel, esc leave |
 | shift+enter, alt+enter, ctrl+j | newline |
@@ -5955,6 +5955,60 @@ mod tests {
         );
         assert!(app.composer.text().contains("edited"));
         assert_eq!(app.engine.queued_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_message_typed_while_foreground_tasks_run_shows_queued_as_steer() {
+        let (_dir, engine, rx) = test_support::engine_with(Some(
+            r#"cat > /dev/null
+if grep -q ROOT-START "$1"; then
+  echo '{"type":"tool_call","id":"t","name":"task","arguments":{"agent":"explore","title":"look","prompt":"look"}}'
+  echo '{"type":"done","stopReason":"tool_use"}'
+else exec sleep 60; fi"#,
+        ));
+        let mut app = App::new(engine, rx, None);
+        app.catalog.queue_default = QueueClass::NextTurn;
+        app.engine.send("ROOT-START".into());
+        app.running = true;
+        // Before the model has asked for the task, a message waits for the turn's end.
+        assert_eq!(
+            app.engine.queue_class("root", QueueClass::NextTurn),
+            QueueClass::NextTurn
+        );
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while app.engine.queue_class("root", QueueClass::NextTurn) != QueueClass::Steer {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the task never ran in the foreground");
+        app.enqueue("also check the docs".into());
+        let queued = app.engine.queued("root");
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].class, QueueClass::Steer);
+        assert!(
+            app.hint
+                .as_ref()
+                .unwrap()
+                .0
+                .contains("queued · steer · sent at the next boundary")
+        );
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        term.draw(|frame| app.draw(frame)).unwrap();
+        let screen = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        for text in [
+            "1 queued · sent at the next boundary",
+            "also check the docs",
+            "[steer]",
+        ] {
+            assert!(screen.contains(text), "{text}: {screen}");
+        }
     }
 
     fn missing_agent_item(text: &str) -> Queued {

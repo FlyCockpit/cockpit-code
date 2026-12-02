@@ -89,7 +89,7 @@ impl App {
             let effect = self.engine.queue_effect(&agent, class);
             return self.hint(format!("{} · {effect}", class.label()));
         }
-        let class = self.catalog.queue_default;
+        let class = self.engine.queue_class(&agent, self.catalog.queue_default);
         match self.engine.queue_message(&agent, text.clone(), class) {
             Ok(QueueOutcome::Held(_)) => {
                 // The box follows its newest message.

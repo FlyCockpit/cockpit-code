@@ -54,8 +54,8 @@ impl Drop for AgentReservation<'_> {
         }
     }
 }
-/// The child one `task` call launches or continues.
-pub(crate) type Launch = Arc<std::sync::OnceLock<Arc<AgentRun>>>;
+/// The child one `task` call launches or continues, as a token its end cancels.
+pub(crate) type Launch = Arc<std::sync::OnceLock<CancellationToken>>;
 pub(crate) struct AgentRun {
     parent: String,
     cancel: CancellationToken,
@@ -66,9 +66,6 @@ pub(crate) struct AgentRun {
     task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 impl AgentRun {
-    fn unfinished(&self) -> bool {
-        self.result.lock().unwrap().is_none()
-    }
     pub(crate) async fn join(&self) -> Result<(), EngineError> {
         if let Some(task) = self.task.lock().await.take() {
             task.await
@@ -92,11 +89,11 @@ impl AgentRun {
     }
     async fn wait_foreground(
         &self,
-        state: &State,
+        control: &Control,
         id: &str,
         cancel: &CancellationToken,
+        yield_to_question: impl Fn() -> bool,
     ) -> Result<Value, EngineError> {
-        let control = &state.control;
         loop {
             let changed = control.changed.notified();
             tokio::pin!(changed);
@@ -129,7 +126,7 @@ impl AgentRun {
                 // question already reached the parent as a message.
                 if !cancel.is_cancelled()
                     && let Some(q) = question
-                    && state.tools.yield_to_question()
+                    && yield_to_question()
                 {
                     self.detached_for_question.store(true, Ordering::Release);
                     return Ok(

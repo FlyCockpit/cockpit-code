@@ -229,7 +229,7 @@ pub struct ToolBox {
     parent_call_id: Option<String>,
     structured: bool,
     pub(crate) foreground: Option<Arc<crate::foreground::Output>>,
-    launch: Option<crate::tree::Launch>,
+    launch: Option<(crate::tree::Launch, tokio::time::Instant)>,
     gate: Arc<dyn PermissionGate>,
     reads: Arc<Mutex<HashMap<PathBuf, Vec<u8>>>>,
     read_contents: Arc<Mutex<crate::file_notices::ReadMemory>>,
@@ -334,15 +334,23 @@ impl ToolBox {
         tools.foreground = Some(output);
         tools
     }
-    /// The same tools, for a `task` call that reports the child it runs to `launch`.
-    pub(crate) fn for_launch(&self, launch: crate::tree::Launch) -> Self {
+    /// The same tools, for a `task` call that reports the child it runs to `launch`, in a
+    /// batch of parallel calls that began at `started`.
+    pub(crate) fn for_launch(
+        &self,
+        launch: crate::tree::Launch,
+        started: tokio::time::Instant,
+    ) -> Self {
         let mut tools = self.clone();
-        tools.launch = Some(launch);
+        tools.launch = Some((launch, started));
         tools
     }
-    pub(crate) fn launched_run(&self, run: &Arc<crate::tree::AgentRun>) {
-        if let Some(launch) = &self.launch {
-            let _ = launch.set(run.clone());
+    pub(crate) fn batch_started(&self) -> Option<tokio::time::Instant> {
+        self.launch.as_ref().map(|(_, started)| *started)
+    }
+    pub(crate) fn launched_run(&self, finished: CancellationToken) {
+        if let Some((launch, _)) = &self.launch {
+            let _ = launch.set(finished);
         }
     }
     /// Keeps the foreground run's call in step with the dispatcher's resolved call.

@@ -79,6 +79,17 @@ impl Session {
         self.wake_queue_turn();
         Ok(id)
     }
+    /// The class of a new message for `agent` with config `queueDefault` (`default`): one for
+    /// an agent running foreground tasks reaches it at its next boundary, not after its turn.
+    pub fn queue_class(&self, agent: &str, default: QueueClass) -> QueueClass {
+        let agent = self
+            .resolve_agent_id(agent)
+            .unwrap_or_else(|_| agent.into());
+        if default == QueueClass::NextTurn && self.control.foreground_tasks(&agent) {
+            return QueueClass::Steer;
+        }
+        default
+    }
     pub fn queued_messages(&self, agent: &str) -> Vec<QueuedMessage> {
         let agent = self
             .resolve_agent_id(agent)

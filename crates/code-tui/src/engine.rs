@@ -1231,6 +1231,10 @@ impl Engine {
             QueueClass::Interrupt => "stops the agent and sends now",
         }
     }
+    /// The class a new message for `agent` gets, from `queueDefault` (`default`).
+    pub fn queue_class(&self, agent: &str, default: QueueClass) -> QueueClass {
+        QueueClass::from_config(self.session.queue_class(agent, default.config()))
+    }
     pub fn queue_message(
         &mut self,
         agent: &str,
@@ -1425,6 +1429,11 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn engine() -> (TestDir, Engine, EventRx) {
+        engine_with(None)
+    }
+
+    /// An engine whose default model is a `sh` script over the messages file (`$1`).
+    pub(crate) fn engine_with(model: Option<&str>) -> (TestDir, Engine, EventRx) {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
             "code-tui-{}-{}-{}",
@@ -1446,6 +1455,23 @@ pub(crate) mod test_support {
             r#"{"skillsDirs":[]}"#,
         )
         .unwrap();
+        if let Some(script) = model {
+            let providers = directories.config.join("providers");
+            std::fs::create_dir_all(&providers).unwrap();
+            std::fs::write(
+                directories.config.join("config.json"),
+                r#"{"skillsDirs":[],"defaultModel":"p/m"}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                providers.join("p.json"),
+                serde_json::json!({"type":"command",
+                    "command":{"argv":["sh","-c",script,"sh","{messagesFile}"],"output":"jsonl"},
+                    "models":{"m":{"capabilities":{"output":["text"],"tools":true}}}})
+                .to_string(),
+            )
+            .unwrap();
+        }
         let (engine, _) = at(directories, path.clone());
         let (_, rx) = mpsc::unbounded_channel();
         (TestDir(path), engine, rx)

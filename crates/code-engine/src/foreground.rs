@@ -127,6 +127,14 @@ impl Output {
         let job = start(&canonical, command, child)?;
         Ok((canonical, job))
     }
+    /// The result of a call that moved into job `id`; message and agents stop take agentId.
+    fn moved(&self, id: &str) -> String {
+        let mut moved = serde_json::json!({"jobId":id, "status":"running"});
+        if let Some(child) = self.child.lock().unwrap().clone() {
+            moved["agentId"] = child.into();
+        }
+        moved.to_string()
+    }
     pub fn append(&self, bytes: &[u8]) -> std::io::Result<()> {
         let mut sink = self.sink.lock().unwrap();
         if let Some(job) = &sink.job {
@@ -206,16 +214,26 @@ impl Drop for Registered<'_> {
             .retain(|(_, output)| !Arc::ptr_eq(output, &self.output));
     }
 }
-impl Control {
-    fn register_foreground(&self, owner: &str, output: Arc<Output>) -> Registered<'_> {
-        self.foreground
+impl<'a> Registered<'a> {
+    fn new(control: &'a Control, owner: &str, output: Arc<Output>) -> Self {
+        control
+            .foreground
             .lock()
             .unwrap()
             .push((owner.into(), output.clone()));
-        Registered {
-            control: self,
-            output,
-        }
+        Self { control, output }
+    }
+}
+impl Control {
+    /// Whether `agent` runs foreground tasks, launching ones included.
+    pub(crate) fn foreground_tasks(&self, agent: &str) -> bool {
+        self.foreground
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(owner, output)| {
+                owner == agent && (output.is_task() || output.waits.load(Ordering::Acquire) > 0)
+            })
     }
     /// Shows `agent` waiting while any of its foreground calls waits for a child's report.
     /// The lock keeps parallel calls from publishing a status their sibling has outdated.
@@ -227,21 +245,18 @@ impl Control {
         self.agent_status(agent, if waiting { "waiting" } else { "running" })
     }
 }
-/// `started` is when the calls this one runs in parallel with began.
 pub(crate) async fn execute(
     state: &State,
     call: ToolCall,
     cancel: CancellationToken,
     parent_barrier: Arc<CommitBarrier>,
-    started: Instant,
 ) -> ToolOutput {
+    let started = state.tools.batch_started().unwrap_or_else(Instant::now);
     let output = match Output::new(&call) {
         Ok(output) => Arc::new(output),
         Err(error) => return failure(call, error),
     };
-    let registered = state
-        .control
-        .register_foreground(&state.agent_id, output.clone());
+    let registered = Registered::new(&state.control, &state.agent_id, output.clone());
     let token = CancellationToken::new();
     let barrier = Arc::new(CommitBarrier::linked(parent_barrier));
     let mut owned = state.for_script(state.job_id.clone());
@@ -343,7 +358,7 @@ pub(crate) async fn execute(
                     job.set_input(crate::jobs::Input::Closed).await;
                     state.control.yielded_output(&job.id)
                 } else {
-                    Ok(serde_json::json!({"jobId": job.id, "status":"running"}).to_string())
+                    Ok(output.moved(&job.id))
                 };
                 return match output {
                     Ok(output) => ToolOutput { details: Default::default(), canonical_call: canonical, output, is_error: false },
@@ -373,15 +388,7 @@ mod tests {
             complete: true,
         };
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        crate::execute(
-            state,
-            call,
-            CancellationToken::new(),
-            Arc::default(),
-            &tx,
-            Instant::now(),
-        )
-        .await
+        crate::execute(state, call, CancellationToken::new(), Arc::default(), &tx).await
     }
     fn result(output: &ToolOutput) -> Value {
         assert!(!output.is_error, "{}", output.output);

@@ -3408,10 +3408,10 @@ async fn run(
                         if let Some(launch) = launch {
                             owned = state.for_script(state.job_id.clone());
                             owned.script_depth = state.script_depth;
-                            owned.tools = state.tools.for_launch(launch);
+                            owned.tools = state.tools.for_launch(launch, batch.started);
                             state = &owned;
                         }
-                        execute(state, call, cancel, barrier, tx, batch.started).await
+                        execute(state, call, cancel, barrier, tx).await
                     })
                 }));
                 let mut completed = start;
@@ -3495,7 +3495,6 @@ fn execute<'a>(
     cancel: CancellationToken,
     barrier: Arc<CommitBarrier>,
     tx: &'a EventSender,
-    batch_started: tokio::time::Instant,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolOutput> + Send + 'a>> {
     Box::pin(async move {
         let names = state.tool_names();
@@ -3508,7 +3507,7 @@ fn execute<'a>(
             && call.arguments["background"] != true
             && !(call.name == "bash" && call.arguments["tty"] == true)
         {
-            foreground::execute(state, call, cancel, barrier, batch_started).await
+            foreground::execute(state, call, cancel, barrier).await
         } else {
             execute_raw(state, call, cancel, barrier, tx).await
         };

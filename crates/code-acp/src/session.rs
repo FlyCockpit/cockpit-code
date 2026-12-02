@@ -214,7 +214,8 @@ impl AcpSession {
     // ---- prompts ---------------------------------------------------------
 
     /// Start a prompt. A prompt that arrives mid-turn goes to the engine
-    /// queue with config `queueDefault`: next turn, steer or interrupt.
+    /// queue with config `queueDefault`: next turn (steer while foreground
+    /// tasks run), steer or interrupt.
     /// It is answered when the turn that consumed it ends. Compactions,
     /// prompts behind other local ones and prompts after a cancel wait
     /// locally for the turn to end.
@@ -289,7 +290,9 @@ impl AcpSession {
                 && !st.cancel_requested
                 && st.materialized
             {
-                let class = self.store.config().queue_default;
+                let class = self
+                    .session
+                    .queue_class("root", self.store.config().queue_default);
                 if let Ok(qid) = self.session.queue_message_with_attachments(
                     "root",
                     text.clone(),
