@@ -39,7 +39,7 @@ pub(super) async fn start_child(
     }
     let child_remaining = current_remaining.map(|depth| depth.saturating_sub(1));
     if task_continue(args)?.is_some() {
-        return continue_child(state, args, task_call_id, cancel, child_remaining).await;
+        return continue_child(state, args, task_call_id, cancel, child_remaining, false).await;
     }
     let resolver = paths::Resolver::new(state.cwd.clone());
     let cwd = resolver
@@ -386,6 +386,8 @@ pub(super) async fn continue_child(
     task_call_id: &str,
     cancel: &CancellationToken,
     remaining_depth: Option<usize>,
+    // The prompt is the user's, not the parent's. Never from tool arguments.
+    from_user: bool,
 ) -> Result<String, EngineError> {
     for key in ["agent", "model", "reasoningEffort", "cwd"] {
         if !args[key].is_null() {
@@ -602,7 +604,7 @@ pub(super) async fn continue_child(
             store,
             idle_seconds: Some(idle),
             context_decision: Some((if fresh { "fresh" } else { "resume" }.into(), reason)),
-            steering: args["__discussion"] == true,
+            steering: from_user,
         },
         cancel,
     )

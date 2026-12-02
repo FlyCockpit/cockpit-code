@@ -715,10 +715,11 @@ pub(crate) async fn resume_discussion_child(
         .map(|n| n.saturating_sub(1));
     continue_child(
         &parent_state,
-        &json!({"continue":id,"prompt":prompt,"background":true,"__discussion":true}),
+        &json!({"continue":id,"prompt":prompt,"background":true}),
         &call_id,
         cancel,
         remaining,
+        true,
     )
     .await?;
     Ok(())
