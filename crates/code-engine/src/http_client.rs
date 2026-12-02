@@ -1,4 +1,10 @@
 //! Prefer platform trust, while supporting hosts without an installed CA store.
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
+
 pub(crate) fn http_client(
     make: impl Fn() -> reqwest::ClientBuilder,
 ) -> reqwest::Result<reqwest::Client> {
@@ -12,6 +18,27 @@ pub(crate) fn http_client(
             make().tls_certs_only(roots).build()
         }
     }
+}
+
+/// The model requests' client for one connect timeout. It is shared, per
+/// runtime (its connections belong to one), because building one loads the
+/// trust store (about 16 ms) and models are rebuilt many times per turn.
+pub(crate) fn shared(connect_timeout: Duration) -> reqwest::Result<reqwest::Client> {
+    type Key = (Option<tokio::runtime::Id>, Duration);
+    static CLIENTS: OnceLock<Mutex<HashMap<Key, reqwest::Client>>> = OnceLock::new();
+    let runtime = tokio::runtime::Handle::try_current().ok();
+    let key = (runtime.map(|handle| handle.id()), connect_timeout);
+    let mut clients = CLIENTS.get_or_init(Mutex::default).lock().unwrap();
+    if let Some(client) = clients.get(&key) {
+        return Ok(client.clone());
+    }
+    let client = http_client(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(connect_timeout)
+    })?;
+    clients.insert(key, client.clone());
+    Ok(client)
 }
 
 #[cfg(test)]

@@ -35,7 +35,8 @@ fn cache_hits() -> &'static Mutex<BTreeSet<String>> {
 pub type EventSender = UnboundedSender<EngineEvent>;
 #[derive(Clone)]
 pub struct Model {
-    client: Client,
+    /// None for a command provider.
+    client: Option<Client>,
     provider: Provider,
     pub config: ModelConfig,
     pub provider_id: String,
@@ -405,12 +406,13 @@ impl Model {
                 _ => {}
             }
         }
-        let client = crate::http_client(|| {
-            Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(retry::connect_timeout(provider.timeouts.first_token_secs))
-        })
-        .map_err(|_| EngineError::bad("could not create HTTP client"))?;
+        let client = (provider.kind != ProviderType::Command)
+            .then(|| {
+                let timeout = retry::connect_timeout(provider.timeouts.first_token_secs);
+                crate::http_client::shared(timeout)
+                    .map_err(|_| EngineError::bad("could not create HTTP client"))
+            })
+            .transpose()?;
         Ok(Self {
             client,
             provider,
@@ -862,8 +864,11 @@ impl Model {
         }
         let start = Instant::now();
         let first_deadline = start + Duration::from_secs(self.provider.timeouts.first_token_secs);
-        let request = self
+        let client = self
             .client
+            .as_ref()
+            .ok_or_else(|| EngineError::bad("command provider has no HTTP client"))?;
+        let request = client
             .post(format!("{base}{suffix}"))
             .headers(headers)
             .header("content-type", "application/json")
