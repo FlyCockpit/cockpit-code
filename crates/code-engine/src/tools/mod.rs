@@ -1455,6 +1455,7 @@ impl ToolBox {
                         command: Some(command.into()),
                         share: crate::terminals::ShareMode::Output,
                         wait: None,
+                        run_once: false,
                         exit_status: None,
                         shared_selection_bytes: 0,
                     };

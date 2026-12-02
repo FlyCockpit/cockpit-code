@@ -24,6 +24,8 @@ pub struct TermInfo {
     pub share_output: bool,
     pub staged: usize,
     pub whenever: bool,
+    /// The shell exits after its first command.
+    pub run_once: bool,
     /// running · exited · closed (user); running · done · failed · killed (job).
     pub status: String,
     pub exit: Option<i32>,
@@ -47,6 +49,7 @@ pub(super) fn term_info(t: TerminalInfo) -> TermInfo {
         share_output: t.share == ShareMode::Output,
         staged: t.shared_selection_bytes,
         whenever: t.wait.as_deref() == Some("whenever"),
+        run_once: t.run_once,
         status: t.status,
         exit: t.exit_status,
     }

@@ -18,6 +18,8 @@ pub struct TerminalInfo {
     pub command: Option<String>,
     pub share: ShareMode,
     pub wait: Option<String>,
+    /// A user shell that exits after its first command.
+    pub run_once: bool,
     pub exit_status: Option<i32>,
     pub shared_selection_bytes: usize,
 }

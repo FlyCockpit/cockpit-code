@@ -243,6 +243,14 @@ fn mode_text(info: &TermInfo) -> &'static str {
     }
 }
 
+fn proposed_text(info: &TermInfo) -> &'static str {
+    if info.run_once {
+        "run once on Enter"
+    } else {
+        "typed, not run"
+    }
+}
+
 fn first_line(s: &str) -> &str {
     s.lines().next().unwrap_or_default()
 }
@@ -1274,10 +1282,10 @@ impl App {
                 head.push(Line::from(vec![
                     Span::styled(" proposed ", t.muted()),
                     Span::styled(
-                        truncate(cmd, w.saturating_sub(28)),
+                        truncate(cmd, w.saturating_sub(13 + proposed_text(&info).width())),
                         Style::default().fg(t.code_fg),
                     ),
-                    Span::styled("  typed, not run", t.faint()),
+                    Span::styled(format!("  {}", proposed_text(&info)), t.faint()),
                 ]));
             }
             head.push(Line::from(vec![
@@ -1545,7 +1553,8 @@ fn open_card(info: &TermInfo) -> Card {
     let mut md = format!("**Prompt**\n\n{prompt}\n\n");
     if let Some(c) = info.command.as_deref().filter(|c| !c.is_empty()) {
         md.push_str(&format!(
-            "**Proposed command** (typed, not run)\n\n`{c}`\n\n"
+            "**Proposed command** ({})\n\n`{c}`\n\n",
+            proposed_text(info)
         ));
     }
     md.push_str(&format!(
@@ -1592,6 +1601,7 @@ mod tests {
             share_output,
             staged,
             whenever: false,
+            run_once: false,
             status: status.into(),
             exit: None,
         }
