@@ -50,6 +50,9 @@ enum Kind {
     Short,
     /// A short call that an agent's tool call is waiting for.
     Review,
+    /// A call nothing waits for: uses only slots no agent's run could need and gives
+    /// its slot up as soon as anything else waits for one.
+    Background,
 }
 struct Entry {
     kind: Kind,
@@ -62,6 +65,8 @@ struct Entry {
     inflight: bool,
     /// Competes with its descendants for slots instead of yielding to them.
     ahead: bool,
+    /// Cancelled to make a background call give up its slot.
+    yields: CancellationToken,
 }
 impl Entry {
     fn eligible(&self) -> bool {
@@ -79,7 +84,10 @@ impl Queue {
     fn has_room(&self, kind: Kind, key: &str, limit: usize) -> bool {
         self.entries
             .values()
-            .filter(|e| e.held && e.target.0.contains_key(key))
+            .filter(|e| {
+                let runs = kind == Kind::Background && e.kind == Kind::Agent && !e.parked;
+                (e.held || runs) && e.target.0.contains_key(key)
+            })
             .filter(|e| kind != Kind::Review || e.kind != Kind::Agent || e.inflight)
             .count()
             < limit
@@ -236,6 +244,7 @@ impl Scheduler {
                 parked: false,
                 inflight: false,
                 ahead: false,
+                yields: CancellationToken::new(),
             },
         );
         q.fifo.push_back(id.clone());
@@ -479,6 +488,8 @@ impl Scheduler {
                         (Kind::Review, Kind::Review) => *at < position,
                         (Kind::Review, _) => false,
                         (_, Kind::Review) => true,
+                        (Kind::Background, k) if k != Kind::Background => true,
+                        (_, Kind::Background) if kind != Kind::Background => false,
                         _ => *at < position,
                     })
                     .filter(|(_, e)| e.eligible() && e.target.overlaps(&target))
@@ -494,8 +505,18 @@ impl Scheduler {
                     if kind == Kind::Review {
                         q.preempt_idle(&target);
                     }
+                } else if eligible && kind != Kind::Background {
+                    for e in q.entries.values().filter(|e| e.held) {
+                        if e.kind == Kind::Background && e.target.overlaps(&target) {
+                            e.yields.cancel();
+                        }
+                    }
                 }
-                (ready, display, earlier + 1)
+                (
+                    ready,
+                    (kind != Kind::Background).then_some(display),
+                    earlier + 1,
+                )
             };
             let status = if ready {
                 "running".into()
@@ -503,7 +524,9 @@ impl Scheduler {
                 format!("queued:{position}")
             };
             if previous.as_ref() != Some(&status) {
-                self.notify_status(&display, &status);
+                if let Some(display) = display {
+                    self.notify_status(&display, &status);
+                }
                 previous = Some(status);
             }
             if ready {
@@ -563,6 +586,27 @@ impl Scheduler {
     ) -> Result<Reservation, EngineError> {
         self.short_kind(Kind::Review, owner, display, model, cancel)
             .await
+    }
+    /// A slot for a call nothing waits for, and the token that tells it to stop so that
+    /// something else can have the slot.
+    pub async fn background(
+        self: &Arc<Self>,
+        model: &Model,
+        cancel: &CancellationToken,
+    ) -> Result<(Reservation, CancellationToken), EngineError> {
+        let id = format!("background-{}", uuid::Uuid::new_v4());
+        let reservation = self.register_kind(
+            Kind::Background,
+            id,
+            String::new(),
+            Target::model(model),
+            None,
+        );
+        self.acquire_key(&reservation.id, cancel).await?;
+        let q = self.shared.queue.lock().unwrap();
+        let yields = q.entries[&reservation.id].yields.clone();
+        drop(q);
+        Ok((reservation, yields))
     }
     async fn short_kind(
         self: &Arc<Self>,
@@ -633,6 +677,51 @@ mod tests {
         assert!(waits(&scheduler, "holder").await);
         drop(review);
         soon(scheduler.acquire("other", &cancel)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_background_call_never_keeps_a_slot_from_anything_else() {
+        let scheduler = Arc::new(Scheduler::default());
+        let (target, cancel) = (one_slot(), CancellationToken::new());
+        let background = |id: &str| {
+            scheduler.register_kind(
+                Kind::Background,
+                id.into(),
+                String::new(),
+                target.clone(),
+                None,
+            )
+        };
+        let register = |kind, id: &str| {
+            scheduler.register_kind(kind, id.into(), id.into(), target.clone(), None)
+        };
+        let yields = |id: &str| {
+            let q = scheduler.shared.queue.lock().unwrap();
+            q.entries[&scheduler.key(id)].yields.clone()
+        };
+        // It waits while an agent runs, also between the agent's model calls.
+        let agent = register(Kind::Agent, "agent");
+        let first = background("first");
+        assert!(waits(&scheduler, "first").await);
+        soon(scheduler.acquire("agent", &cancel)).await.unwrap();
+        drop(agent);
+        // Once it has the slot, whoever asks next gets it.
+        for kind in [Kind::Agent, Kind::Short, Kind::Review] {
+            soon(scheduler.acquire("first", &cancel)).await.unwrap();
+            let first_yields = yields("first");
+            assert!(!first_yields.is_cancelled());
+            let other = register(kind, "other");
+            assert!(waits(&scheduler, "other").await);
+            assert!(first_yields.is_cancelled());
+            scheduler.pause("first");
+            let next = background("next");
+            soon(scheduler.acquire("other", &cancel)).await.unwrap();
+            assert!(waits(&scheduler, "next").await);
+            drop((other, next));
+            let mut q = scheduler.shared.queue.lock().unwrap();
+            q.entries.get_mut(&scheduler.key("first")).unwrap().yields = Default::default();
+        }
+        drop(first);
     }
 
     #[tokio::test]

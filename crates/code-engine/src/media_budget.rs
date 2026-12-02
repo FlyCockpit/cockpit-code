@@ -148,8 +148,12 @@ impl Control {
         } else {
             ("added", "you have not seen it; view it alone")
         };
+        let shown = match self.description(attachment) {
+            Some(description) => format!(": {description}"),
+            None => " was left out to keep the request small".into(),
+        };
         format!(
-            "[{kind} {} ({verb}{time}) was left out to keep the request small; {again} (attachment {}).]",
+            "[{kind} {} ({verb}{time}){shown}; {again} (attachment {}).]",
             attachment.name, attachment.path
         )
     }
@@ -173,6 +177,9 @@ impl State {
         request: &model::PreparedRequest,
     ) -> Result<bool, EngineError> {
         let items = self.media();
+        let images = items.iter().map(|item| &item.attachment);
+        self.control
+            .describe(&self.agent_id, model, &request.command_context, images);
         let total = bytes(&items);
         let budget = self.control.media_budget(model, request, total);
         Ok(total > budget && self.shed(excess(&items, KEEP, budget / 2, true))? > 0)
@@ -256,8 +263,10 @@ mod tests {
 
     /// A model that answers "done", after reading e1.png, e2.png, … when asked to "read N". It
     /// rejects more than `limit` media bytes or `text` message bytes, and everything but compaction when it is 0.
-    /// With `long` its first handoff is, and with `fill` a bounded one fills its bound. Its requests land in `requests/`, one file each.
-    const ADAPTER: &str = r#"cat > /dev/null; cd "$0"; n=$(ls requests | wc -l); cp "$1" "requests/$(printf %03d "$n")"
+    /// With `long` its first handoff is, and with `fill` a bounded one fills its bound. It describes images only if `describe` exists. Its other requests land in `requests/`, one file each.
+    const ADAPTER: &str = r#"cat > /dev/null; cd "$0"
+if grep -q "Describe the attached image" "$1"; then [ -e describe ] && [ -n "$3" ] && grep -q "You describe images" "$4" || exit 1; printf '%s\n' '{"type":"text","delta":"A red\nchart."}' '{"type":"usage","inputTokens":7,"outputTokens":1}' '{"type":"done","stopReason":"end_turn"}'; exit; fi
+n=$(ls requests | wc -l); cp "$1" "requests/$(printf %03d "$n")"
 if [ "$(wc -c < "$1")" -gt "$(cat text 2>/dev/null || echo 1000000)" ] && ! { [ -e long ] && grep -q "TRANSCRIPT DATA" "$1"; }; then printf '%s\n' '{"type":"error","kind":"context_overflow","message":"request too large (HTTP 413)"}'; exit 1; fi
 if grep -q "TRANSCRIPT DATA" "$1"; then ls "$2" > compacted; if [ -e fill ] && grep -q "Keep the whole handoff" "$1"; then bound=$(sed 's/.*Keep the whole handoff under \([0-9]*\) .*/\1/' "$1"); printf '{"type":"text","delta":"Objective: %s\\nDecisions and constraints: d\\nCompleted work and evidence: c\\nFiles and important facts: f\\nUnfinished work and next steps: u"}\n{"type":"done","stopReason":"end_turn"}\n' "$(yes FILLED | head -c $((bound - 300)) | tr '\n' ' ')"; exit; fi; if [ -e long ] && ! grep -q "Keep the whole handoff" "$1"; then printf '{"type":"text","delta":"Objective: %s\\nDecisions and constraints: d\\nCompleted work and evidence: c\\nFiles and important facts: f\\nUnfinished work and next steps: u"}\n{"type":"done","stopReason":"end_turn"}\n' "$(yes PADDING | head -c 90000 | tr '\n' ' ')"; exit; fi; printf '%s\n' '{"type":"text","delta":"Objective: o\nDecisions and constraints: d\nCompleted work and evidence: c\nFiles and important facts: f\nUnfinished work and next steps: u"}' '{"type":"done","stopReason":"end_turn"}'; exit; fi
 size=$(cat "$2"/* 2>/dev/null | wc -c); limit=$(cat limit)
@@ -280,7 +289,7 @@ printf '%s\n' '{"type":"text","delta":"done"}' '{"type":"done","stopReason":"end
         .unwrap();
         std::fs::write(
             root.join("config/providers/p.json"),
-            json!({"type":"command","command":{"argv":["sh","-c",ADAPTER,&root,"{messagesFile}","{attachmentsDir}"],"output":"jsonl"},
+            json!({"type":"command","command":{"argv":["sh","-c",ADAPTER,&root,"{messagesFile}","{attachmentsDir}","{permissionMode}","{systemPromptFile}"],"output":"jsonl"},
                 "models":{"m":{"capabilities":{"input":["text","image"],"output":["text"],"tools":true}}}})
             .to_string(),
         )
@@ -413,6 +422,76 @@ printf '%s\n' '{"type":"text","delta":"done"}' '{"type":"done","stopReason":"end
         assert_prefixes(&sent[..2]);
         assert_prefixes(&sent[2..4]);
         current.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_dropped_image_becomes_its_description() {
+        let (_temp, root) = workspace(1 << 40);
+        describes(&root).await;
+        // A provider that keeps the conversation itself.
+        let (_temp, root) = workspace(1 << 40);
+        let path = root.join("config/providers/p.json");
+        let mut provider: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        provider["command"]["history"] = json!("latest");
+        std::fs::write(&path, provider.to_string()).unwrap();
+        describes(&root).await;
+    }
+    async fn describes(root: &Path) {
+        std::fs::write(root.join("describe"), "").unwrap();
+        let current = session(root);
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(1_200_000, 0);
+        let mut images = vec![];
+        for _ in 0..3 {
+            let image = current.attach_bytes("shot.png", "image/png", &png).unwrap();
+            images.push(image.clone());
+            turn(&current, vec![image.clone()]).await;
+            let described = async {
+                while current.control.description(&image).is_none() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(20), described)
+                .await
+                .unwrap();
+        }
+        let history = current.control.journal.lock().unwrap().histories["root"].clone();
+        let usage: Vec<_> = history
+            .into_iter()
+            .filter_map(|event| match event {
+                HistoryEvent::Usage { usage } if usage.kind == "describe" => {
+                    usage.tokens.input_tokens
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(usage, [7, 7, 7]);
+        // What is learned after a drop changes nothing.
+        for image in &images {
+            let event = HistoryEvent::MediaDescribed {
+                path: image.path.clone(),
+                description: "other".into(),
+            };
+            current.control.commit("root", event).unwrap();
+        }
+        turn(&current, vec![]).await;
+        let id = current.id();
+        current.shutdown().await.unwrap();
+        drop(current);
+        let resumed = Session::resume(store(root), &id, Default::default()).unwrap();
+        assert!(
+            images
+                .iter()
+                .all(|i| resumed.control.description(i).is_some())
+        );
+        turn(&resumed, vec![]).await;
+        resumed.shutdown().await.unwrap();
+        let sent = requests(root);
+        let shown = |r: &String| r.matches("): A red chart.; view it again").count();
+        assert_eq!(sent.iter().map(shown).collect::<Vec<_>>(), [0, 0, 2, 2, 2]);
+        assert!(sent.iter().all(|r| !r.contains("other")));
+        assert_prefixes(&sent[..2]);
+        assert_prefixes(&sent[2..]);
     }
 
     #[tokio::test]

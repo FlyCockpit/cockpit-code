@@ -24,6 +24,7 @@ mod idle;
 pub use guidance::ReviewerGuidanceRequest;
 mod agents;
 mod decisions;
+mod descriptions;
 pub use decisions::{DecisionRecord, DecisionReview};
 mod ids;
 mod subtree;
@@ -132,6 +133,8 @@ pub(crate) struct Control {
     scope_applies: Mutex<HashMap<String, (Arc<CommitBarrier>, CancellationToken)>>,
     idle: Mutex<idle::IdleState>,
     compact_suggestion: Mutex<Option<(String, bool)>>,
+    /// Images whose description was started.
+    described: Mutex<std::collections::BTreeSet<String>>,
     /// Bytes a request may have, by provider that rejected a larger one.
     request_limits: Mutex<std::collections::BTreeMap<String, u64>>,
     config: Arc<Mutex<ConfigStore>>,
@@ -839,6 +842,7 @@ impl Session {
             scope_applies: Mutex::default(),
             idle: Mutex::default(),
             compact_suggestion: Mutex::default(),
+            described: Mutex::default(),
             request_limits: Mutex::default(),
             config: config.clone(),
             usage,

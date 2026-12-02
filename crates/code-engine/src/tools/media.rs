@@ -11,10 +11,13 @@ use serde_json::{Value, json};
 use std::{io::Cursor, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
+/// Size of an image read without `crop`, `max_width` or `max_height`.
+const DEFAULT_BYTES: usize = 768 * 1024;
+
 pub(crate) fn definitions() -> Vec<ToolDefinition> {
     vec![ToolDefinition {
         name: "read_image".into(),
-        description: "Inspect an available image when the answer depends on its pixels; crop/downscale to the relevant region. Not source-code/text reading or proof of UI behavior that is not visible. Supply exactly one path, http(s) URL or attachment name/ID. crop uses pixel x/y/width/height; max_width/max_height default 1568. Returns image input.".into(),
+        description: "Inspect an available image when the answer depends on its pixels; crop/downscale to the relevant region. Not source-code/text reading or proof of UI behavior that is not visible. Supply exactly one path, http(s) URL or attachment name/ID. crop uses pixel x/y/width/height; max_width/max_height default 1568; without them or crop, a large image is also compressed to 768 KiB. Returns image input.".into(),
         schema: json!({"type":"object","properties":{
             "path":{"type":"string","x-cockpit-kind":"path","x-cockpit-aliases":["file","file_path"]},"url":{"type":"string"},"attachment":{"type":"string"},
             "crop":{"type":"object","properties":{"x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0},"width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1}},"required":["x","y","width","height"],"additionalProperties":false},
@@ -224,10 +227,12 @@ async fn run(
     } else {
         let (bytes, width, height) =
             tokio::task::spawn_blocking(move || transform(&bytes, &args)).await??;
+        let mime = attachments::sniff_media(&bytes).unwrap_or("image/png");
+        let extension = mime.trim_start_matches("image/");
         (
             bytes,
-            format!("{}.png", name.replace(char::is_control, "")),
-            "image/png".into(),
+            format!("{}.{extension}", name.replace(char::is_control, "")),
+            mime.into(),
             format!(" ({width}×{height} pixels)"),
         )
     };
@@ -316,5 +321,65 @@ fn transform(bytes: &[u8], args: &Value) -> Result<(Vec<u8>, u32, u32)> {
     }
     let mut out = Cursor::new(Vec::new());
     image.write_to(&mut out, image::ImageFormat::Png)?;
+    let sized = ["crop", "max_width", "max_height"]
+        .iter()
+        .any(|key| !args[*key].is_null());
+    if !sized && out.get_ref().len() > DEFAULT_BYTES {
+        let mut flat =
+            image::RgbaImage::from_pixel(image.width(), image.height(), image::Rgba([255; 4]));
+        image::imageops::overlay(&mut flat, &image.to_rgba8(), 0, 0);
+        image = image::DynamicImage::ImageRgba8(flat).to_rgb8().into();
+        loop {
+            out = Cursor::new(Vec::new());
+            image.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
+                &mut out, 85,
+            ))?;
+            if out.get_ref().len() <= DEFAULT_BYTES {
+                break;
+            }
+            image = image.thumbnail(image.width() * 3 / 4, image.height() * 3 / 4);
+        }
+    }
     Ok((out.into_inner(), image.width(), image.height()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pixels that do not compress.
+    fn noise(size: u32) -> Vec<u8> {
+        let mut seed = 1u32;
+        let image = image::RgbaImage::from_fn(size, size, |_, _| {
+            image::Rgba(std::array::from_fn(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 24) as u8
+            }))
+        });
+        let mut out = Cursor::new(Vec::new());
+        image.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn images_are_small_unless_a_size_is_asked_for() {
+        let large = noise(1700);
+        let (bytes, width, height) = transform(&large, &json!({})).unwrap();
+        assert!(bytes.len() <= DEFAULT_BYTES, "{}", bytes.len());
+        assert!(width <= 1568 && height <= 1568);
+        assert_eq!(attachments::sniff_media(&bytes), Some("image/jpeg"));
+        for args in [
+            json!({"max_width":4096,"max_height":4096}),
+            json!({"crop":{"x":0,"y":0,"width":1000,"height":1000}}),
+        ] {
+            let (bytes, ..) = transform(&large, &args).unwrap();
+            assert!(bytes.len() > DEFAULT_BYTES);
+            assert_eq!(attachments::sniff_media(&bytes), Some("image/png"));
+        }
+        let (bytes, width, _) = transform(&noise(64), &json!({})).unwrap();
+        assert_eq!(
+            (attachments::sniff_media(&bytes), width),
+            (Some("image/png"), 64)
+        );
+    }
 }

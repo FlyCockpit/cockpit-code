@@ -559,6 +559,8 @@ pub(crate) struct Journal {
     pub finalizing: BTreeSet<String>,
     pub growth_pending: BTreeMap<String, Vec<crate::reporting::GrowthNotice>>,
     pub decisions: BTreeMap<String, crate::DecisionRecord>,
+    /// What images show, by asset path.
+    descriptions: BTreeMap<String, String>,
     sequence: u64,
     pub turn_id: Option<String>,
     pub attempt_id: Option<String>,
@@ -673,6 +675,7 @@ impl Journal {
             finalizing: BTreeSet::new(),
             growth_pending: BTreeMap::new(),
             decisions: BTreeMap::new(),
+            descriptions: BTreeMap::new(),
             sequence: 0,
             turn_id: None,
             attempt_id: None,
@@ -822,6 +825,7 @@ impl Journal {
                 finalizing: BTreeSet::new(),
                 growth_pending: BTreeMap::new(),
                 decisions: BTreeMap::new(),
+                descriptions: BTreeMap::new(),
                 sequence: 0,
                 turn_id: None,
                 attempt_id: None,
@@ -1207,6 +1211,10 @@ impl Journal {
         );
         Ok(envelope)
     }
+    /// What the image at this asset path shows, once described.
+    pub fn description(&self, path: &str) -> Option<String> {
+        self.descriptions.get(path).cloned()
+    }
     fn deliver_answer(&mut self, id: &str, text: String, answers: Option<Vec<QuestionAnswer>>) {
         if let Some(q) = self.questions.get_mut(id) {
             q.answer = Some(text.clone());
@@ -1236,6 +1244,9 @@ impl Journal {
             HistoryEvent::DecisionRecorded { record }
             | HistoryEvent::DecisionReviewed { record } => {
                 self.decisions.insert(record.id.clone(), record.clone());
+            }
+            HistoryEvent::MediaDescribed { path, description } => {
+                self.descriptions.insert(path.clone(), description.clone());
             }
             HistoryEvent::ToolCall { call } => {
                 self.last_actions

@@ -183,6 +183,11 @@ pub enum HistoryEvent {
         id: String,
         inputs: Vec<MediaInput>,
     },
+    /// What an image shows, to stand for it once it is dropped from the context.
+    MediaDescribed {
+        path: String,
+        description: String,
+    },
     /// Media dropped from the context: asset path to the text that stands for it.
     MediaShed {
         placeholders: std::collections::BTreeMap<String, String>,
@@ -718,6 +723,7 @@ pub fn reduce(history: &mut Vec<HistoryEvent>, event: &HistoryEvent) {
         }
         HistoryEvent::AgentRequest { .. }
         | HistoryEvent::CompactionDraftRejected { .. }
+        | HistoryEvent::MediaDescribed { .. }
         | HistoryEvent::SettingChange { .. }
         | HistoryEvent::SettingNoticed { .. } => {}
         HistoryEvent::ThinkingUpdate {

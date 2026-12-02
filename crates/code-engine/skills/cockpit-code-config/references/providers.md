@@ -105,6 +105,8 @@ what leaves the whole request under 5 MiB), the older ones are replaced for good
 with their name and time (the newest three stay if they fit half of that). A request rejected as too large (HTTP 413, or a command provider's
 `context_overflow`) loses its older media, then is compacted, and is sent again in the same
 turn; the provider's limit shrinks for the rest of the process. Compaction keeps no media.
+Each image that enters a context is described once in the background by the agent's model
+(usage kind `describe`, on slots no agent needs); that description is what replaces it later.
 
 Idle compaction (TUI/ACP only, root only): provider defaults and model overrides
 `autocompactAtIdle` (optional positive seconds), `autocompactAtIdleMinPercent`

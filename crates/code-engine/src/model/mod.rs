@@ -405,6 +405,13 @@ impl Model {
     pub fn output_reservation(&self) -> u64 {
         self.config.max_output_tokens.unwrap_or(8192)
     }
+    /// Ask for no reasoning on this model's requests.
+    pub(crate) fn stop_reasoning(&mut self) {
+        self.effort = None;
+        self.config.reasoning.default = None;
+        self.config.reasoning.efforts.clear();
+        self.config.thinking = Some(ThinkingMode::None);
+    }
     /// Hold back exactly `tokens` for output on this model's requests.
     pub fn reserve_output(&mut self, tokens: u64) {
         self.config.max_output_tokens = Some(tokens);
