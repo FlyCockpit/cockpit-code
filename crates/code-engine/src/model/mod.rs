@@ -179,6 +179,16 @@ impl PreparedRequest {
             .find_map(|(c, n)| (n == name).then_some(c.as_str()))
             .unwrap_or(name)
     }
+    /// Whether a fork of this request knows the tool `name`, under any of its
+    /// names: forks run `script` even where the profile turns it off.
+    pub(crate) fn knows_tool(&self, name: &str) -> bool {
+        let name = self.canonical_tool_name(name);
+        if name == "script" {
+            return true;
+        }
+        let mut tools = self.offered_tools.iter().chain(self.catalog());
+        tools.any(|tool| self.canonical_tool_name(&tool.name) == name)
+    }
     /// Reserve two Anthropic checkpoints for stable reviewer reference blocks.
     /// The system and automatic tail use the other two available checkpoints.
     pub(crate) fn cache_references(mut self) -> Result<Self> {

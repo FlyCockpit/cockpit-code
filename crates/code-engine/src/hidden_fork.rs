@@ -2,7 +2,7 @@
 //! The supplied functions are the entire capability set; the ordinary dispatcher is never used.
 use crate::{
     model::{Model, PreparedRequest},
-    schema::{EngineError, EngineEvent, HiddenForkOutcome, HistoryEvent},
+    schema::{EngineError, EngineEvent, HiddenForkOutcome, HistoryEvent, ToolCall},
     script::{HostFunction, MontyRuntime, ScriptLimits, ScriptProgress, ScriptRuntime},
 };
 use futures_util::{StreamExt, stream};
@@ -244,6 +244,7 @@ impl HiddenFork {
             self.prepare()?
         };
         let mut called = false;
+        let mut unknown_tools = crate::repair::UnknownTools::default();
         loop {
             if *steps > 0
                 && self.purpose != "auto_title"
@@ -299,6 +300,10 @@ impl HiddenFork {
                 return Err(EngineError::bad(
                     "hidden fork received a non-executable completion",
                 ));
+            }
+            let known = |call: &ToolCall| self.author.knows_tool(&call.name);
+            if let Some(stopped) = unknown_tools.check(&completion.tool_calls, known) {
+                return Err(EngineError::bad(stopped));
             }
             if let ForkTask::Candidate {
                 name, proposals, ..

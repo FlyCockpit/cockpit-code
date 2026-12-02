@@ -90,6 +90,33 @@ pub fn repair(call: &mut ToolCall, definitions: &[ToolDefinition]) -> Result<(),
     }
     validate(&call.arguments, schema, "arguments")
 }
+/// Responses in a row that call only tools the model was not given.
+#[derive(Default)]
+pub struct UnknownTools(u32);
+impl UnknownTools {
+    const LIMIT: u32 = 3;
+    /// Why the turn ends with the response of these `calls`, if it does.
+    pub fn check(
+        &mut self,
+        calls: &[ToolCall],
+        known: impl Fn(&ToolCall) -> bool,
+    ) -> Option<String> {
+        let last = match calls.last() {
+            Some(last) if !calls.iter().any(known) => last,
+            _ => {
+                self.0 = 0;
+                return None;
+            }
+        };
+        self.0 += 1;
+        (self.0 >= Self::LIMIT).then(|| {
+            format!(
+                "turn ended: {} responses in a row called only unknown tools (last: {})",
+                self.0, last.name
+            )
+        })
+    }
+}
 pub(crate) fn validate(value: &Value, schema: &Value, path: &str) -> Result<(), String> {
     let kind = schema["type"].as_str().unwrap_or("");
     let valid = match kind {
@@ -142,4 +169,32 @@ pub(crate) fn validate(value: &Value, schema: &Value, path: &str) -> Result<(), 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_response_without_calls_or_with_a_known_one_starts_the_count_again() {
+        let call = |name: &str| ToolCall {
+            id: "c".into(),
+            name: name.into(),
+            arguments: serde_json::json!({}),
+            complete: true,
+        };
+        for other in [vec![], vec![call("bogus"), call("read")]] {
+            let mut guard = UnknownTools::default();
+            let mut check = |calls: &[ToolCall]| guard.check(calls, |c| c.name == "read");
+            let unknown = [call("bogus")];
+            for _ in 0..2 {
+                assert_eq!(check(&unknown), None);
+                assert_eq!(check(&unknown), None);
+                assert_eq!(check(&other), None);
+            }
+            assert_eq!(check(&unknown), None);
+            assert_eq!(check(&unknown), None);
+            assert!(check(&unknown).is_some());
+        }
+    }
 }

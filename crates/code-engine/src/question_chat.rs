@@ -623,6 +623,7 @@ async fn converse(
             agent_id: record.chat.asker.clone(),
             breadcrumb: format!("{} › fork chat", control.breadcrumb(&record.chat.asker)),
         });
+    let mut unknown_tools = crate::repair::UnknownTools::default();
     loop {
         crate::exclusive::check_model(&control.journal.lock().unwrap().settings, model)?;
         record
@@ -649,6 +650,8 @@ async fn converse(
             control.saved_chat_event(record, event)?;
         }
         let calls = completion.tool_calls.clone();
+        let known = |call: &ToolCall| fork_knows(&record.request, &call.name);
+        let stopped = unknown_tools.check(&calls, known);
         let mut tail = vec![HistoryEvent::Assistant {
             text: completion.text,
             reasoning: completion.reasoning,
@@ -754,9 +757,12 @@ async fn converse(
             )
             .await;
             let is_error = result.is_err();
-            let output = result.unwrap_or_else(|e| {
+            let mut output = result.unwrap_or_else(|e| {
                 format!("Error: {} {}", e.message, allowed(side, &record.request))
             });
+            if let Some(stopped) = &stopped {
+                output = format!("{output} {stopped}");
+            }
             let result = ToolResultData {
                 output: output.clone(),
                 is_error,
@@ -823,7 +829,15 @@ async fn converse(
         if record.chat.closed || calls.is_empty() {
             return Ok(());
         }
+        if let Some(stopped) = stopped {
+            return Err(EngineError::bad(stopped));
+        }
     }
+}
+
+/// Whether `dispatch_call` knows the tool `name`: history whatever the profile.
+fn fork_knows(request: &PreparedRequest, name: &str) -> bool {
+    request.knows_tool(name) || request.canonical_tool_name(name) == "history"
 }
 
 /// Dispatch using the frozen request's canonical names while preserving wire calls
@@ -901,7 +915,7 @@ mod tests {
             json!({"defaultModel":format!("{name}/m"), "skillsDirs":[]}).to_string(),
         )
         .unwrap();
-        let script = r#"if grep -q boom "$1"; then printf '%s\n' '{"type":"error","message":"boom","retryable":false}'; exit 1; fi; if grep -q slow "$1"; then sleep 1; fi; printf '%s\n' '{"type":"text","delta":"ok"}' '{"type":"done","stopReason":"end_turn"}'"#;
+        let script = r#"if grep -q boom "$1"; then printf '%s\n' '{"type":"error","message":"boom","retryable":false}'; exit 1; fi; if grep -q bogus "$1"; then printf '%s\n' '{"type":"tool_call","id":"c'$$'","name":"bogus","arguments":{}}' '{"type":"done","stopReason":"tool_use"}'; exit; fi; if grep -q slow "$1"; then sleep 1; fi; printf '%s\n' '{"type":"text","delta":"ok"}' '{"type":"done","stopReason":"end_turn"}'"#;
         std::fs::write(
             config.join(format!("providers/{name}.json")),
             json!({"type":"command", "command":{
@@ -1012,6 +1026,28 @@ mod tests {
         session.shutdown().await.unwrap();
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_side_chat_of_only_unknown_tools_ends() {
+        let (_temp, session) = side_chat_session().await;
+        let mut events = session.subscribe();
+        let fork = session.open_side_chat("root").unwrap();
+        session.fork_chat_send(&fork, "bogus").unwrap();
+        let seen = until_idle(&session, &mut events, &fork).await;
+        let (kind, text) = seen.last().unwrap();
+        assert!(
+            kind == "error" && text.contains("only unknown tools"),
+            "{seen:?}"
+        );
+        let results = seen.iter().filter(|(kind, _)| kind == "tool");
+        let results = results.map(|(_, text)| text).collect::<Vec<_>>();
+        assert!(
+            results.len() == 3 && results[2].contains("only unknown tools"),
+            "{results:?}"
+        );
+        session.shutdown().await.unwrap();
+    }
+
     /// A send refused while the fork is still answering leaves the record
     /// to the running reply: its answer is kept, nothing is added.
     #[cfg(unix)]
@@ -1063,6 +1099,17 @@ mod tests {
             "input_estimate":0, "retry_limit":0,
             "tool_aliases":{"read":"view_file", "grep":"find_text", "glob":"find_files", "script":"run_code", "history":"past_events", "web_search":"search_online", "web_fetch":"fetch_online"}
         })).unwrap();
+        let known = [
+            ("past_events", true),
+            ("history", true),
+            ("run_code", true),
+            ("script", true),
+            ("view_file", false),
+            ("bogus", false),
+        ];
+        for (name, known) in known {
+            assert_eq!(fork_knows(&request, name), known, "{name}");
+        }
         // Production readers get the session's canonical cwd, as here.
         let reader = ReadOnly::new(session.cwd()).with_aliases(request.tool_aliases.clone());
         for (name, arguments) in [

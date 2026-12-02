@@ -960,3 +960,41 @@ async fn a_parent_cannot_speak_to_its_child_as_the_user() {
     assert_eq!(from_user(&child), ["really me"]);
     scene.session.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn responses_of_only_unknown_tools_end_the_turn() {
+    let scene = Scene::new(json!({}));
+    let mut turn = scene.session.send("ROOT-START");
+    let mut n = 1;
+    let bogus = |n: usize| ("u", "bogus", json!({ "n": n }));
+    for known in [false, false, true, false, false, false] {
+        let mut calls = vec![bogus(n), ("v", "bogus", json!({"more":n}))];
+        if known {
+            calls.push(("r", "read", json!({"path":"missing"})));
+        }
+        let call = scene.call("ROOT-START", n).await;
+        call.tools(&calls);
+        n += 1;
+    }
+    let mut error = None;
+    while let Some(event) = turn.recv().await {
+        match event {
+            EngineEvent::Error { error: e } => error = Some(e.message),
+            EngineEvent::TurnEnd { .. } => break,
+            _ => {}
+        }
+    }
+    let ended = "turn ended: 3 responses in a row called only unknown tools (last: bogus)";
+    assert_eq!(error.as_deref(), Some(ended));
+    // The model hears why, and the session goes on.
+    let _turn = scene.session.send("go on");
+    let call = scene.call("ROOT-START", n).await;
+    let last = call.request.iter().rfind(|e| e["kind"] == "tool_result");
+    let last = last.unwrap()["output"].as_str().unwrap();
+    assert!(
+        last.contains("unknown tool bogus") && last.contains(ended),
+        "{last}"
+    );
+    call.text("ok");
+    scene.session.shutdown().await.unwrap();
+}

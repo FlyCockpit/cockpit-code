@@ -2943,6 +2943,7 @@ async fn run(
     }
     let mut definitions = state.definitions();
     let mut guard = loop_guard::LoopGuard::new(&definitions);
+    let mut unknown_tools = repair::UnknownTools::default();
     // Native thinking configuration must stay fixed across one assistant tool-use turn.
     state.active_model = None;
     let mut turn_model = state.model()?;
@@ -3522,6 +3523,13 @@ async fn run(
                 HistoryEvent::ToolCall { call: call.clone() },
             )?;
         }
+        // A finalizing agent gets its final report turn instead.
+        let stopped = unknown_tools
+            .check(&calls, |call| {
+                let mut offered = request.offered_tools.iter();
+                offered.any(|tool| tool.name == call.name)
+            })
+            .filter(|_| !state.control.is_finalizing(&state.agent_id));
         if final_turn {
             thinking.await?;
             for call in &calls {
@@ -3584,6 +3592,7 @@ async fn run(
                 "non-executable completion contained tool calls",
             ));
         }
+        let stop = stopped.as_deref();
         let tool_execution = async {
             let mut index = 0;
             while index < calls.len() {
@@ -3648,6 +3657,8 @@ async fn run(
                                 canonical_call: call,
                                 output: if finalizing {
                                     "Tool call refused because this agent is finalizing. Write your final report without tools.".into()
+                                } else if let Some(stop) = stop {
+                                    format!("Tool call failed: {output}. {stop}")
                                 } else {
                                     format!("Tool call failed: {output}. Correct the arguments and try again.")
                                 },
@@ -3723,6 +3734,9 @@ async fn run(
         tool_result?;
         if cancel.is_cancelled() {
             return Err(EngineError::cancelled());
+        }
+        if let Some(stopped) = stopped {
+            return Err(EngineError::bad(stopped));
         }
         if guard.exhausted() {
             return Err(EngineError::bad("loop guard: repeated identical calls"));
