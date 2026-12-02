@@ -794,7 +794,7 @@ impl App {
                 match self.engine.terminal_make_private(&id) {
                     Ok(()) => {
                         self.terms.views[i].screen.clear_selection();
-                        self.hint("status only: the agent gets the exit status and your note");
+                        self.hint("status only: the agent gets how it ended and your note");
                     }
                     Err(e) => self.hint(e),
                 }
@@ -861,13 +861,13 @@ impl App {
         let info = &self.terms.views[i].info;
         let sharing = if info.staged > 0 {
             format!(
-                "the **excerpt you staged** ({}), the exit status and your note",
+                "the **excerpt you staged** ({}), how it ended and your note",
                 fmt_size(info.staged)
             )
         } else if info.share_output {
-            "**the last 64 KiB of output**, the exit status and your note".to_string()
+            "**the last 64 KiB of output**, how it ended and your note".to_string()
         } else {
-            "only the **exit status** (or `closed`) and your note; no output".to_string()
+            "only **how it ended** and your note; no output".to_string()
         };
         let status = if info.status == "exited" {
             match info.exit {
@@ -875,12 +875,13 @@ impl App {
                 None => "The shell exited.".to_string(),
             }
         } else {
-            "The shell is still running; closing ends it (status `closed`).".to_string()
+            "The shell is still running; closing ends it (the agent sees `closed_by_user`)."
+                .to_string()
         };
         let dialog = Dialog::new(
             format!("Close terminal · {}", info.breadcrumb),
             Body::Markdown(format!(
-                "{status}\n\n{} receives {sharing}. The screen and scrollback are discarded.",
+                "{status}\n\n{} receives {sharing}. How it ended: whether the shell exited or you closed it, the shell's name and exit status, and whether Enter was the first key on the proposed command. The screen and scrollback are discarded.",
                 info.breadcrumb
             )),
             vec![
@@ -1290,7 +1291,7 @@ impl App {
                 )
             } else {
                 (
-                    " STATUS ONLY · the agent sees the exit status and your note ",
+                    " STATUS ONLY · the agent sees how it ended and your note ",
                     t.green,
                 )
             };

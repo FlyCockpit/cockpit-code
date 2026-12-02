@@ -2016,6 +2016,7 @@ impl State {
         self.control
             .shells()
             .describe(&mut definitions, &tool_names::names(&overrides));
+        user_terminal::describe(&mut definitions);
         if self.control.flat_mode() {
             crate::flat::filter_tools(
                 &mut definitions,
@@ -2258,6 +2259,7 @@ impl State {
         let names = tool_names::names(overrides);
         for tools in [&mut native, &mut catalog] {
             self.control.shells().describe(tools, &names);
+            user_terminal::describe(tools);
         }
         Ok((native, catalog))
     }
