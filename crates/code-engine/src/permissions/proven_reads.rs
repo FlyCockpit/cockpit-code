@@ -23,7 +23,7 @@ pub(super) fn file(op: &PreparedOperation, root: &Path) -> bool {
             || no_credentials_below(ignore::WalkBuilder::new(path).hidden(true).require_git(false)))
 }
 
-/// A list of read-only commands (see [`classify::plain_list`]) that all stay
+/// A list of read-only commands (see [`classify::plain_lists`]) that all stay
 /// inside the agent's cwd and the session root.
 pub(super) fn shell(op: &PreparedOperation, root: &Path) -> bool {
     let Some(command) = op.command.as_deref().filter(|_| op.call.name == "bash") else {
@@ -43,64 +43,121 @@ pub(super) fn shell(op: &PreparedOperation, root: &Path) -> bool {
     if start != op.cwd && !readable(&start) {
         return false;
     }
-    let Some(list) = classify::plain_list(command).filter(|list| list.len() <= MAX_COMMANDS) else {
+    let Some(lists) = classify::plain_lists(command) else {
         return false;
     };
-    // Every directory the next command may run in: a `cd` may not have run
-    // or may have failed, so it adds one and later commands must be safe in all.
-    let mut cwds = vec![start];
-    for item in &list {
-        if item.info.normalized_program == "cd" {
-            if item.piped || item.after_or || !static_words(&item.info) {
-                return false;
-            }
-            let Some(entered) = change_directory(&item.info.args, &cwds) else {
-                return false;
-            };
-            for dir in entered {
-                if !readable(&dir) {
-                    return false;
+    let commands: usize = lists.iter().flat_map(|l| &l.pipelines).map(Vec::len).sum();
+    if commands > MAX_COMMANDS {
+        return false;
+    }
+    let allowed = |c: &classify::SimpleCommandInfo, cwds: &[Cwd]| {
+        cwds.iter()
+            .all(|cwd| reads_only(c, &cwd.path, &op.cwd, root, &readable))
+    };
+    // Every directory the next list may run in.
+    let mut cwds = vec![Cwd {
+        exact: started_exactly_in(&start),
+        path: start,
+    }];
+    for list in &lists {
+        // In `a && b`, b runs in the directories where a succeeded; where a
+        // failed, the next list runs. A checked `cd` succeeds.
+        let mut running = cwds;
+        let mut stopped: Vec<Cwd> = vec![];
+        for pipeline in &list.pipelines {
+            match pipeline.as_slice() {
+                [c] if c.normalized_program == "cd" => {
+                    if list.has_or || !static_words(c) {
+                        return false;
+                    }
+                    let entered: Option<Vec<Cwd>> = running
+                        .iter()
+                        .map(|cwd| cwd.enter(&c.args).filter(|cwd| readable(&cwd.path)))
+                        .collect();
+                    let Some(entered) = entered else {
+                        return false;
+                    };
+                    running = entered;
                 }
-                if !cwds.contains(&dir) {
-                    cwds.push(dir);
+                commands => {
+                    if !commands.iter().all(|c| allowed(c, &running)) {
+                        return false;
+                    }
+                    stopped.extend(running.iter().cloned());
                 }
             }
-            if cwds.len() > MAX_CWDS {
-                return false;
-            }
-        } else if !cwds
-            .iter()
-            .all(|cwd| reads_only(&item.info, cwd, &op.cwd, root, &readable))
-        {
+        }
+        cwds = running;
+        cwds.extend(stopped);
+        cwds.sort();
+        cwds.dedup();
+        if cwds.len() > MAX_CWDS {
             return false;
         }
     }
     true
 }
 
-/// Where `cd <args>` may lead from each of `cwds`. None when not a literal
-/// existing directory. `..` fails closed: the shell resolves it against the
-/// path it came by, not the real one. So does CDPATH.
-fn change_directory(args: &[String], cwds: &[PathBuf]) -> Option<Vec<PathBuf>> {
-    let [dir] = args else { return None };
-    if dir.is_empty()
-        || dir.starts_with(['-', '+'])
-        || !plain_word(dir)
-        || Path::new(dir)
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-        || std::env::var_os("CDPATH").is_some()
-    {
-        return None;
+/// A working directory the shell may be in, symlinks resolved.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Cwd {
+    path: PathBuf,
+    /// The shell knows it by this very path, so its `..` (which it resolves
+    /// by name) is the real parent.
+    exact: bool,
+}
+impl Cwd {
+    /// Where `cd <args>` leads. None when it is not a literal directory that
+    /// can be entered, when CDPATH may redirect it, or when `..` follows a
+    /// symlink.
+    fn enter(&self, args: &[String]) -> Option<Self> {
+        let [dir] = args else { return None };
+        if dir.is_empty()
+            || dir.starts_with(['-', '+'])
+            || !plain_word(dir)
+            || std::env::var_os("CDPATH").is_some()
+        {
+            return None;
+        }
+        let dir = Path::new(dir);
+        let path = Resolver::new(self.path.clone())
+            .resolve_literal(dir.to_str()?)
+            .ok()?;
+        let mut named = if dir.is_absolute() {
+            PathBuf::new()
+        } else {
+            self.path.clone()
+        };
+        let mut up = false;
+        for part in dir.components() {
+            match part {
+                Component::ParentDir => {
+                    up = true;
+                    named.pop();
+                }
+                Component::CurDir => {}
+                part => named.push(part),
+            }
+        }
+        let exact = (self.exact || dir.is_absolute()) && named == path;
+        ((exact || !up) && path.is_dir() && enterable(&path)).then_some(Self { path, exact })
     }
-    cwds.iter()
-        .map(|cwd| {
-            Resolver::new(cwd.clone())
-                .resolve_literal(dir)
-                .ok()
-                .filter(|path| path.is_dir())
-        })
-        .collect()
+}
+
+/// A shell started in `cwd` keeps an inherited PWD that names the same
+/// directory another way.
+fn started_exactly_in(cwd: &Path) -> bool {
+    std::env::var_os("PWD").is_none_or(|pwd| {
+        Path::new(&pwd) == cwd || std::fs::canonicalize(&pwd).is_ok_and(|pwd| pwd != cwd)
+    })
+}
+
+/// Whether `cd` into the existing directory `path` succeeds.
+fn enterable(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes())
+        // SAFETY: access(2) only reads the NUL-terminated path.
+        .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::X_OK) } == 0)
 }
 
 fn reads_only(
@@ -142,7 +199,10 @@ fn reads_only(
         }),
         program => {
             // Another repository's configuration can make git run programs.
-            if program == "git" && !same_repository(cwd, agent_cwd, root) {
+            if program == "git"
+                && !same_repository(cwd, agent_cwd, root)
+                && !plain_repository(c, cwd)
+            {
                 return false;
             }
             // `git branch` with an operand creates or changes one.
@@ -215,6 +275,79 @@ fn same_repository(cwd: &Path, agent_cwd: &Path, root: &Path) -> bool {
         [".git", "HEAD"]
             .iter()
             .all(|name| std::fs::symlink_metadata(dir.join(name)).is_err())
+    })
+}
+
+/// A git command that reads only objects and refs, in a nested repository
+/// whose own configuration sets nothing beyond what a plain clone writes.
+fn plain_repository(c: &classify::SimpleCommandInfo, cwd: &Path) -> bool {
+    /// Keys a plain clone writes, per section; none makes git run anything.
+    const KEYS: &[(&str, &[&str])] = &[
+        (
+            "core",
+            &[
+                "repositoryformatversion",
+                "filemode",
+                "bare",
+                "logallrefupdates",
+                "ignorecase",
+                "precomposeunicode",
+            ],
+        ),
+        ("remote", &["url", "fetch", "pushurl"]),
+        ("branch", &["remote", "merge", "rebase"]),
+        ("user", &["name", "email"]),
+    ];
+    if !c
+        .args
+        .first()
+        .is_some_and(|sub| ["branch", "log", "show", "rev-parse"].contains(&sub.as_str()))
+    {
+        return false;
+    }
+    let marked = |dir: &Path, name: &str| std::fs::symlink_metadata(dir.join(name)).is_ok();
+    let Some(top) = cwd
+        .ancestors()
+        .find(|dir| marked(dir, ".git") || marked(dir, "HEAD"))
+    else {
+        return false;
+    };
+    let git = top.join(".git");
+    if marked(top, "HEAD")
+        || !std::fs::symlink_metadata(&git).is_ok_and(|m| m.is_dir())
+        || marked(&git, "commondir")
+        || marked(&git, "config.worktree")
+    {
+        return false;
+    }
+    let path = git.join("config");
+    if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 64 * 1024) {
+        return false;
+    }
+    let Ok(config) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let mut keys: Option<&[&str]> = None;
+    config.lines().map(str::trim).all(|line| {
+        if line.is_empty() || line.starts_with(['#', ';']) {
+            return !line.ends_with('\\');
+        }
+        if let Some(section) = line.strip_prefix('[') {
+            let Some(section) = section.strip_suffix(']') else {
+                return false;
+            };
+            let name = section.split([' ', '\t']).next().unwrap_or("");
+            keys = KEYS
+                .iter()
+                .find(|(known, _)| known.eq_ignore_ascii_case(name))
+                .map(|(_, keys)| *keys);
+            return keys.is_some() && !section.contains([']', '\\']);
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return false;
+        };
+        !value.contains('\\')
+            && keys.is_some_and(|keys| keys.iter().any(|k| k.eq_ignore_ascii_case(key.trim())))
     })
 }
 

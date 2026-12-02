@@ -270,46 +270,43 @@ fn parse(command: &str) -> Result<ast::Program, String> {
         .map_err(|e| e.to_string())
 }
 
-/// One simple command of a [`plain_list`].
-pub(crate) struct ListCommand {
-    pub info: SimpleCommandInfo,
-    /// Runs in a pipeline of several commands, so in its own subshell.
-    pub piped: bool,
-    /// Runs only when an earlier command failed (`||`).
-    pub after_or: bool,
+/// Pipelines joined by `&&` and `||`; each pipeline is its simple commands.
+pub(crate) struct PlainList {
+    pub pipelines: Vec<Vec<SimpleCommandInfo>>,
+    /// Whether any of them follows `||`.
+    pub has_or: bool,
 }
 
-/// The simple commands of a list that has no other structure: pipelines
-/// joined by `&&`, `||`, `;` or newlines, static words only, and no redirect
-/// except `2>/dev/null` and `2>&1`. None for anything else: substitutions,
+/// The lists of a command with no other structure: pipelines joined by `&&`,
+/// `||`, `;` or newlines, static words only, and no redirect except
+/// `2>/dev/null` and `2>&1`. None for anything else: substitutions,
 /// assignments, other redirects, `&`, groups, loops, functions, `!`.
-pub(crate) fn plain_list(command: &str) -> Option<Vec<ListCommand>> {
-    let mut commands = vec![];
+pub(crate) fn plain_lists(command: &str) -> Option<Vec<PlainList>> {
+    let mut lists = vec![];
     for list in &parse(command).ok()?.complete_commands {
         for ast::CompoundListItem(and_or, separator) in &list.0 {
             if !matches!(separator, ast::SeparatorOperator::Sequence) {
                 return None;
             }
-            let mut after_or = false;
+            let mut plain = PlainList {
+                pipelines: vec![],
+                has_or: false,
+            };
             for (operator, pipeline) in and_or {
-                after_or |= matches!(operator, ast::PipelineOperator::Or);
+                plain.has_or |= matches!(operator, ast::PipelineOperator::Or);
                 if pipeline.bang || pipeline.timed.is_some() {
                     return None;
                 }
-                for command in &pipeline.seq {
-                    let Command::Simple(simple) = command else {
-                        return None;
-                    };
-                    commands.push(ListCommand {
-                        info: plain_simple(simple)?,
-                        piped: pipeline.seq.len() > 1,
-                        after_or,
-                    });
-                }
+                let commands = pipeline.seq.iter().map(|command| match command {
+                    Command::Simple(simple) => plain_simple(simple),
+                    _ => None,
+                });
+                plain.pipelines.push(commands.collect::<Option<_>>()?);
             }
+            lists.push(plain);
         }
     }
-    (!commands.is_empty()).then_some(commands)
+    (!lists.is_empty()).then_some(lists)
 }
 
 fn plain_simple(simple: &SimpleCommand) -> Option<SimpleCommandInfo> {

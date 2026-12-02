@@ -447,6 +447,24 @@ fn layout() -> (tempfile::TempDir, PathBuf, PathBuf) {
     std::fs::create_dir_all(root.join("a/sub")).unwrap();
     std::fs::create_dir_all(root.join(".ssh")).unwrap();
     std::fs::create_dir_all(root.join("nested/.git")).unwrap();
+    let repository = |name: &str, extra: &str| {
+        let git = root.join(name).join(".git");
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::create_dir_all(root.join(name).join("deep")).unwrap();
+        let config = format!(
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n[remote \"origin\"]\n\turl = git@example.invalid:x/y.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n{extra}"
+        );
+        std::fs::write(git.join("config"), config).unwrap();
+    };
+    repository("nested", "[branch \"main\"]\n\tremote = origin\n");
+    repository(
+        "evil",
+        "[log]\n\tshowSignature = true\n[gpg]\n\tprogram = ./x\n",
+    );
+    repository("hidden", "[user]\n\tname = a\\\n[core] fsmonitor = ./x\n");
+    repository("promisor", "[remote \"origin\"]\n\tpromisor = true\n");
+    std::fs::create_dir_all(root.join("linked")).unwrap();
+    std::fs::write(root.join("linked/.git"), "gitdir: ../evil/.git\n").unwrap();
     std::fs::create_dir_all(root.join("bare")).unwrap();
     std::fs::write(root.join("bare/HEAD"), "ref: refs/heads/main\n").unwrap();
     std::fs::create_dir_all(base.join("outside")).unwrap();
@@ -482,6 +500,12 @@ fn read_only_lists_are_proven() {
         "rg -nC2 pat || true".replace("-nC2", "-n -C2"),
         format!("cat '{abs}/f.txt'"),
         format!("cd {abs}/link && ls"),
+        "cd ..; ls".to_owned(),
+        "cd sub/.. && ls".to_owned(),
+        "cd sub; cd ..; cat x".to_owned(),
+        // The owner's commands.
+        "cd sub; head -c 3000 a.md; cd .. && git branch -a | head -50 && git log --oneline | head -150".to_owned(),
+        format!("cd {abs}; head -c 3000 a/a.md; cd nested/deep && git branch -a | head -50 && git log --oneline | head -150"),
     ] {
         assert!(shell_is_proven(&command, &cwd, &root), "{command}");
     }
@@ -611,8 +635,14 @@ fn anything_not_proven_read_only_fails_closed() {
         "cd".to_owned(),
         "cd -".to_owned(),
         "cd ~".to_owned(),
-        "cd ..".to_owned(),
-        "cd sub/..".to_owned(),
+        "cd ../..".to_owned(),
+        "cd sub; cd ../../..; ls".to_owned(),
+        "cd ../link/..".to_owned(),
+        "cd ../link; cd ..".to_owned(),
+        format!("cd {abs}/link && cd .. && ls"),
+        // The cd may not run, so the next list may start in `a`.
+        "ls && cd sub; cd ../..; ls".to_owned(),
+        "cd sub && cat x; cd ../../..; ls".to_owned(),
         "cd ''".to_owned(),
         "cd -P sub".to_owned(),
         "cd sub extra".to_owned(),
@@ -627,7 +657,12 @@ fn anything_not_proven_read_only_fails_closed() {
         format!("false || ls && cd {abs}"),
         // Another repository's configuration.
         format!("cd {abs}/nested; git status"),
-        format!("cd {abs}/nested && git log"),
+        format!("cd {abs}/nested && git diff"),
+        format!("cd {abs}/evil && git log"),
+        format!("cd {abs}/evil/deep && git branch -a"),
+        format!("cd {abs}/linked && git log"),
+        format!("cd {abs}/hidden && git log"),
+        format!("cd {abs}/promisor && git show"),
         format!("cd {abs}/bare && git log"),
         // Separators the parser and the shell could read differently.
         "ls\rrm x".to_owned(),
