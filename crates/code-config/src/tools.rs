@@ -15,7 +15,7 @@ pub struct Profiles {
     pub profile: Profile,
 }
 /// Existing per-tool overrides plus an independent native exposure policy.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -23,7 +23,7 @@ pub struct Settings {
     #[serde(flatten)]
     pub overrides: BTreeMap<String, ToolOverride>,
 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct ToolOverride {
     pub name: Option<String>,
@@ -31,7 +31,7 @@ pub struct ToolOverride {
     pub enabled: Option<bool>,
     pub parameters: BTreeMap<String, ParameterOverride>,
 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ParameterOverride {
     pub description: Option<String>,

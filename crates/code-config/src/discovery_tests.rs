@@ -161,8 +161,7 @@ fn a_failed_forced_refresh_keeps_a_fresh_list() {
     assert_eq!(models(&store), ["one"]);
     assert!(store.discovery_error("p").is_some());
     assert!(store.take_expired_failures().is_empty());
-    store
-        .snapshot
+    Arc::make_mut(&mut store.snapshot)
         .discovery_errors
         .get_mut("p")
         .unwrap()

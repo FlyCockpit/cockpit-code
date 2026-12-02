@@ -541,6 +541,7 @@ pub(crate) async fn after_scope_apply(
             continuing: false,
             context_state: crate::context::BoundaryState::default(),
             active_model: Some(model),
+            model_cache: Arc::default(),
             guidance_turn: control.guidance_turn(&request.requester),
             guidance_notices: Arc::default(),
         })

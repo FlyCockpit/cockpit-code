@@ -1,7 +1,7 @@
 //! Language server overrides and resolved server definitions.
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LspServer {
     pub command: String,
@@ -11,7 +11,7 @@ pub struct LspServer {
 }
 
 /// Partial user override; omitted fields inherit the shipped default.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LspServerOverride {
     pub enabled: Option<bool>,
@@ -31,7 +31,7 @@ pub enum AfterWrite {
     #[serde(rename = "off")]
     Off,
 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LspOverrides {
     pub after_write: Option<AfterWrite>,

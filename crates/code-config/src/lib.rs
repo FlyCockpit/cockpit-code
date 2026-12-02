@@ -10,6 +10,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
     path::{Path, PathBuf},
+    sync::Arc,
     time::SystemTime,
 };
 use thiserror::Error;
@@ -503,7 +504,7 @@ impl Default for Timeouts {
         }
     }
 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Reasoning {
     pub efforts: Vec<String>,
     pub default: Option<String>,
@@ -545,7 +546,7 @@ pub enum Modality {
     Audio,
     Pdf,
 }
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Capabilities {
     /// The original media modalities. Generic file support is in `file_input`.
     pub input: Vec<Modality>,
@@ -615,7 +616,7 @@ impl<'de> Deserialize<'de> for Capabilities {
         })
     }
 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Cost {
     pub input_per_m_tok: Option<f64>,
@@ -623,7 +624,7 @@ pub struct Cost {
     pub cache_read_per_m_tok: Option<f64>,
     pub cache_write_per_m_tok: Option<f64>,
 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Billing {
     #[default]
@@ -645,7 +646,7 @@ pub enum PriorThinking {
     Drop,
     Summarize,
 }
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum CostUnit {
     Usd,
@@ -660,7 +661,7 @@ impl CostUnit {
         (value.is_finite() && value >= 0.0).then_some(value)
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "from", rename_all = "lowercase")]
 pub enum ReportedCost {
     Body { pointer: String, unit: CostUnit },
@@ -686,7 +687,7 @@ impl ReportedCost {
         }
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelConfig {
     /// Ordered backup refs, tried for the current turn only.
@@ -1361,7 +1362,7 @@ type Stamp = BTreeMap<PathBuf, (SystemTime, u64)>;
 #[derive(Clone)]
 pub struct ConfigStore {
     directories: Directories,
-    snapshot: Snapshot,
+    snapshot: Arc<Snapshot>,
     stamp: Stamp,
 }
 impl ConfigStore {
@@ -1372,7 +1373,7 @@ impl ConfigStore {
         discovery::enrich(&mut snapshot, &directories, &BTreeSet::new(), false);
         Ok(Self {
             directories,
-            snapshot,
+            snapshot: Arc::new(snapshot),
             stamp,
         })
     }
@@ -1398,7 +1399,7 @@ impl ConfigStore {
             Some(provider),
             cancelled,
         );
-        self.snapshot = snapshot;
+        self.snapshot = Arc::new(snapshot);
         self.stamp = stamp;
         Ok(())
     }
@@ -1415,21 +1416,20 @@ impl ConfigStore {
             .collect();
         let (mut snapshot, stamp) = load(&self.directories.config)?;
         discovery::enrich(&mut snapshot, &self.directories, &providers, true);
-        self.snapshot = snapshot;
+        self.snapshot = Arc::new(snapshot);
         self.stamp = stamp;
         Ok(())
     }
     /// Take `provider` and its discovery outcome from `newer`, a store that
     /// just refreshed it; everything else stays as it is.
     pub fn adopt_discovery(&mut self, newer: &ConfigStore, provider: &str) {
+        let snapshot = Arc::make_mut(&mut self.snapshot);
         if let Some(next) = newer.snapshot.providers.get(provider) {
-            self.snapshot
-                .providers
-                .insert(provider.to_owned(), next.clone());
+            snapshot.providers.insert(provider.to_owned(), next.clone());
         }
-        self.snapshot.discovery_errors.remove(provider);
+        snapshot.discovery_errors.remove(provider);
         if let Some(error) = newer.snapshot.discovery_errors.get(provider) {
-            self.snapshot
+            snapshot
                 .discovery_errors
                 .insert(provider.to_owned(), error.clone());
         }
@@ -1452,12 +1452,17 @@ impl ConfigStore {
             self,
             Self {
                 directories: self.directories.clone(),
-                snapshot,
+                snapshot: Arc::new(snapshot),
                 stamp,
             },
         );
         self.adopt_failures(&old);
         Ok(true)
+    }
+    /// Both stores hold the same loaded version, unchanged since one was
+    /// cloned from the other.
+    pub fn same_version(&self, other: &ConfigStore) -> bool {
+        Arc::ptr_eq(&self.snapshot, &other.snapshot)
     }
     /// The directories this store loads from (config, data and cache), also
     /// to open another store later.

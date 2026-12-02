@@ -649,20 +649,19 @@ impl ConfigStore {
             if other.discovery_waiting(id)
                 && command(self) == command(other)
                 && succeeded <= Some(error.failed_at())
-            {
-                let errors = &mut self.snapshot.discovery_errors;
-                if errors
-                    .get(id)
+                && self
+                    .discovery_error(id)
                     .is_none_or(|old| old.retry_at < error.retry_at)
-                {
-                    errors.insert(id.clone(), error.clone());
-                }
+            {
+                Arc::make_mut(&mut self.snapshot)
+                    .discovery_errors
+                    .insert(id.clone(), error.clone());
             }
         }
     }
     /// Forget failures whose retry time has come; returns their providers.
     pub fn take_expired_failures(&mut self) -> BTreeSet<String> {
-        let errors = &mut self.snapshot.discovery_errors;
+        let errors = &mut Arc::make_mut(&mut self.snapshot).discovery_errors;
         let expired = errors
             .extract_if(.., |_, error| now() >= error.retry_at)
             .map(|(id, _)| id);

@@ -642,6 +642,7 @@ struct State {
     guidance_notices: Arc<Mutex<Vec<String>>>,
     context_state: context::BoundaryState,
     active_model: Option<model::Model>,
+    model_cache: ModelCache,
 }
 struct ActiveTurn {
     idle_compaction: bool,
@@ -894,6 +895,7 @@ impl Session {
             guidance_notices: Arc::default(),
             context_state: context::BoundaryState::default(),
             active_model: None,
+            model_cache: Arc::default(),
         };
         let coordinator = Arc::new(Mutex::new(Coordinator {
             mail_suspended: control.journal.lock().unwrap().root_mail_suspended,
@@ -1610,39 +1612,69 @@ fn freeze_strict_tools(journal: &mut Journal, snapshot: &ConfigStore) -> Result<
     }
     Ok(())
 }
+/// What a model is built from besides the loaded configuration.
+#[derive(Clone, PartialEq)]
+struct ModelSource {
+    /// `provider/model`.
+    id: String,
+    effort: Option<String>,
+    strict_tools: Option<bool>,
+    /// The settings a running goal or a child keeps from its start, instead of
+    /// the configured ones.
+    frozen: Option<(code_config::ModelConfig, code_config::PromptCaching)>,
+}
+impl ModelSource {
+    fn selected(snapshot: &ConfigStore, settings: &SessionSettings) -> Result<Self, EngineError> {
+        let id = settings
+            .exclusive
+            .as_ref()
+            .map(|ex| ex.model.as_str())
+            .or(settings.model.as_deref())
+            .or(snapshot.config().default_model.as_deref())
+            .ok_or_else(|| EngineError::bad("set defaultModel or pass --model provider/model"))?;
+        Ok(Self {
+            id: id.into(),
+            effort: settings.effort.clone(),
+            strict_tools: settings.strict_tools.get(id).copied(),
+            frozen: None,
+        })
+    }
+    fn build(&self, snapshot: &ConfigStore) -> Result<model::Model, EngineError> {
+        let id = &self.id;
+        let (p, m) = id
+            .split_once('/')
+            .ok_or_else(|| EngineError::bad("model must be provider/model"))?;
+        let provider = snapshot
+            .provider(p)
+            .ok_or_else(|| EngineError::bad(format!("provider {p} is not configured")))?;
+        let (provider, mut config) = match &self.frozen {
+            Some((config, caching)) => (provider.with_caching(caching.clone()), config.clone()),
+            None => {
+                let (provider, config) = snapshot
+                    .model(id)
+                    .ok_or_else(|| EngineError::bad(format!("model {id} is not configured")))?;
+                (provider.clone(), config.clone())
+            }
+        };
+        config.strict_tools = self.strict_tools.or(config.strict_tools);
+        model::Model::new(p.into(), m.into(), provider, config, self.effort.as_deref())
+    }
+}
+/// The last model an agent built, for as long as nothing it was built from
+/// changes: the configuration (edits, credentials and discovered models), the
+/// selection, or the async runtime its connections belong to.
+type ModelCache = Arc<Mutex<Option<CachedModel>>>;
+struct CachedModel {
+    source: ModelSource,
+    config: ConfigStore,
+    runtime: Option<tokio::runtime::Id>,
+    model: model::Model,
+}
 fn build_model(
     snapshot: &ConfigStore,
     settings: &SessionSettings,
 ) -> Result<model::Model, EngineError> {
-    let id = settings
-        .exclusive
-        .as_ref()
-        .map(|ex| ex.model.as_str())
-        .or(settings.model.as_deref())
-        .or(snapshot.config().default_model.as_deref())
-        .ok_or_else(|| EngineError::bad("set defaultModel or pass --model provider/model"))?;
-    let (p, m) = id
-        .split_once('/')
-        .ok_or_else(|| EngineError::bad("model must be provider/model"))?;
-    if snapshot.provider(p).is_none() {
-        return Err(EngineError::bad(format!("provider {p} is not configured")));
-    }
-    let (provider, config) = snapshot
-        .model(id)
-        .ok_or_else(|| EngineError::bad(format!("model {id} is not configured")))?;
-    let mut config = config.clone();
-    config.strict_tools = settings
-        .strict_tools
-        .get(id)
-        .copied()
-        .or(config.strict_tools);
-    model::Model::new(
-        p.into(),
-        m.into(),
-        provider.clone(),
-        config,
-        settings.effort.as_deref(),
-    )
+    ModelSource::selected(snapshot, settings)?.build(snapshot)
 }
 impl State {
     fn reload(&mut self) -> Result<(), EngineError> {
@@ -1681,69 +1713,60 @@ impl State {
         if let Some(model) = &self.active_model {
             return Ok(model.clone());
         }
-        if self.agent_id == "root"
-            && let Some(goal) = self
-                .control
-                .goal_state()
-                .filter(|g| g.disposition == "running")
+        let source = self.model_source()?;
+        let runtime = tokio::runtime::Handle::try_current()
+            .ok()
+            .map(|handle| handle.id());
+        let mut cache = self.model_cache.lock().unwrap();
+        if let Some(cached) = &*cache
+            && cached.runtime == runtime
+            && cached.config.same_version(&self.store)
+            && cached.source == source
         {
-            let (provider, model) = goal
-                .model
-                .split_once('/')
-                .ok_or_else(|| EngineError::bad("invalid frozen goal model"))?;
-            let provider_config = self
-                .store
-                .provider(provider)
-                .ok_or_else(|| EngineError::bad("frozen goal provider removed"))?
-                .with_caching(goal.caching.clone());
-            return model::Model::new(
-                provider.into(),
-                model.into(),
-                provider_config,
-                goal.model_config,
-                goal.effort.as_deref(),
-            );
+            return Ok(cached.model.clone());
         }
-        if self
-            .control
-            .journal
-            .lock()
-            .unwrap()
-            .settings
-            .exclusive
-            .is_some()
+        let model = source.build(&self.store)?;
+        *cache = Some(CachedModel {
+            source,
+            config: self.store.clone(),
+            runtime,
+            model: model.clone(),
+        });
+        Ok(model)
+    }
+    fn model_source(&self) -> Result<ModelSource, EngineError> {
         {
-            return build_model(&self.store, &self.model_settings());
+            let journal = self.control.journal.lock().unwrap();
+            if self.agent_id == "root"
+                && let Some(goal) = &journal.header.goal
+                && goal.disposition == "running"
+            {
+                return Ok(ModelSource {
+                    id: goal.model.clone(),
+                    effort: goal.effort.clone(),
+                    strict_tools: None,
+                    frozen: Some((goal.model_config.clone(), goal.caching.clone())),
+                });
+            }
+            if journal.settings.exclusive.is_none()
+                && let Some(profile) = &self.child_profile
+            {
+                let id = self
+                    .model_override
+                    .clone()
+                    .ok_or_else(|| EngineError::bad("child model missing"))?;
+                return Ok(ModelSource {
+                    effort: profile.primary_effort.clone(),
+                    strict_tools: journal.settings.strict_tools.get(&id).copied(),
+                    frozen: Some((
+                        profile.primary_config.clone(),
+                        profile.primary_caching.clone(),
+                    )),
+                    id,
+                });
+            }
         }
-        if let Some(profile) = &self.child_profile {
-            let id = self
-                .model_override
-                .as_deref()
-                .ok_or_else(|| EngineError::bad("child model missing"))?;
-            let (p, m) = id
-                .split_once('/')
-                .ok_or_else(|| EngineError::bad("invalid child model"))?;
-            let provider = self
-                .store
-                .provider(p)
-                .ok_or_else(|| EngineError::bad("child provider removed"))?
-                .with_caching(profile.primary_caching.clone());
-            let mut config = profile.primary_config.clone();
-            config.strict_tools = self
-                .model_settings()
-                .strict_tools
-                .get(id)
-                .copied()
-                .or(config.strict_tools);
-            return model::Model::new(
-                p.into(),
-                m.into(),
-                provider,
-                config,
-                profile.primary_effort.as_deref(),
-            );
-        }
-        build_model(&self.store, &self.model_settings())
+        ModelSource::selected(&self.store, &self.model_settings())
     }
     fn model_settings(&self) -> SessionSettings {
         let mut settings = self.control.journal.lock().unwrap().settings.clone();
@@ -3434,7 +3457,7 @@ async fn run(
                 let mut futures = FuturesOrdered::from_iter(pending.into_iter().map(|(call, failure)| {
                     let cancel = cancel.clone();
                     let barrier = barrier.clone();
-                    let launch = (state_ref.tool_names().canonical(&call.name) == "task")
+                    let launch = (names.canonical(&call.name) == "task")
                         .then(tree::Launch::default);
                     batch.run(state_ref, launch.clone(), async move {
                         let finalizing = state_ref.control.is_finalizing(&state_ref.agent_id);
@@ -3485,10 +3508,7 @@ async fn run(
                     // Edits are reported only for text that reached the file, not for a write
                     // still waiting for its scope.
                     if !result.is_error
-                        && matches!(
-                            state.tool_names().canonical(&canonical.name),
-                            "write" | "edit"
-                        )
+                        && matches!(names.canonical(&canonical.name), "write" | "edit")
                         && let Some(edit) = result.details.edits.first()
                         && tools::elision::elide(&mut canonical, &edit.path)
                     {
@@ -4454,6 +4474,159 @@ mod tests {
             let questions = catalog.iter().find(|d| d.name == "question").unwrap();
             assert!(questions.schema["properties"].get("questions").is_some());
         }
+        session.shutdown().await.unwrap();
+    }
+
+    /// A command provider that calls `read` as many times as the file `trips`
+    /// says before it answers.
+    #[cfg(unix)]
+    fn tool_session(discovers: bool) -> (tempfile::TempDir, Session) {
+        let (temp, store) =
+            crate::test_support::store(serde_json::json!({"defaultModel":"p/m", "skillsDirs":[]}));
+        let root = temp.path().to_owned();
+        std::fs::write(root.join("f.txt"), "text\n").unwrap();
+        std::fs::write(root.join("trips"), "0").unwrap();
+        let config = store.directories().config;
+        std::fs::create_dir_all(config.join("providers")).unwrap();
+        let script = r#"cat > /dev/null; n=$(cat "$1/trips"); if [ "$n" -gt 0 ]; then echo $((n-1)) > "$1/trips"; printf '%s\n' '{"type":"tool_call","id":"c'$$'","name":"read","arguments":{"path":"f.txt","limit":'$$'}}' '{"type":"done","stopReason":"tool_use"}'; else printf '%s\n' '{"type":"text","delta":"done"}' '{"type":"done","stopReason":"end_turn"}'; fi"#;
+        let model =
+            serde_json::json!({"capabilities":{"input":["text"], "output":["text"], "tools":true}});
+        let mut provider = serde_json::json!({"type":"command", "command":{
+            "argv":["sh", "-c", script, "adapter", root], "output":"jsonl"},
+            "models":{"m":model, "other":model}});
+        provider["models"]["other"]["reasoning"] = serde_json::json!({"efforts":["high"]});
+        if discovers {
+            std::fs::write(
+                root.join("answer"),
+                r#"{"protocol":"cockpit-code.provider/1","models":{"found":{"contextWindow":1000,"capabilities":{"input":["text"],"output":["text"]}}}}"#,
+            )
+            .unwrap();
+            provider["command"]["discover"] =
+                serde_json::json!({"argv":["cat", root.join("answer")], "ttlSecs":3600});
+        }
+        std::fs::write(config.join("providers/p.json"), provider.to_string()).unwrap();
+        let mut store = ConfigStore::load(store.directories()).unwrap();
+        if discovers {
+            store.refresh_discovery("p").unwrap();
+        }
+        let session = Session::create(store, root, Default::default()).unwrap();
+        // A named session makes no title requests.
+        session.rename("t").unwrap();
+        (temp, session)
+    }
+    /// The models built by one turn with `trips` tool round trips.
+    #[cfg(unix)]
+    async fn turn_builds(session: &Session, trips: usize) -> usize {
+        std::fs::write(session.cwd().join("trips"), trips.to_string()).unwrap();
+        let before = model::BUILDS.get();
+        let (mut turn, mut results) = (session.send("go"), 0);
+        while let Some(event) = turn.recv().await {
+            match event {
+                EngineEvent::ToolEnd { is_error, .. } => {
+                    assert!(!is_error);
+                    results += 1;
+                }
+                EngineEvent::TurnEnd { .. } => break,
+                EngineEvent::Error { error } => panic!("{}", error.message),
+                _ => {}
+            }
+        }
+        assert_eq!(results, trips);
+        model::BUILDS.get() - before
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_tool_round_trip_builds_one_model_per_request() {
+        // A discovering provider's configuration is read again at each boundary.
+        for (discovers, expected) in [(false, [0, 2, 1, 2, 3]), (true, [0, 3, 3, 5, 7])] {
+            let before = model::BUILDS.get();
+            let (_temp, session) = tool_session(discovers);
+            let mut builds = vec![model::BUILDS.get() - before];
+            for trips in [0, 0, 1, 2] {
+                builds.push(turn_builds(&session, trips).await);
+            }
+            assert_eq!(builds, expected, "discovers: {discovers}");
+            session.shutdown().await.unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cached_model_is_rebuilt_when_anything_it_was_built_from_changes() {
+        let (temp, session) = tool_session(true);
+        turn_builds(&session, 0).await;
+        let directories = session.directories.clone();
+        let edit = |change: &dyn Fn(&mut serde_json::Value)| {
+            let path = directories.config.join("providers/p.json");
+            let mut value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            change(&mut value);
+            std::fs::write(path, value.to_string()).unwrap();
+        };
+        let mut state = session.state.lock().await;
+        let built = |state: &State| {
+            let before = model::BUILDS.get();
+            let model = state.model().unwrap();
+            state.definitions();
+            state.tool_names();
+            (model, model::BUILDS.get() - before)
+        };
+        state.model().unwrap();
+        assert_eq!(built(&state).1, 0);
+        // Discovery in the background.
+        session.set_model("p/found").unwrap();
+        assert_eq!(built(&state).0.context_window(), Some(1000));
+        std::fs::write(
+            temp.path().join("answer"),
+            r#"{"protocol":"cockpit-code.provider/1","models":{"found":{"contextWindow":2000,"capabilities":{"input":["text"],"output":["text"]}}}}"#,
+        )
+        .unwrap();
+        let mut background = ConfigStore::load(directories.clone()).unwrap();
+        background.refresh_discovery("p").unwrap();
+        assert_eq!(built(&state).1, 0);
+        state.reload().unwrap();
+        assert_eq!(built(&state).0.context_window(), Some(2000));
+        session.set_model("p/m").unwrap();
+        assert_eq!(built(&state).1, 1);
+        // Configuration and credentials.
+        edit(&|p| p["models"]["m"]["contextWindow"] = 5000.into());
+        state.reload().unwrap();
+        let (model, builds) = built(&state);
+        assert_eq!((model.context_window(), builds), (Some(5000), 1));
+        edit(&|p| p["command"]["env"] = serde_json::json!({"TOKEN":"renewed"}));
+        state.reload().unwrap();
+        assert_eq!(built(&state).1, 1);
+        // The selection and its settings.
+        session.set_model("p/other").unwrap();
+        let (model, builds) = built(&state);
+        assert_eq!((model.id().as_str(), builds), ("p/other", 1));
+        session.set_effort(Some("high".into())).unwrap();
+        assert_eq!(built(&state).0.effort.as_deref(), Some("high"));
+        for strict in [true, false] {
+            let mut journal = session.control.journal.lock().unwrap();
+            journal
+                .settings
+                .strict_tools
+                .insert("p/other".into(), strict);
+            drop(journal);
+            assert_eq!(built(&state).0.config.strict_tools, Some(strict));
+        }
+        // A child keeps the settings it started with.
+        let mut profile = session.control.journal.lock().unwrap().requests["root"].clone();
+        state.model_override = Some("p/m".into());
+        for window in [7000, 8000] {
+            profile.primary_config.context_window = Some(window);
+            state.child_profile = Some(profile.clone());
+            let (model, builds) = built(&state);
+            assert_eq!((model.context_window(), builds), (Some(window), 1));
+        }
+        state.child_profile = None;
+        // A model that is gone is not served from the cache.
+        assert!(state.model().is_ok());
+        edit(&|p| p["enabled"] = false.into());
+        state.reload().unwrap();
+        assert!(state.model().is_err());
+        drop(state);
         session.shutdown().await.unwrap();
     }
 }

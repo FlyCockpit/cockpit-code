@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::{
@@ -37,7 +37,8 @@ pub type EventSender = UnboundedSender<EngineEvent>;
 pub struct Model {
     /// None for a command provider.
     client: Option<Client>,
-    provider: Provider,
+    /// Shared, so a model is cheap to clone.
+    provider: Arc<Provider>,
     pub config: ModelConfig,
     pub provider_id: String,
     pub model_id: String,
@@ -265,44 +266,28 @@ impl PreparedRequest {
     /// Disable tool choice for a final report while retaining tools[] byte-for-byte.
     /// Command providers are additionally enforced by the engine dispatcher.
     pub fn disable_tools(&mut self) -> Result<()> {
-        if self.wire == ProviderType::Command || self.offered_tools.is_empty() {
+        if self.switch_tool_choice("auto", "none")? {
             return Ok(());
         }
-        let (old, new) = if self.wire == ProviderType::Anthropic {
-            (json!({"type":"auto"}), json!({"type":"none"}))
-        } else {
-            (json!("auto"), json!("none"))
-        };
-        let old = format!("\"tool_choice\":{old}");
-        let new = format!("\"tool_choice\":{new}");
-        let prefix = std::str::from_utf8(&self.prefix)
-            .map_err(|_| EngineError::bad("invalid request prefix"))?;
-        if !prefix.contains(&old) {
-            return Err(EngineError::bad("request tool choice is already forced"));
-        }
-        let prefix = prefix.replacen(&old, &new, 1).into_bytes();
-        let mut body = prefix.clone();
-        body.extend_from_slice(&self.body[self.prefix.len()..]);
-        self.prefix = prefix;
-        self.body = body;
-        self.input_estimate = count_request_tokens(&self.body);
-        Ok(())
+        Err(EngineError::bad("request tool choice is already forced"))
     }
     pub(crate) fn enable_tools(&mut self) -> Result<()> {
+        self.switch_tool_choice("none", "auto").map(|_| ())
+    }
+    /// Whether the request now has the choice `to` (or no choice to make).
+    fn switch_tool_choice(&mut self, from: &str, to: &str) -> Result<bool> {
         if self.wire == ProviderType::Command || self.offered_tools.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
-        let (old, new) = if self.wire == ProviderType::Anthropic {
-            (json!({"type":"none"}), json!({"type":"auto"}))
-        } else {
-            (json!("none"), json!("auto"))
+        let choice = |choice: &str| match self.wire {
+            ProviderType::Anthropic => format!("\"tool_choice\":{}", json!({"type":choice})),
+            _ => format!("\"tool_choice\":{}", json!(choice)),
         };
-        let old = format!("\"tool_choice\":{old}");
-        let new = format!("\"tool_choice\":{new}");
+        let (old, new) = (choice(from), choice(to));
         let prefix = std::str::from_utf8(&self.prefix)
             .map_err(|_| EngineError::bad("invalid request prefix"))?;
         if !prefix.contains(&old) {
-            return Ok(());
+            return Ok(false);
         }
         let prefix = prefix.replacen(&old, &new, 1).into_bytes();
         let mut body = prefix.clone();
@@ -310,7 +295,7 @@ impl PreparedRequest {
         self.prefix = prefix;
         self.body = body;
         self.input_estimate = count_request_tokens(&self.body);
-        Ok(())
+        Ok(true)
     }
     /// Bytes through the end of the author's last history item, excluding array/object closers.
     /// A future self-evaluation request must start with these exact bytes.
@@ -320,6 +305,11 @@ impl PreparedRequest {
     pub fn shares_author_prefix(&self, branch: &Self) -> bool {
         branch.body.starts_with(self.author_prefix())
     }
+}
+#[cfg(test)]
+thread_local! {
+    /// Models built on this thread, so tests can bound the rebuilds.
+    pub(crate) static BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 impl Model {
     fn endpoint_cache_key(&self) -> String {
@@ -345,6 +335,8 @@ impl Model {
         config: ModelConfig,
         requested_effort: Option<&str>,
     ) -> Result<Self> {
+        #[cfg(test)]
+        BUILDS.set(BUILDS.get() + 1);
         let provider = provider.for_model(&config);
         let effort = config
             .reasoning
@@ -415,7 +407,7 @@ impl Model {
             .transpose()?;
         Ok(Self {
             client,
-            provider,
+            provider: Arc::new(provider),
             config,
             provider_id,
             model_id,

@@ -768,6 +768,7 @@ async fn launch_child(
         guidance_notices: Arc::default(),
         context_state: context::BoundaryState::default(),
         active_model: None,
+        model_cache: Arc::default(),
     };
     // Finish fallible setup before publishing a job or an unfinished runtime child.
     let target = scheduler::Target::model(&child_state.model()?);

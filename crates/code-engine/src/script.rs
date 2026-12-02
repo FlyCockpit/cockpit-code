@@ -563,6 +563,7 @@ impl State {
             guidance_notices: Arc::default(),
             context_state: self.context_state.clone(),
             active_model: self.active_model.clone(),
+            model_cache: self.model_cache.clone(),
         }
     }
     /// Guidance for writes a script made outlives the script's error.
