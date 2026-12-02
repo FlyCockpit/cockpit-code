@@ -2,6 +2,7 @@
 #![cfg(unix)]
 mod discovery;
 use super::*;
+use crate::tools::ignore_files::tests::in_time;
 use crate::{
     Session,
     tools::{CommitBarrier, ToolBox, ToolOutput},
@@ -1041,14 +1042,6 @@ async fn a_guidance_fifo_cannot_hang_a_review() {
     );
     assert_eq!(s.reviews(), 0);
     s.session.shutdown().await.unwrap();
-}
-
-/// Runs `work` on its own thread: one that blocks cannot be cancelled.
-fn in_time<T: Send + 'static>(what: &str, work: impl FnOnce() -> T + Send + 'static) -> T {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || tx.send(work()));
-    rx.recv_timeout(Duration::from_secs(20))
-        .unwrap_or_else(|_| panic!("{what} hung"))
 }
 
 fn mkfifo(path: &Path) {

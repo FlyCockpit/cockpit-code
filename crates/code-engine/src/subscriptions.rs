@@ -1,5 +1,5 @@
 //! Bounded filesystem subscriptions. Native writes carry exact authorship; disk events are debounced.
-use crate::{Control, Session, schema::*, sessions};
+use crate::{Control, Session, schema::*, sessions, tools::ignore_files};
 use notify::{EventKind, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -34,6 +34,18 @@ pub(crate) struct WatchState {
 }
 const PATHS: usize = 256;
 const BATCH: usize = 64;
+/// The walk of one subscribed directory.
+fn walk(root: &Path) -> anyhow::Result<ignore_files::Walk> {
+    let mut builder = ignore::WalkBuilder::new(root);
+    builder.hidden(false);
+    let stall = Duration::from_secs(1);
+    ignore_files::walk(
+        builder,
+        root,
+        stall,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+}
 fn signature(path: &Path) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() {
@@ -312,7 +324,7 @@ impl Control {
         let began = std::time::Instant::now();
         let mut paths = roots
             .iter()
-            .flat_map(|root| ignore::WalkBuilder::new(root).hidden(false).build())
+            .flat_map(|root| walk(root).into_iter().flatten())
             .take(1024)
             .take_while(|_| began.elapsed() < Duration::from_millis(150))
             .filter_map(Result::ok)
@@ -423,9 +435,9 @@ impl Control {
                 .watch(path, RecursiveMode::Recursive)
                 .map_err(|e| EngineError::bad(e.to_string()))?;
             let started = std::time::Instant::now();
-            for entry in ignore::WalkBuilder::new(path)
-                .hidden(false)
-                .build()
+            for entry in walk(path)
+                .into_iter()
+                .flatten()
                 .take(1024)
                 .take_while(|_| started.elapsed() < Duration::from_millis(150))
                 .filter_map(Result::ok)
@@ -595,4 +607,26 @@ pub(crate) async fn task_subscriptions(
 }
 pub(crate) fn file_signature(path: &Path) -> Option<String> {
     signature(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ignore_files::tests::{blocking_tree, in_time};
+
+    #[test]
+    fn an_ignore_file_that_blocks_cannot_hang_a_subscription() {
+        let temp = blocking_tree();
+        in_time("the subscription", move || {
+            let mut entries = walk(temp.path()).unwrap();
+            let names: Vec<_> = entries
+                .by_ref()
+                .flatten()
+                .map(|e| e.file_name().to_owned())
+                .collect();
+            assert!(names.contains(&"a.rs".into()), "{names:?}");
+            assert!(!names.contains(&"b.rs".into()), "{names:?}");
+            assert_eq!(entries.skipped().len(), 1);
+        });
+    }
 }

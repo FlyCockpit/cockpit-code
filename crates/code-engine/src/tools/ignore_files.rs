@@ -1,20 +1,104 @@
 //! Keeps a directory walk from opening an ignore file that could block it (a
 //! FIFO, a terminal) or never end (a device): such an open cannot be cancelled.
+//! What still blocks, a file swapped in meanwhile or one of the user's own git
+//! files, is left behind on its thread.
 use super::read_bytes;
 use anyhow::{Result, bail};
-use ignore::WalkBuilder;
+use ignore::{DirEntry, WalkBuilder};
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        mpsc::{Receiver, RecvTimeoutError, sync_channel},
+    },
+    time::{Duration, Instant},
 };
+use tokio_util::sync::CancellationToken;
 
 /// Ignore files above this count as unending.
 const MAX_BYTES: u64 = 1024 * 1024;
+/// How long a walk may go without an entry.
+pub(crate) const STALL: Duration = Duration::from_secs(10);
+/// How soon a waiting walk sees a cancellation.
+const POLL: Duration = Duration::from_millis(50);
+
+/// The entries of a walk that cannot hang its caller.
+pub(crate) struct Walk {
+    entries: Receiver<Result<DirEntry, ignore::Error>>,
+    refused: Arc<Mutex<Vec<PathBuf>>>,
+    cancel: CancellationToken,
+    stall: Duration,
+    stalled: bool,
+}
+
+/// Walks `root` past directories whose ignore files could block. Fails when
+/// the walk could not even start. Replaces the builder's entry filter.
+pub(crate) fn walk(
+    mut builder: WalkBuilder,
+    root: &Path,
+    stall: Duration,
+    cancel: &CancellationToken,
+) -> Result<Walk> {
+    let refused = guard(&mut builder, root)?;
+    let (tx, entries) = sync_channel(64);
+    std::thread::Builder::new()
+        .name("directory-walk".into())
+        .spawn(move || {
+            for entry in builder.build() {
+                if tx.send(entry).is_err() {
+                    break;
+                }
+            }
+        })?;
+    Ok(Walk {
+        entries,
+        refused,
+        cancel: cancel.clone(),
+        stall,
+        stalled: false,
+    })
+}
+
+impl Iterator for Walk {
+    type Item = Result<DirEntry, ignore::Error>;
+    /// Ends early when the walk stalls or is cancelled.
+    fn next(&mut self) -> Option<Self::Item> {
+        let began = Instant::now();
+        while !self.stalled && !self.cancel.is_cancelled() {
+            match self.entries.recv_timeout(POLL.min(self.stall)) {
+                Ok(entry) => return Some(entry),
+                Err(RecvTimeoutError::Disconnected) => return None,
+                Err(RecvTimeoutError::Timeout) => self.stalled = began.elapsed() >= self.stall,
+            }
+        }
+        None
+    }
+}
+
+impl Walk {
+    /// What the walk left out so far.
+    pub(crate) fn skipped(&self) -> Vec<String> {
+        let refused = self.refused.lock().unwrap();
+        let mut skipped: Vec<_> = refused
+            .iter()
+            .map(|file| {
+                format!(
+                    "{}: ignore file is not a small regular file; its directory was skipped",
+                    file.display()
+                )
+            })
+            .collect();
+        if self.stalled {
+            skipped.push("the directory walk stopped responding; the rest was skipped".into());
+        }
+        skipped
+    }
+}
 
 /// Makes `walk` pass over every directory below `root` with such an ignore
 /// file; they are listed once the walk is done. Fails when the walk could not
 /// even start. Replaces the walk's entry filter.
-pub(crate) fn guard(walk: &mut WalkBuilder, root: &Path) -> Result<Arc<Mutex<Vec<PathBuf>>>> {
+fn guard(walk: &mut WalkBuilder, root: &Path) -> Result<Arc<Mutex<Vec<PathBuf>>>> {
     // A directory's ignore files are read with those of all its parents.
     if root.is_dir() {
         for dir in std::fs::canonicalize(root)?.ancestors() {
@@ -99,4 +183,69 @@ pub(crate) fn opened_in(dir: &Path) -> Vec<PathBuf> {
         files.push(exclude(&git));
     }
     files
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A source file, and a directory whose ignore file blocks its reader.
+    pub(crate) fn blocking_tree() -> tempfile::TempDir {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("a.rs"), "fn a() {}\n").unwrap();
+        std::fs::create_dir(temp.path().join("deep")).unwrap();
+        std::fs::write(temp.path().join("deep/b.rs"), "fn b() {}\n").unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(temp.path().join("deep/.ignore"))
+            .status();
+        assert!(made.unwrap().success());
+        temp
+    }
+
+    /// Runs `work` on its own thread: one that blocks cannot be cancelled.
+    pub(crate) fn in_time<T: Send + 'static>(
+        what: &str,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(work()));
+        rx.recv_timeout(Duration::from_secs(20))
+            .unwrap_or_else(|_| panic!("{what} hung"))
+    }
+
+    fn stuck(root: &Path, stall: Duration, cancel: &CancellationToken) -> Walk {
+        let (held, never) = std::sync::mpsc::channel::<()>();
+        std::mem::forget(held);
+        let never = Mutex::new(never);
+        let mut builder = WalkBuilder::new(root);
+        // Stands for an open that blocks.
+        builder.sort_by_file_path(move |_, _| {
+            let _ = never.lock().unwrap().recv();
+            std::cmp::Ordering::Equal
+        });
+        walk(builder, root, stall, cancel).unwrap()
+    }
+
+    #[test]
+    fn a_walk_that_blocks_is_left_behind() {
+        let temp = tempfile::tempdir().unwrap();
+        for name in ["a", "b"] {
+            std::fs::write(temp.path().join(name), "").unwrap();
+        }
+        let cancel = CancellationToken::new();
+        let mut blocked = stuck(temp.path(), Duration::from_millis(200), &cancel);
+        let began = Instant::now();
+        assert!(blocked.by_ref().flatten().count() <= 1);
+        assert!(began.elapsed() < Duration::from_secs(5));
+        assert!(blocked.skipped()[0].contains("stopped responding"));
+        // A cancellation ends the wait at once.
+        let mut blocked = stuck(temp.path(), Duration::from_secs(600), &cancel);
+        let canceller = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            canceller.cancel();
+        });
+        assert!(blocked.by_ref().flatten().count() <= 1);
+        assert!(began.elapsed() < Duration::from_secs(10));
+    }
 }

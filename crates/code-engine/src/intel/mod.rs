@@ -8,7 +8,7 @@ mod query;
 mod resolve;
 use crate::{
     schema::ToolCall,
-    tools::{ToolBox, ToolDefinition},
+    tools::{ToolBox, ToolDefinition, ignore_files},
 };
 use anyhow::{Context, Result, bail};
 use lang::{Extraction, Language};
@@ -113,11 +113,10 @@ impl Index {
         let mut bytes = 0;
         let mut skipped = 0;
         let resolver = crate::paths::Resolver::new(root.into());
-        let walker = ignore::WalkBuilder::new(root)
-            .hidden(false)
-            .follow_links(false)
-            .build();
-        for entry in walker {
+        let mut walker = ignore::WalkBuilder::new(root);
+        walker.hidden(false).follow_links(false);
+        let mut walker = ignore_files::walk(walker, root, ignore_files::STALL, cancel)?;
+        for entry in walker.by_ref() {
             check(cancel)?;
             let entry = match entry {
                 Ok(e) => e,
@@ -218,6 +217,8 @@ impl Index {
                 },
             );
         }
+        check(cancel)?;
+        self.warnings.extend(walker.skipped());
         self.files.retain(|path, _| seen.contains(path));
         if skipped > 0 {
             self.warnings.push(format!(
@@ -526,5 +527,19 @@ mod tests {
             NAMES
         );
         assert!(!NAMES.contains(&"search"));
+    }
+
+    #[test]
+    fn an_ignore_file_that_blocks_cannot_hang_the_index() {
+        use ignore_files::tests::{blocking_tree, in_time};
+        let temp = blocking_tree();
+        in_time("the index", move || {
+            let mut index = Index::default();
+            index
+                .refresh(temp.path(), &CancellationToken::new())
+                .unwrap();
+            assert_eq!(index.files.keys().collect::<Vec<_>>(), ["a.rs"]);
+            assert!(index.warnings[0].contains("directory was skipped"));
+        });
     }
 }

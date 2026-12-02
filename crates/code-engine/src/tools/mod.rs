@@ -1264,9 +1264,9 @@ impl ToolBox {
             .require_git(false)
             .sort_by_file_path(|a, b| a.cmp(b))
             .max_filesize(Some(32 * 1024 * 1024));
-        let refused = ignore_files::guard(&mut walk, &root)?;
+        let mut walk = ignore_files::walk(walk, &root, ignore_files::STALL, cancel)?;
         let mut errors = Vec::new();
-        for entry in walk.build() {
+        for entry in walk.by_ref() {
             if cancel.is_cancelled() {
                 bail!("cancelled")
             }
@@ -1321,12 +1321,10 @@ impl ToolBox {
                 break;
             }
         }
-        errors.extend(refused.lock().unwrap().iter().map(|file| {
-            format!(
-                "{}: ignore file is not a small regular file; its directory was skipped",
-                file.display()
-            )
-        }));
+        if cancel.is_cancelled() {
+            bail!("cancelled")
+        }
+        errors.extend(walk.skipped());
         let mut output = page.finish("[no matches in this range]");
         if !errors.is_empty() {
             output.push_str(&format!(

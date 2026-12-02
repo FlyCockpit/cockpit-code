@@ -1,7 +1,9 @@
 //! Session-start resolution shared by navigation, post-write diagnostics and CLI advice.
+use crate::tools::ignore_files;
 use code_config::lsp::{LspConfig, LspServer};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
+use tokio_util::sync::CancellationToken;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -82,12 +84,10 @@ pub fn resolve(config: &LspConfig, cwd: &Path) -> Detection {
     let mut observed = std::collections::BTreeSet::new();
     let mut count = 0;
     let mut scan_truncated = false;
-    for entry in ignore::WalkBuilder::new(cwd)
-        .hidden(false)
-        .follow_links(false)
-        .build()
-        .flatten()
-    {
+    let mut walk = ignore::WalkBuilder::new(cwd);
+    walk.hidden(false).follow_links(false);
+    let mut walk = ignore_files::walk(walk, cwd, ignore_files::STALL, &CancellationToken::new());
+    for entry in walk.iter_mut().flatten().flatten() {
         count += 1;
         if count > 100_000 {
             scan_truncated = true;
@@ -103,6 +103,7 @@ pub fn resolve(config: &LspConfig, cwd: &Path) -> Detection {
             }
         }
     }
+    scan_truncated |= walk.map_or(true, |walk| !walk.skipped().is_empty());
     let mut servers = BTreeMap::new();
     for (id, server) in candidates {
         if !observed.contains(&id) {
@@ -122,5 +123,20 @@ pub fn resolve(config: &LspConfig, cwd: &Path) -> Detection {
         servers,
         hints,
         scan_truncated,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ignore_files::tests::{blocking_tree, in_time};
+
+    #[test]
+    fn an_ignore_file_that_blocks_cannot_hang_the_detection() {
+        let temp = blocking_tree();
+        in_time("the detection", move || {
+            let found = resolve(&LspConfig::default(), temp.path());
+            assert!(found.scan_truncated);
+        });
     }
 }
