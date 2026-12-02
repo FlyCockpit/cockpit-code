@@ -1,5 +1,13 @@
-//! FIFO context reservations. Runs retain reservations across tool calls and yield
-//! to constrained children and short calls. Cancellation drops every reservation.
+//! FIFO slots for model calls. An agent holds one from just before a request until
+//! its stream ends, never while it runs tools, and yields to constrained children
+//! and short calls. Cancellation drops every reservation.
+//!
+//! An agent waits for the safety review of its own call, so a review must not
+//! wait for a slot whose holder may itself be waiting. Reviews go first, and
+//! they take the slot of an agent that holds one but is not streaming. They
+//! therefore only ever wait for model calls in flight, which end by themselves.
+//! A multi-step short call releases its slot while it runs gated tools
+//! ([`Reservation::released_while`]).
 use crate::{model::Model, schema::EngineError};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -33,7 +41,18 @@ impl Target {
         })
     }
 }
+/// What a reservation is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// An agent's run: streams only while `inflight`.
+    Agent,
+    /// One auxiliary call or fork: streams for as long as it is held.
+    Short,
+    /// A short call that an agent's tool call is waiting for.
+    Review,
+}
 struct Entry {
+    kind: Kind,
     target: Target,
     held: bool,
     blockers: BTreeSet<String>,
@@ -47,6 +66,40 @@ struct Queue {
     priority: BTreeMap<String, BTreeSet<String>>,
     entries: BTreeMap<String, Entry>,
     fifo: VecDeque<String>,
+}
+impl Queue {
+    /// Whether `key` (with `limit` slots) has one for a reservation of `kind`.
+    fn has_room(&self, kind: Kind, key: &str, limit: usize) -> bool {
+        self.entries
+            .values()
+            .filter(|e| e.held && e.target.0.contains_key(key))
+            .filter(|e| kind != Kind::Review || e.kind != Kind::Agent || e.inflight)
+            .count()
+            < limit
+    }
+    /// Takes the slots of idle agents until `target`'s limits hold again.
+    fn preempt_idle(&mut self, target: &Target) {
+        for (key, limit) in &target.0 {
+            let mut held = self
+                .entries
+                .values()
+                .filter(|e| e.held && e.target.0.contains_key(key))
+                .count();
+            for entry in self.entries.values_mut() {
+                if held <= *limit {
+                    break;
+                }
+                if entry.held
+                    && entry.kind == Kind::Agent
+                    && !entry.inflight
+                    && entry.target.0.contains_key(key)
+                {
+                    entry.held = false;
+                    held -= 1;
+                }
+            }
+        }
+    }
 }
 type Status = Arc<dyn Fn(&str, &str) + Send + Sync>;
 #[derive(Default)]
@@ -68,6 +121,19 @@ pub(crate) struct Reservation {
     scheduler: Arc<Scheduler>,
     id: String,
 }
+impl Reservation {
+    /// Runs `work` without holding the slot, then waits for a slot again.
+    pub async fn released_while<T>(
+        &self,
+        cancel: &CancellationToken,
+        work: impl Future<Output = T>,
+    ) -> Result<T, EngineError> {
+        self.scheduler.pause_key(&self.id);
+        let result = work.await;
+        self.scheduler.acquire_key(&self.id, cancel).await?;
+        Ok(result)
+    }
+}
 impl Drop for Reservation {
     fn drop(&mut self) {
         self.scheduler.finish(&self.id);
@@ -83,8 +149,8 @@ impl Drop for InFlight {
         let mut q = self.scheduler.shared.queue.lock().unwrap();
         if let Some(entry) = q.entries.get_mut(&self.id) {
             entry.inflight = false;
+            entry.held = false;
             if !entry.blockers.is_empty() {
-                entry.held = false;
                 waiting = Some(entry.display.clone());
             }
         }
@@ -123,6 +189,16 @@ impl Scheduler {
         target: Target,
         parent: Option<&str>,
     ) -> Reservation {
+        self.register_kind(Kind::Agent, id, display, target, parent)
+    }
+    fn register_kind(
+        self: &Arc<Self>,
+        kind: Kind,
+        id: String,
+        display: String,
+        target: Target,
+        parent: Option<&str>,
+    ) -> Reservation {
         let id = self.key(&id);
         let parent = parent.map(|p| self.key(p));
         let mut q = self.shared.queue.lock().unwrap();
@@ -144,6 +220,7 @@ impl Scheduler {
         q.entries.insert(
             id.clone(),
             Entry {
+                kind,
                 target,
                 held: false,
                 blockers: BTreeSet::new(),
@@ -176,10 +253,17 @@ impl Scheduler {
             return;
         };
         let target = entry.target.clone();
-        let blockers = entry.blockers.clone();
+        // The owner still yields to short calls: its own tool call may be
+        // waiting for one.
+        let blockers = entry
+            .blockers
+            .iter()
+            .filter(|id| q.entries.get(*id).is_some_and(|e| e.kind == Kind::Agent))
+            .cloned()
+            .collect::<BTreeSet<_>>();
         q.priority.insert(owner.clone(), blockers.clone());
         if let Some(entry) = q.entries.get_mut(&owner) {
-            entry.blockers.clear();
+            entry.blockers.retain(|id| !blockers.contains(id));
         }
         for (id, entry) in &mut q.entries {
             if id != &owner && blockers.contains(id) && entry.target.overlaps(&target) {
@@ -217,12 +301,14 @@ impl Scheduler {
         self.shared.changed.notify_waiters();
     }
     pub fn pause(&self, id: &str) {
-        let id = self.key(id);
+        self.pause_key(&self.key(id));
+    }
+    fn pause_key(&self, id: &str) {
         let mut q = self.shared.queue.lock().unwrap();
-        if let Some(e) = q.entries.get_mut(&id) {
+        if let Some(e) = q.entries.get_mut(id) {
             e.held = false;
         }
-        q.fifo.retain(|i| i != &id);
+        q.fifo.retain(|i| i != id);
         drop(q);
         self.shared.changed.notify_waiters();
     }
@@ -330,8 +416,9 @@ impl Scheduler {
         self.shared.changed.notify_waiters();
     }
     pub async fn acquire(&self, id: &str, cancel: &CancellationToken) -> Result<(), EngineError> {
-        let key = self.key(id);
-        let id = key.as_str();
+        self.acquire_key(&self.key(id), cancel).await
+    }
+    async fn acquire_key(&self, id: &str, cancel: &CancellationToken) -> Result<(), EngineError> {
         let mut previous = None;
         loop {
             let changed = self.shared.changed.notified();
@@ -350,28 +437,38 @@ impl Scheduler {
                 }
                 let target = entry.target.clone();
                 let display = entry.display.clone();
+                let kind = entry.kind;
                 let eligible = !entry.parked && entry.blockers.is_empty();
                 if eligible && !q.fifo.iter().any(|i| i == id) {
                     q.fifo.push_back(id.into());
                 }
+                let position = q.fifo.iter().position(|i| i == id).unwrap_or(q.fifo.len());
                 let earlier = q
                     .fifo
                     .iter()
-                    .take_while(|i| i.as_str() != id)
-                    .filter_map(|i| q.entries.get(i))
-                    .filter(|e| !e.parked && e.blockers.is_empty() && e.target.overlaps(&target))
+                    .enumerate()
+                    .filter_map(|(at, i)| q.entries.get(i).map(|e| (at, e)))
+                    .filter(|(at, e)| match (kind, e.kind) {
+                        (Kind::Review, Kind::Review) => *at < position,
+                        (Kind::Review, _) => false,
+                        (_, Kind::Review) => true,
+                        _ => *at < position,
+                    })
+                    .filter(|(_, e)| {
+                        !e.parked && e.blockers.is_empty() && e.target.overlaps(&target)
+                    })
                     .count();
-                let capacity = target.0.iter().all(|(key, limit)| {
-                    q.entries
-                        .values()
-                        .filter(|e| e.held && e.target.0.contains_key(key))
-                        .count()
-                        < *limit
-                });
+                let capacity = target
+                    .0
+                    .iter()
+                    .all(|(key, limit)| q.has_room(kind, key, *limit));
                 let ready = eligible && earlier == 0 && capacity;
                 if ready {
                     q.entries.get_mut(id).unwrap().held = true;
                     q.fifo.retain(|i| i != id);
+                    if kind == Kind::Review {
+                        q.preempt_idle(&target);
+                    }
                 }
                 (ready, display, earlier + 1)
             };
@@ -428,14 +525,180 @@ impl Scheduler {
         model: &Model,
         cancel: &CancellationToken,
     ) -> Result<Reservation, EngineError> {
-        let id = format!("short-{}", uuid::Uuid::new_v4());
-        let reservation = self.register(
-            id.clone(),
+        self.short_kind(Kind::Short, owner, display, model, cancel)
+            .await
+    }
+    /// The slot for a safety review of one of `owner`'s calls.
+    pub async fn review(
+        self: &Arc<Self>,
+        owner: &str,
+        display: &str,
+        model: &Model,
+        cancel: &CancellationToken,
+    ) -> Result<Reservation, EngineError> {
+        self.short_kind(Kind::Review, owner, display, model, cancel)
+            .await
+    }
+    async fn short_kind(
+        self: &Arc<Self>,
+        kind: Kind,
+        owner: &str,
+        display: &str,
+        model: &Model,
+        cancel: &CancellationToken,
+    ) -> Result<Reservation, EngineError> {
+        let reservation = self.register_kind(
+            kind,
+            format!("short-{}", uuid::Uuid::new_v4()),
             display.into(),
             Target::model(model),
             Some(owner),
         );
-        self.acquire(&id, cancel).await?;
+        self.acquire_key(&reservation.id, cancel).await?;
         Ok(reservation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// One slot of a provider no other test uses.
+    fn one_slot() -> Target {
+        Target(BTreeMap::from([(
+            format!("provider:{}", uuid::Uuid::new_v4()),
+            1,
+        )]))
+    }
+    async fn soon<T>(work: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(10), work)
+            .await
+            .expect("waited for a slot")
+    }
+    /// Whether the reservation is still queued after a while.
+    async fn waits(scheduler: &Arc<Scheduler>, id: &str) -> bool {
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            scheduler.acquire(id, &CancellationToken::new()),
+        )
+        .await
+        .is_err()
+    }
+
+    #[tokio::test]
+    async fn a_review_takes_the_slot_of_an_agent_that_is_not_streaming() {
+        let scheduler = Arc::new(Scheduler::default());
+        let (target, cancel) = (one_slot(), CancellationToken::new());
+        let agent = |id: &str| scheduler.register(id.into(), id.into(), target.clone(), None);
+        let _holder = agent("holder");
+        let _other = agent("other");
+        // The holder prepares its request: agents wait for it.
+        soon(scheduler.acquire("holder", &cancel)).await.unwrap();
+        assert!(waits(&scheduler, "other").await);
+        let review = scheduler.register_kind(
+            Kind::Review,
+            "review".into(),
+            "other".into(),
+            target.clone(),
+            Some("other"),
+        );
+        soon(scheduler.acquire("review", &cancel)).await.unwrap();
+        // The limit still holds: the holder waits for the review.
+        assert!(waits(&scheduler, "holder").await);
+        drop(review);
+        soon(scheduler.acquire("other", &cancel)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_agent_holds_no_slot_while_it_runs_tools() {
+        let scheduler = Arc::new(Scheduler::default());
+        let (target, cancel) = (one_slot(), CancellationToken::new());
+        let agent = |id: &str| scheduler.register(id.into(), id.into(), target.clone(), None);
+        let _first = agent("first");
+        let _second = agent("second");
+        let stream = soon(scheduler.enter("first", &cancel)).await.unwrap();
+        assert!(waits(&scheduler, "second").await);
+        drop(stream);
+        soon(scheduler.enter("second", &cancel)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_review_is_next_after_the_model_call_in_flight() {
+        let scheduler = Arc::new(Scheduler::default());
+        let (target, cancel) = (one_slot(), CancellationToken::new());
+        let agent = |id: &str| scheduler.register(id.into(), id.into(), target.clone(), None);
+        let _streaming = agent("streaming");
+        let _queued = agent("queued");
+        let stream = soon(scheduler.enter("streaming", &cancel)).await.unwrap();
+        assert!(waits(&scheduler, "queued").await);
+        let review = scheduler.register_kind(
+            Kind::Review,
+            "review".into(),
+            "queued".into(),
+            target.clone(),
+            Some("queued"),
+        );
+        assert!(waits(&scheduler, "review").await);
+        drop(stream);
+        // Neither the next request of the same agent nor the earlier queued one.
+        assert!(waits(&scheduler, "streaming").await);
+        assert!(waits(&scheduler, "queued").await);
+        soon(scheduler.acquire("review", &cancel)).await.unwrap();
+        drop(review);
+        soon(scheduler.acquire("queued", &cancel)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_owner_serving_a_scope_request_still_gets_its_own_review() {
+        let scheduler = Arc::new(Scheduler::default());
+        let (target, cancel) = (one_slot(), CancellationToken::new());
+        let _owner = scheduler.register("owner".into(), "owner".into(), target.clone(), None);
+        let _child = scheduler.register(
+            "child".into(),
+            "child".into(),
+            target.clone(),
+            Some("owner"),
+        );
+        let review = scheduler.register_kind(
+            Kind::Review,
+            "review".into(),
+            "owner".into(),
+            target.clone(),
+            Some("owner"),
+        );
+        scheduler.prioritize_owner("owner");
+        soon(scheduler.acquire("review", &cancel)).await.unwrap();
+        drop(review);
+        soon(scheduler.acquire("owner", &cancel)).await.unwrap();
+        scheduler.release_owner("owner");
+    }
+
+    #[tokio::test]
+    async fn a_short_call_releases_its_slot_while_it_runs_tools() {
+        let scheduler = Arc::new(Scheduler::default());
+        let (target, cancel) = (one_slot(), CancellationToken::new());
+        let fork = scheduler.register_kind(
+            Kind::Short,
+            "fork".into(),
+            "fork".into(),
+            target.clone(),
+            None,
+        );
+        soon(scheduler.acquire("fork", &cancel)).await.unwrap();
+        let review = scheduler.register_kind(
+            Kind::Review,
+            "review".into(),
+            "fork".into(),
+            target.clone(),
+            None,
+        );
+        assert!(waits(&scheduler, "review").await);
+        let work = async {
+            soon(scheduler.acquire("review", &cancel)).await.unwrap();
+            drop(review);
+        };
+        soon(fork.released_while(&cancel, work)).await.unwrap();
+        soon(scheduler.acquire("fork", &cancel)).await.unwrap();
     }
 }

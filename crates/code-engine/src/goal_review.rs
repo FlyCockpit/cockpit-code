@@ -77,9 +77,17 @@ pub(crate) async fn panel(
             if args["nextStep"].as_str().is_some_and(|s|s.chars().count()>4096) {return Err("nextStep exceeds 4096 characters".into());}
             *sink.lock().unwrap()=Some(args);Ok(json!({"recorded":true}))
         })};
+        let slot = Arc::new(
+            state
+                .control
+                .scheduler
+                .short_named(&state.agent_id, &review_id, &model, cancel)
+                .await?,
+        );
         let reader = ReadOnly::new(state.cwd.clone())
             .with_outputs(state.control.outputs_dir())
             .with_checks(CheckAccess {
+                slot,
                 gate: state.gate.clone(),
                 checks: contract
                     .criteria()
@@ -124,11 +132,6 @@ pub(crate) async fn panel(
             purpose: "goal_review".into(),
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let _slot = state
-            .control
-            .scheduler
-            .short_named(&state.agent_id, &review_id, &model, cancel)
-            .await?;
         let outcome = {
             let task = ForkTask::GoalReview {
                 reader: Box::new(reader),

@@ -1,6 +1,8 @@
 //! Session-only policy and no-history model safety gate, lifted from Cockpit with DB/redaction removed.
 pub mod classify;
 #[cfg(test)]
+mod review_tests;
+#[cfg(test)]
 mod tests;
 use crate::{
     Control,
@@ -84,7 +86,7 @@ pub(crate) struct SessionGate {
     config: Arc<Mutex<ConfigStore>>,
     grants: Mutex<BTreeSet<Grant>>,
     approval_queue: tokio::sync::Mutex<()>,
-    libraries: tokio::sync::Mutex<crate::reviewer::Libraries>,
+    libraries: Mutex<crate::reviewer::Libraries>,
     prechecks: Mutex<HashMap<String, (String, SafetyVerdict)>>,
     final_checks: Mutex<BTreeSet<String>>,
 }
@@ -139,7 +141,7 @@ impl SessionGate {
             config,
             grants: Mutex::default(),
             approval_queue: tokio::sync::Mutex::new(()),
-            libraries: tokio::sync::Mutex::new(crate::reviewer::Libraries::default()),
+            libraries: Mutex::default(),
             prechecks: Mutex::default(),
             final_checks: Mutex::default(),
         }
@@ -767,10 +769,9 @@ impl SessionGate {
                 "\n\nTrusted project reviewer guidance:\n{project}"
             ));
         }
-        let mut libraries = self.libraries.lock().await;
         let verdict: SafetyVerdict = serde_json::from_value(
             crate::reviewer::check(
-                &mut libraries,
+                &self.libraries,
                 &self.control,
                 &model,
                 &op.cwd,

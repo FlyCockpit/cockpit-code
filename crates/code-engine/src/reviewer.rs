@@ -10,12 +10,16 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
 pub(crate) struct Libraries(BTreeMap<String, Library>);
+#[derive(Clone)]
 struct Library {
+    /// Counts invalidations, so a review started before one cannot undo it.
+    version: u64,
     prompt: String,
     prompt_hash: String,
     guidance: Vec<(PathBuf, String)>,
@@ -54,7 +58,7 @@ fn guidance(cwd: &Path) -> Vec<(PathBuf, String)> {
 }
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn check(
-    libraries: &mut Libraries,
+    libraries: &Mutex<Libraries>,
     control: &Control,
     model: &Model,
     cwd: &Path,
@@ -78,15 +82,33 @@ pub(crate) async fn check(
     );
     let current_guidance = guidance(cwd);
     let prompt_hash = crate::hex::hex(&Sha256::digest(prompt.as_bytes()));
-    let library = libraries.0.entry(key).or_insert_with(|| Library {
-        prompt: prompt.into(),
-        prompt_hash: prompt_hash.clone(),
-        guidance: current_guidance.clone(),
-        references: vec![],
-    });
+    // A copy, so reviews run at the same time; what this one reads joins the
+    // shared library at the end.
+    let mut library = libraries
+        .lock()
+        .unwrap()
+        .0
+        .entry(key.clone())
+        .or_insert_with(|| Library {
+            version: 0,
+            prompt: prompt.into(),
+            prompt_hash: prompt_hash.clone(),
+            guidance: current_guidance.clone(),
+            references: vec![],
+        })
+        .clone();
     if library.guidance != current_guidance || library.references.iter().any(|r| !r.unchanged()) {
+        library.version += 1;
         library.references.clear();
         library.guidance = current_guidance;
+        if let Some(shared) = libraries.lock().unwrap().0.get_mut(&key) {
+            if shared.version < library.version {
+                *shared = library.clone();
+            } else {
+                // Another review replaced the stale library meanwhile.
+                library = shared.clone();
+            }
+        }
     }
     let mut history = vec![HistoryEvent::User {
         attachments: vec![],
@@ -192,11 +214,15 @@ pub(crate) async fn check(
         }
     }
     .await;
-    reader.extend_references(&mut library.references, |receipt| {
-        library
-            .guidance
-            .iter()
-            .any(|(path, _)| path == &receipt.path)
-    });
+    if let Some(shared) = libraries.lock().unwrap().0.get_mut(&key)
+        && shared.version == library.version
+    {
+        reader.extend_references(&mut shared.references, |receipt| {
+            library
+                .guidance
+                .iter()
+                .any(|(path, _)| path == &receipt.path)
+        });
+    }
     result
 }

@@ -173,10 +173,15 @@ impl Control {
         } else {
             format!("scope-aux:{}", request.agent_id)
         };
-        let _slot = self
-            .scheduler
-            .short_named(&owner, &display, model, cancel)
-            .await?;
+        let _slot = if request.kind == "safety" {
+            self.scheduler
+                .review(&owner, &display, model, cancel)
+                .await?
+        } else {
+            self.scheduler
+                .short_named(&owner, &display, model, cancel)
+                .await?
+        };
         self.check_owner()?;
         self.auxiliary_unscheduled(model, request, cancel).await
     }

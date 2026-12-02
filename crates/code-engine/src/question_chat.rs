@@ -579,10 +579,12 @@ async fn converse(
     record: &mut Record,
     cancel: &CancellationToken,
 ) -> Result<(), EngineError> {
-    let _slot = control
-        .scheduler
-        .short_named(&record.chat.asker, &record.chat.id, model, cancel)
-        .await?;
+    let slot = Arc::new(
+        control
+            .scheduler
+            .short_named(&record.chat.asker, &record.chat.id, model, cancel)
+            .await?,
+    );
     let weak = Arc::downgrade(control);
     let reader = ReadOnly::new(record.cwd.clone())
         .with_outputs(control.outputs_dir())
@@ -596,6 +598,7 @@ async fn converse(
                 .collect(),
         )
         .with_web(crate::read_only::WebAccess {
+            slot,
             gate: gate.clone(),
             config: config.clone(),
             blocked: Arc::new(move || {

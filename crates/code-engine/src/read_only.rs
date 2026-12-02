@@ -58,6 +58,8 @@ impl PermissionGate for Scope {
 /// Fork chats may use the web tools; they pass through the session's policy.
 #[derive(Clone)]
 pub(crate) struct WebAccess {
+    /// The chat's model slot, released while a web call waits for its review.
+    pub slot: Arc<crate::scheduler::Reservation>,
     pub gate: Arc<dyn PermissionGate>,
     pub config: Arc<Mutex<code_config::ConfigStore>>,
     pub blocked: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -162,8 +164,12 @@ impl ReadOnly {
         op.agent_id = web.agent_id.clone();
         op.breadcrumb = web.breadcrumb.clone();
         let config = web.config.lock().unwrap().config().web.clone();
-        crate::tools::web::execute(web.gate.as_ref(), op, &config, (web.blocked)(), cancel)
-            .await
+        web.slot
+            .released_while(
+                cancel,
+                crate::tools::web::execute(web.gate.as_ref(), op, &config, (web.blocked)(), cancel),
+            )
+            .await?
             .map(|output| crate::tools::cap(&output))
             .map_err(|e| EngineError::bad(format!("{e:#}")))
     }
@@ -354,8 +360,10 @@ impl ReadOnly {
                     } else if call.name == "goal_check" {
                         if let Some(checks) = &self.checks {
                             checks
-                                .run(&call.arguments, cancel)
+                                .slot
+                                .released_while(cancel, checks.run(&call.arguments, cancel))
                                 .await
+                                .and_then(|result| result)
                                 .map(|text| {
                                     serde_json::from_str(&text).unwrap_or(Value::String(text))
                                 })
@@ -410,6 +418,8 @@ impl Write for Capture {
 
 #[derive(Clone)]
 pub(crate) struct CheckAccess {
+    /// The reviewer's model slot, released while a check runs.
+    pub slot: Arc<crate::scheduler::Reservation>,
     pub checks: Vec<(String, crate::goal::CriterionCheck)>,
     pub gate: Arc<dyn PermissionGate>,
     pub tools: ToolBox,
