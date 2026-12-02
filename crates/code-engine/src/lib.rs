@@ -69,6 +69,7 @@ pub mod scopes;
 pub mod script;
 mod session_tools;
 pub mod sessions;
+mod setting_notices;
 mod skill_commands;
 mod spill;
 pub mod subscriptions;
@@ -558,7 +559,14 @@ impl Control {
         self.settings_batch(vec![(key.into(), value)])
     }
     fn settings_batch(&self, changes: Vec<(String, serde_json::Value)>) -> Result<(), EngineError> {
-        let result = self.journal.lock().unwrap().change_settings(changes);
+        let store = self.config.lock().unwrap().clone();
+        let result = self
+            .journal
+            .lock()
+            .unwrap()
+            .change_settings(changes, |settings, key| {
+                setting_notices::known(settings, &store, key)
+            });
         match result {
             Ok(envelopes) => {
                 *self.exclusive_policy.lock().unwrap() =
@@ -724,8 +732,10 @@ impl Session {
         if journal.settings.lsp_servers.is_none() {
             let resolved = lsp_defaults::resolve(&store.config().lsp, &cwd).servers;
             if journal.is_persisted() && !journal.read_only {
-                journal
-                    .change_settings(vec![("lspServers".into(), serde_json::json!(resolved))])?;
+                journal.change_settings(
+                    vec![("lspServers".into(), serde_json::json!(resolved))],
+                    |_, _| None,
+                )?;
             } else {
                 journal.settings.lsp_servers = Some(resolved);
             }
@@ -1066,21 +1076,6 @@ impl Session {
             &self.settings(),
             &self.config.lock().unwrap(),
         ));
-        let agents = self.agents();
-        for agent in agents.into_iter().filter(|a| !a.hidden()) {
-            let text = format!(
-                "MCP enabled servers changed to {}. MCP tools are available only through script as mcp.<server>.<tool>; use tools.search(query) or tools.describe(name).",
-                serde_json::json!(mcps)
-            );
-            self.control.commit(
-                &agent.agent_id,
-                HistoryEvent::Message {
-                    from: "mcp".into(),
-                    to: agent.agent_id.clone(),
-                    text,
-                },
-            )?;
-        }
         self.control.changed.notify_waiters();
         Ok(())
     }
@@ -1561,7 +1556,10 @@ fn freeze_strict_tools(journal: &mut Journal, snapshot: &ConfigStore) -> Result<
     }
     if strict != journal.settings.strict_tools {
         if journal.is_persisted() && !journal.read_only {
-            journal.change_settings(vec![("strictTools".into(), serde_json::json!(strict))])?;
+            journal.change_settings(
+                vec![("strictTools".into(), serde_json::json!(strict))],
+                |_, _| None,
+            )?;
         } else {
             journal.settings.strict_tools = strict;
         }
@@ -2339,6 +2337,7 @@ impl State {
     fn drain_mailbox(&self) -> Result<(), EngineError> {
         self.drain_local_commands()?;
         self.deliver_queue(false)?;
+        self.deliver_settings()?;
         let mut mail_since = self.control.mail_since.lock().unwrap();
         let messages = self
             .control

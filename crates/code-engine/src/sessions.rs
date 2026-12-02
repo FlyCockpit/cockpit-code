@@ -566,8 +566,24 @@ pub(crate) struct Journal {
     pub descendant_launches: BTreeMap<String, u64>,
     launches_seen: BTreeSet<String>,
     message_sequences: BTreeMap<(String, String), u64>,
+    /// The effective setting values each agent already knows.
+    settings_told: BTreeMap<String, BTreeMap<String, Value>>,
 }
 impl Journal {
+    /// The settings that `changed` (given the value `agent` knows) finds a new
+    /// effective value for.
+    pub(crate) fn setting_notices(
+        &self,
+        agent: &str,
+        changed: impl Fn(&SessionSettings, &str, &Value) -> Option<Value>,
+    ) -> Vec<(String, Value)> {
+        self.settings_told
+            .get(agent)
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, known)| Some((key.clone(), changed(&self.settings, key, known)?)))
+            .collect()
+    }
     /// The recorded parent chain above `id`, nearest first (excluding `id`).
     pub(crate) fn ancestors<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a str> {
         std::iter::successors(Some(id), |id| {
@@ -660,6 +676,7 @@ impl Journal {
             descendant_launches: BTreeMap::new(),
             launches_seen: BTreeSet::new(),
             message_sequences: BTreeMap::new(),
+            settings_told: BTreeMap::new(),
             guidance_selections: BTreeMap::new(),
             subscriptions: BTreeMap::new(),
             subscription_pending: BTreeMap::new(),
@@ -805,6 +822,7 @@ impl Journal {
                 descendant_launches: BTreeMap::new(),
                 launches_seen: BTreeSet::new(),
                 message_sequences: BTreeMap::new(),
+                settings_told: BTreeMap::new(),
                 guidance_selections: BTreeMap::new(),
                 subscriptions: BTreeMap::new(),
                 subscription_pending: BTreeMap::new(),
@@ -1469,7 +1487,7 @@ impl Journal {
                     .or_default()
                     .push_back(format!("Message from {from}: {text}"));
             }
-            HistoryEvent::SettingChange { key, value } => {
+            HistoryEvent::SettingChange { key, value, before } => {
                 let mut settings = serde_json::to_value(&self.settings).unwrap();
                 settings[key] = value.clone();
                 if let Ok(settings) = serde_json::from_value(settings) {
@@ -1479,25 +1497,32 @@ impl Journal {
                     {
                         root.model = self.settings.model.clone();
                     }
-                    // Capability policy is shared by the whole tree. Deliver at
-                    // each agent's next model boundary, after its tool results.
-                    let recipients =
-                        if matches!(key.as_str(), "mode" | "safetyModel" | "mcps" | "exclusive") {
-                            self.agents
-                                .values()
-                                .filter(|a| !a.hidden())
-                                .map(|a| a.agent_id.clone())
-                                .collect::<Vec<_>>()
-                        } else {
-                            vec!["root".into()]
-                        };
-                    for recipient in recipients {
-                        self.mailbox
-                            .entry(recipient)
+                }
+                if let Some(before) = before {
+                    // Capability policy is shared by the whole tree. Replay loads
+                    // every agent record up front, so recipients are the agents
+                    // already active here; later ones start from the new value.
+                    let shared =
+                        matches!(key.as_str(), "mode" | "safetyModel" | "mcps" | "exclusive");
+                    for agent in self.agents.values().filter(|a| {
+                        a.agent_id == "root"
+                            || (shared
+                                && !a.hidden()
+                                && self.agent_activity.contains_key(&a.agent_id))
+                    }) {
+                        self.settings_told
+                            .entry(agent.agent_id.clone())
                             .or_default()
-                            .push_back(format!("Session setting {key} changed to {value}"));
+                            .entry(key.clone())
+                            .or_insert_with(|| before.clone());
                     }
                 }
+            }
+            HistoryEvent::SettingNoticed { key, value } => {
+                self.settings_told
+                    .entry(agent.into())
+                    .or_default()
+                    .insert(key.clone(), value.clone());
             }
             HistoryEvent::SystemReminder { text } => {
                 if let Some(queue) = self.local_commands.get_mut(agent)
@@ -1518,7 +1543,13 @@ impl Journal {
             _ => {}
         }
     }
-    pub fn change_settings(&mut self, changes: Vec<(String, Value)>) -> Result<Vec<EventEnvelope>> {
+    /// `before` gives a setting's value as agents know it from the current
+    /// settings; None keeps the key out of their notices.
+    pub fn change_settings(
+        &mut self,
+        changes: Vec<(String, Value)>,
+        before: impl Fn(&SessionSettings, &str) -> Option<Value>,
+    ) -> Result<Vec<EventEnvelope>> {
         let mut proposed = serde_json::to_value(&self.settings).map_err(bad)?;
         for (key, value) in &changes {
             if key == "systemPrompt" {
@@ -1536,6 +1567,7 @@ impl Journal {
         let mut envelopes = vec![];
         let mut bytes = vec![];
         for (key, value) in changes {
+            let before = before(&self.settings, &key);
             self.sequence += 1;
             let envelope = EventEnvelope {
                 version: 1,
@@ -1546,7 +1578,7 @@ impl Journal {
                 attempt_id: self.attempt_id.clone(),
                 sequence: self.sequence,
                 ts: now(),
-                event: HistoryEvent::SettingChange { key, value },
+                event: HistoryEvent::SettingChange { key, value, before },
             };
             serde_json::to_writer(&mut bytes, &envelope).map_err(bad)?;
             bytes.push(b'\n');
@@ -2008,10 +2040,13 @@ mod tests {
         let mut loaded = Journal::load(&store, &id, false).unwrap();
 
         loaded
-            .change_settings(vec![
-                ("model".into(), Value::String("test/model".into())),
-                ("effort".into(), Value::String("high".into())),
-            ])
+            .change_settings(
+                vec![
+                    ("model".into(), Value::String("test/model".into())),
+                    ("effort".into(), Value::String("high".into())),
+                ],
+                |_, _| None,
+            )
             .unwrap();
         let contexts = read_contexts(&loaded.dir).unwrap();
         assert_eq!(contexts["root"][&1].len(), 3);

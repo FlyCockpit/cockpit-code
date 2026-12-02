@@ -300,6 +300,19 @@ pub enum HistoryEvent {
     SettingChange {
         key: String,
         value: Value,
+        /// The effective value before the change (null is one too); absent
+        /// when no agent is told.
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        before: Option<Value>,
+    },
+    /// The owning agent was told this effective setting value.
+    SettingNoticed {
+        key: String,
+        value: Value,
     },
     TitleChange {
         title: String,
@@ -354,6 +367,10 @@ pub struct AgentExecution {
     pub remaining_depth: Option<usize>,
     pub task: String,
     pub background: bool,
+}
+/// Keeps an explicit null apart from an absent field.
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 fn launch_identity<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     let id = String::deserialize(deserializer)?;
@@ -653,7 +670,10 @@ pub fn reduce(history: &mut Vec<HistoryEvent>, event: &HistoryEvent) {
         HistoryEvent::SubscriptionNotice { text, .. } => {
             history.push(HistoryEvent::SystemReminder { text: text.clone() })
         }
-        HistoryEvent::AgentRequest { .. } | HistoryEvent::CompactionDraftRejected { .. } => {}
+        HistoryEvent::AgentRequest { .. }
+        | HistoryEvent::CompactionDraftRejected { .. }
+        | HistoryEvent::SettingChange { .. }
+        | HistoryEvent::SettingNoticed { .. } => {}
         HistoryEvent::ThinkingUpdate {
             assistant,
             call_id,
