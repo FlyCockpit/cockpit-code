@@ -25,6 +25,22 @@ struct Library {
     guidance: Vec<(PathBuf, String)>,
     references: Vec<Receipt>,
 }
+impl Libraries {
+    /// Empties the stale `library` a review holds, and the shared one unless
+    /// another review did meanwhile. What was read since then stays there for
+    /// later reviews: this one has not checked it.
+    fn invalidate(&mut self, key: &str, library: &mut Library) {
+        library.references.clear();
+        library.version += 1;
+        if let Some(shared) = self.0.get_mut(key) {
+            if shared.version < library.version {
+                *shared = library.clone();
+            } else {
+                library.version = shared.version;
+            }
+        }
+    }
+}
 fn guidance(cwd: &Path) -> Vec<(PathBuf, String)> {
     let mut paths = Vec::new();
     if let Some(root) = cwd.ancestors().find(|p| p.join(".git").exists()) {
@@ -130,16 +146,7 @@ pub(crate) async fn check(
         return Err(EngineError::cancelled());
     }
     if stale {
-        library.version += 1;
-        library.references.clear();
-        if let Some(shared) = libraries.lock().unwrap().0.get_mut(&key) {
-            if shared.version < library.version {
-                *shared = library.clone();
-            } else {
-                // Another review replaced the stale library meanwhile.
-                library = shared.clone();
-            }
-        }
+        libraries.lock().unwrap().invalidate(&key, &mut library);
     }
     let mut history = vec![HistoryEvent::User {
         attachments: vec![],
@@ -270,4 +277,38 @@ pub(crate) async fn check(
         });
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_review_never_adopts_references_it_has_not_checked() {
+        let receipt = |content: &str| Receipt {
+            path: "script".into(),
+            hash: content.into(),
+            args: json!({"path":"script"}),
+            output: content.into(),
+        };
+        let library = Library {
+            version: 0,
+            prompt: "p".into(),
+            prompt_hash: "h".into(),
+            guidance: vec![],
+            references: vec![receipt("S0")],
+        };
+        let mut libraries = Libraries(BTreeMap::from([("k".into(), library.clone())]));
+        // Both hold S0, which is stale.
+        let (mut a, mut b) = (library.clone(), library);
+        libraries.invalidate("k", &mut a);
+        assert!(a.references.is_empty() && libraries.0["k"].references.is_empty());
+        // A reads S1, which is stale too before B gets here.
+        libraries.0.get_mut("k").unwrap().references = vec![receipt("S1")];
+        libraries.invalidate("k", &mut b);
+        assert!(b.references.is_empty());
+        // Later reviews check it; what B reads joins it.
+        assert_eq!(libraries.0["k"].references.len(), 1);
+        assert_eq!(b.version, libraries.0["k"].version);
+    }
 }
