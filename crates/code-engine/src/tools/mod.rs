@@ -4,6 +4,7 @@ mod data_syntax;
 mod edit_match;
 pub(crate) mod elision;
 pub(crate) mod generate;
+pub(crate) mod ignore_files;
 pub(crate) mod lsp;
 pub(crate) mod media;
 mod own_changes;
@@ -1231,6 +1232,7 @@ impl ToolBox {
             };
             if !entry.file_type().is_some_and(|t| t.is_file()) {
                 continue;
+        let refused = ignore_files::guard(&mut walk, &root)?;
             }
             let path = entry.path();
             let rel = path.strip_prefix(&root).unwrap_or(path);
@@ -1287,6 +1289,12 @@ impl ToolBox {
         &self,
         call_id: &str,
         args: &Value,
+        errors.extend(refused.lock().unwrap().iter().map(|file| {
+            format!(
+                "{}: ignore file is not a small regular file; its directory was skipped",
+                file.display()
+            )
+        }));
         cancel: &CancellationToken,
         job: Arc<crate::jobs::JobHandle>,
     ) -> Result<String> {

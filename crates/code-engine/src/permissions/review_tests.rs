@@ -1031,3 +1031,109 @@ async fn a_guidance_fifo_cannot_hang_a_review() {
     assert_eq!(s.reviews(), 0);
     s.session.shutdown().await.unwrap();
 }
+
+/// Runs `work` on its own thread: one that blocks cannot be cancelled.
+fn in_time<T: Send + 'static>(what: &str, work: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(work()));
+    rx.recv_timeout(Duration::from_secs(20))
+        .unwrap_or_else(|_| panic!("{what} hung"))
+}
+
+fn mkfifo(path: &Path) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let made = std::process::Command::new("mkfifo").arg(path).status();
+    assert!(made.unwrap().success());
+}
+
+#[test]
+fn an_ignore_file_that_blocks_cannot_hang_a_proof() {
+    let (_temp, root, cwd) = layout();
+    std::fs::create_dir_all(root.join("b")).unwrap();
+    std::fs::write(root.join("b/.gitignore"), "x\n").unwrap();
+    assert!(shell_is_proven("rg needle ../b", &cwd, &root));
+    for (name, setup) in [
+        ("b/.ignore", None),
+        ("b/.gitignore", None),
+        ("b/deep/er/.ignore", None),
+        ("b/.git/info/exclude", None),
+        (".ignore", None),
+        // A linked worktree's files.
+        ("gd/commondir", Some((".git", "gitdir: ROOT/gd\n"))),
+        (
+            "common/info/exclude",
+            Some(("../gd/commondir", "ROOT/common\n")),
+        ),
+        (
+            "common/info/exclude",
+            Some(("../gd/commondir", "../common\n")),
+        ),
+    ] {
+        let (temp, root, cwd) = layout();
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        mkfifo(&root.join(name));
+        if let Some((file, text)) = setup {
+            std::fs::create_dir_all(root.join("gd")).unwrap();
+            for (file, text) in [(".git", "gitdir: ROOT/gd\n"), (file, text)] {
+                let text = text.replace("ROOT", root.to_str().unwrap());
+                std::fs::write(root.join("b").join(file), text).unwrap();
+            }
+        }
+        let proven = in_time(name, move || {
+            let _temp = temp;
+            shell_is_proven("rg needle ../b", &cwd, &root)
+        });
+        assert!(!proven, "{name}");
+    }
+    // A linked worktree's files are found through links and odd later bytes.
+    let (temp, root, cwd) = layout();
+    std::fs::create_dir_all(root.join("b")).unwrap();
+    mkfifo(&root.join("gd/commondir"));
+    let mut text = format!("gitdir: {}/gd\n", root.display()).into_bytes();
+    text.push(0xff);
+    std::fs::write(root.join("dotgit"), text).unwrap();
+    std::os::unix::fs::symlink(root.join("dotgit"), root.join("b/.git")).unwrap();
+    assert!(!in_time("a linked .git", move || {
+        let _temp = temp;
+        shell_is_proven("rg needle ../b", &cwd, &root)
+    }));
+    // One that never ends cannot hang it either.
+    let (_temp, root, cwd) = layout();
+    std::fs::create_dir_all(root.join("b")).unwrap();
+    std::os::unix::fs::symlink("/dev/zero", root.join("b/.ignore")).unwrap();
+    assert!(!in_time("/dev/zero", move || {
+        shell_is_proven("rg needle ../b", &cwd, &root)
+    }));
+}
+
+#[test]
+fn an_ignore_file_that_blocks_cannot_hang_a_search() {
+    in_time("a search", || {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let s = Reviewed::new(Setup::default());
+            let tools = s.agent("child", "a");
+            std::fs::create_dir_all(s.root.join("b/deep")).unwrap();
+            mkfifo(&s.root.join("b/deep/.ignore"));
+            let arguments = json!({"pattern":"bee", "path":s.root.join("b")});
+            let out = run(&tools, "grep", arguments.clone()).await;
+            assert!(out.output.contains("b.txt:1:"), "{}", out.output);
+            assert!(
+                out.output.contains("directory was skipped"),
+                "{}",
+                out.output
+            );
+            // The proof failed, so it was reviewed.
+            assert_eq!(s.reviews(), 1);
+            mkfifo(&s.root.join("b/.ignore"));
+            let out = run(&tools, "grep", arguments).await;
+            assert!(out.is_error, "{}", out.output);
+            assert!(
+                out.output.contains("not a small regular file"),
+                "{}",
+                out.output
+            );
+            s.session.shutdown().await.unwrap();
+        });
+    });
+}

@@ -61,6 +61,7 @@ fn names_credential(op: &PreparedOperation) -> bool {
 /// What the grep tool walks: it prints contents.
 fn searches_no_credentials(path: &Path) -> bool {
     no_credentials_below(
+        path,
         ignore::WalkBuilder::new(path)
             .hidden(true)
             .require_git(false),
@@ -395,7 +396,10 @@ fn plain_repository(
     if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 64 * 1024) {
         return false;
     }
-    let Ok(config) = std::fs::read_to_string(&path) else {
+    let Some(config) = crate::tools::read_bytes(&path)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+    else {
         return false;
     };
     let mut keys: Option<&[&str]> = None;
@@ -432,16 +436,20 @@ fn search_is_clean(c: &classify::SimpleCommandInfo, cwd: &Path, agent_cwd: &Path
                 .filter_map(|arg| resolver.resolve_literal(arg).ok()),
         )
         .filter(|path| !path.starts_with(agent_cwd) && path.is_dir())
-        .all(|path| no_credentials_below(&mut ignore::WalkBuilder::new(path)))
+        .all(|path| no_credentials_below(&path, &mut ignore::WalkBuilder::new(&path)))
 }
 
-fn no_credentials_below(walk: &mut ignore::WalkBuilder) -> bool {
+fn no_credentials_below(root: &Path, walk: &mut ignore::WalkBuilder) -> bool {
+    let Ok(refused) = crate::tools::ignore_files::guard(walk, root) else {
+        return false;
+    };
     walk.build()
         .take(MAX_WALK + 1)
         .enumerate()
         .all(|(index, entry)| {
             index < MAX_WALK && entry.is_ok_and(|entry| !credential_path(entry.path()))
         })
+        && refused.lock().unwrap().is_empty()
 }
 
 /// Options that only select or format output, beyond the shared allowlist.
