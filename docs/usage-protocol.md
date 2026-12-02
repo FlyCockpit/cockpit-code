@@ -56,7 +56,7 @@ usage is committed; startup also recovers them from durable usage records. They 
 single-limit fields (`id`, `label`, `usedPercent`, `used`, `limit`, `unit`,
 `resetsAt`). Limits merge by ID, preserving other windows and account metadata.
 The greatest used percentage across windows and any budget is the tightest limit
-for a badge and for `models` headroom. An unconfigured reader has no quota limit;
+for a badge and for `models` headroom. Without a configured reader only quota events give a limit;
 a configured reader with no usable result has unknown quota headroom.
 
 ## Soft budgets and model selection

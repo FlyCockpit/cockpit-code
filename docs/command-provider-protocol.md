@@ -116,7 +116,7 @@ Set `output: jsonl`. Every stdout line is a JSON object with `type`:
 | --- | --- |
 | `start` | `model` (requested key), optional `providerConversationId` |
 | `text` | `delta` |
-| `reasoning` | Optional `delta` string, optional opaque `details` array, optional `summary` metadata |
+| `reasoning` | Optional `delta` string, optional opaque `details` array |
 | `tool_call` | Unique nonempty `id`, offered `name`, object `arguments` |
 | `usage` | `inputTokens`, `outputTokens`, optional `cacheReadTokens`, `cacheWriteTokens`, `reasoningTokens`, `contextUsed`, `contextWindow`, `costUsd` |
 | `quota` | Optional `usedPercent`, `remaining`, `resetsAt`, `label` |
@@ -191,8 +191,7 @@ The wrapper must save its own successful assistant reply before exiting. Use
 Hidden forks, titles and `selfEvaluateWrites` are disabled with latest history,
 and the model description carries a warning. Context uses both reported
 `contextUsed` and `contextWindow`; otherwise its source is `unknown`, with no
-local context-limit guess. The current TUI drops the source flag and retains its
-previous window; showing an explicit unknown meter needs TUI integration.
+local context-limit guess; the TUI then shows `ctx ?`.
 
 Command providers run any number of processes at once, like every other provider
 type. `maxConcurrentContexts` is an opt-in limit: on the provider it caps all its
@@ -269,5 +268,5 @@ no stdout). Binary output is never decoded as assistant text. The engine writes
 the destination atomically without overwriting an existing file, under the usual
 write approval rules. Usage events/trailers use the ordinary protocol. Command
 output paths default to PNG, WAV, and MP4 by kind; recognized file signatures set
-the returned MIME type and final asset extension (unknown data uses octet-stream
-and .bin). Reference inputs are capability-gated.
+the returned MIME type and, without an explicit `outPath`, the asset's extension
+(unknown data uses octet-stream and .bin). Reference inputs are capability-gated.

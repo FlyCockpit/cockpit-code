@@ -12,10 +12,10 @@ in [config-json.md](config-json.md).
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `type` | `anthropic` \| `openai-chat` \| `openai-responses` \| `strictTools` | bool | Responses true, other dialects false | Per-model override supported. Frozen for the session; command toolsFile includes a strict hint. |
+| `type` | `anthropic` \| `openai-chat` \| `openai-responses` \| `command` | required | API dialect. Never autodetected; use `cockpit-code doctor --probe <id>` for a suggestion. |
+| `strictTools` | bool | `openai-responses` true, others false | Per-model override supported. Frozen for the session; a command provider's `toolsFile` includes a strict hint. |
 | `usage` | `{argv,ttlSecs}` | none | All provider types: background cockpit-code.usage/1 account reader; TTL defaults to 300 seconds. |
 | `budget` | `{usd,period}` | none | Positive USD, UTC day/week/month; advisory warnings at 80%/100%, never blocks calls. |
-| `command` | required | API dialect. Never autodetected; use `cockpit-code doctor --probe <id>` for a suggestion. |
 | `label` | string | id | Shown in `/model`. |
 | `baseUrl` | string | required for HTTP types | `${VAR}` allowed. Prefix before `/v1/messages`, `/chat/completions` or `/responses`. |
 | `headers` | object | `{}` | `${VAR}` allowed. Put credentials here: `"Authorization": "Bearer ${KEY}"` or `"x-api-key": "${KEY}"`. |
@@ -36,7 +36,7 @@ in [config-json.md](config-json.md).
 | `label` | string | key | |
 | `description` | string | `""` | One line: strengths, speed/cost, when to use. Agents choose subagent models from it. |
 | `contextWindow` | int | unknown | Tokens. Drives the context meter and compaction. |
-| `maxOutputTokens` | int | wire default | Must be positive. Reserved from the context window for output. |
+| `maxOutputTokens` | int | 8192 | Must be positive. Reserved from the context window for output. |
 | `reasoning.efforts` | string[] | `[]` | The vendor's own effort names, e.g. `["low","medium","high","xhigh"]`. |
 | `reasoning.default` | string | none | Must be one of `efforts`. |
 | `reasoning.normalized` | object | `{}` | Common scale (`low`, `medium`, `high`, `max`) → vendor name, e.g. `{"max": "xhigh"}`. |
@@ -56,6 +56,8 @@ in [config-json.md](config-json.md).
 | `reportedCost` | object | provider's | Overrides the provider's locator. |
 | `benchmarks` | object | `{}` | Benchmark key → number. Register keys in `config.json` `benchmarks`. |
 | `compactAt` | number 0..1 | 0.8 | Subagent autocompaction threshold. |
+| `rootCompactSuggestAt` | number (0, 1] | provider's, else 0.75 | Part of the context window at which root is told it may suggest `/compact`; reaching it only suggests (an overflow or idle compaction is separate). Also a provider field. |
+| `fallback` | string[] | `[]` | Ordered `provider/model` backups for the current turn after a network, unavailable or billing error. One that is not allowed, cannot read the inputs or is too small for the context is skipped; a billing error skips its whole provider. |
 | `selfEvaluateWrites` | positive int | `1` (off) | N > 1: for each `write`/`edit` this model proposes, N candidates are generated in hidden forks sharing the author's cache and an evaluator picks one. Costs extra requests; past `permissions.reviewTimeoutSecs` the original is kept. |
 | `maxConcurrentContexts` | positive int | unlimited | Caps this model only. It never raises the provider's limit; when both are set, both apply. |
 | `imageRequest` | `modalities` \| `tool` | `modalities` | Media models only: how `generate` asks for an image. `modalities` sends `{"modalities": ["image", "text"]}` (models with native image output, e.g. via OpenRouter); `tool` sends `{"tools": [{"type": "image_generation"}]}` (OpenAI's own API). |
@@ -76,7 +78,7 @@ Cost precedence: reported cost, then `tokens × cost` rates, else unknown (total
 
 - **Chat (root) model:** any enabled model with `text` in `capabilities.output`.
 - **Subagent model:** provider enabled, provider and model `allowInSubagents` not false, not toggled off in `/model`, and `capabilities.output` exactly `["text"]`.
-- **Media model:** any `image`, `video` or `audio` in `capabilities.output`. Never a subagent model. Reachable through the `generate` tool, which is offered only when at least one enabled model outputs media. Supported wires: `openai-responses` and `openai-chat` (see `imageRequest`), and command providers that write `{outputFile}`.
+- **Media model:** any `image`, `video` or `audio` in `capabilities.output`. Never a subagent model (with `text` too, it can still be the chat model). Reachable through the `generate` tool, which is offered only when at least one enabled model outputs media. Supported wires: `openai-responses` and `openai-chat` (see `imageRequest`), and command providers that write `{outputFile}`.
 
 Media model example (OpenRouter as the documented example):
 
@@ -102,9 +104,9 @@ If unsure, write one model, run `cockpit-code doctor --probe <id>`, and use a su
 
 Media budget: when the images and other media in a request exceed 4 MiB as base64 (or
 what leaves the whole request under 5 MiB), the older ones are replaced for good by a note
-with their name and time (the newest three stay if they fit half of that). A request rejected as too large (HTTP 413, or a command provider's
+with their name and time. What stays is the newest three if they fit half of that, at least the newest one, and whatever the model has not seen yet. A request rejected as too large (HTTP 413, or a command provider's
 `context_overflow`) loses its older media, then is compacted, and is sent again in the same
-turn; the provider's limit shrinks for the rest of the process. Compaction keeps no media.
+turn; the session then keeps later requests to that provider smaller. Compaction keeps no media.
 Each image that enters a context is described once in the background by the agent's model
 (usage kind `describe`, on slots no agent needs); that description is what replaces it later.
 

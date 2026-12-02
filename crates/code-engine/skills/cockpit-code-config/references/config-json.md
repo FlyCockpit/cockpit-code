@@ -1,6 +1,6 @@
 # config.json
 
-Every key is optional. Unknown keys are ignored. A syntax error in `config.json` stops cockpit-code from starting (provider and MCP files fail individually instead), so validate with `cockpit-code doctor` after editing.
+Every key is optional. Unknown keys are ignored, except inside `tools` and `helperModels`, where they are errors. A syntax error in `config.json` stops cockpit-code from starting (provider and MCP files fail individually instead), so validate with `cockpit-code doctor` after editing.
 
 ```json
 {
@@ -28,33 +28,45 @@ Every key is optional. Unknown keys are ignored. A syntax error in `config.json`
 | Key | Default | Notes |
 |---|---|---|
 | `defaultModel` | none | `provider/model` for new sessions. Ctrl+D in the TUI's `/model` writes it here, leaving the rest of the file as it is. |
+| `tools.profile` | `full` | `full` \| `core`: which tools are native (see below). Nothing else goes in this object; per-tool overrides live in `tools.json`. |
 | `permissions.mode` | `manual` | `manual` \| `auto` \| `unattended` \| `yolo`. |
 | `permissions.autoModel` | none | Safety sidecar for `auto`/`unattended`; must take and produce text. Ctrl+D in the TUI's `/model safety` writes it here. A command provider's model that is not in its model list yet is discovered in the background ("Discovering safety model…"); only gated calls wait for it. If discovery fails or does not list it, `auto` offers Retry, another safety model for this session, or manual approvals, and `unattended` refuses the call with the reason. The session never switches its safety model or mode by itself. |
 | `permissions.autoVariations` | `3` | Candidates generated when the sidecar answers "improve". |
 | `permissions.reviewTimeoutSecs` | `60` | 1–3600. Deadline of one safety review, including waits for project guidance trust, a model slot and (only in `unattended`) the discovery of the safety model, and of the "improve" selection after it. A `selfEvaluateWrites` selection has the same deadline of its own. On timeout `auto` asks you and `unattended` refuses the call with "safety review timed out after 60s"; a timed-out selection keeps the original. |
 | (not configurable) | | In `auto`/`unattended`, `read`, `grep` and `glob` inside the session root and shell lists of simple read-only commands (`cd DIR; head f`, `git log \| head`) there need no review unless a path looks like a credential. Other reads are reviewed; one judged safe covers that tool in that directory for the session, never hidden or credential files. |
-| `permissions.prompts.toolCall` / `.writeEdit` | built-in | Markdown files replacing the safety prompts; relative to `CONFIG`. |
+| `permissions.prompts.toolCall`, `permissions.prompts.writeEdit` | built-in | Markdown files replacing the safety prompts; relative to `CONFIG`. |
+| `permissions.reviewerGuidance` | none | Text, or a Markdown file relative to `CONFIG`, appended to both safety prompts (see below). |
 | `subagents.mode` | `"tree"` | `subagents` is an object; mode is `"tree"` or `"flat"`. |
 | `subagents.maxDepth` | `null` (unlimited) | |
 | `subagents.maxConcurrentChildren` | `4` | Per parent. Further `task` calls in the same response wait for a slot while a foreground sibling runs. |
 | `subagents.maxTotalAgents` | `null` | Live agents across the tree. |
 | `script.cpuSecs`, `script.maxCalls` | `10`, `1000` | Limits for the `script` tool. |
 | `edit.fuzzyFallback` | `true` | When `old_string` is not in the file exactly, `edit` may match similar text (whitespace, indentation, escapes, close blocks). A non-exact result names its match stage and shows the text it replaced, capped at 3 KiB. `false` requires an exact match for every edit; a single call can ask for that with the tool argument `exact: true`. |
-| `helperModels.image` / `.audio` / `.video` / `.pdf` / `.file` | none | `provider/model` that reads this input type for a model whose `capabilities.input` lacks it. Attachments, `read_image` and `read_video` files then reach the active model as the helper's text report, labelled as such, for the rest of the session. Counted in usage (kind `helper`); refused in exclusive mode unless it is the exclusive model. Without a helper the request fails and names the key. `file` is any other binary. `cockpit-code doctor` lists and checks them. |
+| `helperModels.image`, `helperModels.audio`, `helperModels.video`, `helperModels.pdf`, `helperModels.file` | none | `provider/model` that reads this input type for a model whose `capabilities.input` lacks it. Attachments, `read_image` and `read_video` files then reach the active model as the helper's text report, labelled as such, for the rest of the session. Counted in usage (kind `helper`); refused in exclusive mode unless it is the exclusive model. Without a helper the request fails and names the key. `file` is any other binary. `cockpit-code doctor` lists and checks them. |
 | `generate.maxOutputBytes` | `4294967296` (4 GiB) | Hard ceiling per `generate` output (raw provider response, decoded media, command `outputFile`). Output stays in memory up to 64 MiB (response) / 256 MiB (decoded media), then spills to a private temp file under the session directory; exceeding the ceiling fails the call. |
-| `benchmarks` | `{}` | Key → `{label, unit?, higherIsBetter}` (`higherIsBetter` defaults to true). Register every benchmark key used in provider files so `models rank` sorts the right way. |
-| `web.provider` | none | `firecrawl` \| `tinyfish`. Without it `web_search` is not offered to agents and `web_fetch` does a plain HTTP GET (no JavaScript; text, HTML, XML or JSON; redirects are returned, not followed). Read when an agent starts and then fixed for it; start a new session after setting it. `cockpit-code doctor` shows whether search is on. |
+| `guidance.enabled`, `guidance.model`, `guidance.maxItems` | `false`, the author's model, `5` | After a successful write or edit, the selector model adds at most `maxItems` (1–5) fitting items from the guidance library (built-in, `CONFIG/guidance/`, trusted `.cockpit-code/guidance/`). |
+| `subscribe` | `[]` | Directories (at most 32, relative to the session directory) whose changes the root agent of a new session hears about. |
+| `sharedPaths` | `target/`, `node_modules/`, `.git/` and common lock files | Globs inside the session directory that any agent may write without asking the owner of the write scope; permissions still apply. Setting it replaces the list. |
+| `benchmarks.<key>.label`, `benchmarks.<key>.unit`, `benchmarks.<key>.higherIsBetter` | none; `higherIsBetter` true | `label` is required. Register every benchmark key used in provider files so `models rank` sorts the right way. |
+| `web.provider` | none | `firecrawl` \| `tinyfish`. Without it `web_search` is not offered to agents and `web_fetch` does a plain HTTP GET (no JavaScript; text, HTML, XML or JSON; redirects are returned, not followed). Whether an agent has `web_search` is fixed when it starts, so start a new session after setting this; a changed provider, key or URL applies to the next call. `cockpit-code doctor` shows whether search is on. |
 | `web.apiKey` | none | Must be exactly one `${VAR}` reference such as `"${FIRECRAWL_API_KEY}"`; a literal key is a config error. Expanded when a web tool runs. |
 | `web.baseUrl` | provider default | Self-hosted Firecrawl, or a proxy. For TinyFish it replaces both hosts (`{baseUrl}/search`, `{baseUrl}/fetch`). |
 | `systemPrompt` | `CONFIG/system.md` if present | Markdown file replacing the built-in system prompt. |
-| `skillsDirs` | `["~/.agents/skills", "./.agents/skills"]` | |
-| `theme` | `auto` | |
+| `skillsDirs` | `["~/.agents/skills", "./.agents/skills"]` | Not read: skills always come from `~/.agents/skills` and `.agents/skills` in the working directory. |
+| `theme` | `auto` | TUI: `light`, `dark`, or `auto` (the terminal's background). |
+| `attention` | `bell` | TUI signal when a prompt waits or a turn ends: `bell` (the terminal bell and a title marker), `desktop` (also an OSC 9 / OSC 777 notification) or `off`. |
 | `mouse` | `true` | TUI mouse capture. |
 | `vim` | `false` | TUI composer vim mode. |
-| `pasteCollapseLines` | `8` | |
+| `pasteCollapseLines` | `8` | TUI: a paste of at least this many lines (or over 800 characters) becomes a chip. |
 | `modelSwitchWarnMinutes` | `60` | 0 turns the warm-cache warning off. |
 | `queueDefault` | `next-turn` | `next-turn` \| `steer` \| `interrupt`. A message sent while foreground `task` calls run, or while root is in `jobs wait`, is queued as `steer` instead of `next-turn`. |
 | `steerBackgroundSecs`, `steerMinWaitSecs` | `60`, `15` | When a steer backgrounds a running foreground call. Root's `task` calls move at once. |
+| `lsp.afterWrite`, `lsp.afterWriteMs` | `errors+warnings`, `1500` | Diagnostics after a write (see below). |
+| `lsp.<name>.enabled`, `lsp.<name>.command`, `lsp.<name>.args`, `lsp.<name>.fileGlobs`, `lsp.<name>.rootMarkers` | shipped servers | Override or add a language server (see below). |
+| `goal.limits.maxUsd`, `goal.limits.maxMinutes`, `goal.limits.maxTokens` | none | Limits of a `/goal` run. |
+| `goal.noProgressTurns`, `goal.repeatedGapRounds` | `3`, `3` | Pause a stuck goal. |
+| `goal.reviewPanel`, `goal.maxReviewRounds` | `true`, `3` | Review of a root goal. |
+| `goal.usageResume.max`, `goal.usageResume.backoffSecs` | `3`, `30` | Retries after a usage limit; `max` 0 turns them off. |
 
 ## Autonomous goal policy
 
@@ -64,7 +76,7 @@ Every key is optional. Unknown keys are ignored. A syntax error in `config.json`
 {"limits":{"maxUsd":null,"maxMinutes":null,"maxTokens":null},"noProgressTurns":3,"repeatedGapRounds":3,"reviewPanel":true,"maxReviewRounds":3,"usageResume":{"max":3,"backoffSecs":30}}
 ```
 
-Limits pause the run; maxMinutes counts active work, excluding owner approvals, blocking questions and usage backoff. `null` disables a limit. Positive counters/time values are required. Usage retries double the backoff up to 300 seconds. The policy and execution/review model configuration are frozen when `/goal` starts; reloads affect future goals. Restart always pauses the goal. `/goal pause|resume|edit|clear` controls its lifecycle. `cockpit-code -p "objective" --goal` drafts and approves automatically; `--json` ends with the contract and exitCode (0 complete, 3 roadblocked, 4 paused, 75 persistent usage limit, 1 error). The review panel defaults on for root goals and is opt-in for children via task review=true.
+Reaching a limit pauses the run; maxMinutes counts active work, excluding owner approvals, blocking questions and usage backoff. `null` disables a limit. The counters, `backoffSecs`, `maxUsd` and `maxMinutes` must be positive. Usage retries double the backoff up to 300 seconds. The policy and execution/review model configuration are frozen when `/goal` starts; reloads affect future goals. Restart always pauses the goal. `/goal pause|resume|edit|clear` controls its lifecycle. `cockpit-code -p "objective" --goal` drafts and approves automatically; `--json` ends with the contract and exitCode (0 complete, 3 roadblocked, 4 paused, 75 persistent usage limit, 1 error). The review panel defaults on for root goals and is opt-in for children via task review=true.
 
 `permissions.reviewerGuidance` accepts inline text or a CONFIG-relative Markdown
 file. It is appended to both reviewer prompts. Project guidance at
@@ -127,4 +139,4 @@ Discovery accepts `tools.list()` (name and one-line summary of every callable to
 
 ### Interactive engine tools
 
-`bash` adds tty (boolean), yieldMs (0–600000 integer, default 15000, tty default 1000), timeout_secs (1–600 integer, a hard kill limit that also applies to background jobs; default none, 120 in a script that waits), shell (an installed sh, bash, zsh, fish, dash or ksh; default bash, else sh) and cwd (string relative to agent cwd). jobs adds action input with jobId/chars; input is permission-gated as a mutation, including empty polls. These are tool arguments, not global config keys. `terminal` is a tool configurable via `tools.terminal` (rename, description, enabled), eligible only with an explicitly capable interactive frontend, never in unattended/headless/ACP. `{"tools":{"terminal":{"enabled":false}}}` disables it in new sessions. There is no config override for frontend capability, private sharing limits, or the script store cap. Monty store/load are reserved names for new tool renames; state is per agent, memory-only, ≤1 MiB/1024 keys and cleared at agent end/restart. Frozen native/catalog schemas and descriptions stay unchanged in existing sessions.
+`bash` adds tty (boolean), yieldMs (0–600000 integer, default 15000, tty default 1000), timeout_secs (1–600 integer, a hard kill limit that also applies to background jobs; default none, 120 in a script that waits), shell (an installed sh, bash, zsh, fish, dash or ksh; default bash, else sh) and cwd (string relative to agent cwd). jobs adds action input with jobId/chars; input is permission-gated as a mutation, including empty polls. These are tool arguments, not global config keys. `terminal` is a tool configurable via `tools.terminal` (rename, description, enabled), eligible only with an explicitly capable interactive frontend, never in headless/ACP, and refused while the session is unattended. `{"terminal":{"enabled":false}}` in `tools.json` disables it in new sessions. There is no config override for frontend capability, private sharing limits, or the script store cap. Monty store/load are reserved names for new tool renames; state is per agent, memory-only, ≤1 MiB/1024 keys and cleared at agent end/restart. Frozen native/catalog schemas and descriptions stay unchanged in existing sessions.

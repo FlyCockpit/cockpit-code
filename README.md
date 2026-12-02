@@ -20,14 +20,14 @@ Cockpit Code (`cockpit-code`) is a coding agent you can use in three ways. You c
 - **Terminal UI** (the default when you run `cockpit-code`). It has slash commands for models, reasoning effort, permissions, diffs, cost, usage, jobs, MCP servers and more. Type `/help` to list them.
 - **Headless mode**: `cockpit-code -p "task"` runs one task and exits. Add `--json` for machine-readable output, or `--goal` to run the prompt as an autonomous goal (`cockpit-code -p "objective" --goal`).
 - **ACP server**: `cockpit-code acp` serves the Agent Client Protocol (v1) on stdio for editors such as Zed.
-- **Any provider**: native `anthropic`, `openai-chat` and `openai-responses` dialects, plus **command providers** that wrap any executable (a subscription CLI, a gateway or a script) behind a small JSONL protocol. Model discovery, cost tracking and per-provider usage and budget readers are built in.
-- **Subagents**: agents can delegate to child agents in a tree or a flat one-level layout. Each child can use a different model. `/agents` shows the live agent tree.
+- **Any provider**: native `anthropic`, `openai-chat` and `openai-responses` dialects, plus **command providers** that wrap any executable (a subscription CLI, a gateway or a script) behind a small JSONL protocol. Background model discovery, cost tracking and per-provider usage and budget readers are built in.
+- **Subagents**: agents can delegate to child agents in a tree or a flat one-level layout. Children started together run in parallel, each with its own model if you like. You can keep chatting while they work. `/agents` shows the live agent tree.
 - **Goals**: `/goal <text>` works autonomously against an agreed contract, with spending, time and token limits and an optional review panel.
-- **Permissions**: four modes. `manual` asks you before each gated action. `auto` and `unattended` let a configurable safety model review the action, except reads they can prove harmless: files inside the session directory that do not look like credentials. A review that takes longer than `permissions.reviewTimeoutSecs` (60 by default) asks you in `auto` and refuses the action in `unattended`. While the safety model of a command provider is still being discovered, gated actions wait; if it cannot be found, `auto` offers to retry, to pick another model for the session or to switch to manual approvals, and `unattended` refuses the action with the reason. `yolo` skips the gate. Each session has a private scratch directory (`scratch/<session>` in the cache directory, `TMPDIR` in the agent's shell commands), deleted when the session closes; file writes there need no approval or review, unless the cache directory is inside the session directory. File writes to `/tmp` and the system temporary directory (`TMPDIR` as you started Cockpit Code) follow the same rules as writes inside the session directory, except for other users' files, links that lead out and Cockpit Code's own directories, and when such a directory holds the session directory or your home directory. Reads there and shell commands that name these directories are gated as before. Approvals can be granted once or for the whole session. A session grant for a shell program covers it only while it runs in the directory you approved it in and every path its arguments name stays inside that directory and away from credential files; anything else asks again. The grant limits arguments only: it cannot limit what the program reads from its own configuration or home directory, or what an inside file it runs or reads tells it to open (a script, a Makefile, a file list). Key-material programs such as `gpg`, `ssh` and `pass` can only be allowed once.
+- **Permissions**: four modes. `manual` asks you before each gated action. `auto` and `unattended` let a configurable safety model review the action, except reads they can prove harmless: files inside the session directory that do not look like credentials. A review that takes longer than `permissions.reviewTimeoutSecs` (60 by default) asks you in `auto` and refuses the action in `unattended`. While the safety model of a command provider is still being discovered, gated actions wait; if it cannot be found, `auto` offers to retry, to pick another model for the session or to switch to manual approvals, and `unattended` refuses the action with the reason. `yolo` skips the gate (changes to reviewer guidance still ask). Each session has a private scratch directory (`scratch/<session>` in the cache directory, `TMPDIR` in the agent's shell commands), deleted when the session closes; file writes there need no approval or review, unless the cache directory is inside the session directory. File writes to `/tmp` and the system temporary directory (`TMPDIR` as you started Cockpit Code) follow the same rules as writes inside the session directory, except for other users' files, links that lead out and Cockpit Code's own directories, and when such a directory holds the session directory or your home directory. Reads there and shell commands that name these directories are gated as before. Approvals can be granted once or for the whole session. A session grant for a shell program covers it only while it runs in the directory you approved it in and every path its arguments name stays inside that directory and away from credential files; anything else asks again. The grant limits arguments only: it cannot limit what the program reads from its own configuration or home directory, or what an inside file it runs or reads tells it to open (a script, a Makefile, a file list). Key-material programs such as `gpg`, `ssh` and `pass` can only be allowed once.
 - **MCP**: connect Model Context Protocol servers over `stdio`, `http` or `sse`.
 - **LSP**: navigation and post-edit diagnostics use the language servers you already have installed for Rust, JS/TS, Python, Go and C/C++. cockpit-code never downloads servers, and you can override or add servers in config.
-- **Sessions**: every session is saved to disk. Resume one with `--resume <id>` or `--continue`, fork it with `--fork <id>[@point]`, and list them with `cockpit-code sessions`. Compact or prune long histories from the TUI or the CLI.
-- **Shell and jobs**: commands run in pipes or a PTY, in bash (else sh) or another installed shell per call. Commands still running after 15 seconds (adjustable per call) become background jobs that you and the agent can inspect, send input to or kill.
+- **Sessions**: every session is saved to disk. Resume one with `--resume <id>` or `--continue`, fork it with `--fork <id>[@point]`, and list them with `cockpit-code sessions`. Compact or prune long histories from the TUI or the CLI (a `/compact` sent during a turn waits for its end), and scroll back past a compaction.
+- **Shell and jobs**: commands run in pipes or a PTY, in bash (else sh) or another installed shell (zsh, fish, dash, ksh) per call. Commands still running after 15 seconds (one second in a PTY; adjustable per call) become background jobs that you and the agent can inspect, send input to or kill.
 - **User terminals**: in the TUI, an agent can hand you a private terminal in a right-hand sidebar, for example to log in or type a password. Press `ctrl+]` to type in it and use `/terminal` to show or hide it. You decide what output, if any, the agent sees.
 - **Extras**: web search (with a Firecrawl or TinyFish key) and fetch, a sandboxed Python `script` tool for multi-step tool calls, skills from `~/.agents/skills`, file attachments such as images and PDFs (`--attach` in headless mode), vim keys, and themes.
 
@@ -113,19 +113,19 @@ To build without the terminal UI (headless and ACP only), add `--no-default-feat
 
 ## Configuration
 
-All configuration lives in one directory. `cockpit-code doctor` prints its location on the first line. By default it is `~/.config/cockpit-code/`, or `~/.cockpit-code/` if `~/.config` does not exist. Set `$COCKPIT_CODE_HOME` to use a different directory.
+All configuration lives in one directory. `cockpit-code doctor` prints its location (`CONFIG=`). By default it is `~/.config/cockpit-code/` (`$XDG_CONFIG_HOME/cockpit-code/` if that is set), or `~/.cockpit-code/` if `~/.config` does not exist. Set `$COCKPIT_CODE_HOME` to use a different directory.
 
 ```
 config.json            global settings (default model, permissions, subagents, web, LSP, tools, ...)
 providers/<id>.json    one model provider per file
 mcps/<id>.json         one MCP server per file
-tools.json             tool profile and per-tool overrides
+tools.json             per-tool overrides
 guidance/<id>.md       your own guidance documents, selected per task alongside the built-in ones
 ```
 
-`tools.json` picks a tool profile and overrides individual tools (see [`config.json` keys](crates/code-engine/skills/cockpit-code-config/references/config-json.md)). Guidance documents in `guidance/`, and in a project's `.cockpit-code/guidance/` directory, are offered to the guidance selector next to the built-in ones; `cockpit-code guidance <session-id>` shows which were selected and why.
+`tools.json` overrides individual tools; `tools.profile` in `config.json` picks which ones are native (see [`config.json` keys](crates/code-engine/skills/cockpit-code-config/references/config-json.md)). Guidance documents in `guidance/`, and in a project's `.cockpit-code/guidance/` directory, are offered to the guidance selector next to the built-in ones when `guidance.enabled` is true (a project's only after you trust them); `cockpit-code guidance <session-id>` shows which were selected and why.
 
-Changes are picked up at the next turn boundary, so you don't need to restart.
+Changes are picked up at the next turn boundary, so you don't need to restart; tool profiles and overrides apply to new sessions.
 
 The full reference ships with cockpit-code as an agent skill, so cockpit-code (or any other agent) can edit its own config for you:
 
@@ -152,7 +152,7 @@ Beyond the TUI and headless `-p` runs, the binary has these commands:
 
 | Command | What it does |
 |---|---|
-| `cockpit-code doctor [--probe <provider>]` | Shows the resolved paths and loaded providers and models, and reports any that were skipped. Exits non-zero when no enabled provider has a text-output model, or when `defaultModel` or the safety model (`permissions.autoModel`) does not resolve to a model a session can use. A default model that a command provider has not discovered yet is only a warning; a safety model must already be in the discovery cache. `--probe` tests which API dialects a provider accepts. |
+| `cockpit-code doctor [--probe <provider>]` | Shows the resolved paths, the loaded providers and models with their concurrency limits, helper models and web search, and reports any file that was skipped. Exits non-zero when no enabled provider has a text-output model or discovers its models, or when `defaultModel` or the safety model (`permissions.autoModel`) does not resolve to a model a session can use. A model that its command provider has not discovered yet is only a warning. `--probe` tests which API dialects a provider accepts. |
 | `cockpit-code discover [provider] [--refresh]` | Lists models from command providers. |
 | `cockpit-code init [--provider <template>]` | Writes starter config files (see Quick start). |
 | `cockpit-code provider test <provider>` | Sends a conformance request to a command provider. |
@@ -162,7 +162,7 @@ Beyond the TUI and headless `-p` runs, the binary has these commands:
 | `cockpit-code guidance <id>` | Shows a session's journaled guidance selections and the reasons for them, without inference. |
 | `cockpit-code acp` | Serves ACP on stdio. |
 
-Run `cockpit-code --help` for all flags, such as `--model`, `--effort`, `--mode`, `--cwd`, `--flat`, `--resume`, `--continue` and `--fork`.
+Run `cockpit-code --help` for all flags, such as `--model`, `--effort`, `--mode`, `--cwd`, `--flat`, `--resume`, `--continue`, `--fork` and `--claim-lock`.
 
 ### Editor integration (ACP)
 
@@ -199,7 +199,7 @@ cargo build -p cockpit-code --no-default-features   # headless and ACP only
 cargo deny check                                     # licenses, bans, sources and advisories
 ```
 
-CI runs these checks on Linux and macOS for every pull request. Pushing a `v*` tag runs the release workflow, which builds the binaries, publishes the GitHub release and updates the Homebrew tap.
+For every pull request CI tests on Linux and macOS and runs the other checks on Linux (advisories weekly). Pushing a `v*` tag runs the release workflow, which builds the binaries, publishes the GitHub release and updates the Homebrew tap.
 
 ### Workspace layout
 

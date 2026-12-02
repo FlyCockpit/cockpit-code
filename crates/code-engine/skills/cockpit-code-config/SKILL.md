@@ -9,7 +9,7 @@ Use this skill when the user asks to add, change, enable or remove a cockpit-cod
 
 ## Where the files are
 
-Run `cockpit-code doctor` first. Its first line prints `CONFIG=<dir>`. All files live there:
+Run `cockpit-code doctor` first. It prints `CONFIG=<dir>`. All files live there:
 
 ```
 CONFIG/config.json          global settings (one file, no project layering)
@@ -17,14 +17,14 @@ CONFIG/providers/<id>.json  one provider per file; <id> is the file stem
 CONFIG/mcps/<id>.json       one MCP server per file
 ```
 
-`CONFIG` is normally `~/.config/cockpit-code/`, or `~/.cockpit-code/` when `~/.config` does not exist, or `$COCKPIT_CODE_HOME`. Always use the path printed by `doctor`.
+`CONFIG` is `$COCKPIT_CODE_HOME`, else `$XDG_CONFIG_HOME/cockpit-code/` (an absolute path), else `~/.config/cockpit-code/`, or `~/.cockpit-code/` when `~/.config` does not exist. Always use the path printed by `doctor`.
 
 A model is addressed as `<provider id>/<model key>`, for example `openrouter/anthropic/claude-haiku-5.5` (the provider file `openrouter.json` with the model key `anthropic/claude-haiku-5.5`).
 
 ## Credentials: always `${ENV}`
 
 - **Never** write an API key into any file. Reference an environment variable instead: `"headers": {"Authorization": "Bearer ${MY_API_KEY}"}`.
-- `${VAR}` is expanded only in provider `headers`, `baseUrl`, `command` (argv, stdin, cwd, env, discover argv), MCP `command`/`url`/`headers`/`env`, and `web.apiKey`.
+- `${VAR}` is expanded only in provider `headers`, `baseUrl`, `command` (argv, stdin, cwd, env, discover argv), provider `usage.argv`, MCP `command`/`url`/`headers`/`env`, and `web.apiKey`.
 - Do not read `.env` files, run `env`/`printenv`, or echo a key to check it. Tell the user which variable to export (for example `export MY_API_KEY=...` in their shell profile) and let them do it.
 - An unset variable makes that provider or MCP file fail to load; `doctor` lists it under `skipped ...` and names the variable, never its value.
 
@@ -38,8 +38,8 @@ When you need model metadata (context window, max output, pricing, capabilities 
 2. Read the existing file before editing it. Keep valid JSON (no comments, no trailing commas).
 3. Make the smallest edit. New provider = new file `providers/<id>.json`.
 4. If you don't know the API dialect, set your best guess for `type`, then run `cockpit-code doctor --probe <id>`. It makes one tiny request per dialect and prints `probe <Dialect>: accepted; suggested type="..."` for those that work. It never writes files: copy the suggestion into `type` yourself, and only after the user agrees if more than one dialect is accepted.
-5. Run `cockpit-code doctor` again and confirm the provider/model appears and nothing is `skipped`. It prints `error: ...` and exits non-zero while no session could start (no enabled provider with a model, or a `defaultModel` that does not resolve); it still prints `CONFIG` first.
-6. Config reloads at the next turn boundary when a file changes; no restart is needed. A running agent keeps the tools and model it started with.
+5. Run `cockpit-code doctor` again and confirm the provider/model appears and nothing is `skipped`. It prints `error: ...` and exits non-zero while no session could start (no enabled provider with a model or discovery, or a `defaultModel` or safety model that does not resolve; one its command provider still has to discover is only a warning). It also prints each model's effective concurrency limit, the helper models and whether web search is on.
+6. Config reloads at the next turn boundary when a file changes; no restart is needed. A running agent keeps the tools it started with.
 
 ## Adding an HTTP provider (the common case)
 
@@ -72,7 +72,7 @@ Documented example (OpenRouter is only an example; any compatible gateway works 
 Rules worth checking every time:
 
 - `description`: one line on strengths and when to use it. Agents read it when choosing subagent models.
-- `capabilities.output` must be exactly `["text"]` for the model to be usable as a subagent. Any image/video/audio output makes it a media model, reachable only through the `generate` tool.
+- `capabilities.output` must be exactly `["text"]` for the model to be usable as a subagent. Any image/video/audio output makes it a media model, reachable through the `generate` tool (and as the chat model if it also outputs text).
 - Anthropic models that declare `reasoning.efforts` must also set `"thinking": "adaptive" | "manual" | "none"`.
 - `priorThinking` other than `keep` is rejected for `anthropic`, `openai-responses`, DeepSeek and OpenRouter.
 - Benchmarks: add unknown benchmark keys to `config.json` `benchmarks` with the right `higherIsBetter` so ranking sorts correctly (cost-like scores are lower-is-better).
@@ -81,9 +81,9 @@ Rules worth checking every time:
 
 Read only the one you need (paths are relative to this skill's directory):
 
-- `references/providers.md`: every provider and model field (reasoning, cost, `reportedCost`, `priorThinking`, `selfEvaluateWrites`, `maxConcurrentContexts`, `compactAt`, `generateParams`, ...), media models, subagent eligibility.
+- `references/providers.md`: every provider and model field (reasoning, cost, `reportedCost`, `priorThinking`, `selfEvaluateWrites`, `maxConcurrentContexts`, `compactAt`, `fallback`, `generateParams`, ...), media models, subagent eligibility.
 - `references/command-providers.md`: `type: "command"` providers that wrap a CLI (argv placeholders including per-agent `{conversationId}` and prompt-family `{cacheKey}`, `output`, `history`, `discover`).
-- `references/config-json.md`: every `config.json` key, including `permissions`, `subagents`, `benchmarks`, `web` and frozen `/goal` policy.
+- `references/config-json.md`: every `config.json` key, including `permissions`, `subagents`, `helperModels`, `edit`, `benchmarks`, `web` and frozen `/goal` policy.
 - `references/mcps.md`: MCP server files.
 
 `goal` defaults: USD/time/token limits disabled; noProgressTurns 3; repeatedGapRounds 3; reviewPanel true; maxReviewRounds 3; usageResume max 3 and backoffSecs 30 (doubling to 300). See references/config-json.md. Changing config never changes a goal already created.
@@ -98,11 +98,11 @@ Use grep for repository text and code for syntax. `tools.search(query=...)` disc
 
 Core includes native code (19 root / 21 tree child / 15 flat child tools before disables (plus terminal when the interactive frontend opts in)). Graph, context_pack and change_impact are script-only in every profile.
 
-Monty discovery is `tools.list()` (name and one-line summary of every callable tool, no limit) / `tools.search(query=..., limit=10)` / `tools.describe(name=...)`; `mcp.search/describe` are metadata aliases. File text uses grep(pattern=...), including any configured rename. Discovery never exposes disabled or role-forbidden schemas.
+Monty discovery is `tools.list()` (name and one-line summary of every callable tool, no limit) / `tools.search(query=..., limit=10)` / `tools.describe(name=...)`; `mcp.search/describe` are metadata aliases. File text uses grep(pattern=...), including any configured rename. Discovery never exposes disabled or role-forbidden schemas; a failed MCP server is listed as `(unavailable)` with its error. A script's final value must be None or JSON-compatible: anything else is an error that keeps what the script printed.
 
 A direct `bash` call waits `yieldMs` (0–600000 ms; default 15000, 1000 with `tty:true`), counted from the command's start, not from a pending approval. A command still running then continues as a background job: the result carries its jobId and output so far. `background:true` does this at once. In script, bash without yieldMs/tty/background waits for the end. `timeout_secs` (1–600) is a hard kill limit from the command's start and also applies once it runs in the background; without it there is no limit, except 120 s when a script waits for the end. `tty` (default false) uses a PTY. `tty` and `background` commands, and script calls with an explicit `yieldMs`, take input: native `jobs {action:"input", jobId, chars}` / Monty `jobs.input(...)` sends stdin or polls with empty chars. Per-tool overrides (`tools.<name>`) may rename bash/jobs and describe these parameters without changing their types. Existing frozen sessions keep their historical schemas; start a new session for these additions.
 
-`bash.shell` is optional: `sh`, `bash`, `zsh`, `fish`, `dash` or `ksh`, when installed on the PATH. The default is bash if installed, else sh, never the login shell. The shells are resolved before a session's first message and stay fixed when it is resumed; the tool description names them, and an unknown or missing shell is refused with the available list. Commands run with `-c` in the session's environment without startup files: `bash --noprofile --norc -p` (which also skips `BASH_ENV` and exported functions), `zsh -f` (zsh still reads the system-wide `/etc/zshenv`), `fish --no-config`; sh, dash and ksh read none. Only sh, dash and bash commands can be proven read-only or get a session grant (per shell); zsh, fish and ksh commands are always reviewed or asked about. Windows shells will come with Windows support.
+`bash.shell` is optional: `sh`, `bash`, `zsh`, `fish`, `dash` or `ksh`, when installed on the PATH. The default is bash if installed, else sh, never the login shell. The shells are resolved before a session's first message and stay fixed when it is resumed; the tool description names them, and an unknown or missing shell is refused with the available list. Commands run with `-c` in the session's environment without startup files: `bash --noprofile --norc -p` (which also skips `BASH_ENV` and exported functions), `zsh -f` (zsh still reads the system-wide `/etc/zshenv`), `fish --no-config`; sh, dash and ksh read none. Only sh, dash and bash commands can be proven read-only or get a session grant (per shell); zsh, fish and ksh commands are always reviewed or asked about, except in `yolo`. Windows shells will come with Windows support.
 
 Files an agent has read, or in directories it subscribes to, that change while its own bash command runs count as that command's changes: the result lists them (with small diffs) and no "changed" notice follows. A simultaneous edit by you cannot be told apart and appears in that list. Files another agent wrote with `write`/`edit` are never counted; while another agent's bash command also runs, only files the command names are, and the rest stay ordinary change notices. A list too long for the result is saved to a session file that the result names. A change a running background command made is noticed at the next model request; its final report lists what had not been noticed yet.
 
@@ -111,3 +111,16 @@ Files an agent has read, or in directories it subscribes to, that change while i
 Monty `store(key,value)` / `load(key)` provide agent-local JSON across fresh VMs, capped at 1 MiB serialized total and 1,024 keys (keys 1–256 bytes). Missing load returns None; updates over the cap leave earlier values intact. State clears on agent end/restart and is not secret storage. Names store/load are reserved for new tool renames. There is no config knob for the cap.
 
 The user-terminal tool is `terminal` (renamable/disableable via `tools.terminal`, e.g. `tools.terminal.enabled:false`). It is in the callable catalog only when the embedding frontend opts in before tool freezing; headless/ACP omit it, including Monty discovery. It is a native tool (full/core) if its tools freeze while the session is not unattended. The TUI opts in (its terminal sidebar renders the request privately). No configuration can bypass this frontend requirement. Arguments prompt/command/cwd/share/wait have fixed types; share defaults status and wait defaults blocking. The result has `ended` (`shell_exited`, `closed_by_user` or `cancelled`), `shell` (bash or zsh), `shellStatus` (the shell's exit status, only if it exited by itself with one), `proposedSubmitted` (only with a proposed command: Enter was the first key typed on it, so false if the user edited it first), the user's note and any shared output. The tool description names the login shell when tools freeze. Private PTY bytes never use output files; only output finalized by user close can enter history (output shared with a `script` call arrives as a message, not in the script's result). The engine uses the account login shell (bash/zsh), disables startup files/history/core dumps, and retains a bounded private 256 KiB tail (automatic/manual sharing ≤64 KiB). The session can enter and leave unattended at any time: the native tool list stays the same until compaction (or a child's fresh cold context) rebuilds its terminal entry from the current mode. While unattended, `script` discovery hides the terminal, terminal calls are refused, open user terminals close without sharing output, and approvals waiting for the user are refused; otherwise it is callable, through `script` if not native. Affected agents are told at their next model boundary when that changes. Without a capable frontend, a session whose native tools include the terminal resumes only in unattended mode; any other resumes without it.
+
+## No models, or a provider without its models
+
+The TUI starts with the last discovered lists and refreshes due ones in the background; it shows "discovering…" until the first list arrives. If no model is available, its notice names each provider file and the reason. `cockpit-code provider discover <id> --refresh` prints the full reason; ctrl+r in `/model` refreshes by hand, ctrl+d makes a model the default. See `references/command-providers.md`, Discovery.
+
+## What agents are told, and session behavior
+
+- Each agent's tool instructions are generated from the tools it really has, with renames and disabled tools applied. They are fixed for the session, apart from the user terminal (above).
+- A session setting (mode, model, effort, safety model, MCP servers) is announced only when its effective value changed: once per key, at the agent's next model boundary, and not at all if it changed back.
+- `task` calls of one response run in parallel, in tree and flat mode (`subagents.maxConcurrentChildren`). A message the user types while root waits for tasks or `jobs wait` ends the wait; the work goes on as background jobs. Root's `jobs wait` is 30 s by default outside `unattended`.
+- A `/compact` sent during a turn runs when the turn ends, before queued messages.
+- After a successful `write`/`edit`, arguments over 1 KiB are replaced in the history by a placeholder naming the file. Writing such a placeholder back is refused: read the file.
+- Each session has a private scratch directory (`CACHE/scratch/<session>`, `TMPDIR` of the agent's shell commands unless another user could replace it), deleted when it closes; file writes there need no review unless it lies inside the session directory. Writes to `/tmp` and the system temporary directory follow the rules for the session directory, except other users' files, credential-like names, Cockpit Code's own directories and links that lead out. Reads and session shell grants are not widened.

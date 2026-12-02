@@ -54,13 +54,13 @@ Any number of processes may run at once unless the provider or a model sets `max
 
 ## jsonl events (one JSON object per stdout line)
 
-`start {model, providerConversationId?}`, `text {delta}`, `reasoning {delta?, details?: array, summary?}`, `tool_call {id, name, arguments}`, `usage {inputTokens, outputTokens, cacheReadTokens?, cacheWriteTokens?, reasoningTokens?, contextUsed?, contextWindow?, costUsd?}`, `quota {usedPercent?, remaining?, resetsAt?, label?}`, `error {message, retryable, retryAfterSecs?, kind?}`, and a required final `done {stopReason}` (`end_turn|tool_use|max_tokens|cancelled`).
+`start {model, providerConversationId?}`, `text {delta}`, `reasoning {delta?, details?: array}`, `tool_call {id, name, arguments}`, `usage {inputTokens, outputTokens, cacheReadTokens?, cacheWriteTokens?, reasoningTokens?, contextUsed?, contextWindow?, costUsd?}`, `quota {usedPercent?, remaining?, resetsAt?, label?}`, `error {message, retryable, retryAfterSecs?, kind?}`, and a required final `done {stopReason}` (`end_turn|tool_use|max_tokens|cancelled`).
 
-Exit codes: 0 success, 75 retryable, anything else fatal. Cancellation sends SIGINT to the process group, then SIGKILL after 5 s.
+Exit codes, unless an `error` event said otherwise: 0 success, 75 retryable, anything else fatal. Cancellation sends SIGINT to the process group, then SIGKILL after 5 s.
 
 ## Checking a command provider
 
-`cockpit-code doctor` shows whether it parsed. `cockpit-code provider test <id>` (when available in your build) runs discovery and a short scripted conversation and prints protocol violations.
+`cockpit-code doctor` shows whether it parsed. `cockpit-code provider test <id>` runs discovery and one minimal request without tools, and prints what it observed and any protocol warnings.
 
 ## Discovery
 
