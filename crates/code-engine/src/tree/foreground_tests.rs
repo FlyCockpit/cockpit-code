@@ -1,0 +1,381 @@
+//! Real turns over scripted agents: each model call blocks until the test answers it, so
+//! the test alone decides the order in which parallel children act.
+use super::*;
+use std::{io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
+
+const LIMIT: Duration = Duration::from_secs(30);
+const ADAPTER: &str = r#"cat > /dev/null
+for a in ROOT-START KID-A KID-B KID-C; do grep -q $a "$1" && break; done
+n=1; while ! mkdir "$0/$a.$n" 2> /dev/null; do n=$((n + 1)); done
+cp "$1" "$0/$a.$n/request"; mkfifo "$0/$a.$n/reply"; cat "$0/$a.$n/reply""#;
+
+/// Waits for a state another task publishes.
+async fn until<T>(what: &str, ready: impl FnMut() -> Option<T>) -> T {
+    until_or(what, String::new, ready).await
+}
+async fn until_or<T>(
+    what: &str,
+    context: impl FnOnce() -> String,
+    mut ready: impl FnMut() -> Option<T>,
+) -> T {
+    tokio::time::timeout(LIMIT, async {
+        loop {
+            if let Some(value) = ready() {
+                return value;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out: {what} {}", context()))
+}
+/// One blocked model call of an agent.
+struct Call {
+    request: Vec<Value>,
+    reply: std::fs::File,
+}
+impl Call {
+    fn tools(mut self, calls: &[(&str, &str, Value)]) {
+        for (id, name, arguments) in calls {
+            let event = json!({"type":"tool_call","id":id,"name":name,"arguments":arguments});
+            writeln!(self.reply, "{event}").unwrap();
+        }
+        writeln!(self.reply, r#"{{"type":"done","stopReason":"tool_use"}}"#).unwrap();
+    }
+    fn text(mut self, text: &str) {
+        writeln!(self.reply, "{}", json!({"type":"text","delta":text})).unwrap();
+        writeln!(self.reply, r#"{{"type":"done","stopReason":"end_turn"}}"#).unwrap();
+    }
+    fn result(&self, id: &str) -> String {
+        self.request
+            .iter()
+            .find(|e| e["kind"] == "tool_result" && e["id"] == id)
+            .unwrap_or_else(|| panic!("no result of {id}: {:?}", self.request))["output"]
+            .as_str()
+            .unwrap()
+            .into()
+    }
+    fn value(&self, id: &str) -> Value {
+        let output = self.result(id);
+        // A result may carry a context tag after its JSON.
+        serde_json::Deserializer::from_str(&output)
+            .into_iter::<Value>()
+            .next()
+            .unwrap()
+            .unwrap_or_else(|e| panic!("{e}: {output}"))
+    }
+    fn count(&self, text: &str) -> usize {
+        self.request
+            .iter()
+            .map(|e| e.to_string().matches(text).count())
+            .sum()
+    }
+}
+struct Scene {
+    temp: tempfile::TempDir,
+    session: Session,
+}
+impl Scene {
+    fn new(config: Value) -> Self {
+        Self::limited(config, usize::MAX)
+    }
+    /// A scene on a provider with `contexts` slots.
+    fn limited(mut config: Value, contexts: usize) -> Self {
+        // Context slots are shared by every session of the process, by provider name,
+        // and a limit (the command default is 1) makes a parent yield to its children.
+        let provider = format!("p{}", uuid::Uuid::new_v4().simple());
+        config["defaultModel"] = json!(format!("{provider}/m"));
+        config["permissions"] = json!({"mode":"yolo"});
+        let (temp, store) = crate::test_support::store(config);
+        let calls = temp.path().join("calls");
+        std::fs::create_dir(&calls).unwrap();
+        let providers = store.directories().config.join("providers");
+        std::fs::create_dir_all(&providers).unwrap();
+        std::fs::write(
+            providers.join(format!("{provider}.json")),
+            json!({"type":"command","maxConcurrentContexts":contexts,
+                "command":{"argv":["sh","-c",ADAPTER,calls,"{messagesFile}"],"output":"jsonl"},
+                "models":{"m":{"capabilities":{"output":["text"],"tools":true}}}})
+            .to_string(),
+        )
+        .unwrap();
+        let store = ConfigStore::load(store.directories()).unwrap();
+        let session = Session::create(store, temp.path().to_owned(), Default::default()).unwrap();
+        Self { temp, session }
+    }
+    fn dir(&self, agent: &str, n: usize) -> PathBuf {
+        self.temp.path().join("calls").join(format!("{agent}.{n}"))
+    }
+    /// The tool results and notices of every model call so far.
+    fn seen(&self) -> String {
+        let mut calls = std::fs::read_dir(self.temp.path().join("calls"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        calls.sort();
+        calls
+            .iter()
+            .map(|dir| {
+                let request = std::fs::read_to_string(dir.join("request")).unwrap_or_default();
+                let tail = request.chars().rev().take(300).collect::<Vec<_>>();
+                format!("\n{dir:?}: {}", tail.iter().rev().collect::<String>())
+            })
+            .collect()
+    }
+    /// Agent `agent`'s `n`th model call, once it is blocked on its answer.
+    async fn call(&self, agent: &str, n: usize) -> Call {
+        let dir = self.dir(agent, n);
+        let reply = until_or(
+            &format!("{agent} call {n}"),
+            || self.seen(),
+            || {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(dir.join("reply"))
+                    .ok()
+            },
+        )
+        .await;
+        let request = std::fs::read(dir.join("request")).unwrap();
+        Call {
+            request: serde_json::from_slice(&request).unwrap(),
+            reply,
+        }
+    }
+    /// The child whose task carries `marker`.
+    fn child(&self, marker: &str) -> sessions::AgentRecord {
+        let j = self.session.control.journal.lock().unwrap();
+        j.agents
+            .values()
+            .find(|a| {
+                j.executions
+                    .get(&a.agent_id)
+                    .is_some_and(|e| e.task.contains(marker))
+            })
+            .cloned()
+            .unwrap()
+    }
+    async fn finished(&self, marker: &str, status: &str) {
+        until(&format!("{marker} {status}"), || {
+            (self.child(marker).status == status).then_some(())
+        })
+        .await;
+    }
+}
+fn task(id: &'static str, marker: &str) -> (&'static str, &'static str, Value) {
+    (
+        id,
+        "task",
+        json!({"agent":"build","title":marker,"prompt":marker}),
+    )
+}
+fn question(text: &str) -> [(&str, &str, Value); 1] {
+    [(
+        "q",
+        "question",
+        json!({"questions":[{"id":"q1","text":text,"kind":"text"}],"wait":"blocking"}),
+    )]
+}
+fn answer(id: &'static str, question: &Value, text: &str) -> (&'static str, &'static str, Value) {
+    (
+        id,
+        "answer",
+        json!({"questionId":question["questionId"],"text":text}),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn parallel_children_keep_their_own_questions_answers_and_reports() {
+    let scene = Scene::new(json!({}));
+    let mut turn = scene.session.send("ROOT-START");
+    scene.call("ROOT-START", 1).await.tools(&[
+        task("a", "KID-A"),
+        ("between", "read", json!({"path":"missing"})),
+        task("b", "KID-B"),
+        task("c", "KID-C"),
+    ]);
+    // All three are at their model at once; a serial run would stop at the first.
+    let (a, b, c) = tokio::join!(
+        scene.call("KID-A", 1),
+        scene.call("KID-B", 1),
+        scene.call("KID-C", 1)
+    );
+    b.tools(&question("which B?"));
+    a.tools(&question("which A?"));
+    scene
+        .session
+        .stop_agent(&scene.child("KID-C").agent_id, "not needed")
+        .await
+        .unwrap();
+    drop(c);
+    let root = scene.call("ROOT-START", 2).await;
+    let (qa, qb, stopped) = (root.value("a"), root.value("b"), root.value("c"));
+    for (value, marker, text) in [(&qa, "KID-A", "which A?"), (&qb, "KID-B", "which B?")] {
+        assert_eq!(value["status"], "waiting");
+        assert_eq!(value["question"], text);
+        assert_eq!(value["agentId"], scene.child(marker).agent_id.as_str());
+    }
+    assert_eq!(stopped["status"], "killed");
+    // The answers go out in the other order than the questions were listed.
+    root.tools(&[answer("ans-b", &qb, "beta"), answer("ans-a", &qa, "alpha")]);
+    let (a, b) = tokio::join!(scene.call("KID-A", 2), scene.call("KID-B", 2));
+    assert!(a.result("q").contains("alpha") && a.count("beta") == 0);
+    assert!(b.result("q").contains("beta") && b.count("alpha") == 0);
+    // B is asked to wrap up while its call runs.
+    scene
+        .session
+        .finalize_agent(&scene.child("KID-B").agent_id)
+        .unwrap();
+    b.tools(&[("late", "read", json!({"path":"missing"}))]);
+    let b = scene.call("KID-B", 3).await;
+    assert!(
+        b.result("late").contains("finalizing"),
+        "{}",
+        b.result("late")
+    );
+    let root = scene.call("ROOT-START", 3).await;
+    b.text("report-of-B");
+    a.text("report-of-A");
+    scene.finished("KID-A", "done").await;
+    scene.finished("KID-B", "done").await;
+    until("reports", || {
+        scene
+            .session
+            .control
+            .runtime
+            .agents
+            .lock()
+            .unwrap()
+            .values()
+            .all(|run| run.result.lock().unwrap().is_some())
+            .then_some(())
+    })
+    .await;
+    root.text("waiting for the reports");
+    let root = scene.call("ROOT-START", 4).await;
+    assert_eq!(root.count("report-of-A"), 1);
+    assert_eq!(root.count("report-of-B"), 1);
+    root.text("all done");
+    while let Some(event) = turn.recv().await {
+        if matches!(event, EngineEvent::TurnEnd { .. }) {
+            break;
+        }
+    }
+    scene.session.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_over_the_cap_starts_when_a_sibling_finishes() {
+    let scene = Scene::new(json!({"subagents":{"maxConcurrentChildren":2}}));
+    let _turn = scene.session.send("ROOT-START");
+    scene.call("ROOT-START", 1).await.tools(&[
+        task("a", "KID-A"),
+        task("b", "KID-B"),
+        task("c", "KID-C"),
+    ]);
+    let (a, b) = tokio::join!(scene.call("KID-A", 1), scene.call("KID-B", 1));
+    assert!(!scene.dir("KID-C", 1).exists());
+    // A blocked child keeps its slot and does not hold the batch, however long its question.
+    a.tools(&question(&"which A? ".repeat(2000)));
+    b.text("report-of-B");
+    scene.call("KID-C", 1).await.text("report-of-C");
+    let root = scene.call("ROOT-START", 2).await;
+    assert!(root.result("a").contains("which A?"));
+    assert_eq!(root.value("b")["report"], "report-of-B");
+    assert_eq!(root.value("c")["report"], "report-of-C");
+    scene.session.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_background_child_frees_its_slot_for_a_queued_sibling() {
+    let scene = Scene::new(json!({"subagents":{"maxConcurrentChildren":2}}));
+    let _turn = scene.session.send("ROOT-START");
+    let (id, name, mut background) = task("a", "KID-A");
+    background["background"] = json!(true);
+    scene.call("ROOT-START", 1).await.tools(&[
+        (id, name, background),
+        task("b", "KID-B"),
+        task("c", "KID-C"),
+    ]);
+    let (a, b) = tokio::join!(scene.call("KID-A", 1), scene.call("KID-B", 1));
+    assert!(!scene.dir("KID-C", 1).exists());
+    a.text("report-of-A");
+    scene.call("KID-C", 1).await.text("report-of-C");
+    b.text("report-of-B");
+    let root = scene.call("ROOT-START", 2).await;
+    assert!(root.value("a")["jobId"].is_string());
+    assert_eq!(root.value("b")["report"], "report-of-B");
+    assert_eq!(root.value("c")["report"], "report-of-C");
+    scene.session.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn background_children_filling_the_cap_do_not_hold_the_parent() {
+    let scene = Scene::new(json!({"subagents":{"maxConcurrentChildren":1}}));
+    let _turn = scene.session.send("ROOT-START");
+    let background = |id, marker| {
+        let (id, name, mut arguments) = task(id, marker);
+        arguments["background"] = json!(true);
+        (id, name, arguments)
+    };
+    scene
+        .call("ROOT-START", 1)
+        .await
+        .tools(&[background("a", "KID-A"), background("b", "KID-B")]);
+    let _running = scene.call("KID-A", 1).await;
+    let root = scene.call("ROOT-START", 2).await;
+    assert!(root.value("a")["jobId"].is_string());
+    assert!(root.result("b").contains("maxConcurrentChildren"));
+    scene.session.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn blocked_children_filling_the_cap_return_their_questions() {
+    let scene = Scene::new(json!({"subagents":{"maxConcurrentChildren":2}}));
+    let _turn = scene.session.send("ROOT-START");
+    scene.call("ROOT-START", 1).await.tools(&[
+        task("a", "KID-A"),
+        task("b", "KID-B"),
+        task("c", "KID-C"),
+    ]);
+    let (a, b) = tokio::join!(scene.call("KID-A", 1), scene.call("KID-B", 1));
+    a.tools(&question("which A?"));
+    b.tools(&question("which B?"));
+    let root = scene.call("ROOT-START", 2).await;
+    assert_eq!(root.value("a")["question"], "which A?");
+    assert_eq!(root.value("b")["question"], "which B?");
+    assert!(root.result("c").contains("maxConcurrentChildren"));
+    scene.session.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn finalizing_a_parent_releases_the_child_blocked_on_its_answer() {
+    let scene = Scene::new(json!({}));
+    let _turn = scene.session.send("ROOT-START");
+    scene
+        .call("ROOT-START", 1)
+        .await
+        .tools(&[task("a", "KID-A")]);
+    let parent = scene.call("KID-A", 1).await;
+    parent.tools(&[task("b", "KID-B")]);
+    scene.call("KID-B", 1).await.tools(&question("which B?"));
+    let parent = scene.call("KID-A", 2).await;
+    assert_eq!(parent.value("b")["question"], "which B?");
+    scene
+        .session
+        .finalize_agent(&scene.child("KID-A").agent_id)
+        .unwrap();
+    let child = scene.call("KID-B", 2).await;
+    assert!(
+        child.result("q").contains("finalizing"),
+        "{}",
+        child.result("q")
+    );
+    child.text("report-of-B");
+    parent.tools(&[("late", "read", json!({"path":"missing"}))]);
+    scene.call("KID-A", 3).await.text("report-of-A");
+    let root = scene.call("ROOT-START", 2).await;
+    assert_eq!(root.value("a")["report"], "report-of-A");
+    scene.session.shutdown().await.unwrap();
+}

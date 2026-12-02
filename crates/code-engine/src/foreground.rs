@@ -1,13 +1,16 @@
 //! Owned foreground runners: conversion transfers ownership; execution never restarts.
 use crate::{
-    State,
+    Control, State,
     schema::*,
     tools::{CommitBarrier, ToolOutput},
 };
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -16,8 +19,17 @@ struct Sink {
     spool: File,
     job: Option<Arc<crate::jobs::JobHandle>>,
 }
+/// Which way a foreground run returned before its worker finished.
+#[derive(Clone, Copy, PartialEq)]
+enum Early {
+    Background,
+    Question,
+}
 pub(crate) struct Output {
     sink: Mutex<Sink>,
+    early: OnceLock<Early>,
+    /// Child reports this run waits for.
+    waits: AtomicUsize,
     changed: tokio::sync::Notify,
     child: Mutex<Option<String>>,
     canonical: Mutex<Option<ToolCall>>,
@@ -30,6 +42,8 @@ impl Output {
                 spool: tempfile::tempfile()?,
                 job: None,
             }),
+            early: OnceLock::new(),
+            waits: AtomicUsize::new(0),
             changed: tokio::sync::Notify::new(),
             child: Mutex::default(),
             canonical: Mutex::default(),
@@ -62,17 +76,33 @@ impl Output {
         *self.yield_at.lock().unwrap() = Instant::now().checked_add(wait);
         self.changed.notify_waiters();
     }
-    /// A foreground `task` run remembers the child agent it launched.
-    pub fn launched_child(&self, id: &str) {
-        if self
-            .canonical
+    fn is_task(&self) -> bool {
+        self.canonical
             .lock()
             .unwrap()
             .as_ref()
             .is_some_and(|call| call.name == "task")
-        {
+    }
+    /// A foreground `task` run remembers the child agent it launched.
+    pub fn launched_child(&self, id: &str) {
+        if self.is_task() {
             *self.child.lock().unwrap() = Some(id.into());
         }
+    }
+    pub fn wait_child(&self, waiting: bool) {
+        if waiting {
+            self.waits.fetch_add(1, Ordering::AcqRel);
+        } else {
+            self.waits.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    /// Only the first claim holds, so a run never both moves to a job and returns a question.
+    fn claim(&self, early: Early) -> bool {
+        *self.early.get_or_init(|| early) == early
+    }
+    /// A script may call `task` again after a question, so only a `task` run is bound by it.
+    pub fn yield_to_question(&self) -> bool {
+        !self.is_task() || self.claim(Early::Question)
     }
     /// Starts the job this run moves into with `start(call, command, child agent)`;
     /// returns it with the call as it now stands.
@@ -162,17 +192,56 @@ fn failure(call: ToolCall, error: impl std::fmt::Display) -> ToolOutput {
         is_error: true,
     }
 }
+/// Counts a foreground run among its owner's until it returns.
+struct Registered<'a> {
+    control: &'a Control,
+    output: Arc<Output>,
+}
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        self.control
+            .foreground
+            .lock()
+            .unwrap()
+            .retain(|(_, output)| !Arc::ptr_eq(output, &self.output));
+    }
+}
+impl Control {
+    fn register_foreground(&self, owner: &str, output: Arc<Output>) -> Registered<'_> {
+        self.foreground
+            .lock()
+            .unwrap()
+            .push((owner.into(), output.clone()));
+        Registered {
+            control: self,
+            output,
+        }
+    }
+    /// Shows `agent` waiting while any of its foreground calls waits for a child's report.
+    /// The lock keeps parallel calls from publishing a status their sibling has outdated.
+    pub(crate) fn settle_wait_status(&self, agent: &str) -> Result<(), EngineError> {
+        let foreground = self.foreground.lock().unwrap();
+        let waiting = foreground
+            .iter()
+            .any(|(owner, output)| owner == agent && output.waits.load(Ordering::Acquire) > 0);
+        self.agent_status(agent, if waiting { "waiting" } else { "running" })
+    }
+}
+/// `started` is when the calls this one runs in parallel with began.
 pub(crate) async fn execute(
     state: &State,
     call: ToolCall,
     cancel: CancellationToken,
     parent_barrier: Arc<CommitBarrier>,
+    started: Instant,
 ) -> ToolOutput {
-    let started = Instant::now();
     let output = match Output::new(&call) {
         Ok(output) => Arc::new(output),
         Err(error) => return failure(call, error),
     };
+    let registered = state
+        .control
+        .register_foreground(&state.agent_id, output.clone());
     let token = CancellationToken::new();
     let barrier = Arc::new(CommitBarrier::linked(parent_barrier));
     let mut owned = state.for_script(state.job_id.clone());
@@ -197,9 +266,13 @@ pub(crate) async fn execute(
         tokio::pin!(changed);
         changed.as_mut().enable();
         let config = state.config.lock().unwrap().config().clone();
-        let deadline = state
-            .control
-            .background_deadline(&state.agent_id, started, &config);
+        let deadline = if output.early.get() == Some(&Early::Question) {
+            None
+        } else {
+            state
+                .control
+                .background_deadline(&state.agent_id, started, &config)
+        };
         let due = async {
             let steered = async {
                 match deadline {
@@ -226,6 +299,7 @@ pub(crate) async fn execute(
                 // Recheck after timer wake: edit, cancellation and reclassification can withdraw it.
                 let steer = state.control.background_deadline(&state.agent_id, started, &config).filter(|(at, _)| *at <= Instant::now());
                 let Some(reason) = steer.map(|(_, reason)| reason).or_else(|| output.yield_passed().then_some("still running")) else { continue; };
+                if !output.claim(Early::Background) { continue; }
                 let (mut canonical, job) = match output.start_job(&call, |canonical, command, child| state.control.start_job(&state.agent_id, &canonical.name, command, child, token.clone(), barrier.clone())) {
                     Ok(started) => started,
                     Err(error) => { barrier.revoke(); token.cancel(); let _ = worker.await; let _ = relay.await; return failure(call, error); }
@@ -241,7 +315,8 @@ pub(crate) async fn execute(
                     let _ = state.control.finish_job(&job.id, "killed", "Cancelled before background adoption".into(), None);
                     return result.unwrap_or_else(|error| failure(call, error));
                 }
-                let _ = state.control.agent_status(&state.agent_id, "running");
+                drop(registered);
+                let _ = state.control.settle_wait_status(&state.agent_id);
                 canonical.arguments["background"] = true.into();
                 // The reducer updates both the logical call and provider-native replay before first replay.
                 if let Err(error) = state.control.commit(&state.agent_id, HistoryEvent::CallUpdate {call: canonical.clone(), reason: format!("moved to background ({reason})")}) {
@@ -298,7 +373,15 @@ mod tests {
             complete: true,
         };
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        crate::execute(state, call, CancellationToken::new(), Arc::default(), &tx).await
+        crate::execute(
+            state,
+            call,
+            CancellationToken::new(),
+            Arc::default(),
+            &tx,
+            Instant::now(),
+        )
+        .await
     }
     fn result(output: &ToolOutput) -> Value {
         assert!(!output.is_error, "{}", output.output);

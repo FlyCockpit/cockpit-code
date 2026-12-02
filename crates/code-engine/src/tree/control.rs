@@ -144,8 +144,19 @@ impl Control {
                 }
                 {
                     let j = self.journal.lock().unwrap();
-                    if let Some(answer) = j.questions.get(id).and_then(|q| q.answer.clone()) {
+                    let question = j.questions.get(id);
+                    if let Some(answer) = question.and_then(|q| q.answer.clone()) {
                         return Ok(answer);
+                    }
+                    // A finalizing recipient has no tools left to answer with, and
+                    // waits for this asker before its own final turn.
+                    if question
+                        .and_then(|q| q.recipient.as_ref())
+                        .is_some_and(|to| j.finalizing.contains(to))
+                    {
+                        return Err(EngineError::bad(
+                            "question not answered: the recipient's subtree is finalizing",
+                        ));
                     }
                     if j.agents
                         .get(asker)

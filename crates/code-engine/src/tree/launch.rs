@@ -326,6 +326,30 @@ fn allowed_models(state: &State, policy: &[crate::ModelPolicy]) -> Vec<String> {
         })
         .collect()
 }
+fn alive(agent: &AgentRecord) -> bool {
+    matches!(agent.status.as_str(), "running" | "waiting" | "compacting")
+        || agent.status.starts_with("queued")
+}
+/// Live direct children of `parent`, and live agents in the session.
+fn live_agents(j: &Journal, parent: &str) -> (usize, usize) {
+    let mut live = (0, 0);
+    for agent in j.agents.values().filter(|a| alive(a)) {
+        live.1 += 1;
+        if agent.parent_id.as_deref() == Some(parent) {
+            live.0 += 1;
+        }
+    }
+    live
+}
+/// Children `state`'s agent may still launch under both concurrency caps.
+pub(super) fn free_slots(state: &State) -> usize {
+    let (children, total) = live_agents(&state.control.journal.lock().unwrap(), &state.agent_id);
+    let caps = &state.store.config().subagents;
+    caps.max_concurrent_children.saturating_sub(children).min(
+        caps.max_total_agents
+            .map_or(usize::MAX, |n| n.saturating_sub(total)),
+    )
+}
 fn check_capacity(j: &Journal, parent: &str, snapshot: &ConfigStore) -> Result<(), EngineError> {
     if j.finalizing
         .iter()
@@ -340,22 +364,12 @@ fn check_capacity(j: &Journal, parent: &str, snapshot: &ConfigStore) -> Result<(
             "maxDescendants exhausted for this subtree; wait does not replenish the launch budget",
         ));
     }
-    let alive = |a: &&AgentRecord| {
-        (matches!(a.status.as_str(), "running" | "waiting" | "compacting")
-            || a.status.starts_with("queued"))
-    };
-    let children = j
-        .agents
-        .values()
-        .filter(|a| a.parent_id.as_deref() == Some(parent))
-        .filter(alive)
-        .count();
+    let (children, total) = live_agents(j, parent);
     if children >= snapshot.config().subagents.max_concurrent_children {
         return Err(EngineError::bad(
             "maxConcurrentChildren reached; wait for an existing child",
         ));
     }
-    let total = j.agents.values().filter(alive).count();
     if snapshot
         .config()
         .subagents
@@ -769,6 +783,7 @@ async fn launch_child(
     } else {
         None
     };
+    state.tools.launched_run(&child);
     state
         .control
         .runtime
@@ -1008,10 +1023,14 @@ async fn launch_child(
                 .to_string(),
         );
     }
-    state.control.agent_status(&state.agent_id, "waiting")?;
-    let result = child.wait_foreground(&state.control, &id, cancel).await;
+    state.tools.wait_child(true);
     if !state.tools.in_background() {
-        state.control.agent_status(&state.agent_id, "running")?;
+        state.control.settle_wait_status(&state.agent_id)?;
+    }
+    let result = child.wait_foreground(state, &id, cancel).await;
+    state.tools.wait_child(false);
+    if !state.tools.in_background() {
+        state.control.settle_wait_status(&state.agent_id)?;
     }
     result.map(|v| v.to_string())
 }

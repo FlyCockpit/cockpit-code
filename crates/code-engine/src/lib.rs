@@ -86,7 +86,7 @@ mod user_terminal;
 mod variations;
 pub mod wire_schema;
 use code_config::{ConfigStore, PermissionMode};
-use futures_util::{StreamExt, stream};
+use futures_util::{StreamExt, stream::FuturesOrdered};
 use model::EventSender;
 use schema::*;
 use sessions::{Journal, SessionSettings};
@@ -150,6 +150,8 @@ pub(crate) struct Control {
     exclusive_policy: Arc<Mutex<Option<Exclusive>>>,
     queue: Mutex<queue::Queue>,
     mail_since: Mutex<HashMap<String, tokio::time::Instant>>,
+    /// Running foreground calls by owner.
+    foreground: Mutex<Vec<(String, Arc<foreground::Output>)>>,
     goal_clock: Mutex<goal_controller::GoalClock>,
     goal_progress: AtomicU64,
     discovery_pending: Mutex<std::collections::BTreeSet<String>>,
@@ -805,6 +807,7 @@ impl Session {
             chat_io: Mutex::default(),
             queue: Mutex::default(),
             mail_since: Mutex::default(),
+            foreground: Mutex::default(),
             goal_clock: Mutex::default(),
             goal_progress: AtomicU64::new(0),
             discovery_pending: Mutex::default(),
@@ -3214,19 +3217,14 @@ async fn run(
             let _ = repair::repair(call, &request.offered_tools);
         }
         let mut calls = completion.tool_calls.clone();
-        if state.control.flat_mode() {
+        {
             let names = state.tool_names();
-            let tasks = calls
+            // A response's tasks are one independent batch. Start it at the
+            // first task, including tasks separated by other calls.
+            if let Some(first) = calls
                 .iter()
-                .filter(|call| names.canonical(&call.name) == "task")
-                .count();
-            if tasks > 1 {
-                // A flat response declares one independent task batch. Start it
-                // at the first task, including tasks separated by other calls.
-                let first = calls
-                    .iter()
-                    .position(|call| names.canonical(&call.name) == "task")
-                    .unwrap();
+                .position(|call| names.canonical(&call.name) == "task")
+            {
                 let (batch, rest): (Vec<_>, Vec<_>) = calls
                     .drain(first..)
                     .partition(|call| names.canonical(&call.name) == "task");
@@ -3336,16 +3334,6 @@ async fn run(
             ));
         }
         let tool_execution = async {
-            let names = state.tool_names();
-            let foreground_tasks = calls
-                .iter()
-                .filter(|call| {
-                    names.canonical(&call.name) == "task" && call.arguments["background"] != true
-                })
-                .map(|call| call.id.clone())
-                .collect::<Vec<_>>();
-            let task_hint_id = (foreground_tasks.len() > 1 && !state.control.flat_mode())
-                .then(|| foreground_tasks.last().unwrap());
             let mut index = 0;
             while index < calls.len() {
                 let start = index;
@@ -3355,9 +3343,7 @@ async fn run(
                         name: names.canonical(&call.name).into(),
                         ..call.clone()
                     };
-                    ToolBox::parallel(&canonical)
-                        || tree::parallel(&canonical)
-                        || (state.control.flat_mode() && canonical.name == "task")
+                    canonical.name == "task" || ToolBox::parallel(&canonical)
                 };
                 if parallel(&calls[index]) {
                     while index < calls.len() && parallel(&calls[index]) {
@@ -3392,10 +3378,13 @@ async fn run(
                     pending.push((call.clone(), failure));
                 }
                 let state_ref = &*state;
-                let futures = stream::iter(pending.into_iter().map(|(call, failure)| {
+                let batch = &tree::Batch::new(state_ref);
+                let mut futures = FuturesOrdered::from_iter(pending.into_iter().map(|(call, failure)| {
                     let cancel = cancel.clone();
                     let barrier = barrier.clone();
-                    async move {
+                    let launch = (state_ref.tool_names().canonical(&call.name) == "task")
+                        .then(tree::Launch::default);
+                    batch.run(state_ref, launch.clone(), async move {
                         let finalizing = state_ref.control.is_finalizing(&state_ref.agent_id);
                         let failure = failure.or_else(|| {
                             finalizing.then(|| {
@@ -3414,21 +3403,20 @@ async fn run(
                                 is_error: true,
                             };
                         }
-                        execute(state_ref, call, cancel, barrier, tx).await
-                    }
-                }))
-                .buffered(4);
-                tokio::pin!(futures);
+                        let mut owned;
+                        let mut state = state_ref;
+                        if let Some(launch) = launch {
+                            owned = state.for_script(state.job_id.clone());
+                            owned.script_depth = state.script_depth;
+                            owned.tools = state.tools.for_launch(launch);
+                            state = &owned;
+                        }
+                        execute(state, call, cancel, barrier, tx, batch.started).await
+                    })
+                }));
                 let mut completed = start;
                 while let Some(mut result) = futures.next().await {
                     completed += 1;
-                    if task_hint_id.is_some_and(|id| *id == result.canonical_call.id) {
-                        result.output.push('\n');
-                        result.output.push_str(&injection::notice(format!(
-                            "This response issued {} task calls with background omitted or false. For independent parallel children, set background:true on every task start or continuation, start them all, then collect their jobIds with jobs wait. Do not reissue completed tasks just to add the flag.",
-                            foreground_tasks.len()
-                        )));
-                    }
                     if completed == calls.len() {
                         result
                             .output
@@ -3507,6 +3495,7 @@ fn execute<'a>(
     cancel: CancellationToken,
     barrier: Arc<CommitBarrier>,
     tx: &'a EventSender,
+    batch_started: tokio::time::Instant,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolOutput> + Send + 'a>> {
     Box::pin(async move {
         let names = state.tool_names();
@@ -3519,7 +3508,7 @@ fn execute<'a>(
             && call.arguments["background"] != true
             && !(call.name == "bash" && call.arguments["tty"] == true)
         {
-            foreground::execute(state, call, cancel, barrier).await
+            foreground::execute(state, call, cancel, barrier, batch_started).await
         } else {
             execute_raw(state, call, cancel, barrier, tx).await
         };

@@ -33,7 +33,7 @@ Every key is optional. Unknown keys are ignored. A syntax error in `config.json`
 | `permissions.prompts.toolCall` / `.writeEdit` | built-in | Markdown files replacing the safety prompts; relative to `CONFIG`. |
 | `subagents.mode` | `"tree"` | `subagents` is an object; mode is `"tree"` or `"flat"`. |
 | `subagents.maxDepth` | `null` (unlimited) | |
-| `subagents.maxConcurrentChildren` | `4` | Per parent. |
+| `subagents.maxConcurrentChildren` | `4` | Per parent. Further `task` calls in the same response wait for a slot while a foreground sibling runs. |
 | `subagents.maxTotalAgents` | `null` | Live agents across the tree. |
 | `script.cpuSecs`, `script.maxCalls` | `10`, `1000` | Limits for the `script` tool. |
 | `edit.fuzzyFallback` | `true` | When `old_string` is not in the file exactly, `edit` may match similar text (whitespace, indentation, escapes, close blocks). A non-exact result names its match stage and shows the text it replaced, capped at 3 KiB. `false` requires an exact match for every edit; a single call can ask for that with the tool argument `exact: true`. |

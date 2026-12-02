@@ -229,6 +229,7 @@ pub struct ToolBox {
     parent_call_id: Option<String>,
     structured: bool,
     pub(crate) foreground: Option<Arc<crate::foreground::Output>>,
+    launch: Option<crate::tree::Launch>,
     gate: Arc<dyn PermissionGate>,
     reads: Arc<Mutex<HashMap<PathBuf, Vec<u8>>>>,
     read_contents: Arc<Mutex<crate::file_notices::ReadMemory>>,
@@ -256,6 +257,7 @@ impl ToolBox {
             parent_call_id: None,
             structured: false,
             foreground: None,
+            launch: None,
             cwd,
             gate,
             reads: Arc::default(),
@@ -303,6 +305,7 @@ impl ToolBox {
             parent_call_id: None,
             structured: false,
             foreground: None,
+            launch: None,
             gate: self.gate.clone(),
             reads: Arc::new(Mutex::new(self.reads.lock().unwrap().clone())),
             read_contents: Arc::new(Mutex::new(self.read_contents.lock().unwrap().clone())),
@@ -331,6 +334,17 @@ impl ToolBox {
         tools.foreground = Some(output);
         tools
     }
+    /// The same tools, for a `task` call that reports the child it runs to `launch`.
+    pub(crate) fn for_launch(&self, launch: crate::tree::Launch) -> Self {
+        let mut tools = self.clone();
+        tools.launch = Some(launch);
+        tools
+    }
+    pub(crate) fn launched_run(&self, run: &Arc<crate::tree::AgentRun>) {
+        if let Some(launch) = &self.launch {
+            let _ = launch.set(run.clone());
+        }
+    }
     /// Keeps the foreground run's call in step with the dispatcher's resolved call.
     pub(crate) fn revise_foreground(&self, call: &ToolCall) {
         if let Some(foreground) = &self.foreground {
@@ -345,6 +359,18 @@ impl ToolBox {
     /// `id` is the foreground run itself, not a call nested in it.
     fn owns_foreground(&self, id: &str) -> bool {
         self.foreground.as_ref().is_some_and(|f| f.owns(id))
+    }
+    /// The foreground run starts (`true`) or stops waiting for a child's report.
+    pub(crate) fn wait_child(&self, waiting: bool) {
+        if let Some(foreground) = &self.foreground {
+            foreground.wait_child(waiting);
+        }
+    }
+    /// Whether the foreground run may return early with its child's question.
+    pub(crate) fn yield_to_question(&self) -> bool {
+        self.foreground
+            .as_ref()
+            .is_none_or(|output| output.yield_to_question())
     }
     /// The foreground run these tools stream into has moved to the background.
     pub(crate) fn in_background(&self) -> bool {

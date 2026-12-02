@@ -54,6 +54,8 @@ impl Drop for AgentReservation<'_> {
         }
     }
 }
+/// The child one `task` call launches or continues.
+pub(crate) type Launch = Arc<std::sync::OnceLock<Arc<AgentRun>>>;
 pub(crate) struct AgentRun {
     parent: String,
     cancel: CancellationToken,
@@ -64,6 +66,9 @@ pub(crate) struct AgentRun {
     task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 impl AgentRun {
+    fn unfinished(&self) -> bool {
+        self.result.lock().unwrap().is_none()
+    }
     pub(crate) async fn join(&self) -> Result<(), EngineError> {
         if let Some(task) = self.task.lock().await.take() {
             task.await
@@ -87,10 +92,11 @@ impl AgentRun {
     }
     async fn wait_foreground(
         &self,
-        control: &Control,
+        state: &State,
         id: &str,
         cancel: &CancellationToken,
     ) -> Result<Value, EngineError> {
+        let control = &state.control;
         loop {
             let changed = control.changed.notified();
             tokio::pin!(changed);
@@ -108,6 +114,7 @@ impl AgentRun {
                         q.blocking
                             && q.answer.is_none()
                             && q.recipient.as_deref() == Some(&self.parent)
+                            && (q.asker == id || crate::agents::descendant(&j, id, &q.asker))
                     })
                     .cloned()
             };
@@ -118,8 +125,11 @@ impl AgentRun {
                 if let Some(result) = result.clone() {
                     return result;
                 }
+                // In the background the job stays open for the report; the
+                // question already reached the parent as a message.
                 if !cancel.is_cancelled()
                     && let Some(q) = question
+                    && state.tools.yield_to_question()
                 {
                     self.detached_for_question.store(true, Ordering::Release);
                     return Ok(
@@ -184,7 +194,7 @@ pub(crate) fn definitions(remaining: Option<usize>, child: bool) -> Vec<ToolDefi
     ];
     {
         let _ = remaining;
-        defs.push(def("task", "Launch/continue bounded child work; tree mode defaults to foreground (background:false), waiting for its report. For independent parallel work set background:true on EVERY call, start all, then jobs wait. Use agents.show for a status snapshot, message for steering. Supply a short title/brief; model/effort inherit. New context:fresh|fork; continue a finished direct child with continue/prompt/context:auto|resume|fresh, preserving identity/model/cwd/policy/budget. Optional inherited models allow/deny and maxDescendants bound fan-out. Criteria are opt-in for multi-step work/proof; omit for trivial tasks. Children only create criteria when passed them and meet them with evidence; changes require owner approval. review:true runs only with acceptance/findings. A foreground child question yields to the parent: answer/escalate, then collect. Only long-running tree children use report {partial:true,text}; final assistant text finishes the task.", json!({"title":{"type":"string","description":"Required durable short task title, at most 80 characters; missing titles are filled from the brief with a warning."},"maxDescendants":{"type":"integer","minimum":0,"description":"Total descendant launches allowed in this subtree, including follow-ups. Inherited and consumed across every nested launch."},"models":{"type":"object","properties":{"allow":{"type":"array","items":string},"deny":{"type":"array","items":string}},"additionalProperties":false,"description":"Inherited provider/model glob policy. Allow layers intersect; deny patterns accumulate. Descendants and fallbacks cannot widen it."},"continue":string,"agent":{"type":"string","enum":["build","plan","explore"]},"model":string,"prompt":{"type":"string","description":"Short task brief or continuation. Only multi-step work or work needing proof needs structured acceptance or findings; trivial tasks just do the work."},"reasoningEffort":string,"context":{"type":"string","enum":["fresh","fork","auto","resume"]},"background":{"type":"boolean","description":"Set true on each parallel child start or continuation to return immediately with jobId. Omitted/false waits for the child report. Start all children before jobs wait."},"cwd":string,"scope":{"type":"array","items":{"type":"string"},"description":"Write directories within parent scope; no active sibling overlap. Omitted inherits access without ownership; [] is read-only except sharedPaths. Relative to child cwd."},"subscribe":{"type":"array","items":{"type":"string"},"description":"Directories for batched other-agent and external change notices at boundaries; excludes known own writes. Relative to child cwd."},"acceptance":criteria("Optional parent-owned outcomes; evidence completes them, changes need owner approval. Omit for trivial tasks; check only when useful."),"findings":criteria("Optional parent-owned investigation areas. Record full findings via criteria.finding; met requires evidence and explicit unverified/notCovered lists ([] for none). Omit for trivial tasks."),"rejection":crate::goal::task_criteria_schema(),"nonGoals":crate::goal::task_criteria_schema(),"assumedScope":crate::goal::task_criteria_schema(),"review":{"type":"boolean","description":"Run an independent final panel only when acceptance or findings criteria exist."},"override":string}),json!(["prompt"])));
+        defs.push(def("task", "Launch/continue bounded child work; tree mode defaults to foreground (background:false), waiting for its report. Task calls in one response start together, ahead of calls after the first, run in parallel and wait for all reports, those over the concurrency caps until a foreground sibling frees a slot; background:true returns a jobId at once for jobs. Use agents.show for a status snapshot, message for steering. Supply a short title/brief; model/effort inherit. New context:fresh|fork; continue a finished direct child with continue/prompt/context:auto|resume|fresh, preserving identity/model/cwd/policy/budget. Optional inherited models allow/deny and maxDescendants bound fan-out. Criteria are opt-in for multi-step work/proof; omit for trivial tasks. Children only create criteria when passed them and meet them with evidence; changes require owner approval. review:true runs only with acceptance/findings. A foreground child question returns its questionId: answer/escalate, then its report arrives as a message. Only long-running tree children use report {partial:true,text}; final assistant text finishes the task.", json!({"title":{"type":"string","description":"Required durable short task title, at most 80 characters; missing titles are filled from the brief with a warning."},"maxDescendants":{"type":"integer","minimum":0,"description":"Total descendant launches allowed in this subtree, including follow-ups. Inherited and consumed across every nested launch."},"models":{"type":"object","properties":{"allow":{"type":"array","items":string},"deny":{"type":"array","items":string}},"additionalProperties":false,"description":"Inherited provider/model glob policy. Allow layers intersect; deny patterns accumulate. Descendants and fallbacks cannot widen it."},"continue":string,"agent":{"type":"string","enum":["build","plan","explore"]},"model":string,"prompt":{"type":"string","description":"Short task brief or continuation. Only multi-step work or work needing proof needs structured acceptance or findings; trivial tasks just do the work."},"reasoningEffort":string,"context":{"type":"string","enum":["fresh","fork","auto","resume"]},"background":{"type":"boolean","description":"Set true to return immediately with jobId and collect with jobs. Omitted/false waits for the child report; task calls in one response run in parallel either way."},"cwd":string,"scope":{"type":"array","items":{"type":"string"},"description":"Write directories within parent scope; no active sibling overlap. Omitted inherits access without ownership; [] is read-only except sharedPaths. Relative to child cwd."},"subscribe":{"type":"array","items":{"type":"string"},"description":"Directories for batched other-agent and external change notices at boundaries; excludes known own writes. Relative to child cwd."},"acceptance":criteria("Optional parent-owned outcomes; evidence completes them, changes need owner approval. Omit for trivial tasks; check only when useful."),"findings":criteria("Optional parent-owned investigation areas. Record full findings via criteria.finding; met requires evidence and explicit unverified/notCovered lists ([] for none). Omit for trivial tasks."),"rejection":crate::goal::task_criteria_schema(),"nonGoals":crate::goal::task_criteria_schema(),"assumedScope":crate::goal::task_criteria_schema(),"review":{"type":"boolean","description":"Run an independent final panel only when acceptance or findings criteria exist."},"override":string}),json!(["prompt"])));
     }
     defs.extend(crate::decisions::definitions(!child));
     if child {
@@ -192,11 +202,6 @@ pub(crate) fn definitions(remaining: Option<usize>, child: bool) -> Vec<ToolDefi
         defs.push(def("compact", "Compact your own context now, retaining the contract and open criteria and background work. Takes an optional focus.", json!({"focus":string}),json!([])));
     }
     defs
-}
-pub(crate) fn parallel(call: &ToolCall) -> bool {
-    call.name == "task"
-        && matches!(call.arguments["agent"].as_str(), Some("explore" | "plan"))
-        && call.arguments["background"] != true
 }
 pub(crate) fn handles(call: &ToolCall) -> bool {
     matches!(
@@ -639,8 +644,13 @@ pub(crate) async fn resume_discussion_child(
     Ok(())
 }
 
+mod batch;
 mod control;
 mod launch;
+pub(crate) use batch::Batch;
+
+#[cfg(test)]
+mod foreground_tests;
 
 #[cfg(test)]
 mod continue_tests {
