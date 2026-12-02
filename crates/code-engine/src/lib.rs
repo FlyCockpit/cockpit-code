@@ -3482,24 +3482,16 @@ async fn run(
                             reason: "prepared/repaired canonical arguments".into(),
                         },
                     )?;
+                    // Edits are reported only for text that reached the file, not for a write
+                    // still waiting for its scope.
                     if !result.is_error
                         && matches!(
                             state.tool_names().canonical(&canonical.name),
                             "write" | "edit"
                         )
+                        && let Some(edit) = result.details.edits.first()
+                        && tools::elision::elide(&mut canonical, &edit.path)
                     {
-                        for key in ["content", "old_string", "new_string"] {
-                            if let Some(value) = canonical.arguments.get_mut(key)
-                                && let Some(s) = value.as_str()
-                                && s.len() > 1024
-                            {
-                                *value = serde_json::json!(format!(
-                                    "[{} bytes elided after successful {}]",
-                                    s.len(),
-                                    canonical.name
-                                ));
-                            }
-                        }
                         state.control.commit(
                             &state.agent_id,
                             HistoryEvent::CallUpdate {
@@ -4191,6 +4183,61 @@ mod tests {
         // The surfaced answer is closed too: a later reply cannot join it.
         assert!(seen.ends_with("deep|"), "{seen}");
         session.shutdown().await.unwrap();
+    }
+
+    /// The model sees one unchanging placeholder for a long write from the next call on.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_successful_long_write_is_elided_from_later_requests() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().canonicalize().unwrap();
+        let config = cwd.join("config");
+        std::fs::create_dir_all(config.join("providers")).unwrap();
+        std::fs::write(
+            config.join("config.json"),
+            serde_json::json!({"defaultModel":"p/m","skillsDirs":[],"permissions":{"mode":"yolo"}})
+                .to_string(),
+        )
+        .unwrap();
+        let text = "line\n".repeat(300);
+        let write = serde_json::json!({"type":"tool_call","id":"w","name":"write",
+            "arguments":{"path":"f.txt","content":text}});
+        let done = r#"{"type":"done","stopReason":"tool_use"}"#;
+        std::fs::write(cwd.join("write"), format!("{write}\n{done}\n")).unwrap();
+        let script = r#"cat > /dev/null; n=title; grep -q rename_session "$1" || { n=$(ls "$0" | wc -l); cp "$1" "$0/$n"; }; if [ "$n" = 0 ]; then cat "$0/../write"; else printf '%s\n' '{"type":"text","delta":"ok"}' '{"type":"done","stopReason":"end_turn"}'; fi"#;
+        let requests = cwd.join("requests");
+        std::fs::create_dir(&requests).unwrap();
+        std::fs::write(
+            config.join("providers/p.json"),
+            serde_json::json!({"type":"command","command":{"argv":["sh","-c",script,requests,"{messagesFile}"],"output":"jsonl"},
+                "models":{"m":{"capabilities":{"output":["text"],"tools":true}}}})
+            .to_string(),
+        )
+        .unwrap();
+        let store = code_config::ConfigStore::load(code_config::Directories {
+            config,
+            data: cwd.join("data"),
+            cache: cwd.join("cache"),
+        })
+        .unwrap();
+        let session = Session::create(store, cwd.clone(), Default::default()).unwrap();
+        for message in ["go", "again"] {
+            let mut turn = session.send(message);
+            while !matches!(turn.recv().await, Some(EngineEvent::TurnEnd { .. }) | None) {}
+        }
+        session.shutdown().await.unwrap();
+        assert_eq!(std::fs::read_to_string(cwd.join("f.txt")).unwrap(), text);
+        let placeholder = format!(
+            "[content written to {} ({} bytes, sha256 {}); read the file to see it]",
+            cwd.join("f.txt").display(),
+            text.len(),
+            context::digest(text.as_bytes())
+        );
+        let request = |n| std::fs::read_to_string(requests.join(n)).unwrap();
+        for n in ["1", "2"] {
+            assert!(request(n).contains(&placeholder), "{}", request(n));
+            assert!(!request(n).contains(r#""content":"line"#));
+        }
     }
 
     /// Switching to unattended refuses what waits for the user, except what

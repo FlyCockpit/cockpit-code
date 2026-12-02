@@ -2,6 +2,7 @@
 mod bash_hints;
 mod data_syntax;
 mod edit_match;
+pub(crate) mod elision;
 pub(crate) mod generate;
 pub(crate) mod lsp;
 pub(crate) mod media;
@@ -931,6 +932,7 @@ impl ToolBox {
         let bytes = read_bytes(&path)?;
         let body = std::str::from_utf8(&bytes)?;
         let target = field(&call.arguments, "old_string")?;
+        refuse_placeholders(&call.arguments, body)?;
         let matched = edit_match::find_match(
             body,
             target,
@@ -963,6 +965,10 @@ impl ToolBox {
             None
         };
         let args = &prepared.call.arguments;
+        refuse_placeholders(
+            args,
+            &String::from_utf8_lossy(old.as_deref().unwrap_or(&[])),
+        )?;
         let (body, note) = if prepared.call.name == "write" {
             (field(args, "content")?.to_owned(), "wrote file".to_owned())
         } else {
@@ -1619,6 +1625,15 @@ fn field<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
     args[key]
         .as_str()
         .with_context(|| format!("{key} must be a string"))
+}
+/// Refuses a write or edit whose text holds a placeholder the file at hand does not.
+fn refuse_placeholders(args: &Value, current: &str) -> Result<()> {
+    for key in ["content", "old_string", "new_string"] {
+        if let Some(text) = args[key].as_str() {
+            elision::refuse(key, text, current)?;
+        }
+    }
+    Ok(())
 }
 fn hash(bytes: &[u8]) -> Vec<u8> {
     Sha256::digest(bytes).to_vec()

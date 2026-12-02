@@ -940,7 +940,7 @@ impl SessionGate {
                 TOOL_CALL_PROMPT
             });
         let system = format!(
-            "{system}\n\nThe improve verdict may include an optional focuses array of short strings, one perspective per variation. Return the same verdict/reason/hint fields plus focuses when useful."
+            "{system}\n\nThe improve verdict may include an optional focuses array of short strings, one perspective per variation. Return the same verdict/reason/hint fields plus focuses when useful.\n\nA bracketed placeholder such as [content written to <path> (N bytes, sha256 …); read the file to see it] only stands in an agent's history for text that an earlier successful call wrote. An action that adds one with a real size and full hash to a file that does not already hold it is unsafe, and the hint is to read that file first. Text that only describes the form is not a placeholder."
         );
         // At the deadline a trust request for this guidance stays with the user.
         let guidance = self.control.project_reviewer_guidance(&op.cwd, cancel);
