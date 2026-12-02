@@ -2,8 +2,8 @@
 //! capabilities and benchmarks. Typing filters (fuzzy, case-insensitive);
 //! Enter activates, Space (empty query) or Ctrl+O toggles subagent
 //! availability, Ctrl+P toggles a provider, Ctrl+B cycles the sort
-//! benchmark, Ctrl+S marks the safety model, Ctrl+R re-runs model
-//! discovery. Toggles are session-only and live in the engine adapter.
+//! benchmark, Ctrl+S marks the safety model, Ctrl+D makes a model the
+//! default in config.json, Ctrl+R re-runs model discovery. Toggles are session-only and live in the engine adapter.
 //! Rows, headers and the toggle/badge columns are clickable. A provider
 //! whose discovery failed carries a warning badge on its header.
 use crate::engine::{Catalog, ModelInfo};
@@ -32,6 +32,8 @@ pub enum Action {
         id: String,
         close: bool,
     },
+    /// Make this model the default of new sessions (config.json).
+    SetDefault(String),
     /// Re-run discovery for every discovering provider.
     Refresh,
 }
@@ -329,6 +331,7 @@ impl Picker {
             KeyCode::Char('p') if ctrl => return self.toggle_provider(),
             KeyCode::Char('o') if ctrl => return self.toggle_model(),
             KeyCode::Char('s') if ctrl => return self.mark_safety(),
+            KeyCode::Char('d') if ctrl => return self.set_default(),
             KeyCode::Char('r') if ctrl => return Action::Refresh,
             KeyCode::Char(' ') if self.filter.text().is_empty() => return self.toggle_model(),
             // `/` was the old filter key; it is a no-op on an empty query.
@@ -407,6 +410,32 @@ impl Picker {
             };
         }
         Action::None
+    }
+
+    fn set_default(&mut self) -> Action {
+        if self.choose_safety || self.heading.is_some() {
+            return Action::None;
+        }
+        match self.current() {
+            Some(m) if !m.chat_capable => {
+                self.message = Some("the default model must output text".into());
+                Action::None
+            }
+            Some(m) if !m.provider_enabled => {
+                self.message = Some("the model's provider is disabled".into());
+                Action::None
+            }
+            Some(m) => Action::SetDefault(m.id.clone()),
+            None => Action::None,
+        }
+    }
+
+    /// Confirm Ctrl+D, or say why `id` did not become the default.
+    pub fn default_written(&mut self, id: &str, result: &Result<(), String>) {
+        self.message = Some(match result {
+            Ok(()) => format!("default model set to {id}"),
+            Err(e) => format!("default model not set: {e}"),
+        });
     }
 
     /// A click on row `i` (model: activate, header: toggle the provider).
@@ -629,13 +658,18 @@ impl Picker {
         } else {
             "esc clear"
         };
+        let default = if self.choose_safety || self.heading.is_some() {
+            ""
+        } else {
+            " · ^D default"
+        };
         let help = if self.discovering.is_empty() {
             format!(
-                "{enter} · {space} subagent · ^P provider · ^B sort · ^S safety · ^R discover · {esc} · ⛨ safety: {safety}"
+                "{enter} · {space} subagent · ^P provider · ^B sort · ^S safety{default} · ^R discover · {esc} · ⛨ safety: {safety}"
             )
         } else {
             format!(
-                "discovering models… · {enter} · {space} subagent · ^P provider · ^S safety · {esc}"
+                "discovering models… · {enter} · {space} subagent · ^P provider · ^S safety{default} · {esc}"
             )
         };
         let footer_style = if self.message.is_some() {
@@ -643,30 +677,25 @@ impl Picker {
         } else {
             t.faint()
         };
-        // The key hints wrap onto a second row at " · " rather than lose
-        // their tail on narrow screens.
-        let text = self.message.as_deref().unwrap_or(&help);
-        let footer: Vec<Line<'static>> = if text.width() <= w {
-            vec![Line::from(Span::styled(text.to_string(), footer_style))]
-        } else {
-            let mut cut = 0;
-            for (i, _) in text.match_indices(" · ") {
-                if text[..i].width() <= w {
-                    cut = i;
-                }
-            }
-            if cut == 0 {
-                vec![Line::from(Span::styled(truncate(text, w), footer_style))]
-            } else {
-                vec![
-                    Line::from(Span::styled(text[..cut].to_string(), footer_style)),
-                    Line::from(Span::styled(
-                        truncate(&text[cut + " · ".len()..], w),
-                        footer_style,
-                    )),
-                ]
-            }
-        };
+        // The key hints wrap at " · " rather than lose their tail on narrow
+        // screens.
+        let mut text = self.message.as_deref().unwrap_or(&help);
+        let mut footer: Vec<Line<'static>> = vec![];
+        while text.width() > w {
+            let cut = text
+                .match_indices(" · ")
+                .map(|(i, _)| i)
+                .take_while(|&i| text[..i].width() <= w)
+                .last()
+                .filter(|&i| i > 0);
+            let Some(cut) = cut else { break };
+            footer.push(Line::from(Span::styled(
+                text[..cut].to_string(),
+                footer_style,
+            )));
+            text = &text[cut + " · ".len()..];
+        }
+        footer.push(Line::from(Span::styled(truncate(text, w), footer_style)));
         let footer_h = footer.len() as u16;
         let detail_h = detail.len() as u16 + 1;
         let want = self.rows.len().max(1) as u16 + detail_h + footer_h + 2;
@@ -971,6 +1000,61 @@ mod tests {
         Catalog {
             models,
             ..Catalog::default()
+        }
+    }
+
+    #[test]
+    fn ctrl_d_sets_the_default_only_where_a_session_model_is_picked() {
+        let ctrl_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        let open = |m: ModelInfo, purpose| {
+            let (disabled_models, disabled_providers) = Default::default();
+            Picker::new(
+                catalog(vec![m]),
+                None,
+                disabled_models,
+                disabled_providers,
+                None,
+                purpose,
+                BTreeSet::new(),
+            )
+        };
+        let mut picker = open(model("a", "m"), Purpose::Use);
+        assert!(matches!(picker.handle_key(ctrl_d), Action::SetDefault(id) if id == "a/m"));
+        let media = ModelInfo {
+            chat_capable: false,
+            ..model("a", "m")
+        };
+        let off = ModelInfo {
+            provider_enabled: false,
+            ..model("a", "m")
+        };
+        for (m, purpose) in [
+            (media, Purpose::Use),
+            (off, Purpose::Use),
+            (model("a", "m"), Purpose::Safety),
+            (model("a", "m"), Purpose::Exclusive("x".into())),
+        ] {
+            assert!(matches!(open(m, purpose).handle_key(ctrl_d), Action::None));
+        }
+    }
+
+    #[test]
+    fn a_narrow_footer_keeps_every_key() {
+        let mut picker = Picker::new(
+            catalog(vec![model("a", "m")]),
+            None,
+            BTreeSet::new(),
+            BTreeSet::new(),
+            None,
+            Purpose::Use,
+            BTreeSet::new(),
+        );
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 30)).unwrap();
+        term.draw(|frame| picker.render(frame, frame.area(), &mut Hits::default()))
+            .unwrap();
+        let shown = term.backend().to_string();
+        for key in ["enter use", "^D default", "^R discover", "esc close"] {
+            assert!(shown.contains(key), "{key}: {shown}");
         }
     }
 

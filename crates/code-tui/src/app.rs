@@ -3417,6 +3417,13 @@ impl App {
                 }
                 Ok(())
             }
+            picker::Action::SetDefault(id) => {
+                let result = self.engine.set_default_model(&id);
+                if let Overlay::Picker(p) = &mut self.overlay {
+                    p.default_written(&id, &result);
+                }
+                result.map_err(|e| format!("default model not set: {e}"))
+            }
             picker::Action::ToggleModel(id) => self.engine.toggle_subagent_model(&id),
             picker::Action::ToggleProvider(p) => self.engine.toggle_subagent_provider(&p),
             picker::Action::SetSafety { id, close } => {
@@ -4955,6 +4962,7 @@ const HELP: &str = "**Keys**
 | ctrl+shift+c, /copy | copy the chat selection |
 | ctrl+g | edit the composer in $VISUAL / $EDITOR (paste chips expanded; attachments as `@path`) |
 | ctrl+v | attach the clipboard's image (pasting or dropping an image path, or typing `@path` then space, attaches a file too) |
+| ctrl+d (in /model) | make the selected model the default of new sessions (`defaultModel` in config.json) |
 | ctrl+r (in /model) | re-run model discovery for command providers |
 | /vim | vim keys in the composer: esc switches insert to normal; normal-mode esc clears input, then on an empty box stops the turn, i/a/o insert, v/V visual, d/c/y + motion or text object, p/P put |
 | pgup / pgdn, wheel | scroll (the wheel scrolls a thinking/result box under the pointer first); home / end jump (composer empty) |
@@ -5198,6 +5206,75 @@ mod tests {
                 ),
             "{shown:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn the_picker_sets_the_default_model_in_the_config_it_reads() {
+        let (dir, mut app) =
+            discovering("exit 1", serde_json::json!({"models":{"m":{},"n":{}}}));
+        let path = dir.0.join("config/config.json");
+        app.command("model", "");
+        let ctrl_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        app.on_key(ctrl_d);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            r#"{"defaultModel": "copilot/m", "skillsDirs":[]}"#
+        );
+        assert_eq!(app.engine.active_model().as_deref(), Some("copilot/m"));
+        assert!(matches!(app.overlay, Overlay::Picker(_)));
+        std::fs::write(&path, "{ nope").unwrap();
+        app.on_key(ctrl_d);
+        assert!(notices(&app).last().unwrap().starts_with("error: default model not set: "));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ nope");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_conversation_keeps_its_model_when_the_default_changes() {
+        let (dir, mut app) = discovering(
+            "exit 1",
+            serde_json::json!({
+                "models":{
+                    "m":{"capabilities":{"output":["text"]}},
+                    "n":{
+                        "capabilities":{"output":["text"]},
+                        "reasoning":{"efforts":["large"],"normalized":{"high":"large"}}
+                    }
+                },
+                "command":{"argv":["echo","hi"],"output":"text"}
+            }),
+        );
+        app.engine.set_default_model("copilot/m").unwrap();
+        app.engine.set_default_model("copilot/n").unwrap();
+        assert_eq!(app.engine.active_model().as_deref(), Some("copilot/n"));
+        // An unused session keeps an effort the new default has.
+        app.engine.set_effort(Some("high".into())).unwrap();
+        app.engine.set_default_model("copilot/m").unwrap();
+        assert_eq!(app.engine.effort(), None);
+        app.engine.set_default_model("copilot/n").unwrap();
+        app.engine.set_effort(Some("high".into())).unwrap();
+        app.engine.set_default_model("copilot/n").unwrap();
+        assert_eq!(app.engine.effort().as_deref(), Some("high"));
+        app.engine.send("hello".into());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while app.engine.fork_candidates().is_empty() {
+            assert!(Instant::now() < deadline, "the turn never started");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        app.engine.set_default_model("copilot/m").unwrap();
+        assert_eq!(app.engine.active_model().as_deref(), Some("copilot/n"));
+        assert_eq!(app.engine.effort().as_deref(), Some("high"));
+        let config = std::fs::read_to_string(dir.0.join("config/config.json")).unwrap();
+        assert!(
+            config.contains(r#""defaultModel": "copilot/m""#),
+            "{config}"
+        );
+        // A new session takes the new default.
+        while app.engine.is_active() {
+            assert!(Instant::now() < deadline, "the turn never ended");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(app.engine.switch(EngineTarget::New).is_ok());
+        assert_eq!(app.engine.active_model().as_deref(), Some("copilot/m"));
     }
 
     #[tokio::test]

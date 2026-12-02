@@ -1,0 +1,246 @@
+//! Writes `defaultModel` into config.json, leaving every other byte as it is.
+use super::*;
+use std::{
+    io::{Read, Write},
+    ops::Range,
+    os::unix::fs::{MetadataExt, OpenOptionsExt, fchown},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+impl Directories {
+    /// Set `defaultModel` in the config.json this configuration is read from,
+    /// creating it if there is none. Atomic; an unreadable, invalid or
+    /// read-only file is an error and stays untouched.
+    pub fn set_default_model(&self, id: &str) -> Result<()> {
+        // The whole configuration has to load, with its prompt files.
+        load(&self.config)?;
+        let path = self.config.join("config.json");
+        let failed = |e: std::io::Error| file_error(&path, e);
+        // Write through a symlink instead of replacing it.
+        let target = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let old = match fs::OpenOptions::new().read(true).write(true).open(&target) {
+            Ok(mut file) => {
+                let meta = file.metadata().map_err(failed)?;
+                if meta.permissions().readonly() {
+                    return Err(file_error(&path, "the file is read-only"));
+                }
+                let mut text = String::new();
+                file.read_to_string(&mut text).map_err(failed)?;
+                let invalid = |e: serde_json::Error| {
+                    file_error(&path, format!("invalid JSON/schema ({:?})", e.classify()))
+                };
+                // A derived struct also accepts an array.
+                serde_json::from_str::<serde_json::Map<_, _>>(&text).map_err(invalid)?;
+                let config: Config = serde_json::from_str(&text).map_err(invalid)?;
+                config.validate().map_err(|e| file_error(&path, e))?;
+                Some((text, meta))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => None,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(file_error(&path, "the file is read-only"));
+            }
+            Err(e) => return Err(failed(e)),
+        };
+        let text = with_default_model(old.as_ref().map_or("{}\n", |(text, _)| text), id);
+        replace(&target, &text, old.map(|(_, meta)| meta)).map_err(failed)
+    }
+}
+
+/// Replace `target` atomically, keeping the owner, group and mode of `old`.
+fn replace(target: &Path, text: &str, old: Option<fs::Metadata>) -> std::io::Result<()> {
+    if let Some(dir) = target.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let tmp = target.with_extension(format!(
+        "{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    if old.is_some() {
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    let written = (|| {
+        if let Some(old) = old {
+            let new = file.metadata()?;
+            if (new.uid(), new.gid()) != (old.uid(), old.gid()) {
+                fchown(&file, Some(old.uid()), Some(old.gid()))?;
+            }
+            file.set_permissions(old.permissions())?;
+        }
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&tmp, target)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    written
+}
+
+/// `text`, a valid JSON object, with its `defaultModel` set to `id`.
+fn with_default_model(text: &str, id: &str) -> String {
+    let id = serde_json::Value::from(id);
+    if let Some(value) = top_level_value(text, "defaultModel") {
+        return format!("{}{id}{}", &text[..value.start], &text[value.end..]);
+    }
+    let open = text.find('{').map_or(0, |at| at + 1);
+    let (head, rest) = text.split_at(open);
+    let members = rest.trim_start();
+    if members.starts_with('}') {
+        return format!("{head}\n  \"defaultModel\": {id}\n{members}");
+    }
+    // A new first member, spaced like the old one.
+    let space = &rest[..rest.len() - members.len()];
+    let after = if space.is_empty() { " " } else { "" };
+    format!("{head}{space}\"defaultModel\": {id},{after}{rest}")
+}
+
+/// Where the value of `key` is in `text`, a valid JSON object.
+fn top_level_value(text: &str, key: &str) -> Option<Range<usize>> {
+    let bytes = text.as_bytes();
+    let (mut at, mut depth) = (0, 0);
+    // The member being read: where its key starts, and its value if it is `key`'s.
+    let (mut name, mut value) = (None, None);
+    while at < bytes.len() {
+        match bytes[at] {
+            b'"' => {
+                let start = at;
+                at += 1;
+                while bytes[at] != b'"' {
+                    at += if bytes[at] == b'\\' { 2 } else { 1 };
+                }
+                if depth == 1 && name.is_none() {
+                    name = Some(&text[start..=at]);
+                }
+            }
+            b':' if depth == 1 && value.is_none() => {
+                let wanted = name
+                    .and_then(|name| serde_json::from_str::<String>(name).ok())
+                    .is_some_and(|name| name == key);
+                value = wanted.then_some(at + 1);
+            }
+            b',' | b'}' if depth == 1 => {
+                if let Some(start) = value {
+                    let raw = &text[start..at];
+                    let from = start + (raw.len() - raw.trim_start().len());
+                    return Some(from..start + raw.trim_end().len());
+                }
+                name = None;
+                depth -= usize::from(bytes[at] == b'}');
+            }
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth -= 1,
+            _ => {}
+        }
+        at += 1;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct Temp(Directories);
+    impl Temp {
+        fn new(name: &str) -> Self {
+            let dir = env::temp_dir().join(format!("cockpit-code-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            Self(Directories {
+                config: dir.clone(),
+                data: dir.clone(),
+                cache: dir,
+            })
+        }
+        fn file(&self) -> PathBuf {
+            self.0.config.join("config.json")
+        }
+        fn with(self, text: &str) -> Self {
+            fs::create_dir_all(&self.0.config).unwrap();
+            fs::write(self.file(), text).unwrap();
+            self
+        }
+        fn read(&self) -> String {
+            fs::read_to_string(self.file()).unwrap()
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0.config);
+        }
+    }
+
+    #[test]
+    fn only_the_default_model_changes() {
+        for (before, after) in [
+            (" {\t}\r\n", " {\n  \"defaultModel\": \"p/m\"\n}\r\n"),
+            (
+                "{\n    \"vim\": true,\n    \"x\": 1.50\n}\n",
+                "{\n    \"defaultModel\": \"p/m\",\n    \"vim\": true,\n    \"x\": 1.50\n}\n",
+            ),
+            (r#"{"vim":true}"#, r#"{"defaultModel": "p/m", "vim":true}"#),
+            (
+                "{ \"a\": {\"defaultModel\": \"q\"}, \"b\": \"\\\"defaultModel\\\": 1,\", \"defaultModel\" : null , \"z\": [1, {\"k\": 2}] }",
+                "{ \"a\": {\"defaultModel\": \"q\"}, \"b\": \"\\\"defaultModel\\\": 1,\", \"defaultModel\" : \"p/m\" , \"z\": [1, {\"k\": 2}] }",
+            ),
+            (
+                "{\"a\":\"defaultModel\",\"default\\u004dodel\":\"old/{é}\"}",
+                "{\"a\":\"defaultModel\",\"default\\u004dodel\":\"p/m\"}",
+            ),
+        ] {
+            assert_eq!(with_default_model(before, "p/m"), after);
+        }
+    }
+
+    #[test]
+    fn the_file_is_created_replaced_and_read_back() {
+        let temp = Temp::new("default-create");
+        temp.0.set_default_model("p/m").unwrap();
+        fs::set_permissions(temp.file(), fs::Permissions::from_mode(0o600)).unwrap();
+        temp.0.set_default_model("p/\"n").unwrap();
+        assert_eq!(temp.read(), "{\n  \"defaultModel\": \"p/\\\"n\"\n}\n");
+        let mode = fs::metadata(temp.file()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(fs::read_dir(&temp.0.config).unwrap().count(), 1);
+        let store = ConfigStore::load(temp.0.clone()).unwrap();
+        assert_eq!(store.config().default_model.as_deref(), Some("p/\"n"));
+    }
+
+    #[test]
+    fn a_symlinked_file_stays_a_symlink() {
+        let temp = Temp::new("default-link").with("{}");
+        let real = temp.0.config.join("real.json");
+        fs::rename(temp.file(), &real).unwrap();
+        std::os::unix::fs::symlink(&real, temp.file()).unwrap();
+        temp.0.set_default_model("p/m").unwrap();
+        assert!(temp.file().is_symlink());
+        assert!(fs::read_to_string(real).unwrap().contains("p/m"));
+    }
+
+    #[test]
+    fn an_invalid_or_read_only_file_is_left_alone() {
+        for text in [
+            "{ nope",
+            "[]",
+            r#"{"lsp":{"afterWriteMs":0}}"#,
+            r#"{"systemPrompt":"missing.md"}"#,
+        ] {
+            let temp = Temp::new("default-invalid").with(text);
+            temp.0.set_default_model("p/m").unwrap_err();
+            assert_eq!(temp.read(), text);
+        }
+        let temp = Temp::new("default-readonly").with("{}");
+        fs::set_permissions(temp.file(), fs::Permissions::from_mode(0o444)).unwrap();
+        let error = temp.0.set_default_model("p/m").unwrap_err().to_string();
+        assert!(
+            error.ends_with("config.json: the file is read-only"),
+            "{error}"
+        );
+        assert_eq!(temp.read(), "{}");
+    }
+}

@@ -22,6 +22,19 @@ impl Session {
     pub fn configuration(&self) -> ConfigStore {
         self.config.lock().unwrap().clone()
     }
+    /// Record the model in use as this session's own, keeping its effort, so
+    /// that a new `defaultModel` does not switch it.
+    pub fn keep_model(&self, id: &str) -> Result<(), EngineError> {
+        self.control.setting("model", serde_json::json!(id))
+    }
+    /// Re-read the configuration files now instead of at the next turn.
+    pub fn reload_configuration(&self) -> Result<(), EngineError> {
+        let mut config = self.control.config.lock().unwrap();
+        config
+            .reload_if_changed()
+            .map_err(|e| EngineError::bad(e.to_string()))?;
+        Ok(())
+    }
     /// The providers being discovered now.
     pub fn discovering(&self) -> BTreeSet<String> {
         self.control.discovery_pending.lock().unwrap().clone()

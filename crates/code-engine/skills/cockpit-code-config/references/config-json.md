@@ -26,7 +26,7 @@ Every key is optional. Unknown keys are ignored. A syntax error in `config.json`
 
 | Key | Default | Notes |
 |---|---|---|
-| `defaultModel` | none | `provider/model` for new sessions. |
+| `defaultModel` | none | `provider/model` for new sessions. Ctrl+D in the TUI's `/model` writes it here, leaving the rest of the file as it is. |
 | `permissions.mode` | `manual` | `manual` \| `auto` \| `unattended` \| `yolo`. |
 | `permissions.autoModel` | none | Safety sidecar for `auto`/`unattended`; must take and produce text. |
 | `permissions.autoVariations` | `3` | Candidates generated when the sidecar answers "improve". |

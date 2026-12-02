@@ -85,6 +85,8 @@ pub struct Engine {
     /// `--model` given with a resume/continue/fork: applied by the UI after
     /// the cache-aware confirmation, not at open.
     pub deferred_model: Option<String>,
+    /// The old default this conversation stays on (`set_default_model`).
+    kept_model: Option<String>,
     model_selection: Option<std_mpsc::Receiver<Result<String, String>>>,
     /// Opting a switched-to session into private terminals failed.
     pub terminal_issue: Option<String>,
@@ -195,6 +197,7 @@ impl Engine {
                 pending_mode,
                 retired: vec![],
                 deferred_model,
+                kept_model: None,
                 model_selection: None,
                 terminal_issue: terminal_issue
                     .map(|e| format!("private terminals unavailable: {}", e.message)),
@@ -213,14 +216,19 @@ impl Engine {
         let settings = self.session.settings();
         let mode = self.pending_mode.or(settings.mode);
         let new = matches!(target, Target::New);
+        // A model only kept from the old default is not chosen for a new session.
+        let kept = self
+            .kept_model
+            .clone()
+            .filter(|k| settings.model.as_ref() == Some(k));
         let session = open(
             &self.directories,
             &self.cwd,
             target,
             if new {
                 SessionOptions {
-                    model: settings.model.clone(),
-                    effort: settings.effort.clone(),
+                    model: settings.model.clone().filter(|_| kept.is_none()),
+                    effort: settings.effort.clone().filter(|_| kept.is_none()),
                     system_prompt: None,
                 }
             } else {
@@ -230,6 +238,7 @@ impl Engine {
         // /new keeps the mode without writing the new session yet.
         self.pending_mode = if new { mode } else { None };
         let old = std::mem::replace(&mut self.session, session);
+        self.kept_model = None;
         let terminal_issue = self.enable_terminals().err();
         // The old session's jobs and children stop; its lock is released after.
         self.retired.push(tokio::spawn(async move {
@@ -517,6 +526,38 @@ impl Engine {
         catalog::build(&self.store, exclusive.as_deref(), &self.directories.config)
     }
 
+    /// Write `defaultModel` to config.json and re-read it. A conversation
+    /// that followed the old default keeps that model.
+    pub fn set_default_model(&mut self, id: &str) -> Result<(), String> {
+        let settings = self.settings();
+        let started = !self.fork_candidates().is_empty();
+        if settings.model.is_none()
+            && started
+            && let Some(old) = self.active_model()
+            && old != id
+        {
+            self.session.keep_model(&old).map_err(err)?;
+            self.kept_model = Some(old);
+        }
+        self.directories
+            .set_default_model(id)
+            .map_err(|e| e.to_string())?;
+        self.reload().map_or(Ok(()), Err)?;
+        self.session.reload_configuration().map_err(err)?;
+        // An unused session follows the new default; its effort may not fit.
+        if settings.model.is_none()
+            && !started
+            && let Some(effort) = settings.effort
+            && !self
+                .store
+                .model(id)
+                .is_some_and(|(_, m)| m.reasoning.resolve(Some(&effort)).is_ok())
+        {
+            self.session.set_effort(None).map_err(err)?;
+        }
+        Ok(())
+    }
+
     fn settings(&self) -> SessionSettings {
         self.session.settings()
     }
@@ -533,6 +574,7 @@ impl Engine {
         if self.model_selection.is_some() {
             return Err("model selection is waiting for provider discovery".into());
         }
+        self.kept_model = None;
         let session = self.session.clone();
         let (tx, rx) = std_mpsc::channel();
         tokio::spawn(async move {
@@ -1374,6 +1416,7 @@ pub(crate) mod test_support {
             pending_mode: None,
             retired: vec![],
             deferred_model: None,
+            kept_model: None,
             model_selection: None,
             terminal_issue: None,
         };

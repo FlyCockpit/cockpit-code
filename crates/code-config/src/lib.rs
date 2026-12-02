@@ -1,4 +1,5 @@
 //! User-owned JSON configuration. Resolved connection values are deliberately not serializable.
+mod default_model;
 pub mod discovery;
 pub mod goal;
 pub mod lsp;
