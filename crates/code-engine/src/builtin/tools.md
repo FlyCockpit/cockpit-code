@@ -10,6 +10,7 @@
 [question] Ask with `question(questions=[...])`. Pass `wait="blocking"` when you cannot make progress without the answer: it returns the answer as its tool result and may be cancelled. Pass `wait="whenever"` to keep working and receive the answer at the next model boundary. Default: blocking in manual mode; whenever in auto, unattended and yolo.
 
 [jobs] Steering can move a running foreground call to a background job without restarting it. Treat its returned jobId as the same execution; handle the new input, and inspect or wait for its normal job notice. Subagents must wait for or kill owned background work before finishing; what remains is killed when they finish. Root-owned work survives user turns until the session closes.
+[decisions,jobs] After starting background work, end your turn and rely on the completion notice; use `jobs` wait only when the next step needs the result.
 An interrupt preserves partial assistant text but discards incomplete tool calls.
 [bash] There is no delete tool: use `bash` for deletions.
 [write,edit,bash] selfEvaluateWrites applies only to `write` and `edit`; auto-mode improve can also review `bash` deletions.

@@ -122,10 +122,22 @@ impl App {
             Some((label, false, status)) => format!("{label} is {status} · esc back to root"),
             None => String::new(),
         };
+        let waiting = (self.running && viewing.is_none())
+            .then(|| self.engine.job_wait())
+            .flatten()
+            .map(|(id, secs)| {
+                let what = self.tree.job(&id).map(|job| job_what(&self.tree, job));
+                format!(
+                    "Waiting on {} (up to {secs} s) · type to interrupt",
+                    what.as_deref().unwrap_or("an answer")
+                )
+            });
         let placeholder = if self.read_only.is_some() {
             "read-only · /fork, /new or /resume"
         } else if viewing.is_some() {
             view_placeholder.as_str()
+        } else if let Some(waiting) = &waiting {
+            waiting.as_str()
         } else if self.running && self.composer.vim_on() {
             "type to queue a message · esc normal mode, esc again cancels the turn"
         } else if self.running {

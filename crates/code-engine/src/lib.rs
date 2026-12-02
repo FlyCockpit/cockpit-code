@@ -50,7 +50,7 @@ pub mod process_groups;
 mod question_chat;
 mod questions;
 mod queue;
-pub use queue::QueuedMessage;
+pub use queue::{JobWait, QueuedMessage};
 pub mod goal;
 pub use goal::{Criterion, CriterionCheck, Finding, GoalContract, Proposal, Roadblock};
 mod goal_controller;
@@ -152,6 +152,8 @@ pub(crate) struct Control {
     exclusive_policy: Arc<Mutex<Option<Exclusive>>>,
     queue: Mutex<queue::Queue>,
     mail_since: Mutex<HashMap<String, tokio::time::Instant>>,
+    /// Root's waits, with the foreground script they run in, if any.
+    job_waits: Mutex<queue::JobWaits>,
     /// Running foreground calls by owner.
     foreground: Mutex<Vec<(String, Arc<foreground::Output>)>>,
     goal_clock: Mutex<goal_controller::GoalClock>,
@@ -836,6 +838,7 @@ impl Session {
             chat_io: Mutex::default(),
             queue: Mutex::default(),
             mail_since: Mutex::default(),
+            job_waits: Mutex::default(),
             foreground: Mutex::default(),
             goal_clock: Mutex::default(),
             goal_progress: AtomicU64::new(0),

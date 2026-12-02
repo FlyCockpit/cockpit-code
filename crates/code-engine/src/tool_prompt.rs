@@ -1,7 +1,8 @@
 //! Tool text of an agent's system prompt, rendered from the tools it actually has.
 //!
 //! Handwritten guidance marks the tools a line depends on: a line starting with
-//! `[task,message]` appears only for an agent that has both tools. Code spans in
+//! `[task,message]` appears only for an agent that has both tools. Only root has
+//! `decisions`, so that tool also marks guidance for root alone. Code spans in
 //! guidance use canonical tool names and are shown with the configured ones.
 use crate::tool_definition::{Names, ToolDefinition};
 use regex::Regex;
@@ -521,6 +522,22 @@ mod tests {
             let listed = text.lines().filter(|l| l.starts_with("- ")).count();
             let callable = agent.tools().native().count() + agent.tools().scripted().count();
             assert_eq!(listed, callable, "{}", agent.label);
+        }
+    }
+
+    #[test]
+    fn only_root_is_told_to_end_its_turn_after_starting_background_work() {
+        for agent in agents() {
+            let text = agent.tools().instructions(crate::BUILD_PROMPT);
+            let tools = agent.tools();
+            let root =
+                agent.label.contains("child=false") && tools.has("jobs") && tools.has("decisions");
+            assert_eq!(
+                text.contains("rely on the completion notice"),
+                root,
+                "{}",
+                agent.label
+            );
         }
     }
 

@@ -2,6 +2,7 @@
 use crate::{Control, Session, State, schema::*};
 use code_config::QueueClass;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use tokio::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -14,6 +15,16 @@ pub struct QueuedMessage {
     pub attachments: Vec<Attachment>,
     pub class: QueueClass,
 }
+/// Why a wait ended for a user's message.
+pub(crate) const INTERRUPTED: &str = "interrupted by user";
+/// Root's `jobs wait` under way.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JobWait {
+    /// The job, or the question, it waits for.
+    pub id: String,
+    pub up_to: Duration,
+}
+pub(crate) type JobWaits = Vec<(Arc<JobWait>, Option<Arc<crate::foreground::Output>>)>;
 struct Entry {
     message: QueuedMessage,
     since: Instant,
@@ -81,15 +92,28 @@ impl Session {
         Ok(id)
     }
     /// The class of a new message for `agent` with config `queueDefault` (`default`): one for
-    /// an agent running foreground tasks reaches it at its next boundary, not after its turn.
+    /// an agent running foreground tasks, or for root in `jobs wait`, reaches it at its next
+    /// boundary, not after its turn.
     pub fn queue_class(&self, agent: &str, default: QueueClass) -> QueueClass {
         let agent = self
             .resolve_agent_id(agent)
             .unwrap_or_else(|_| agent.into());
-        if default == QueueClass::NextTurn && self.control.foreground_tasks(&agent) {
+        if default == QueueClass::NextTurn
+            && (self.control.foreground_tasks(&agent)
+                || (agent == "root" && self.job_wait().is_some()))
+        {
             return QueueClass::Steer;
         }
         default
+    }
+    /// The `jobs wait` root is in: a message sent now ends it.
+    pub fn job_wait(&self) -> Option<JobWait> {
+        let waits = self.control.job_waits.lock().unwrap();
+        let current = waits
+            .iter()
+            .rev()
+            .find(|(_, script)| script.as_ref().is_none_or(|run| !run.is_background()));
+        current.map(|(wait, _)| JobWait::clone(wait))
     }
     pub fn queued_messages(&self, agent: &str) -> Vec<QueuedMessage> {
         let agent = self
@@ -190,11 +214,13 @@ impl Control {
             .iter()
             .any(|e| e.message.agent == agent && e.message.class == QueueClass::Interrupt)
     }
+    /// When, and why, a foreground run of `agent` moves to the background; `task` for a `task` call.
     pub(crate) fn background_deadline(
         &self,
         agent: &str,
         started: Instant,
         config: &code_config::Config,
+        task: bool,
     ) -> Option<(Instant, &'static str)> {
         if self.scope_service_needed(agent) {
             return Some((Instant::now(), "scope request"));
@@ -211,6 +237,10 @@ impl Control {
             .filter(|e| e.message.agent == agent && e.message.class == QueueClass::Steer)
             .map(|e| e.since)
             .min();
+        // Root has nothing of its own to finish while it waits for children.
+        if task && agent == "root" && since.is_some() {
+            return Some((Instant::now(), INTERRUPTED));
+        }
         let mailbox = self.mail_since.lock().unwrap().get(agent).copied();
         since.into_iter().chain(mailbox).min().and_then(|since| {
             Some((

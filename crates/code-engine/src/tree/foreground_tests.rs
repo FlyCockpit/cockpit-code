@@ -388,7 +388,8 @@ fn steer_at_once() -> Value {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_reaches_a_root_waiting_on_parallel_children() {
-    let scene = Scene::new(steer_at_once());
+    // The default steer delays do not apply: root only waits.
+    let scene = Scene::new(json!({}));
     let root = || scene.session.queue_class("root", QueueClass::NextTurn);
     assert_eq!(root(), QueueClass::NextTurn);
     let _turn = scene.session.send("ROOT-START");
@@ -408,6 +409,7 @@ async fn a_message_reaches_a_root_waiting_on_parallel_children() {
     let (id_a, id_b) = (scene.child("KID-A").agent_id, scene.child("KID-B").agent_id);
     for (value, id) in [(call.value("a"), &id_a), (call.value("b"), &id_b)] {
         assert_eq!(value["status"], "running");
+        assert_eq!(value["reason"], "interrupted by user");
         assert_eq!(value["agentId"], id.as_str());
         assert!(value["jobId"].is_string());
     }
@@ -484,4 +486,126 @@ async fn a_message_goes_ahead_of_children_sharing_one_context_slot() {
     let ((), ()) = (root, child);
     scene.finished(first, "done").await;
     scene.session.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_ends_roots_job_wait_and_the_job_is_collected_later() {
+    let scene = Scene::new(json!({}));
+    let _turn = scene.session.send("ROOT-START");
+    let (id, name, mut background) = task("a", "KID-A");
+    background["background"] = json!(true);
+    scene
+        .call("ROOT-START", 1)
+        .await
+        .tools(&[(id, name, background)]);
+    let child = scene.call("KID-A", 1).await;
+    let root = scene.call("ROOT-START", 2).await;
+    let job = root.value("a")["jobId"].as_str().unwrap().to_owned();
+    let wait = |id| [(id, "jobs", json!({"action":"wait","jobId":job}))];
+    root.tools(&wait("first"));
+    let waiting = until("job wait", || scene.session.job_wait()).await;
+    assert_eq!((&waiting.id, waiting.up_to.as_secs()), (&job, 30));
+    let class = scene.session.queue_class("root", QueueClass::NextTurn);
+    assert_eq!(class, QueueClass::Steer);
+    scene.session.queue_message("root", "CHAT", class).unwrap();
+    let root = scene.call("ROOT-START", 3).await;
+    assert_eq!(root.value("first")["status"], "interrupted");
+    assert_eq!(root.value("first")["reason"], "interrupted by user");
+    assert_eq!(root.count("CHAT"), 1);
+    assert!(scene.session.job_wait().is_none());
+    assert!(scene.session.control.job_record(&job).unwrap().running());
+    assert_eq!(
+        scene.session.queue_class("root", QueueClass::NextTurn),
+        QueueClass::NextTurn
+    );
+    root.tools(&wait("second"));
+    until("job wait", || scene.session.job_wait()).await;
+    child.text("report-of-A");
+    let root = scene.call("ROOT-START", 4).await;
+    assert_eq!(root.value("second")["status"], "done");
+    assert_eq!(root.value("second")["report"], "report-of-A");
+    root.text("chatting");
+    until("turn end", || (!scene.session.is_active()).then_some(())).await;
+    // The finished job's notice was delivered once, beside the collected result.
+    let notice = format!("Job {job} done");
+    let notices = scene.session.control.journal.lock().unwrap().histories["root"]
+        .iter()
+        .filter(|event| matches!(event, HistoryEvent::SystemReminder { text } if text.contains(&notice)))
+        .count();
+    assert_eq!(notices, 1);
+    scene.session.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_background_scripts_job_wait_leaves_root_its_turns() {
+    let scene = Scene::new(json!({}));
+    let _turn = scene.session.send("ROOT-START");
+    let (id, name, mut background) = task("a", "KID-A");
+    background["background"] = json!(true);
+    scene
+        .call("ROOT-START", 1)
+        .await
+        .tools(&[(id, name, background)]);
+    let _child = scene.call("KID-A", 1).await;
+    let root = scene.call("ROOT-START", 2).await;
+    let job = root.value("a")["jobId"].as_str().unwrap().to_owned();
+    let code = format!("jobs.wait(jobId='{job}', timeoutSecs=3600)");
+    root.tools(&[("s", "script", json!({"code":code,"background":true}))]);
+    let root = scene.call("ROOT-START", 3).await;
+    until("the script's wait", || {
+        let j = scene.session.control.journal.lock().unwrap();
+        (!j.wait_edges.is_empty()).then_some(())
+    })
+    .await;
+    assert!(scene.session.job_wait().is_none());
+    root.tools(&[("look", "read", json!({"path":"missing"}))]);
+    scene.call("ROOT-START", 4).await.text("still here");
+    scene.session.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_background_childs_job_wait_lets_its_parent_use_the_slot() {
+    let scene = Scene::limited(json!({}), 1);
+    let _turn = scene.session.send("ROOT-START");
+    let (id, name, mut background) = task("a", "KID-A");
+    background["background"] = json!(true);
+    scene
+        .call("ROOT-START", 1)
+        .await
+        .tools(&[(id, name, background)]);
+    scene.call("KID-A", 1).await.tools(&[(
+        "b",
+        "bash",
+        json!({"command":"sleep 60","background":true}),
+    )]);
+    let child = scene.call("KID-A", 2).await;
+    let job = child.value("b")["jobId"].clone();
+    child.tools(&[(
+        "w",
+        "jobs",
+        json!({"action":"wait","jobId":job,"timeoutSecs":3600}),
+    )]);
+    scene.call("ROOT-START", 2).await.text("still here");
+    assert_eq!(scene.child("KID-A").status, "waiting");
+    scene.session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn only_roots_wait_outside_unattended_mode_is_shorter_by_default() {
+    let (temp, store) = crate::test_support::store(json!({}));
+    let session = Session::create(store, temp.path().to_owned(), Default::default()).unwrap();
+    {
+        let state = session.state.lock().await;
+        let secs = |args: Value, root| job_wait_timeout(&state, &args, root).unwrap().as_secs();
+        assert!(holds_user(&state));
+        assert_eq!(secs(json!({}), true), 30);
+        assert_eq!(secs(json!({"timeoutSecs":300}), true), 300);
+        assert_eq!(secs(json!({}), false), 60);
+        session
+            .control
+            .setting("mode", json!("unattended"))
+            .unwrap();
+        assert_eq!(secs(json!({}), true), 60);
+    }
+    session.shutdown().await.unwrap();
 }

@@ -2198,14 +2198,7 @@ impl App {
                 }
                 self.tree.upsert_job(job.clone());
                 if terminal {
-                    let what = match &job.agent {
-                        Some(a) => format!("{} (background task)", self.tree.label(a)),
-                        None => format!(
-                            "{} `{}`",
-                            job.kind,
-                            truncate(job.command.lines().next().unwrap_or_default(), 60)
-                        ),
-                    };
+                    let what = job_what(&self.tree, &job);
                     let report = job
                         .report
                         .as_deref()
@@ -4922,14 +4915,7 @@ fn fill(t: &mut Transcript, items: Vec<ReplayItem>, tree: &Tree, agent: &str) {
             ReplayItem::Pruned(r) => t.card(engine_o::prune_card(&r)),
             ReplayItem::LocalRun(r) => t.card(engine_o::local_run_card(&r)),
             ReplayItem::Job(job) => {
-                let what = match &job.agent {
-                    Some(a) => format!("{} (background task)", tree.label(a)),
-                    None => format!(
-                        "{} `{}`",
-                        job.kind,
-                        truncate(job.command.lines().next().unwrap_or_default(), 60)
-                    ),
-                };
+                let what = job_what(tree, &job);
                 let report = job
                     .report
                     .as_deref()
@@ -4944,11 +4930,22 @@ fn fill(t: &mut Transcript, items: Vec<ReplayItem>, tree: &Tree, agent: &str) {
     link_tasks(t, tree);
 }
 
+fn job_what(tree: &Tree, job: &crate::engine::JobView) -> String {
+    match &job.agent {
+        Some(a) => format!("{} (background task)", tree.label(a)),
+        None => format!(
+            "{} `{}`",
+            job.kind,
+            truncate(job.command.lines().next().unwrap_or_default(), 60)
+        ),
+    }
+}
+
 const HELP: &str = "**Keys**
 
 | key | action |
 |---|---|
-| enter | send (queued while a turn runs, with `queueDefault`: next turn; steer while foreground tasks run) |
+| enter | send (queued while a turn runs, with `queueDefault`: next turn; steer while root waits for tasks or jobs) |
 | enter (empty composer) | escalate the newest queued message: next turn → steer → interrupt |
 | ctrl+↑ | select a queued message: ↑↓ move, s send now, t toggle next turn/steer, e edit, x cancel, esc leave |
 | shift+enter, alt+enter, ctrl+j | newline |
@@ -5999,13 +5996,7 @@ else exec sleep 60; fi"#,
         );
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
         term.draw(|frame| app.draw(frame)).unwrap();
-        let screen = term
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect::<String>();
+        let screen = screen_text(&term);
         for text in [
             "1 queued · sent at the next boundary",
             "also check the docs",
@@ -6013,6 +6004,43 @@ else exec sleep 60; fi"#,
         ] {
             assert!(screen.contains(text), "{text}: {screen}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_job_wait_shows_what_it_waits_for_and_that_typing_ends_it() {
+        let (_dir, engine, rx) = test_support::engine_with(Some(
+            r#"cat > /dev/null
+id=$(sed -n 's/.*jobId[^0-9a-f]*\([0-9a-f-]\{36\}\).*/\1/p' "$1")
+if ! grep -q ROOT-START "$1"; then exec sleep 60
+elif [ "$id" ]; then echo '{"type":"tool_call","id":"w","name":"jobs","arguments":{"action":"wait","jobId":"'"$id"'"}}'
+else echo '{"type":"tool_call","id":"t","name":"task","arguments":{"agent":"explore","title":"look","prompt":"look","background":true}}'
+fi
+echo '{"type":"done","stopReason":"tool_use"}'"#,
+        ));
+        let mut app = App::new(engine, rx, None);
+        app.engine.send("ROOT-START".into());
+        app.running = true;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while app.engine.job_wait().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("root never waited");
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        term.draw(|frame| app.draw(frame)).unwrap();
+        let screen = screen_text(&term);
+        assert!(
+            screen.contains("(up to 30 s) · type to interrupt"),
+            "{screen}"
+        );
+        app.enqueue("never mind".into());
+        assert_eq!(app.engine.queued("root")[0].class, QueueClass::Steer);
+    }
+
+    fn screen_text(term: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {
+        let cells = term.backend().buffer().content();
+        cells.iter().map(|cell| cell.symbol()).collect()
     }
 
     fn missing_agent_item(text: &str) -> Queued {

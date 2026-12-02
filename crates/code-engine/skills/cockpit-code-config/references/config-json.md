@@ -52,8 +52,8 @@ Every key is optional. Unknown keys are ignored. A syntax error in `config.json`
 | `vim` | `false` | TUI composer vim mode. |
 | `pasteCollapseLines` | `8` | |
 | `modelSwitchWarnMinutes` | `60` | 0 turns the warm-cache warning off. |
-| `queueDefault` | `next-turn` | `next-turn` \| `steer` \| `interrupt`. A message sent while foreground `task` calls run is queued as `steer` instead of `next-turn`. |
-| `steerBackgroundSecs`, `steerMinWaitSecs` | `60`, `15` | When a steer backgrounds a running foreground call. |
+| `queueDefault` | `next-turn` | `next-turn` \| `steer` \| `interrupt`. A message sent while foreground `task` calls run, or while root is in `jobs wait`, is queued as `steer` instead of `next-turn`. |
+| `steerBackgroundSecs`, `steerMinWaitSecs` | `60`, `15` | When a steer backgrounds a running foreground call. Root's `task` calls move at once. |
 
 ## Autonomous goal policy
 

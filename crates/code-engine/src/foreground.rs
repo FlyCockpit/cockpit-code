@@ -128,8 +128,11 @@ impl Output {
         Ok((canonical, job))
     }
     /// The result of a call that moved into job `id`; message and agents stop take agentId.
-    fn moved(&self, id: &str) -> String {
+    fn moved(&self, id: &str, reason: &str) -> String {
         let mut moved = serde_json::json!({"jobId":id, "status":"running"});
+        if reason == crate::queue::INTERRUPTED {
+            moved["reason"] = reason.into();
+        }
         if let Some(child) = self.child.lock().unwrap().clone() {
             moved["agentId"] = child.into();
         }
@@ -286,7 +289,7 @@ pub(crate) async fn execute(
         } else {
             state
                 .control
-                .background_deadline(&state.agent_id, started, &config)
+                .background_deadline(&state.agent_id, started, &config, output.is_task())
         };
         let due = async {
             let steered = async {
@@ -312,7 +315,7 @@ pub(crate) async fn execute(
             _ = &mut changed => {},
             _ = due => {
                 // Recheck after timer wake: edit, cancellation and reclassification can withdraw it.
-                let steer = state.control.background_deadline(&state.agent_id, started, &config).filter(|(at, _)| *at <= Instant::now());
+                let steer = state.control.background_deadline(&state.agent_id, started, &config, output.is_task()).filter(|(at, _)| *at <= Instant::now());
                 let Some(reason) = steer.map(|(_, reason)| reason).or_else(|| output.yield_passed().then_some("still running")) else { continue; };
                 if !output.claim(Early::Background) { continue; }
                 let (mut canonical, job) = match output.start_job(&call, |canonical, command, child| state.control.start_job(&state.agent_id, &canonical.name, command, child, token.clone(), barrier.clone())) {
@@ -358,7 +361,7 @@ pub(crate) async fn execute(
                     job.set_input(crate::jobs::Input::Closed).await;
                     state.control.yielded_output(&job.id)
                 } else {
-                    Ok(output.moved(&job.id))
+                    Ok(output.moved(&job.id, reason))
                 };
                 return match output {
                     Ok(output) => ToolOutput { details: Default::default(), canonical_call: canonical, output, is_error: false },
@@ -446,6 +449,43 @@ mod tests {
             serde_json::from_str(&session.control.jobs_output(id, 0, 8192).unwrap()).unwrap();
         assert_eq!(page["output"], "first\nsecond\n");
         drop(state);
+        session.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_wait_in_a_script_that_moved_away_leaves_roots_next_wait_alone() {
+        let (_temp, session) = session("yolo").await;
+        let control = &session.control;
+        let text = "test".into();
+        control
+            .commit("root", HistoryEvent::SystemReminder { text })
+            .unwrap();
+        let wait = |id: &str| crate::JobWait {
+            id: id.into(),
+            up_to: std::time::Duration::from_secs(30),
+        };
+        let call = ToolCall {
+            id: "call-1".into(),
+            name: "script".into(),
+            arguments: json!({}),
+            complete: true,
+        };
+        let script = Arc::new(Output::new(&call).unwrap());
+        let older = crate::tree::RootWait::new(control, wait("older"), Some(script.clone()));
+        assert_eq!(session.job_wait().unwrap().id, "older");
+        let (token, barrier) = (CancellationToken::new(), Arc::default());
+        let job = control.start_job("root", "script", "".into(), None, token, barrier);
+        let job = job.unwrap();
+        script.adopt(job.clone()).unwrap();
+        assert!(session.job_wait().is_none());
+        let newer = crate::tree::RootWait::new(control, wait("newer"), None);
+        drop(older);
+        assert_eq!(session.job_wait().unwrap().id, "newer");
+        drop(newer);
+        assert!(session.job_wait().is_none());
+        control
+            .finish_job(&job.id, "done", "".into(), None)
+            .unwrap();
         session.shutdown().await.unwrap();
     }
 

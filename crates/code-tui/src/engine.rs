@@ -1231,6 +1231,11 @@ impl Engine {
             QueueClass::Interrupt => "stops the agent and sends now",
         }
     }
+    /// What root's `jobs wait` waits for, and how many seconds it may take.
+    pub fn job_wait(&self) -> Option<(String, u64)> {
+        let wait = self.session.job_wait()?;
+        Some((wait.id, wait.up_to.as_secs()))
+    }
     /// The class a new message for `agent` gets, from `queueDefault` (`default`).
     pub fn queue_class(&self, agent: &str, default: QueueClass) -> QueueClass {
         QueueClass::from_config(self.session.queue_class(agent, default.config()))
@@ -1460,7 +1465,7 @@ pub(crate) mod test_support {
             std::fs::create_dir_all(&providers).unwrap();
             std::fs::write(
                 directories.config.join("config.json"),
-                r#"{"skillsDirs":[],"defaultModel":"p/m"}"#,
+                r#"{"skillsDirs":[],"defaultModel":"p/m","permissions":{"mode":"yolo"}}"#,
             )
             .unwrap();
             std::fs::write(
