@@ -291,6 +291,10 @@ async fn a_subagents_reads_inside_the_session_root_need_no_review() {
     )
     .await;
     assert_eq!(s.reviews(), 4);
+    // So is a credential-shaped name that links to an ordinary file.
+    std::os::unix::fs::symlink(s.root.join("shared.txt"), s.root.join(".env.local")).unwrap();
+    run(&tools, "read", json!({"path":s.root.join(".env.local")})).await;
+    assert_eq!(s.reviews(), 5);
     s.session.shutdown().await.unwrap();
 }
 
@@ -474,6 +478,7 @@ fn layout() -> (tempfile::TempDir, PathBuf, PathBuf) {
     std::os::unix::fs::symlink(base.join("outside"), root.join("out")).unwrap();
     std::os::unix::fs::symlink(root.join(".env"), root.join("plain")).unwrap();
     std::os::unix::fs::symlink(root.join("a/sub"), root.join("link")).unwrap();
+    std::os::unix::fs::symlink(root.join("f.txt"), root.join(".env.link")).unwrap();
     let cwd = root.join("a");
     (temp, root, cwd)
 }
@@ -627,6 +632,9 @@ fn anything_not_proven_read_only_fails_closed() {
         "cat ../out/o.txt".to_owned(),
         "cat ../.env".to_owned(),
         "cat ../plain".to_owned(),
+        "cat ../.env.link".to_owned(),
+        "sed -n 1p ../.env.link".to_owned(),
+        "git log -p".to_owned(),
         "ls ../.ssh".to_owned(),
         format!("cd {abs}; cat .env"),
         format!("cd {abs}; cat ../outside/o.txt"),
@@ -853,24 +861,43 @@ async fn waiting_for_a_model_slot_counts_against_the_deadline() {
 }
 
 #[tokio::test]
-async fn pages_of_one_unchanged_outside_file_are_reviewed_once() {
+async fn a_safe_outside_read_covers_its_directory_and_tool_for_the_session() {
     let s = Reviewed::new(Setup::default());
     let (tools, other) = (s.agent("child", "a"), s.agent("other", "a"));
-    let outside = s.temp.path().canonicalize().unwrap().join("outside.txt");
-    std::fs::write(&outside, "one\ntwo\n").unwrap();
-    let page = |offset: usize| json!({"path":outside, "offset":offset, "limit":1});
-    for offset in [1, 2] {
-        assert!(!run(&tools, "read", page(offset)).await.is_error);
-        assert_eq!(s.reviews(), 1);
+    let outside = s.temp.path().canonicalize().unwrap().join("outside");
+    std::fs::create_dir_all(outside.join("deep")).unwrap();
+    for name in ["one.txt", "two.txt", "deep/three.txt", ".hidden", "key.pem"] {
+        std::fs::write(outside.join(name), "text\n").unwrap();
     }
-    // Another agent, another tool and a changed file are reviewed again.
-    run(&other, "read", page(1)).await;
-    assert_eq!(s.reviews(), 2);
-    run(&tools, "grep", json!({"pattern":"o", "path":outside})).await;
-    assert_eq!(s.reviews(), 3);
-    std::fs::write(&outside, "changed\n").unwrap();
-    run(&tools, "read", page(1)).await;
-    assert_eq!(s.reviews(), 4);
+    std::os::unix::fs::symlink(outside.join("key.pem"), outside.join("link.txt")).unwrap();
+    let mut expected = 0;
+    for (tools, name, path, reviewed) in [
+        (&tools, "read", "one.txt", true),
+        (&tools, "read", "two.txt", false),
+        (&other, "read", "one.txt", false),
+        // Another directory, another tool, hidden and credential files.
+        (&tools, "read", "deep/three.txt", true),
+        (&tools, "glob", "", true),
+        (&tools, "glob", "", false),
+        (&tools, "read", ".hidden", true),
+        (&tools, "read", ".hidden", true),
+        (&tools, "read", "key.pem", true),
+        (&tools, "read", "key.pem", true),
+        (&tools, "read", "link.txt", true),
+        // Its search would print key.pem.
+        (&tools, "grep", "", true),
+        (&tools, "grep", "", true),
+    ] {
+        let arguments = json!({"path":outside.join(path), "pattern":"*"});
+        let arguments = if name == "read" {
+            json!({"path":outside.join(path)})
+        } else {
+            arguments
+        };
+        run(tools, name, arguments).await;
+        expected += usize::from(reviewed);
+        assert_eq!(s.reviews(), expected, "{name} {path}");
+    }
     s.session.shutdown().await.unwrap();
 }
 

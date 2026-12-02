@@ -90,8 +90,8 @@ pub(crate) struct SessionGate {
     libraries: Mutex<crate::reviewer::Libraries>,
     prechecks: Mutex<HashMap<CallKey, (String, Review)>>,
     final_checks: Mutex<BTreeSet<CallKey>>,
-    /// Files outside the session root whose read was judged safe.
-    safe_reads: Mutex<HashMap<SafeRead, String>>,
+    /// Directories outside the session root where a read was judged safe.
+    safe_reads: Mutex<BTreeSet<proven_reads::Directory>>,
 }
 impl SessionGate {
     /// Some means a proven artifact read. An artifact write always fails before mode/grants.
@@ -577,7 +577,9 @@ fn static_simple(
             {
                 return false;
             }
-        } else if !resolver.resolve_literal(arg).is_ok_and(|p| readable(&p)) {
+        } else if credential_path(&cwd.join(arg))
+            || !resolver.resolve_literal(arg).is_ok_and(|p| readable(&p))
+        {
             return false;
         }
     }
@@ -670,17 +672,17 @@ struct SafetyVerdict {
     reason: String,
     hint: String,
 }
+/// How long a stopped review may take to end by itself.
+const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
+/// A review that reached its deadline.
+#[derive(Debug, thiserror::Error)]
+#[error("safety review timed out")]
+struct TimedOut;
 /// The review of one prepared operation.
 type Review = std::result::Result<SafetyVerdict, ReviewFailure>;
 /// Why a review gave no verdict, in the words the agent or user sees.
 #[derive(Clone, Debug)]
 struct ReviewFailure(String);
-/// An agent and a file it may keep reading while the file stays unchanged.
-type SafeRead = (String, PathBuf);
-fn safe_read(op: &PreparedOperation) -> Option<SafeRead> {
-    let path = op.target.as_ref().filter(|path| !credential_path(path))?;
-    (op.call.name == "read").then(|| (op.agent_id.clone(), path.clone()))
-}
 /// Call ids come from providers and may repeat across agents.
 type CallKey = (String, String, String);
 fn call_key(op: &PreparedOperation) -> CallKey {
@@ -718,23 +720,8 @@ impl SessionGate {
         let root = std::fs::canonicalize(&root).unwrap_or(root);
         proven_reads::file(op, &root)
             || proven_reads::shell(op, &root)
-            || safe_read(op).is_some_and(|key| {
-                let seen = self.safe_reads.lock().unwrap().get(&key).cloned();
-                seen.is_some() && seen == crate::subscriptions::file_signature(&key.1)
-            })
-    }
-    /// The next pages of a file judged safe to read need no review, until it
-    /// changes. `before` is its signature when the review began.
-    fn remember_safe_read(&self, op: &PreparedOperation, before: Option<String>) {
-        if let Some(key) = safe_read(op)
-            && let Some(before) = before
-        {
-            let mut reads = self.safe_reads.lock().unwrap();
-            if reads.len() >= 256 {
-                reads.clear();
-            }
-            reads.insert(key, before);
-        }
+            || proven_reads::directory(op)
+                .is_some_and(|dir| self.safe_reads.lock().unwrap().contains(&dir))
     }
     /// Keeps the review of `op` for its authorization.
     fn remember(&self, op: &PreparedOperation, review: Review) {
@@ -768,29 +755,36 @@ impl SessionGate {
         let on_start = || running.call_once(|| review("started", None, None));
         let safety_only = self.final_checks.lock().unwrap().contains(&call_key(op));
         // Everything a review waits for counts: project guidance, the model's
-        // slot and every request. Dropping the review at the deadline kills a
-        // command provider's process group.
+        // slot and every request.
         let limit = self.review_timeout();
-        let before = safe_read(op).and_then(|(_, p)| crate::subscriptions::file_signature(&p));
-        let result = tokio::time::timeout(
-            limit,
-            self.sidecar_request(op, cancel, id.as_deref(), safety_only, &on_start),
-        )
-        .await;
-        let timed_out = || format!("safety review timed out after {}s", limit.as_secs());
+        let deadline = tokio::time::Instant::now() + limit;
+        let result = self
+            .sidecar_request(op, cancel, id.as_deref(), safety_only, deadline, &on_start)
+            .await;
+        let timed_out = matches!(&result, Err(e) if e.is::<TimedOut>());
+        let late = format!("safety review timed out after {}s", limit.as_secs());
         let (verdict, reason) = match &result {
-            Ok(Ok(v)) => (Some(v.verdict.name().into()), v.reason.clone()),
-            Ok(Err(e)) => (None, e.to_string()),
-            Err(_) => (Some("timeout".into()), timed_out()),
+            Ok(v) => (Some(v.verdict.name().into()), v.reason.clone()),
+            Err(_) if timed_out => (Some("timeout".into()), late.clone()),
+            Err(e) => (None, e.to_string()),
         };
         review("finished", verdict, Some(reason));
-        if matches!(&result, Ok(Ok(v)) if matches!(v.verdict, Verdict::Safe)) {
-            self.remember_safe_read(op, before);
+        if matches!(&result, Ok(v) if matches!(v.verdict, Verdict::Safe))
+            && let Some(dir) = proven_reads::directory(op)
+        {
+            let mut reads = self.safe_reads.lock().unwrap();
+            if reads.len() >= 256 {
+                reads.clear();
+            }
+            reads.insert(dir);
         }
-        match result {
-            Ok(result) => result.map_err(|_| ReviewFailure("safety model unavailable".into())),
-            Err(_) => Err(ReviewFailure(timed_out())),
-        }
+        result.map_err(|_| {
+            ReviewFailure(if timed_out {
+                late
+            } else {
+                "safety model unavailable".into()
+            })
+        })
     }
     fn review_timeout(&self) -> std::time::Duration {
         let config = self.config.lock().unwrap();
@@ -802,6 +796,7 @@ impl SessionGate {
         cancel: &CancellationToken,
         id: Option<&str>,
         safety_only: bool,
+        deadline: tokio::time::Instant,
         started: &(dyn Fn() + Sync),
     ) -> Result<SafetyVerdict> {
         let snapshot = self.config.lock().unwrap().clone();
@@ -853,10 +848,11 @@ impl SessionGate {
         let system = format!(
             "{system}\n\nThe improve verdict may include an optional focuses array of short strings, one perspective per variation. Return the same verdict/reason/hint fields plus focuses when useful."
         );
-        let project = self
-            .control
-            .project_reviewer_guidance(&op.cwd, cancel)
-            .await?;
+        // At the deadline a trust request for this guidance stays with the user.
+        let guidance = self.control.project_reviewer_guidance(&op.cwd, cancel);
+        let project = tokio::time::timeout_at(deadline, guidance)
+            .await
+            .map_err(|_| TimedOut)??;
         let mut system = system;
         if let Some(global) = snapshot.config().reviewer_guidance() {
             system.push_str(&format!("\n\nGlobal reviewer guidance:\n{global}"));
@@ -866,21 +862,35 @@ impl SessionGate {
                 "\n\nTrusted project reviewer guidance:\n{project}"
             ));
         }
-        let verdict = tokio::select! {
+        let stop = cancel.child_token();
+        let check = crate::reviewer::check(
+            &self.libraries,
+            &self.control,
+            &model,
+            &op.cwd,
+            &system,
+            context,
+            &op.agent_id,
+            safety_only,
+            started,
+            &stop,
+        );
+        tokio::pin!(check);
+        let ended: Result<_> = tokio::select! {
             biased;
-            _ = cancel.cancelled() => bail!("cancelled"),
-            verdict = crate::reviewer::check(
-                &self.libraries,
-                &self.control,
-                &model,
-                &op.cwd,
-                &system,
-                context,
-                &op.agent_id,
-                safety_only,
-                started,
-                cancel,
-            ) => verdict?,
+            verdict = &mut check => Ok(verdict),
+            _ = cancel.cancelled() => Err(anyhow::anyhow!("cancelled")),
+            _ = tokio::time::sleep_until(deadline) => Err(TimedOut.into()),
+        };
+        let verdict = match ended {
+            Ok(verdict) => verdict?,
+            Err(why) => {
+                // A moment to record the usage so far; dropping the review
+                // then kills a command provider's process group.
+                stop.cancel();
+                let _ = tokio::time::timeout(CANCEL_GRACE, &mut check).await;
+                return Err(why);
+            }
         };
         let verdict: SafetyVerdict = serde_json::from_value(verdict)
             .map_err(|_| anyhow::anyhow!("reviewer returned invalid verdict"))?;
@@ -1119,6 +1129,7 @@ impl SessionGate {
         {
             return Ok(None);
         }
+        let deadline = tokio::time::Instant::now() + self.review_timeout();
         let verdict = match self.sidecar(op, cancel).await {
             Ok(verdict) => verdict,
             Err(_) if cancel.is_cancelled() => bail!("cancelled"),
@@ -1130,9 +1141,8 @@ impl SessionGate {
         };
         if matches!(verdict.verdict, Verdict::Improve) {
             self.final_checks.lock().unwrap().insert(call_key(op));
-            let limit = self.review_timeout();
-            let selected = tokio::time::timeout(
-                limit,
+            let selected = tokio::time::timeout_at(
+                deadline,
                 crate::variations::select(
                     &self.control,
                     &snapshot,
@@ -1149,8 +1159,8 @@ impl SessionGate {
                 bail!("cancelled");
             }
             let why = match &selected {
-                Err(_) => format!("timed out after {}s", limit.as_secs()),
-                Ok(_) => "unavailable".into(),
+                Err(_) => "timed out",
+                Ok(_) => "unavailable",
             };
             let (call, note) = selected
                 .ok()

@@ -17,10 +17,46 @@ pub(super) fn file(op: &PreparedOperation, root: &Path) -> bool {
     };
     matches!(op.call.name.as_str(), "read" | "grep" | "glob")
         && path.starts_with(root)
-        && !credential_path(path)
-        // grep prints file contents, so nothing it walks may be a credential.
-        && (op.call.name != "grep"
-            || no_credentials_below(ignore::WalkBuilder::new(path).hidden(true).require_git(false)))
+        && !names_credential(op)
+        && (op.call.name != "grep" || searches_no_credentials(path))
+}
+
+/// A tool and a directory it reads in, directly: not what lies below it.
+pub(super) type Directory = (String, PathBuf);
+
+/// What one safe read outside the session root allows for the session. None
+/// for credential-shaped and hidden names, and for the home directory and `/`,
+/// which hold credentials of their own.
+pub(super) fn directory(op: &PreparedOperation) -> Option<Directory> {
+    let path = op.target.as_deref()?;
+    let dir = if path.is_dir() { path } else { path.parent()? };
+    let home = std::env::var_os("HOME").and_then(|home| std::fs::canonicalize(home).ok());
+    let hidden = path
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with('.'));
+    (matches!(op.call.name.as_str(), "read" | "grep" | "glob")
+        && !hidden
+        && !names_credential(op)
+        && dir.parent().is_some()
+        && home.as_deref() != Some(dir)
+        && (op.call.name != "grep" || searches_no_credentials(path)))
+    .then(|| (op.call.name.clone(), dir.to_owned()))
+}
+
+/// Whether the path as requested or as resolved looks like a credential: a
+/// link of either kind counts.
+fn names_credential(op: &PreparedOperation) -> bool {
+    let requested = op.requested.arguments["path"].as_str().unwrap_or(".");
+    credential_path(&op.cwd.join(requested)) || op.target.as_deref().is_some_and(credential_path)
+}
+
+/// What the grep tool walks: it prints contents.
+fn searches_no_credentials(path: &Path) -> bool {
+    no_credentials_below(
+        ignore::WalkBuilder::new(path)
+            .hidden(true)
+            .require_git(false),
+    )
 }
 
 /// A list of read-only commands (see [`classify::plain_lists`]) that all stay
@@ -120,6 +156,9 @@ impl Cwd {
             return None;
         }
         let dir = Path::new(dir);
+        if credential_path(&self.path.join(dir)) {
+            return None;
+        }
         let path = Resolver::new(self.path.clone())
             .resolve_literal(dir.to_str()?)
             .ok()?;
@@ -212,7 +251,10 @@ fn reads_only(
                     .all(|arg| BRANCH_LISTING.contains(&arg.as_str()));
             }
             static_simple(c, cwd, readable)
-                && (program != "rg" || search_is_clean(c, cwd, agent_cwd))
+                // A configuration file can add options, `--pre` among them.
+                && (program != "rg"
+                    || (std::env::var_os("RIPGREP_CONFIG_PATH").is_none()
+                        && search_is_clean(c, cwd, agent_cwd)))
         }
     }
 }
@@ -238,6 +280,7 @@ fn prints_lines(
         && files.iter().all(|file| {
             !file.starts_with('-')
                 && plain_word(file)
+                && !credential_path(&cwd.join(file))
                 && resolver
                     .resolve_literal(file)
                     .is_ok_and(|path| readable(&path))
@@ -361,10 +404,7 @@ fn search_is_clean(c: &classify::SimpleCommandInfo, cwd: &Path, agent_cwd: &Path
                 .filter_map(|arg| resolver.resolve_literal(arg).ok()),
         )
         .filter(|path| !path.starts_with(agent_cwd) && path.is_dir())
-        .all(|path| {
-            std::env::var_os("RIPGREP_CONFIG_PATH").is_none()
-                && no_credentials_below(&mut ignore::WalkBuilder::new(path))
-        })
+        .all(|path| no_credentials_below(&mut ignore::WalkBuilder::new(path)))
 }
 
 fn no_credentials_below(walk: &mut ignore::WalkBuilder) -> bool {
@@ -388,17 +428,9 @@ pub(super) fn plain_option(c: &classify::SimpleCommandInfo, arg: &str) -> bool {
         "git" => match c.args.first().map(String::as_str) {
             Some("log" | "show") => {
                 count(&['n'])
-                    || [
-                        "-p",
-                        "--patch",
-                        "--graph",
-                        "--decorate",
-                        "--no-color",
-                        "--name-status",
-                    ]
-                    .contains(&arg)
+                    || ["--graph", "--decorate", "--no-color", "--name-status"].contains(&arg)
             }
-            Some("diff") => ["-p", "--patch", "--no-color", "--name-status"].contains(&arg),
+            Some("diff") => ["--no-color", "--name-status"].contains(&arg),
             Some("status") => ["--porcelain", "-sb", "--branch"].contains(&arg),
             Some("rev-parse") => ["--show-toplevel", "--abbrev-ref"].contains(&arg),
             _ => false,
