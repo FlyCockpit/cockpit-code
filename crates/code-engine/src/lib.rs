@@ -3093,6 +3093,7 @@ async fn run(
                 })
             {
                 Box::pin(compact(state, None, tx, cancel)).await?;
+                definitions = state.definitions();
                 request = state.prepare(&model, &definitions, &state.history())?;
             }
         }

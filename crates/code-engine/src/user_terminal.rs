@@ -1808,6 +1808,38 @@ printf '%s\n' '{"type":"done","stopReason":"end_turn"}'"#;
         session.unwrap().shutdown().await.unwrap();
     }
 
+    /// The request after a child's automatic compaction has its rebuilt tools.
+    #[tokio::test]
+    async fn a_childs_automatic_compaction_offers_the_rebuilt_tools() {
+        let (temp, store) = store();
+        let session = session(&store, &temp);
+        session.set_mode(PermissionMode::Yolo).unwrap();
+        assert_eq!(turn(&session).await, None);
+        let state = session.state.lock().await;
+        let task = json!({"agent":"build","title":"t","prompt":"t"});
+        let report = call(&state, "task", task).await.unwrap();
+        let journal = || session.control.journal.lock().unwrap();
+        let report: Value = serde_json::from_str(&report).unwrap();
+        let child = report["agentId"].as_str().unwrap().to_owned();
+        let offered = || {
+            let journal = journal();
+            let mut offered = journal.requests[&child].request.offered_tools.iter();
+            offered.any(ToolDefinition::is_user_terminal)
+        };
+        assert!(offered());
+        session.set_mode(PermissionMode::Unattended).unwrap();
+        journal()
+            .settings
+            .compact_at
+            .insert("p/m".into(), f64::EPSILON);
+        let arguments = json!({"continue":child,"context":"resume","prompt":"go on"});
+        call(&state, "task", arguments).await.unwrap();
+        assert!(journal().contexts[&child] > 1);
+        assert!(!offered());
+        drop(state);
+        session.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn a_new_context_with_other_tools_still_tells_the_change_once() {
         let (temp, store) = store();
