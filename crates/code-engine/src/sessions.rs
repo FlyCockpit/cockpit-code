@@ -73,6 +73,8 @@ pub struct SessionSettings {
     pub strict_tools: BTreeMap<String, bool>,
     /// Server resolution, including empty results, frozen for the session.
     pub lsp_servers: Option<BTreeMap<String, code_config::lsp::LspServer>>,
+    /// Shells of the bash tool, frozen for the session.
+    pub shells: Option<crate::tools::Shells>,
     /// Client instructions, set at creation and fixed for the session.
     pub system_prompt: Option<crate::context::ClientPrompt>,
 }

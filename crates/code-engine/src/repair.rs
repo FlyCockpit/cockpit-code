@@ -107,7 +107,8 @@ pub(crate) fn validate(value: &Value, schema: &Value, path: &str) -> Result<(), 
     if let Some(values) = schema["enum"].as_array()
         && !values.contains(value)
     {
-        return Err(format!("{path} has an unsupported value"));
+        let values: Vec<_> = values.iter().map(Value::to_string).collect();
+        return Err(format!("{path} must be one of {}", values.join(", ")));
     }
     if let Some(n) = value.as_f64()
         && (schema["minimum"].as_f64().is_some_and(|min| n < min)

@@ -126,7 +126,10 @@ pub fn tool_title(name: &str, args: &Value, cwd: Option<&Path>) -> String {
         "write" => format!("Write {path}"),
         "edit" => format!("Edit {path}"),
         "bash" => {
-            let cmd = first_line(arg(args, "command"), 100);
+            let mut cmd = first_line(arg(args, "command"), 100);
+            if let Some(shell) = args["shell"].as_str() {
+                cmd.push_str(&format!(" ({shell})"));
+            }
             if args["background"].as_bool() == Some(true) {
                 format!("{cmd} (background)")
             } else {

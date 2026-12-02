@@ -117,9 +117,14 @@ impl SessionGate {
                 .as_ref()
                 .is_some_and(|cwd| cwd.starts_with(&dir))
                 || command.contains(dir.to_string_lossy().as_ref());
+            if !matches!(op.shell.as_str(), "sh" | "dash" | "") {
+                mentions |= classify::unquoted_texts(command)
+                    .iter()
+                    .any(|text| text.contains(dir.to_string_lossy().as_ref()));
+            }
             // The same normalized words the program and the static check
             // see, so a partly quoted path cannot hide an outputs mention.
-            mentions |= classify::path_words(command)
+            mentions |= classify::path_words_in(&op.shell, command)
                 .iter()
                 .flat_map(|word| path_candidates(word))
                 .any(|word| {
@@ -128,7 +133,7 @@ impl SessionGate {
                         .is_ok_and(|p| p.starts_with(&dir))
                 });
             if mentions {
-                if static_read_only_in(command, op.effective_cwd(), Some(&dir)) {
+                if static_read_only_in(command, op.effective_cwd(), &op.shell, Some(&dir)) {
                     return Ok(Some(()));
                 }
                 bail!(
@@ -165,7 +170,7 @@ fn grantable_command(operation: &PreparedOperation) -> Option<classify::SimpleCo
     let classify::Classification::Parsed {
         mut simple_commands,
         compound: false,
-    } = classify::classify(command)
+    } = classify::classify_in(&operation.shell, command)
     else {
         return None;
     };
@@ -210,7 +215,8 @@ fn grantable_command(operation: &PreparedOperation) -> Option<classify::SimpleCo
 fn command_key(operation: &PreparedOperation) -> Option<String> {
     let c = grantable_command(operation)?;
     Some(format!(
-        "bash:{}:{}",
+        "{}:{}:{}",
+        operation.shell,
         c.normalized_program,
         c.subcommand.as_deref().unwrap_or("")
     ))
@@ -392,6 +398,8 @@ pub fn session_choice(key: &str, scope: Option<&str>) -> String {
     let what = match parts.as_slice() {
         ["bash", prog, ""] => format!("`{prog}`"),
         ["bash", prog, sub] => format!("`{prog} {sub}`"),
+        [shell @ ("sh" | "dash"), prog, ""] => format!("`{prog}` in {shell}"),
+        [shell @ ("sh" | "dash"), prog, sub] => format!("`{prog} {sub}` in {shell}"),
         ["web", "search"] => "web searches".into(),
         ["web", "fetch", host] => format!("fetches from {host}"),
         ["mcp", server, tool] => format!("{server} · {tool}"),
@@ -471,14 +479,14 @@ fn granted(grants: &BTreeSet<Grant>, operation: &PreparedOperation) -> bool {
     })
 }
 /// Conservative allowlist. Complex syntax, substitutions, wrappers and unknown flags use the sidecar.
-pub fn static_read_only(command: &str, cwd: &Path) -> bool {
-    static_read_only_in(command, cwd, None)
+pub fn static_read_only(command: &str, cwd: &Path, shell: &str) -> bool {
+    static_read_only_in(command, cwd, shell, None)
 }
-fn static_read_only_in(command: &str, cwd: &Path, outputs: Option<&Path>) -> bool {
+fn static_read_only_in(command: &str, cwd: &Path, shell: &str, outputs: Option<&Path>) -> bool {
     let classify::Classification::Parsed {
         simple_commands,
         compound: false,
-    } = classify::classify(command)
+    } = classify::classify_in(shell, command)
     else {
         return false;
     };
@@ -967,6 +975,11 @@ impl SessionGate {
             guard = self.approval_queue.lock() => guard,
         };
         let force_once = crate::guidance::protected_write(op);
+        // Every approval surface shows the reason; name a shell the call chose.
+        let reason = match op.call.arguments["shell"].as_str() {
+            Some(shell) if op.call.name == "bash" => format!("runs in {shell}: {reason}"),
+            _ => reason,
+        };
         if !force_once && granted(&self.grants.lock().unwrap(), op) {
             return Ok(());
         }

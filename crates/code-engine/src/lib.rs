@@ -773,6 +773,17 @@ impl Session {
                 journal.settings.lsp_servers = Some(resolved);
             }
         }
+        if journal.settings.shells.is_none() {
+            let resolved = tools::Shells::resolve();
+            if journal.is_persisted() && !journal.read_only {
+                journal.change_settings(
+                    vec![("shells".into(), serde_json::json!(resolved))],
+                    |_, _| None,
+                )?;
+            } else {
+                journal.settings.shells = Some(resolved);
+            }
+        }
         let lsp_servers = journal.settings.lsp_servers.clone().unwrap_or_default();
         if let Some(id) = &exclusive::safety(&journal.settings) {
             permissions::validate_model(&store, id)?;
@@ -1845,7 +1856,8 @@ impl State {
         call: ToolCall,
         target: Option<PathBuf>,
     ) -> tools::PreparedOperation {
-        let mut op = tools::PreparedOperation::metadata(call, self.cwd.clone(), target);
+        let mut op = tools::PreparedOperation::metadata(call, self.cwd.clone(), target)
+            .with_shells(&self.control.shells());
         op.agent_id = self.agent_id.clone();
         op.breadcrumb = self.control.breadcrumb(&self.agent_id);
         op.job_id = self.job_id.clone();
@@ -1881,6 +1893,9 @@ impl State {
         }
         let overrides = self.tool_overrides();
         let mut definitions = tool_names::apply(definitions, &overrides).unwrap_or_default();
+        self.control
+            .shells()
+            .describe(&mut definitions, &tool_names::names(&overrides));
         if self.control.flat_mode() {
             crate::flat::filter_tools(
                 &mut definitions,
@@ -2102,7 +2117,13 @@ impl State {
     ) -> Result<context::Surface, EngineError> {
         let child = self.agent_id != "root";
         let flat_child = self.control.flat_mode().then_some(child);
-        tool_profiles::surface(raw, overrides, profile, flat_child)
+        let (mut native, mut catalog) =
+            tool_profiles::surface(raw, overrides, profile, flat_child)?;
+        let names = tool_names::names(overrides);
+        for tools in [&mut native, &mut catalog] {
+            self.control.shells().describe(tools, &names);
+        }
+        Ok((native, catalog))
     }
     /// A model discovered after session creation gets its role surface exactly
     /// once, before its first request. Existing model surfaces are never rebuilt.

@@ -7,6 +7,7 @@ pub(crate) mod lsp;
 pub(crate) mod media;
 mod paging;
 pub(crate) mod shell_compress;
+mod shells;
 pub(crate) mod web;
 use crate::{
     model::EventSender,
@@ -28,14 +29,18 @@ use std::{
     sync::{Arc, Mutex, OnceLock, Weak},
     time::Duration,
 };
-use tokio::{io::AsyncReadExt, process::Command};
+use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 pub use crate::tool_definition::ToolDefinition;
+pub use shells::Shells;
 /// Authorization sees exactly the target, canonical arguments and diff execution will use.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreparedOperation {
+    /// The shell a bash call runs in, empty for other tools.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub shell: String,
     pub requested: ToolCall,
     pub call: ToolCall,
     pub cwd: PathBuf,
@@ -99,6 +104,11 @@ impl PreparedOperation {
             }
         }
         Self {
+            shell: match call.name.as_str() {
+                "bash" => call.arguments["shell"].as_str().unwrap_or("bash"),
+                _ => "",
+            }
+            .to_owned(),
             execution_cwd: (call.name == "bash").then(|| target.clone()).flatten(),
             command: call.arguments["command"].as_str().map(str::to_owned),
             requested: call,
@@ -122,6 +132,13 @@ impl PreparedOperation {
         self.target
             .as_ref()
             .is_some_and(|p| !p.starts_with(&self.cwd))
+    }
+    /// The session's shells decide which one a bash call that names none uses.
+    pub(crate) fn with_shells(mut self, shells: &Shells) -> Self {
+        if self.call.name == "bash" {
+            self.shell = shells.name(self.call.arguments["shell"].as_str());
+        }
+        self
     }
     pub fn effective_cwd(&self) -> &Path {
         self.execution_cwd.as_deref().unwrap_or(&self.cwd)
@@ -359,6 +376,13 @@ impl ToolBox {
             foreground.launched_child(id);
         }
     }
+    /// The session's frozen shells.
+    fn shells(&self) -> Shells {
+        match self.control.upgrade() {
+            Some(control) => control.shells(),
+            None => Shells::resolve(),
+        }
+    }
     /// `id` is the foreground run itself, not a call nested in it.
     fn owns_foreground(&self, id: &str) -> bool {
         self.foreground.as_ref().is_some_and(|f| f.owns(id))
@@ -528,8 +552,8 @@ impl ToolBox {
             ),
             def(
                 "bash",
-                "Run OS commands/processes; script orchestrates harness calls/discovery. Fresh sh -c; optional cwd resolves against your agent cwd. Scope and permission rules are unchanged; no shell state persists. Output previews compressed. Large output is saved to a session file for read/grep. A command still running after yieldMs (0–600000 ms; default 15000, tty 1000) continues as a background job: you get its jobId and output so far. background:true does so at once. In script, bash without yieldMs/tty/background waits for the end. timeout_secs (1–600) is a hard kill limit from the start that also applies to background jobs; default none, or 120 when script waits for the end. Jobs end with you; jobs wait/output/kill collects them. tty:true uses a PTY; jobs.input(jobId,chars) sends input to tty/background jobs (in script also yieldMs ones), empty chars polls.",
-                json!({"command":{"type":"string","x-cockpit-aliases":["cmd"]},"timeout_secs":{"type":"integer","minimum":1,"maximum":600,"x-cockpit-aliases":["timeoutSecs"]},"background":{"type":"boolean"},"tty":{"type":"boolean"},"yieldMs":{"type":"integer","minimum":0,"maximum":600000},"cwd":{"type":"string","description":"Working directory, absolute or relative to agent cwd; default agent cwd"}}),
+                "Run OS commands/processes; script orchestrates harness calls/discovery. Fresh shell per call, no startup files: \"bash\" if installed, else \"sh\"; shell picks another installed one. Optional cwd resolves against your agent cwd. Scope and permission rules are unchanged; no shell state persists. Output previews compressed. Large output is saved to a session file for read/grep. A command still running after yieldMs (0–600000 ms; default 15000, tty 1000) continues as a background job: you get its jobId and output so far. background:true does so at once. In script, bash without yieldMs/tty/background waits for the end. timeout_secs (1–600) is a hard kill limit from the start that also applies to background jobs; default none, or 120 when script waits for the end. Jobs end with you; jobs wait/output/kill collects them. tty:true uses a PTY; jobs.input(jobId,chars) sends input to tty/background jobs (in script also yieldMs ones), empty chars polls.",
+                json!({"command":{"type":"string","x-cockpit-aliases":["cmd"]},"timeout_secs":{"type":"integer","minimum":1,"maximum":600,"x-cockpit-aliases":["timeoutSecs"]},"background":{"type":"boolean"},"tty":{"type":"boolean"},"shell":{"type":"string","description":"Installed shell to run command in; the default is listed first"},"yieldMs":{"type":"integer","minimum":0,"maximum":600000},"cwd":{"type":"string","description":"Working directory, absolute or relative to agent cwd; default agent cwd"}}),
                 json!(["command"]),
             ),
             def(
@@ -635,11 +659,14 @@ impl ToolBox {
             if cancel.is_cancelled() {
                 bail!("cancelled");
             }
+            let shells = self.shells();
             if call.name == "bash" {
                 BashLimits::new(&call.arguments)?;
+                shells.select(shell_arg(&call.arguments)?)?;
             }
             let mut prepared =
-                PreparedOperation::metadata(call, self.cwd.clone(), self.target(&canonical)?);
+                PreparedOperation::metadata(call, self.cwd.clone(), self.target(&canonical)?)
+                    .with_shells(&shells);
             prepared.agent_id = self.agent_id.clone();
             prepared.breadcrumb = self.breadcrumb.clone();
             prepared.job_id = self.job_id.clone();
@@ -690,7 +717,8 @@ impl ToolBox {
                         call.clone(),
                         self.cwd.clone(),
                         self.target(&call)?,
-                    );
+                    )
+                    .with_shells(&shells);
                     prepared.agent_id = self.agent_id.clone();
                     prepared.breadcrumb = self.breadcrumb.clone();
                     prepared.job_id = self.job_id.clone();
@@ -1319,10 +1347,8 @@ impl ToolBox {
         let limits = BashLimits::new(args)?;
         let own_run = self.owns_foreground(call_id);
         let waits = job.is_none() && !own_run;
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c")
-            .arg(command)
-            .current_dir(&cwd)
+        let mut cmd = self.shells().command(shell_arg(args)?, command)?;
+        cmd.current_dir(&cwd)
             .stdin(if job.is_some() {
                 Stdio::piped()
             } else {
@@ -1337,7 +1363,7 @@ impl ToolBox {
             cmd.as_std_mut().process_group(0);
             None
         };
-        let mut child = cmd.spawn().context("start sh")?;
+        let mut child = cmd.spawn().context("start shell")?;
         let guard = ProcessGroup::new(child.id().context("missing child pid")? as i32);
         if own_run && let Some(foreground) = &self.foreground {
             foreground.started(Duration::from_millis(limits.wait_ms(BASH_YIELD_MS)));
@@ -1580,6 +1606,13 @@ impl BashLimits {
     }
     fn wait_ms(&self, default: u64) -> u64 {
         self.yield_ms.unwrap_or(default)
+    }
+}
+/// Script calls are not schema-checked: anything but a name is refused, not ignored.
+fn shell_arg(args: &Value) -> Result<Option<&str>> {
+    match &args["shell"] {
+        Value::Null => Ok(None),
+        value => Ok(Some(value.as_str().context("shell must be a shell name")?)),
     }
 }
 fn field<'a>(args: &'a Value, key: &str) -> Result<&'a str> {

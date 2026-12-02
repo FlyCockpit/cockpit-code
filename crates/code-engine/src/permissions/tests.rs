@@ -46,6 +46,183 @@ fn bash(command: &str, cwd: &Path, target: Option<PathBuf>) -> PreparedOperation
     )
 }
 
+fn in_shell(command: &str, cwd: &Path, shell: &str) -> PreparedOperation {
+    PreparedOperation::metadata(
+        ToolCall {
+            id: "permission-test".into(),
+            name: "bash".into(),
+            arguments: json!({"command": command, "shell": shell}),
+            complete: true,
+        },
+        cwd.to_owned(),
+        None,
+    )
+}
+
+#[test]
+fn commands_for_shells_the_parser_does_not_know_are_never_classified() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().canonicalize().unwrap();
+    for shell in ["zsh", "fish", "ksh", "tcsh"] {
+        for command in ["ls", "pwd", "git status", "cat README.md", "cargo test", ""] {
+            assert!(
+                !static_read_only(command, &cwd, shell),
+                "{shell}: {command}"
+            );
+            let op = in_shell(command, &cwd, shell);
+            assert_eq!(grant_key(&op), None, "{shell}: {command}");
+            assert!(crate::goal_controller::mutating_call(&op.call, &cwd));
+            assert!(matches!(
+                classify::classify_in(shell, command),
+                Classification::Unparseable(_)
+            ));
+        }
+        // A grant for the same program in another shell does not cover it.
+        let grants = BTreeSet::from([grant(&in_shell("cargo test", &cwd, "bash")).unwrap()]);
+        assert!(!granted(&grants, &in_shell("cargo test", &cwd, shell)));
+        // Paths are still found, whatever surrounds them.
+        let words =
+            classify::path_words_in(shell, "for f in /a/b; cat '/c d' (echo /e/f)\nend >/g");
+        for path in ["/a/b", "/e/f", "/g"] {
+            assert!(words.iter().any(|w| w == path), "{shell}: {words:?}");
+        }
+    }
+    for shell in ["sh", "dash", "bash"] {
+        assert!(static_read_only("cat README.md", &cwd, shell));
+        assert!(!crate::goal_controller::mutating_call(
+            &in_shell("pwd", &cwd, shell).call,
+            &cwd
+        ));
+    }
+}
+
+#[test]
+fn quoting_hides_no_path_from_the_output_policy() {
+    for (shell, command) in [
+        ("bash", r"printf x > $'/a/out\x70uts/t'"),
+        ("bash", r"printf x > $'/a/out\160uts/t'"),
+        ("bash", r"printf x > $'/a/out\u0070uts/t'"),
+        ("bash", r"cat </a/out''puts/t |& tee x"),
+        ("zsh", "foreach x (one); printf x > /a/out''puts/t; end"),
+        ("bash", r"printf x > $'/a/out\560uts/t'"),
+        (
+            "zsh",
+            r#"foreach x (one); echo "$(rm /a/out''puts/t)"; end"#,
+        ),
+        ("zsh", r"foreach x (one); printf x > /a/out\puts/t; end"),
+        ("fish", r"if true; printf x > /a/out\x70uts/t; end"),
+        ("bash", r"rm -rf $'/a/out\x70uts/t\000suffix'"),
+        ("bash", r"rm -rf $'/a/out\x70uts\000suffix'/t"),
+        (
+            "zsh",
+            r"foreach x (one); rm $'/a/out\x70uts/t\0suffix'/more; end",
+        ),
+        ("fish", r#"if true; echo "$(rm /a/out\x70uts/t)"; end"#),
+        ("ksh", "printf x >| /a/\"out\"puts/t; { ( }"),
+    ] {
+        let words = classify::path_words_in(shell, command);
+        assert!(
+            words.iter().any(|w| w == "/a/outputs/t"),
+            "{shell} {command}: {words:?}"
+        );
+    }
+    let words = classify::path_words_in("bash", r"printf x > $'/a b/out\x70uts/t'");
+    assert!(words.iter().any(|w| w == "/a b/outputs/t"), "{words:?}");
+    for command in [
+        r#"foreach x (one); echo "$(rm '/a b/out''puts/t')"; end"#,
+        r#"foreach x (one); echo "$(rm $'/a b/out\x70uts/t')"; end"#,
+    ] {
+        let texts = classify::unquoted_texts(command);
+        assert!(
+            texts.iter().any(|t| t.contains("/a b/outputs/t")),
+            "{texts:?}"
+        );
+    }
+}
+
+#[test]
+fn proven_command_lists_follow_the_shell() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().canonicalize().unwrap();
+    std::fs::create_dir(cwd.join("src")).unwrap();
+    for command in [
+        "pwd && ls src | head -5",
+        "cd src; ls 2>/dev/null",
+        "echo a; pwd",
+    ] {
+        for shell in ["bash", "sh", "dash"] {
+            let op = in_shell(command, &cwd, shell);
+            assert!(proven_reads::shell(&op, &cwd), "{shell}: {command}");
+        }
+        for shell in ["zsh", "fish", "ksh", "tcsh"] {
+            let op = in_shell(command, &cwd, shell);
+            assert!(!proven_reads::shell(&op, &cwd), "{shell}: {command}");
+        }
+    }
+    for command in [
+        "pwd |& head",
+        "ls &> src/x",
+        "cat <(ls)",
+        "coproc ls; pwd",
+        "[[ -d src ]] && pwd",
+    ] {
+        let op = in_shell(command, &cwd, "bash");
+        assert!(!proven_reads::shell(&op, &cwd), "{command}");
+    }
+}
+
+#[test]
+fn the_shell_is_part_of_the_operation_and_its_grant() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().canonicalize().unwrap();
+    let keys = ["bash", "sh", "dash"].map(|shell| {
+        let op = in_shell("cargo test", &cwd, shell);
+        assert_eq!(serde_json::to_value(&op).unwrap()["shell"], shell);
+        assert_eq!(grant_key(&op), Some(format!("{shell}:cargo:test")));
+        operation_key(&op)
+    });
+    assert_eq!(BTreeSet::from(keys).len(), 3);
+    let grants = BTreeSet::from([grant(&in_shell("cargo test", &cwd, "sh")).unwrap()]);
+    assert!(granted(&grants, &in_shell("cargo test", &cwd, "sh")));
+    assert!(!granted(&grants, &in_shell("cargo test", &cwd, "bash")));
+    assert!(session_choice("dash:cargo:test", None).contains("`cargo test` in dash"));
+}
+
+#[test]
+fn bash_only_syntax_is_never_less_strict_than_sh() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().canonicalize().unwrap();
+    for command in [
+        "coproc rm f",
+        "x+=1 rm f",
+        "x[0]=1 rm f",
+        "function f { rm f; }",
+        "select x in a; do rm f; done",
+        "compgen -C 'rm f'",
+        "let x=1",
+        "declare x=1",
+        "mapfile -C 'rm f' x",
+        "[[ -e f ]]",
+        "((x=1))",
+        "cat <(rm f)",
+        "cat f |& tee g",
+        "cat f &> g",
+        "cat <<< f",
+        "cat {a,b}",
+        "cat $'\\x66'",
+        "cat $\"f\"",
+        "cat {fd}>g",
+        "cat ~+/f",
+    ] {
+        assert!(!static_read_only(command, &cwd, "bash"), "{command}");
+        assert_eq!(
+            grant_key(&in_shell(command, &cwd, "bash")),
+            None,
+            "{command}"
+        );
+    }
+}
+
 #[test]
 fn redirects_and_assignments_cannot_use_bare_command_approval() {
     let temp = tempfile::tempdir().unwrap();
@@ -57,7 +234,7 @@ fn redirects_and_assignments_cannot_use_bare_command_approval() {
             Classification::Unparseable(_) => {}
             other => panic!("{command}: {other:?}"),
         }
-        assert!(!static_read_only(command, &cwd), "{command}");
+        assert!(!static_read_only(command, &cwd, "bash"), "{command}");
         for target in [None, Some(cwd.clone())] {
             let op = bash(command, &cwd, target);
             assert_eq!(command_key(&op), None, "{command}");
@@ -92,13 +269,13 @@ fn plain_read_only_commands_remain_auto_allowed() {
         "'ls' -la",
         "cat 'a && b'",
     ] {
-        assert!(static_read_only(command, &cwd), "{command}");
+        assert!(static_read_only(command, &cwd, "bash"), "{command}");
         let op = bash(command, &cwd, Some(cwd.clone()));
         assert!(grant_key(&op).is_some(), "{command}");
         assert!(!crate::goal_controller::mutating_call(&op.call, &cwd));
     }
     for command in ["cat .env", "cat ../secret", "cat /etc/passwd"] {
-        assert!(!static_read_only(command, &cwd), "{command}");
+        assert!(!static_read_only(command, &cwd, "bash"), "{command}");
     }
 }
 
@@ -126,7 +303,7 @@ fn substitutions_wrappers_and_compounds_cannot_receive_grants() {
         "(ls)",
     ] {
         let op = bash(command, &cwd, Some(cwd.clone()));
-        assert!(!static_read_only(command, &cwd), "{command}");
+        assert!(!static_read_only(command, &cwd, "bash"), "{command}");
         assert_eq!(grant_key(&op), None, "{command}");
     }
 }
@@ -143,7 +320,7 @@ fn commandless_effects_never_become_empty_or_grantable() {
         "{ > out; }",
     ] {
         assert_eq!(classify(command), Classification::EffectsOnly, "{command}");
-        assert!(!static_read_only(command, cwd), "{command}");
+        assert!(!static_read_only(command, cwd, "bash"), "{command}");
         assert_eq!(grant_key(&bash(command, cwd, None)), None);
     }
     for command in ["", "  ", "# comment"] {
@@ -233,7 +410,7 @@ fn argument_quoting_and_expansion_cannot_hide_risk_or_execution_options() {
     ] {
         assert!(classify(command).simple_commands()[0].execution_bearing_option);
         assert_eq!(grant_key(&bash(command, &cwd, Some(cwd.clone()))), None);
-        assert!(!static_read_only(command, &cwd));
+        assert!(!static_read_only(command, &cwd, "bash"));
     }
 }
 
@@ -314,7 +491,7 @@ fn partially_quoted_execution_flags_are_never_read_only_or_grantable() {
             let classification = classify(&command);
             let info = &classification.simple_commands()[0];
             assert!(info.execution_bearing_option, "{command}");
-            assert!(!static_read_only(&command, &cwd), "{command}");
+            assert!(!static_read_only(&command, &cwd, "bash"), "{command}");
             let op = bash(&command, &cwd, Some(cwd.clone()));
             assert_eq!(grant_key(&op), None, "{command}");
             assert!(!granted(&grants, &op), "{command}");
@@ -339,7 +516,7 @@ fn partially_quoted_unlisted_flags_are_not_static_read_only() {
     ] {
         for spelling in quoted_flag_spellings(flag) {
             let command = template.replace("{}", &spelling);
-            assert!(!static_read_only(&command, &cwd), "{command}");
+            assert!(!static_read_only(&command, &cwd, "bash"), "{command}");
         }
     }
     // The same normalization lets a quoted allowed flag stay allowed.
@@ -349,7 +526,7 @@ fn partially_quoted_unlisted_flags_are_not_static_read_only() {
         r"wc \-l README.md",
         "git 'status' \"--short\"",
     ] {
-        assert!(static_read_only(command, &cwd), "{command}");
+        assert!(static_read_only(command, &cwd, "bash"), "{command}");
     }
 }
 
@@ -392,7 +569,7 @@ fn partially_quoted_paths_outside_the_project_are_not_static_read_only() {
     ] {
         for path in &paths {
             let command = format!("{program} {path}");
-            assert!(!static_read_only(&command, &cwd), "{command}");
+            assert!(!static_read_only(&command, &cwd, "bash"), "{command}");
         }
     }
     // Quoting a path inside the project does not change what is read.
@@ -402,7 +579,7 @@ fn partially_quoted_paths_outside_the_project_are_not_static_read_only() {
         "cat 'READ'ME.md",
         "head -n 1 \"README.md\"",
     ] {
-        assert!(static_read_only(command, &cwd), "{command}");
+        assert!(static_read_only(command, &cwd, "bash"), "{command}");
     }
 }
 
@@ -574,7 +751,7 @@ fn inline_interpreter_programs_and_command_options_get_no_grant_key() {
         let op = bash(command, &cwd, Some(cwd.clone()));
         assert_eq!(grant_key(&op), None, "{command}");
         assert!(!granted(&grants, &op), "{command}");
-        assert!(!static_read_only(command, &cwd), "{command}");
+        assert!(!static_read_only(command, &cwd, "bash"), "{command}");
     }
 }
 
@@ -660,10 +837,10 @@ fn operands_after_double_dash_and_git_object_paths_are_checked() {
         "git diff HEAD:README.md",
         "git log -p -- .env",
     ] {
-        assert!(!static_read_only(command, &cwd), "{command}");
+        assert!(!static_read_only(command, &cwd, "bash"), "{command}");
     }
     for command in ["cat -- README.md", "git log -- README.md", "git show HEAD"] {
-        assert!(static_read_only(command, &cwd), "{command}");
+        assert!(static_read_only(command, &cwd, "bash"), "{command}");
     }
 }
 

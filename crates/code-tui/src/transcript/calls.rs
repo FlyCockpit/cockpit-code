@@ -71,7 +71,10 @@ fn call_arg(name: &str, a: &Value) -> String {
         "write" | "edit" => s("path"),
         "shell" => s("command").lines().next().unwrap_or_default().to_string(),
         "bash" => {
-            let cmd = s("command").lines().next().unwrap_or_default().to_string();
+            let mut cmd = s("command").lines().next().unwrap_or_default().to_string();
+            if let Some(shell) = a["shell"].as_str() {
+                cmd.push_str(&format!("  ({shell})"));
+            }
             if a["background"].as_bool() == Some(true) {
                 format!("{cmd}  (background)")
             } else {

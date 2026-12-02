@@ -67,7 +67,7 @@ fn searches_no_credentials(path: &Path) -> bool {
     )
 }
 
-/// A list of read-only commands (see [`classify::plain_lists`]) that all stay
+/// A list of read-only commands (see [`classify::plain_lists_in`]) that all stay
 /// inside the agent's cwd and the session root.
 pub(super) fn shell(op: &PreparedOperation, root: &Path) -> bool {
     let Some(command) = op.command.as_deref().filter(|_| op.call.name == "bash") else {
@@ -87,7 +87,7 @@ pub(super) fn shell(op: &PreparedOperation, root: &Path) -> bool {
     if start != op.cwd && !readable(&start) {
         return false;
     }
-    let Some(lists) = classify::plain_lists(command) else {
+    let Some(lists) = classify::plain_lists_in(&op.shell, command) else {
         return false;
     };
     let commands: usize = lists.iter().flat_map(|l| &l.pipelines).map(Vec::len).sum();

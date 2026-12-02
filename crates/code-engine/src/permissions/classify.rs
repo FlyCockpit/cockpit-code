@@ -12,8 +12,9 @@
 //! would wrongly split it; the AST keeps the quoted `&&` as part of a
 //! single [`brush_parser::ast::Word`] value (raw text, quotes included),
 //! so it never reads as a separator. Same for `|`, `;`, `()`, `$(...)`
-//! inside quotes. We parse in `sh_mode` because `bash.rs` executes every
-//! command via `sh -c <command>` — classification matches execution.
+//! inside quotes. [`classify_in`] reads a command with the grammar of the
+//! shell that runs it — classification matches execution — and a shell
+//! whose grammar the parser does not know is never classified.
 //!
 //! ## The fundamental limit (documented on purpose)
 //!
@@ -96,6 +97,21 @@ const WRAPPER_COMMANDS: &[&str] = &[
     "taskset",
     "chrt",
     "parallel", // exec-prefix wrappers
+    "coproc",
+    "select",
+    "function", // bash keywords that introduce another command
+    "compgen",
+    "complete",
+    "bind",
+    "enable",
+    "mapfile",
+    "readarray",
+    "trap", // shell builtins that run or load code named in an operand
+    "let",
+    "declare",
+    "typeset",
+    "local",
+    "shopt", // bash builtins that evaluate operands or change the grammar
 ];
 
 /// Commands that execute under a changed root/namespace or multiplex
@@ -239,7 +255,169 @@ impl Classification {
 /// Classify a proposed shell-command string. Pure and synchronous —
 /// the standalone-testable core of the subsystem.
 pub fn classify(command: &str) -> Classification {
-    analyze(command).classification
+    analyze(command, true).classification
+}
+
+/// [`classify`] for the shell that runs `command`. Fails closed: bash
+/// commands must mean the same in the POSIX and the bash grammar, and
+/// commands for any other shell than sh and dash are never parsed.
+pub fn classify_in(shell: &str, command: &str) -> Classification {
+    let posix = classify(command);
+    match shell {
+        "sh" | "dash" => posix,
+        "bash" if analyze(command, false).classification == posix => posix,
+        _ => Classification::Unparseable(format!("not analyzed as a {shell} command")),
+    }
+}
+
+/// [`path_words`] for the shell that runs `command`. Where the POSIX grammar
+/// may not read the words that shell does, text the parser missed counts too.
+pub fn path_words_in(shell: &str, command: &str) -> Vec<String> {
+    let mut words = path_words(command);
+    if !matches!(shell, "sh" | "dash" | "") {
+        words.extend(analyze(command, false).path_words);
+        words.extend(loose_words(command));
+    }
+    words
+}
+
+/// `command` without its quotes, with backslashes dropped and decoded: how a
+/// shell may join quoted text anywhere, also inside nested substitutions.
+pub fn unquoted_texts(command: &str) -> [String; 2] {
+    let bare = command.replace("$'", "").replace(['\'', '"'], "");
+    let dropped = bare.replace("\\\n", "").replace('\\', "");
+    let mut decoded = LooseLexer::default();
+    decoded.read(&bare, true, false);
+    [dropped, decoded.text()]
+}
+
+/// The words of `command` by quoting rules alone, over-approximated: with its
+/// quotes and without them, and with plain backslashes dropped or decoded (fish).
+fn loose_words(command: &str) -> Vec<String> {
+    let bare = command.replace("$'", "").replace(['\'', '"'], "");
+    let mut words = Vec::new();
+    for text in [command, bare.as_str()] {
+        for decode_plain in [false, true] {
+            let mut lexer = LooseLexer::default();
+            lexer.read(text, decode_plain, true);
+            words.extend(lexer.into_words());
+        }
+    }
+    words
+}
+
+#[derive(Default)]
+struct LooseLexer {
+    words: Vec<String>,
+    word: Vec<u8>,
+    /// Where the word's first NUL was: what a C string of it keeps.
+    cut: Option<usize>,
+}
+
+impl LooseLexer {
+    fn read(&mut self, command: &str, decode_plain: bool, split: bool) {
+        let mut quote = None;
+        // Bash drops the rest of a `$'...'` segment after a NUL.
+        let mut dropping = false;
+        let mut ansi = false;
+        let mut chars = command.chars().peekable();
+        while let Some(c) = chars.next() {
+            match (quote, c) {
+                (None, '$') if chars.next_if_eq(&'\'').is_some() => {
+                    quote = Some('\'');
+                    ansi = true;
+                }
+                (None, '\'' | '"') => quote = Some(c),
+                (Some(q), _) if q == c => {
+                    quote = None;
+                    (ansi, dropping) = (false, false);
+                }
+                (Some('\''), '\\') if !ansi && !decode_plain => self.push(c),
+                (_, '\\') if chars.next_if_eq(&'\n').is_some() => {}
+                (_, '\\') if ansi || decode_plain => {
+                    let decoded = decode_escape(&mut chars);
+                    if decoded == [0] {
+                        self.cut.get_or_insert(self.word.len());
+                        dropping = ansi;
+                    } else if !dropping {
+                        self.word.extend(decoded);
+                    }
+                }
+                (_, '\\') => chars.next().into_iter().for_each(|c| self.push(c)),
+                (None, _) if split && is_separator(c) => self.flush(),
+                _ if dropping => {}
+                _ => self.push(c),
+            }
+        }
+    }
+    fn push(&mut self, c: char) {
+        self.word
+            .extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+    }
+    fn flush(&mut self) {
+        if let Some(cut) = self.cut.take() {
+            let start = String::from_utf8_lossy(&self.word[..cut]).into_owned();
+            self.words.push(start);
+        }
+        let word = self.text();
+        if !word.is_empty() {
+            self.words.push(word);
+        }
+        self.word.clear();
+    }
+    fn into_words(mut self) -> Vec<String> {
+        self.flush();
+        self.words
+    }
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.word).into_owned()
+    }
+}
+
+fn is_separator(c: char) -> bool {
+    c.is_whitespace() || "`();|&<>=,{}$".contains(c)
+}
+
+/// The bytes of one escape after its backslash: `\xHH` (also `\x{HH}`) and octal
+/// `\NNN` are single bytes, `\uHHHH` and `\UHHHHHHHH` characters, `\cX` a control
+/// character; any other keeps its character.
+fn decode_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Vec<u8> {
+    let Some(kind) = chars.peek().copied() else {
+        return vec![];
+    };
+    let (radix, max) = match kind {
+        'x' | 'X' => (16, 2),
+        'u' => (16, 4),
+        'U' => (16, 8),
+        '0'..='7' => (8, 3),
+        'c' => {
+            chars.next();
+            return chars.next().map(|c| c as u8 & 0x1f).into_iter().collect();
+        }
+        _ => {
+            chars.next();
+            return kind.to_string().into_bytes();
+        }
+    };
+    if radix == 16 {
+        chars.next();
+    }
+    let braced = radix == 16 && chars.next_if_eq(&'{').is_some();
+    let mut value = 0_u32;
+    for _ in 0..if braced { 8 } else { max } {
+        let Some(digit) = chars.peek().and_then(|c| c.to_digit(radix)) else {
+            break;
+        };
+        chars.next();
+        value = (value << if radix == 16 { 4 } else { 3 }) | digit;
+    }
+    if braced {
+        chars.next_if_eq(&'}');
+    }
+    match kind {
+        'u' | 'U' => char::from_u32(value).map_or(vec![], |c| c.to_string().into_bytes()),
+        _ => vec![value as u8],
+    }
 }
 
 /// File targets of every redirect in `command`, including commandless
@@ -247,7 +425,7 @@ pub fn classify(command: &str) -> Classification {
 /// escapes removed; a dynamic target keeps its source text). Fd duplication
 /// targets are included; they resolve to harmless names.
 pub fn redirect_targets(command: &str) -> Vec<String> {
-    analyze(command).redirect_targets
+    analyze(command, true).redirect_targets
 }
 
 /// Every word that can name a path anywhere `command` runs: normalized argv
@@ -256,13 +434,13 @@ pub fn redirect_targets(command: &str) -> Vec<String> {
 /// commandless lines), redirect targets, and for a dynamic word the literal
 /// text before its first expansion and that prefix's directory.
 pub fn path_words(command: &str) -> Vec<String> {
-    analyze(command).path_words
+    analyze(command, true).path_words
 }
 
-/// Parses the `sh -c <command>` grammar used by the bash tool.
-fn parse(command: &str) -> Result<ast::Program, String> {
+/// Parses the POSIX (`sh_mode`) or the bash grammar.
+fn parse(command: &str, sh_mode: bool) -> Result<ast::Program, String> {
     let opts = ParserOptions {
-        sh_mode: true,
+        sh_mode,
         ..ParserOptions::default()
     };
     Parser::new(Cursor::new(command.as_bytes().to_vec()), &opts)
@@ -271,6 +449,7 @@ fn parse(command: &str) -> Result<ast::Program, String> {
 }
 
 /// Pipelines joined by `&&` and `||`; each pipeline is its simple commands.
+#[derive(PartialEq)]
 pub(crate) struct PlainList {
     pub pipelines: Vec<Vec<SimpleCommandInfo>>,
     /// Whether any of them follows `||`.
@@ -280,10 +459,20 @@ pub(crate) struct PlainList {
 /// The lists of a command with no other structure: pipelines joined by `&&`,
 /// `||`, `;` or newlines, static words only, and no redirect except
 /// `2>/dev/null` and `2>&1`. None for anything else: substitutions,
-/// assignments, other redirects, `&`, groups, loops, functions, `!`.
-pub(crate) fn plain_lists(command: &str) -> Option<Vec<PlainList>> {
+/// assignments, other redirects, `&`, groups, loops, functions, `!`. Like
+/// [`classify_in`], None unless the shell that runs it is known to agree.
+pub(crate) fn plain_lists_in(shell: &str, command: &str) -> Option<Vec<PlainList>> {
+    let posix = plain_lists(command, true)?;
+    match shell {
+        "sh" | "dash" => Some(posix),
+        "bash" if plain_lists(command, false)? == posix => Some(posix),
+        _ => None,
+    }
+}
+
+fn plain_lists(command: &str, sh_mode: bool) -> Option<Vec<PlainList>> {
     let mut lists = vec![];
-    for list in &parse(command).ok()?.complete_commands {
+    for list in &parse(command, sh_mode).ok()?.complete_commands {
         for ast::CompoundListItem(and_or, separator) in &list.0 {
             if !matches!(separator, ast::SeparatorOperator::Sequence) {
                 return None;
@@ -298,7 +487,7 @@ pub(crate) fn plain_lists(command: &str) -> Option<Vec<PlainList>> {
                     return None;
                 }
                 let commands = pipeline.seq.iter().map(|command| match command {
-                    Command::Simple(simple) => plain_simple(simple),
+                    Command::Simple(simple) => plain_simple(simple, sh_mode),
                     _ => None,
                 });
                 plain.pipelines.push(commands.collect::<Option<_>>()?);
@@ -309,7 +498,7 @@ pub(crate) fn plain_lists(command: &str) -> Option<Vec<PlainList>> {
     (!lists.is_empty()).then_some(lists)
 }
 
-fn plain_simple(simple: &SimpleCommand) -> Option<SimpleCommandInfo> {
+fn plain_simple(simple: &SimpleCommand, sh_mode: bool) -> Option<SimpleCommandInfo> {
     let mut simple = simple.clone();
     if simple.prefix.as_ref().is_some_and(|p| !p.0.is_empty()) {
         return None;
@@ -328,7 +517,10 @@ fn plain_simple(simple: &SimpleCommand) -> Option<SimpleCommandInfo> {
             )
         });
     }
-    let mut acc = Decomposer::default();
+    let mut acc = Decomposer {
+        sh_mode,
+        ..Decomposer::default()
+    };
     acc.push_simple(&simple);
     acc.into_bare_command()
 }
@@ -339,7 +531,7 @@ struct Analysis {
     path_words: Vec<String>,
 }
 
-fn analyze(command: &str) -> Analysis {
+fn analyze(command: &str, sh_mode: bool) -> Analysis {
     let done = |classification| Analysis {
         classification,
         redirect_targets: vec![],
@@ -349,7 +541,7 @@ fn analyze(command: &str) -> Analysis {
         return done(Classification::Empty);
     }
 
-    let program = match parse(command) {
+    let program = match parse(command, sh_mode) {
         Ok(p) => p,
         Err(e) => return done(Classification::Unparseable(e)),
     };
@@ -360,7 +552,10 @@ fn analyze(command: &str) -> Analysis {
         return done(Classification::Empty);
     }
 
-    let mut acc = Decomposer::default();
+    let mut acc = Decomposer {
+        sh_mode,
+        ..Decomposer::default()
+    };
     for complete_command in &program.complete_commands {
         acc.walk_compound_list(complete_command);
     }
@@ -398,6 +593,7 @@ fn analyze(command: &str) -> Analysis {
 /// the source turned out to be compound.
 #[derive(Default)]
 struct Decomposer {
+    sh_mode: bool,
     simple_commands: Vec<SimpleCommandInfo>,
     compound: bool,
     /// True when any I/O redirect or assignment was noted anywhere in
@@ -676,7 +872,7 @@ impl Decomposer {
     /// remains compound and therefore still fails closed by prompting.
     fn note_substitution(&mut self, source: &str) {
         self.compound = true;
-        let inner = analyze(source);
+        let inner = analyze(source, self.sh_mode);
         self.redirect_targets.extend(inner.redirect_targets);
         self.path_words.extend(inner.path_words);
         if let Classification::Parsed {

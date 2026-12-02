@@ -931,9 +931,10 @@ pub(crate) fn mutating_call(call: &ToolCall, cwd: &std::path::Path) -> bool {
         "write" | "edit" | "task" | "generate" => true,
         "agents" => matches!(call.arguments["action"].as_str(), Some("stop" | "finalize")),
         "decide" => true,
-        "bash" => !call.arguments["command"]
-            .as_str()
-            .is_some_and(|c| crate::permissions::static_read_only(c, cwd)),
+        "bash" => !call.arguments["command"].as_str().is_some_and(|c| {
+            let shell = call.arguments["shell"].as_str().unwrap_or("bash");
+            crate::permissions::static_read_only(c, cwd, shell)
+        }),
         name => name.starts_with("mcp."),
     }
 }
