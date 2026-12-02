@@ -1008,9 +1008,21 @@ impl Engine {
         self.apply_pending();
         drain(self.session.send(prompt));
     }
-    pub fn compact(&mut self, focus: Option<String>) {
+    /// Compact root, now (`true`) or when its turn ends, then switch to `model`.
+    pub fn compact(
+        &mut self,
+        focus: Option<String>,
+        model: Option<String>,
+    ) -> Result<bool, String> {
         self.apply_pending();
-        drain(self.session.compact(focus));
+        if model.is_some() {
+            self.kept_model = None;
+        }
+        self.session.queue_compaction(focus, model).map_err(err)
+    }
+    /// Drop the queued compaction; `false` without one.
+    pub fn drop_compaction(&self) -> bool {
+        self.session.drop_compaction()
     }
 
     // ---- agent tree and jobs --------------------------------------------

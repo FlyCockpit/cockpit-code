@@ -15,6 +15,13 @@ pub struct QueuedMessage {
     pub attachments: Vec<Attachment>,
     pub class: QueueClass,
 }
+/// A `/compact` held until root's turn ends; it runs before any queued message.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct QueuedCompaction {
+    pub focus: Option<String>,
+    /// The model root switches to once the compaction is done.
+    pub model: Option<String>,
+}
 /// Why a wait ended for a user's message.
 pub(crate) const INTERRUPTED: &str = "interrupted by user";
 /// Root's `jobs wait` under way.
@@ -33,6 +40,11 @@ struct Entry {
 pub(crate) struct Queue {
     next: u64,
     entries: Vec<Entry>,
+    compaction: Option<QueuedCompaction>,
+    /// The model to switch to after the compaction that runs now.
+    switch: Option<String>,
+    /// A compaction took root mail that no turn has answered yet.
+    mail_taken: bool,
 }
 impl Session {
     pub fn queue_message(
@@ -165,15 +177,136 @@ impl Session {
         self.control.queue_changed();
         Ok(Some((entry.message, index)))
     }
-    pub(crate) fn wake_queue_turn(&self) {
-        if self.is_active() || !self.control.has_queued("root", true) {
-            return;
+    /// Compacts root, now if it is idle (`true`), else when its turn ends. A second call
+    /// while one is queued replaces what it names.
+    pub fn queue_compaction(
+        &self,
+        focus: Option<String>,
+        model: Option<String>,
+    ) -> Result<bool, EngineError> {
+        self.control.check_owner()?;
+        {
+            let coordinator = self.coordinator.lock().unwrap();
+            if coordinator.closing {
+                return Err(EngineError::bad("session is closing"));
+            }
+            if coordinator.active.as_ref().is_some_and(|t| t.compaction) {
+                return Err(EngineError::bad("a compaction is already running"));
+            }
+            let mut queue = self.control.queue.lock().unwrap();
+            let held = queue.compaction.get_or_insert_default();
+            held.focus = focus.or(held.focus.take());
+            held.model = model.or(held.model.take());
         }
-        let mut events = self.launch(crate::Action::Queued);
+        self.control.changed.notify_waiters();
+        self.wake_queue_turn();
+        // Under the queue's lock, so that it cannot be reported after its start.
+        let queue = self.control.queue.lock().unwrap();
+        if let Some(compaction) = queue.compaction.clone() {
+            self.control
+                .emit(EngineEvent::CompactionQueued { compaction });
+        }
+        Ok(queue.compaction.is_none())
+    }
+    /// Drops the queued compaction; `false` without one.
+    pub fn drop_compaction(&self) -> bool {
+        self.control.drop_compaction()
+    }
+    /// Starts what waits for an idle root.
+    pub(crate) fn wake_queue_turn(&self) {
+        let mut events = self.launch(crate::Action::Wake);
         tokio::spawn(async move { while events.recv().await.is_some() {} });
+    }
+    /// Ends a compaction's turn: applies the model switch that came with it.
+    pub(crate) async fn finish_compaction(&self, done: bool, cancel: &CancellationToken) {
+        let Some(model) = self.control.queue.lock().unwrap().switch.clone() else {
+            return;
+        };
+        if done && !cancel.is_cancelled() {
+            let ready = tokio::select! {
+                ready = self.await_model(&model) => ready,
+                _ = cancel.cancelled() => Ok(()),
+            };
+            // A cancel takes this lock, so it comes before the switch or after it.
+            let _coordinator = self.coordinator.lock().unwrap();
+            let switched = match ready {
+                Ok(()) if cancel.is_cancelled() => Ok(()),
+                Ok(()) => self.select_model(model, true),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = switched {
+                self.control.emit(EngineEvent::Error { error });
+            }
+        }
+        self.control.queue.lock().unwrap().switch = None;
     }
 }
 impl Control {
+    pub(crate) fn compaction_queued(&self) -> bool {
+        self.queue.lock().unwrap().compaction.is_some()
+    }
+    pub(crate) fn drop_compaction(&self) -> bool {
+        let mut queue = self.queue.lock().unwrap();
+        let Some(compaction) = queue.compaction.take() else {
+            return false;
+        };
+        self.emit(EngineEvent::CompactionDropped { compaction });
+        drop(queue);
+        self.changed.notify_waiters();
+        true
+    }
+    /// Takes the queued compaction for the turn that starts now.
+    fn start_compaction(&self) -> Option<QueuedCompaction> {
+        let mut queue = self.queue.lock().unwrap();
+        let compaction = queue.compaction.take()?;
+        queue.switch = compaction.model.clone();
+        self.emit(EngineEvent::CompactionStarted {
+            compaction: compaction.clone(),
+        });
+        Some(compaction)
+    }
+    /// Takes what an idle root does next: the compaction, then messages, then its goal.
+    pub(crate) fn take_waiting(&self, goal: bool) -> Option<crate::Action> {
+        if let Some(compaction) = self.start_compaction() {
+            return Some(crate::Action::Compact(compaction.focus));
+        }
+        if self.has_queued("root", true) {
+            return Some(crate::Action::Queued);
+        }
+        (goal && self.goal_state().is_some_and(|g| g.executing()))
+            .then_some(crate::Action::GoalContinue)
+    }
+    /// Whether [`Self::take_waiting`] has something.
+    pub(crate) fn work_waits(&self, goal: bool) -> bool {
+        self.compaction_queued()
+            || self.has_queued("root", true)
+            || (goal && self.goal_state().is_some_and(|g| g.executing()))
+    }
+    /// Root mail is in the history, but root has not answered it: it stays pending.
+    pub(crate) fn mail_taken(&self) -> bool {
+        self.queue.lock().unwrap().mail_taken
+    }
+    pub(crate) fn set_mail_taken(&self, taken: bool) {
+        self.queue.lock().unwrap().mail_taken = taken;
+    }
+    /// Runs `commit` for a selected model; it replaces the switch a compaction would make.
+    /// As that `switch` itself, only while nothing has replaced it.
+    pub(crate) fn choose_model(
+        &self,
+        switch: bool,
+        commit: impl FnOnce() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        let mut queue = self.queue.lock().unwrap();
+        if switch && queue.switch.is_none() {
+            return Ok(());
+        }
+        commit()?;
+        queue.switch = None;
+        if let Some(compaction) = &mut queue.compaction {
+            compaction.model = None;
+        }
+        Ok(())
+    }
     fn queue_changed(&self) {
         self.emit(EngineEvent::QueueChanged);
         self.changed.notify_waiters();
@@ -252,8 +385,12 @@ impl Control {
             ))
         })
     }
-    fn deliver_queue(&self, agent: &str, next_turn: bool) -> Result<(), EngineError> {
+    /// `false`: root's next-turn messages wait, because a compaction goes first.
+    fn deliver_queue(&self, agent: &str, next_turn: bool) -> Result<bool, EngineError> {
         let mut queue = self.queue.lock().unwrap();
+        if agent == "root" && next_turn && queue.compaction.is_some() {
+            return Ok(false);
+        }
         let mut changed = false;
         let mut index = 0;
         while index < queue.entries.len() {
@@ -287,11 +424,11 @@ impl Control {
         if changed {
             self.queue_changed();
         }
-        Ok(())
+        Ok(true)
     }
 }
 impl State {
-    pub(crate) fn deliver_queue(&self, next_turn: bool) -> Result<(), EngineError> {
+    pub(crate) fn deliver_queue(&self, next_turn: bool) -> Result<bool, EngineError> {
         self.control.deliver_queue(&self.agent_id, next_turn)
     }
 }

@@ -96,7 +96,8 @@ impl Scene {
             providers.join(format!("{provider}.json")),
             json!({"type":"command","maxConcurrentContexts":contexts,
                 "command":{"argv":["sh","-c",ADAPTER,calls,"{messagesFile}"],"output":"jsonl"},
-                "models":{"m":{"capabilities":{"output":["text"],"tools":true}}}})
+                "models":{"m":{"capabilities":{"output":["text"],"tools":true}},
+                    "n":{"capabilities":{"output":["text"],"tools":true}}}})
             .to_string(),
         )
         .unwrap();
@@ -658,4 +659,243 @@ async fn only_roots_wait_outside_unattended_mode_is_shorter_by_default() {
         assert_eq!(secs(json!({}), true), 60);
     }
     session.shutdown().await.unwrap();
+}
+
+const HANDOFF: &str = "Objective: ROOT-START\nDecisions and constraints: none\nCompleted work and evidence: none\nFiles and important facts: HANDOFF\nUnfinished work and next steps: none";
+
+/// The queue events since the last call.
+fn queue_events(events: &mut mpsc::UnboundedReceiver<EngineEvent>) -> Vec<String> {
+    std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            EngineEvent::CompactionQueued { compaction } => {
+                Some(format!("queued {}", compaction.focus.unwrap_or_default()))
+            }
+            EngineEvent::CompactionStarted { .. } => Some("started".into()),
+            EngineEvent::CompactionDropped { .. } => Some("dropped".into()),
+            EngineEvent::QueuedMessageDelivered { message } => Some(message.text),
+            EngineEvent::TurnEnd { stop_reason } => Some(format!("end {stop_reason}")),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_compaction_and_its_model_switch_go_before_queued_messages() {
+    let scene = Scene::new(json!({}));
+    scene.session.rename("fixed").unwrap();
+    let mut events = scene.session.subscribe();
+    let _turn = scene.session.send("ROOT-START");
+    let root = scene.call("ROOT-START", 1).await;
+    let model = scene.session.configuration().config().default_model.clone();
+    let other = model.unwrap().replace("/m", "/n");
+    scene
+        .session
+        .queue_message("root", "CHAT", QueueClass::NextTurn)
+        .unwrap();
+    let queue = |focus: Option<&str>, model| {
+        let focus = focus.map(str::to_owned);
+        scene.session.queue_compaction(focus, model).unwrap()
+    };
+    assert!(!queue(Some("first-focus"), Some(other.clone())));
+    // A second one replaces the focus and keeps the switch; a bare one changes nothing.
+    assert!(!queue(Some("second-focus"), None));
+    assert!(!queue(None, None));
+    root.text("turn done");
+    let compaction = scene.call("ROOT-START", 2).await;
+    assert!(compaction.count("Focus: second-focus") > 0);
+    assert_eq!(
+        compaction.count("first-focus") + compaction.count("CHAT"),
+        0
+    );
+    assert_ne!(scene.session.settings().model.as_ref(), Some(&other));
+    assert!(scene.session.queue_compaction(None, None).is_err());
+    compaction.text(HANDOFF);
+    let root = scene.call("ROOT-START", 3).await;
+    assert_eq!(root.count("CHAT"), 1);
+    assert!(root.count("HANDOFF") > 0);
+    assert_eq!(scene.session.settings().model, Some(other));
+    assert_eq!(
+        queue_events(&mut events),
+        [
+            "queued first-focus",
+            "queued second-focus",
+            "queued second-focus",
+            "end end_turn",
+            "started",
+            "end compacted",
+            "CHAT"
+        ]
+    );
+    root.text("answered");
+    scene.session.wait_until_idle().await.unwrap();
+    // An idle root compacts at once.
+    assert!(queue(None, None));
+    scene.call("ROOT-START", 4).await.text(HANDOFF);
+    scene.session.wait_until_idle().await.unwrap();
+    scene.session.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_compaction_is_dropped_on_request_and_by_a_cancel() {
+    let scene = Scene::new(json!({}));
+    scene.session.rename("fixed").unwrap();
+    let mut events = scene.session.subscribe();
+    let _turn = scene.session.send("ROOT-START");
+    let root = scene.call("ROOT-START", 1).await;
+    assert!(!scene.session.drop_compaction());
+    scene.session.queue_compaction(None, None).unwrap();
+    assert!(scene.session.drop_compaction());
+    root.text("turn done");
+    scene.session.wait_until_idle().await.unwrap();
+    assert_eq!(
+        queue_events(&mut events),
+        ["queued ", "dropped", "end end_turn"]
+    );
+    let _turn = scene.session.send("ROOT-START again");
+    let root = scene.call("ROOT-START", 2).await;
+    scene.session.queue_compaction(None, None).unwrap();
+    scene.session.cancel();
+    drop(root);
+    until("drop", || {
+        (!scene.session.control.compaction_queued()).then_some(())
+    })
+    .await;
+    assert_eq!(
+        queue_events(&mut events),
+        ["queued ", "end cancelled", "dropped"]
+    );
+    assert!(!scene.dir("ROOT-START", 3).exists());
+    scene.session.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_compaction_keeps_the_model_and_a_goal_goes_on_after_it() {
+    let scene = Scene::new(json!({}));
+    let mut events = scene.session.subscribe();
+    let _draft = scene.session.goal_start("ROOT-START").unwrap();
+    scene.call("ROOT-START", 1).await.tools(&[(
+        "add",
+        "criteria",
+        json!({"action":"add","kind":"acceptance","text":"it works"}),
+    )]);
+    scene.call("ROOT-START", 2).await.text("drafted");
+    scene.session.wait_until_idle().await.unwrap();
+    let contract = scene.session.contract("root");
+    let _turn = scene.session.goal_approve(contract).unwrap();
+    queue_events(&mut events);
+    let root = scene.call("ROOT-START", 3).await;
+    scene.session.queue_compaction(None, None).unwrap();
+    root.text("first goal turn");
+    scene.call("ROOT-START", 4).await.text(HANDOFF);
+    let root = scene.call("ROOT-START", 5).await;
+    assert!(root.count("HANDOFF") > 0);
+    let model = scene.session.configuration().config().default_model.clone();
+    let other = model.unwrap().replace("/m", "/n");
+    scene
+        .session
+        .queue_compaction(None, Some(other.clone()))
+        .unwrap();
+    root.text("second goal turn");
+    // Both drafts are refused, so the context and the model stay.
+    scene.call("ROOT-START", 6).await.text("not a handoff");
+    scene.call("ROOT-START", 7).await.text("not a handoff");
+    let root = scene.call("ROOT-START", 8).await;
+    assert_ne!(scene.session.settings().model, Some(other));
+    assert_eq!(
+        queue_events(&mut events),
+        [
+            "queued ",
+            "end compacting",
+            "started",
+            "end compacted",
+            "queued ",
+            "end compacting",
+            "started",
+            "end error"
+        ]
+    );
+    assert_eq!(scene.session.goal_status().unwrap().disposition, "running");
+    scene.session.cancel();
+    drop(root);
+    scene.session.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compaction_does_not_wait_for_the_child_a_finished_goal_waits_for() {
+    let scene = Scene::new(json!({}));
+    let _draft = scene.session.goal_start("ROOT-START").unwrap();
+    scene.call("ROOT-START", 1).await.tools(&[(
+        "add",
+        "criteria",
+        json!({"action":"add","kind":"acceptance","text":"it works"}),
+    )]);
+    scene.call("ROOT-START", 2).await.text("drafted");
+    scene.session.wait_until_idle().await.unwrap();
+    let contract = scene.session.contract("root");
+    let id = contract.acceptance[0].id.clone();
+    let _turn = scene.session.goal_approve(contract).unwrap();
+    let (call, name, mut background) = task("a", "KID-A");
+    background["background"] = json!(true);
+    scene.call("ROOT-START", 3).await.tools(&[
+        (call, name, background),
+        (
+            "met",
+            "criteria",
+            json!({"action":"met","id":id,"evidence":"seen"}),
+        ),
+    ]);
+    let child = scene.call("KID-A", 1).await;
+    scene.call("ROOT-START", 4).await.text("done");
+    until("a complete contract", || {
+        let goal = scene.session.goal_status().unwrap();
+        (goal.contract.complete() && goal.disposition == "running").then_some(())
+    })
+    .await;
+    scene.session.queue_compaction(None, None).unwrap();
+    let compaction = scene.call("ROOT-START", 5).await;
+    assert!(compaction.count("TRANSCRIPT DATA") > 0);
+    scene.session.cancel();
+    drop((child, compaction));
+    scene.session.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn root_answers_the_mail_a_compaction_takes() {
+    let scene = Scene::new(json!({}));
+    scene.session.rename("fixed").unwrap();
+    let _turn = scene.session.send("ROOT-START");
+    let (call, name, mut background) = task("a", "KID-A");
+    background["background"] = json!(true);
+    scene
+        .call("ROOT-START", 1)
+        .await
+        .tools(&[(call, name, background)]);
+    let child = scene.call("KID-A", 1).await;
+    scene.call("ROOT-START", 2).await.text("waiting");
+    until("turn end", || (!scene.session.is_active()).then_some(())).await;
+    child.tools(&[("msg", "message", json!({"to":"root","text":"NEWS"}))]);
+    until("mail", || {
+        scene.session.control.root_mail_pending().then_some(())
+    })
+    .await;
+    scene.session.queue_compaction(None, None).unwrap();
+    // The compaction starts before the mail's own turn, or right after it.
+    let mut compacted = false;
+    let mut answered = false;
+    for n in 3..6 {
+        if compacted && answered {
+            break;
+        }
+        let root = scene.call("ROOT-START", n).await;
+        if root.count("TRANSCRIPT DATA") > 0 {
+            compacted = true;
+            root.text(HANDOFF);
+        } else {
+            answered |= root.count("NEWS") > 0;
+            root.text("noted");
+        }
+    }
+    assert!(compacted && answered);
+    scene.session.cancel();
+    scene.session.shutdown().await.unwrap();
 }

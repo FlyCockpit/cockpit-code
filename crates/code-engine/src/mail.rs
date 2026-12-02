@@ -10,15 +10,17 @@ impl Control {
             .unwrap()
             .mailbox
             .get("root")
-            .is_some_and(|mail| {
-                mail.iter().any(|text| {
-                    text.starts_with("Message from ")
-                        || text.starts_with("Answer to question ")
-                        || text.starts_with("The user resolved scope request ")
-                })
-            })
+            .is_some_and(|mail| mail.iter().any(|text| wants_turn(text)))
+            || self.mail_taken()
             || self.scope_service_needed("root")
     }
+}
+
+/// Whether root mail starts a turn of its own.
+pub(crate) fn wants_turn(text: &str) -> bool {
+    text.starts_with("Message from ")
+        || text.starts_with("Answer to question ")
+        || text.starts_with("The user resolved scope request ")
 }
 
 impl Session {
@@ -69,9 +71,14 @@ impl Session {
             let changed = self.control.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            let (cancelled, inactive) = {
+            let (cancelled, inactive, waiting) = {
                 let coordinator = self.coordinator.lock().unwrap();
-                (coordinator.mail_suspended, coordinator.active.is_none())
+                let inactive = coordinator.active.is_none();
+                (
+                    coordinator.mail_suspended || (coordinator.closing && inactive),
+                    inactive,
+                    self.control.work_waits(coordinator.goal_waits),
+                )
             };
             let cancelled =
                 cancelled || (inactive && self.control.journal.lock().unwrap().root_mail_suspended);
@@ -79,7 +86,7 @@ impl Session {
                 || (inactive
                     && !self.control.runtime.has_unfinished()
                     && !self.has_pending_mail()
-                    && !self.control.has_queued("root", true))
+                    && !waiting)
             {
                 return Ok(());
             }

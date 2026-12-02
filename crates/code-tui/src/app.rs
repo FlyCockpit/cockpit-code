@@ -55,7 +55,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("model", "pick the model; toggle subagent availability"),
     ("effort", "pick the reasoning effort"),
     ("permissions", "pick the permission mode"),
-    ("compact", "summarize the context: /compact [focus]"),
+    (
+        "compact",
+        "summarize the context, when the turn ends: /compact [focus] · cancel",
+    ),
     ("resume", "switch to another session"),
     ("session", "alias of /resume"),
     ("sessions", "alias of /resume"),
@@ -1873,6 +1876,24 @@ impl App {
             }
             UiEvent::Interrupted => self.transcript.interrupted(),
             UiEvent::QueueChanged => self.queue_changed(),
+            UiEvent::CompactionQueued { focus, model } => {
+                let focus = focus.map_or(String::new(), |f| format!(" · focus: {f}"));
+                let model = model.map_or(String::new(), |id| {
+                    format!(" · then {}", self.model_label(Some(&id)))
+                });
+                self.transcript.notice(
+                    Level::Info,
+                    format!(
+                        "compaction queued{focus}{model} · runs when the turn ends · esc or /compact cancel drops it"
+                    ),
+                );
+            }
+            UiEvent::CompactionStarted { model } => self.compaction_started(model),
+            UiEvent::CompactionDropped { model } => {
+                let kept = model.map_or("", |_| "; the model was not switched");
+                self.transcript
+                    .notice(Level::Info, format!("queued compaction dropped{kept}"));
+            }
             UiEvent::UserRecorded(text) => self.composer.remember(text),
             UiEvent::Usage(u) => self.record_usage(u),
             UiEvent::Retry {
@@ -2106,6 +2127,7 @@ impl App {
             UiEvent::Claimed(message) => {
                 self.read_only = Some(message.clone());
                 self.engine.drain_queue("root");
+                self.engine.drop_compaction();
                 self.queue_edit = None;
                 self.queue_changed();
                 self.transcript.notice(
@@ -2436,8 +2458,9 @@ impl App {
         self.phase = Phase::Idle;
         self.transcript.end_turn();
         if let Some(id) = self.pending_switch.take() {
-            if stop_reason == "compacted" && !self.user_cancelled {
-                self.apply_model(id);
+            // The engine switched it before anything queued could start.
+            if self.engine.active_model().as_deref() == Some(id.as_str()) {
+                self.model_selected(id);
             } else {
                 self.transcript.notice(
                     Level::Warn,
@@ -2521,16 +2544,26 @@ impl App {
         self.phase = Phase::Waiting;
     }
 
-    fn compact(&mut self, focus: Option<String>) {
+    /// Compact root, when its turn ends if one runs, then switch to `model`.
+    fn compact(&mut self, focus: Option<String>, model: Option<String>) {
         if self.read_only.is_some() {
             return self.hint("read-only session");
         }
-        if self.running {
-            return self.hint("wait for the turn to end, or esc to cancel it");
+        match self.engine.compact(focus, model.clone()) {
+            // A turn whose end is still to come here ends before the start arrives.
+            Ok(true) if !self.running => self.compaction_started(model),
+            Ok(_) => {}
+            Err(e) => self.hint(e),
         }
+    }
+
+    fn compaction_started(&mut self, model: Option<String>) {
+        if self.compacting {
+            return;
+        }
+        self.pending_switch = model;
         self.transcript.compacting();
         self.compacting = true;
-        self.engine.compact(focus);
         self.start();
         self.phase = Phase::Compacting;
     }
@@ -3359,6 +3392,8 @@ impl App {
             KeyCode::Esc => {
                 if !self.composer.is_empty() {
                     self.composer.clear();
+                } else if self.engine.drop_compaction() {
+                    // Its notice follows; the next esc stops the turn.
                 } else if self.running {
                     self.cancel();
                 } else if self.view.is_some() {
@@ -3922,7 +3957,12 @@ impl App {
                 .select(self.engine.mode().as_str());
                 self.overlay = Overlay::Dialog(Box::new(dialog), DialogPurpose::Mode);
             }
-            "compact" => self.compact((!arg.is_empty()).then(|| arg.to_string())),
+            "compact" if arg == "cancel" => {
+                if !self.engine.drop_compaction() {
+                    self.hint("no compaction is queued");
+                }
+            }
+            "compact" => self.compact((!arg.is_empty()).then(|| arg.to_string()), None),
             "resume" | "session" | "sessions" => {
                 if self.running {
                     return self.hint("cancel the running turn first");
@@ -4536,11 +4576,8 @@ impl App {
             DialogPurpose::ModelSwitch(model) => match id {
                 "switch" => self.apply_model(model),
                 "compact" => {
-                    self.pending_switch = Some(model);
-                    self.compact(None);
-                    if !self.compacting {
-                        self.pending_switch = None;
-                    } else {
+                    self.compact(None, Some(model));
+                    if self.compacting {
                         self.hint("compacting with the current model, then switching");
                     }
                 }
@@ -4674,6 +4711,7 @@ impl App {
     }
 
     fn apply_model(&mut self, id: String) {
+        self.pending_switch = None;
         if let Err(e) = self.engine.set_model(id) {
             self.transcript.notice(Level::Error, e);
         }
@@ -4950,7 +4988,7 @@ const HELP: &str = "**Keys**
 | ctrl+↑ | select a queued message: ↑↓ move, s send now, t toggle next turn/steer, e edit, x cancel, esc leave |
 | shift+enter, alt+enter, ctrl+j | newline |
 | ↑ / ↓ | history at the top / bottom logical line; Up first restores Esc-cleared text, then earlier session user messages; Down returns to the draft |
-| esc | dismiss popups/selections first; clear and save input; on an empty box stop the running turn (Up restores cleared text) |
+| esc | dismiss popups/selections first; clear and save input; on an empty box drop a queued `/compact`, else stop the running turn (Up restores cleared text) |
 | ctrl+c | cancel the turn; twice when idle to quit |
 | shift+tab | cycle permission mode (manual → auto → unattended → yolo) |
 | ctrl+e | cycle effort |
@@ -4990,7 +5028,7 @@ While a child's transcript is open, the composer sends it a steering message (de
 
 **Attention**: when an approval, question, proposal, roadblock or trust prompt starts waiting, or a turn finishes, the terminal bell rings (tmux flags the window) and the window title gets a `●` marker until you come back; `attention: desktop` in config.json also sends an OSC 9 / OSC 777 desktop notification, `attention: off` disables it.
 
-**Commands** `/model` `/effort` `/permissions` `/compact [focus]` `/resume` (`/session`, `/sessions`) `/fork` `/new` `/rename <title>` `/goal [text|pause|resume|edit|clear]` `/criteria` `/agents` `/decisions` `/subagents [tree|flat]` `/jobs` `/terminal` `/mcp` `/answer` `/btw [question]` `/diff [staged|turn]` `/guidance` `/prune` `/cost` `/copy` `/mouse` `/vim` `/exclusive [model|off]` `/help` `/quit` (`/exit`)
+**Commands** `/model` `/effort` `/permissions` `/compact [focus]` (queued while a turn runs, before any queued message; again replaces the focus; `/compact cancel` drops it) `/resume` (`/session`, `/sessions`) `/fork` `/new` `/rename <title>` `/goal [text|pause|resume|edit|clear]` `/criteria` `/agents` `/decisions` `/subagents [tree|flat]` `/jobs` `/terminal` `/mcp` `/answer` `/btw [question]` `/diff [staged|turn]` `/guidance` `/prune` `/cost` `/copy` `/mouse` `/vim` `/exclusive [model|off]` `/help` `/quit` (`/exit`)
 
 **Scopes**: a child given `scope` dirs writes only there; a write outside asks the owner. Requests show as `⇄ scope request` rows (click for the diff); the owner answers apply/reject/grant, or escalates with a reason; only then a dialog offers apply · reject with a reason · grant scope (esc puts it off, `/answer` reopens it). Watched-path changes show as `✎` rows (who changed what; click for the diffs). The agent strip shows a viewed child's scope and watched paths.
 
@@ -6036,6 +6074,89 @@ echo '{"type":"done","stopReason":"tool_use"}'"#,
         );
         app.enqueue("never mind".into());
         assert_eq!(app.engine.queued("root")[0].class, QueueClass::Steer);
+    }
+
+    /// An app that gets its engine's events; its model is `script`.
+    fn live_app(script: &str) -> (test_support::TestDir, App) {
+        let (dir, ..) = test_support::engine_with(Some(script));
+        let directories = code_config::Directories {
+            config: dir.0.join("config"),
+            data: dir.0.join("data"),
+            cache: dir.0.join("cache"),
+        };
+        let (engine, rx) = test_support::at(directories, dir.0.clone());
+        (dir, App::new(engine, rx, None))
+    }
+
+    /// Handles engine events until the screen shows `text`.
+    async fn shows(app: &mut App, text: &str) {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 30)).unwrap();
+        let mut screen = String::new();
+        for _ in 0..4000 {
+            while app.next_engine_event() {}
+            term.draw(|frame| app.draw(frame)).unwrap();
+            screen = screen_text(&term);
+            if screen.contains(text) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("{text}: {screen}");
+    }
+
+    #[tokio::test]
+    async fn compact_while_a_turn_runs_is_queued_and_esc_drops_it() {
+        let (_dir, mut app) = live_app("cat > /dev/null; exec sleep 60");
+        app.send("ROOT-START".into());
+        app.command("compact", "keep the API notes");
+        shows(
+            &mut app,
+            "compaction queued · focus: keep the API notes · runs when the turn ends",
+        )
+        .await;
+        app.command("compact", "keep the tests");
+        shows(
+            &mut app,
+            "compaction queued · focus: keep the tests · runs when the turn ends · esc or /compact cancel drops it",
+        )
+        .await;
+        assert!(app.running && !app.compacting);
+        // The first esc drops the compaction, the next one stops the turn.
+        app.on_key(KeyEvent::from(KeyCode::Esc));
+        shows(&mut app, "queued compaction dropped").await;
+        assert!(app.running && !app.user_cancelled);
+        app.command("compact", "cancel");
+        assert_eq!(app.hint.as_ref().unwrap().0, "no compaction is queued");
+        app.on_key(KeyEvent::from(KeyCode::Esc));
+        assert!(app.user_cancelled);
+    }
+
+    #[tokio::test]
+    async fn a_queued_compact_then_switch_runs_when_the_turn_ends() {
+        let gate = std::env::temp_dir().join(format!("code-tui-gate-{}", std::process::id()));
+        let (_dir, mut app) = live_app(&format!(
+            r#"cat > /dev/null
+if grep -q "TRANSCRIPT DATA" "$1"; then
+  echo '{{"type":"text","delta":"Objective: o\nDecisions and constraints: none\nCompleted work and evidence: none\nFiles and important facts: f\nUnfinished work and next steps: none"}}'
+else
+  until [ -e {gate} ]; do sleep 0.02; done
+  echo '{{"type":"text","delta":"done"}}'
+fi
+echo '{{"type":"done","stopReason":"end_turn"}}'"#,
+            gate = gate.display()
+        ));
+        app.send("ROOT-START".into());
+        app.dialog_chosen(DialogPurpose::ModelSwitch("p/m".into()), "compact", None);
+        shows(
+            &mut app,
+            "compaction queued · then m · runs when the turn ends",
+        )
+        .await;
+        assert!(app.pending_switch.is_none() && !app.compacting);
+        std::fs::write(&gate, "").unwrap();
+        shows(&mut app, "model → m").await;
+        std::fs::remove_file(&gate).unwrap();
+        assert!(!app.running && !app.compacting && app.pending_switch.is_none());
     }
 
     fn screen_text(term: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {

@@ -50,7 +50,7 @@ pub mod process_groups;
 mod question_chat;
 mod questions;
 mod queue;
-pub use queue::{JobWait, QueuedMessage};
+pub use queue::{JobWait, QueuedCompaction, QueuedMessage};
 pub mod goal;
 pub use goal::{Criterion, CriterionCheck, Finding, GoalContract, Proposal, Roadblock};
 mod goal_controller;
@@ -646,6 +646,7 @@ struct State {
 }
 struct ActiveTurn {
     idle_compaction: bool,
+    compaction: bool,
     id: String,
     cancel: CancellationToken,
     barrier: Arc<CommitBarrier>,
@@ -655,6 +656,8 @@ struct Coordinator {
     active: Option<ActiveTurn>,
     closing: bool,
     mail_suspended: bool,
+    /// A running goal made way for a compaction; a turn that drives it clears this.
+    goal_waits: bool,
 }
 #[derive(Clone)]
 pub struct Session {
@@ -1048,12 +1051,15 @@ impl Session {
         rx
     }
     pub fn set_model(&self, id: impl Into<String>) -> Result<(), EngineError> {
+        self.select_model(id.into(), false)
+    }
+    /// `switch`: the switch that came with a compaction.
+    pub(crate) fn select_model(&self, id: String, switch: bool) -> Result<(), EngineError> {
         if self.exclusive().is_some() {
             return Err(EngineError::bad(
                 "model is locked by exclusive mode; turn exclusive off first",
             ));
         }
-        let id = id.into();
         let snapshot = self.config.lock().unwrap().clone();
         let settings = self.settings();
         // Synchronous constructors/settings may select a model while its
@@ -1068,10 +1074,12 @@ impl Session {
                 },
             )?;
         }
-        self.control.settings_batch(vec![
-            ("model".into(), serde_json::json!(id)),
-            ("effort".into(), serde_json::Value::Null),
-        ])
+        self.control.choose_model(switch, || {
+            self.control.settings_batch(vec![
+                ("model".into(), serde_json::json!(id)),
+                ("effort".into(), serde_json::Value::Null),
+            ])
+        })
     }
     pub fn set_effort(&self, effort: Option<String>) -> Result<(), EngineError> {
         let snapshot = self.config.lock().unwrap().clone();
@@ -1262,7 +1270,11 @@ impl Session {
     /// Cancel and join the whole tree, persist final states, then release the lock.
     /// All Session clones become closed. This remains safe if its caller is cancelled.
     pub async fn shutdown(&self) -> Result<(), EngineError> {
-        self.coordinator.lock().unwrap().closing = true;
+        {
+            let mut coordinator = self.coordinator.lock().unwrap();
+            coordinator.closing = true;
+            self.control.drop_compaction();
+        }
         let control = self.control.clone();
         let coordinator = self.coordinator.clone();
         tokio::spawn(shutdown_tree(control, coordinator))
@@ -1344,6 +1356,7 @@ impl Session {
         if matches!(&action, Action::Mail)
             && (coordinator.closing
                 || coordinator.active.is_some()
+                || self.control.compaction_queued()
                 || coordinator.mail_suspended
                 || self.control.journal.lock().unwrap().root_mail_suspended
                 || self.mail_dialog_open()
@@ -1351,7 +1364,17 @@ impl Session {
         {
             return front_rx;
         }
-        if coordinator.closing || coordinator.active.is_some() {
+        let busy = coordinator.closing || coordinator.active.is_some();
+        let action = match action {
+            // A turn that runs comes first; what waits is taken up when it ends.
+            Action::Wake if busy => return front_rx,
+            Action::Wake => match self.control.take_waiting(coordinator.goal_waits) {
+                Some(action) => action,
+                None => return front_rx,
+            },
+            action => action,
+        };
+        if busy {
             let error = EngineError::bad("session is closing or a turn is already active");
             let _ = self.control.commit(
                 "root",
@@ -1375,6 +1398,7 @@ impl Session {
         let barrier = Arc::new(CommitBarrier::default());
         let turn_id = Uuid::new_v4().to_string();
         let idle_compaction = matches!(&action, Action::IdleCompact);
+        let compaction = matches!(&action, Action::Compact(_) | Action::IdleCompact);
         if matches!(
             &action,
             Action::Send(..)
@@ -1384,9 +1408,12 @@ impl Session {
                 | Action::GoalContinue
         ) {
             *self.control.idle.lock().unwrap() = idle::IdleState::default();
+            coordinator.goal_waits = false;
+            self.control.set_mail_taken(false);
         }
         coordinator.active = Some(ActiveTurn {
             idle_compaction,
+            compaction,
             id: turn_id.clone(),
             cancel: cancel.clone(),
             barrier: barrier.clone(),
@@ -1446,6 +1473,11 @@ impl Session {
             };
             drop(tx);
             let _ = relay.await;
+            if compaction {
+                answer_waker
+                    .finish_compaction(result.is_ok(), &cancel)
+                    .await;
+            }
             let title_eligible = is_send
                 && result.as_ref().is_ok_and(|reason| reason != "discuss")
                 && !cancel.is_cancelled();
@@ -1480,7 +1512,12 @@ impl Session {
             } else {
                 None
             };
+            // A goal stops for a compaction that the user may have dropped since.
+            coordinator.goal_waits |= stop_reason == goal_controller::COMPACTING;
             control.emit(EngineEvent::TurnEnd { stop_reason });
+            if cancel.is_cancelled() {
+                control.drop_compaction();
+            }
             *control.front.lock().unwrap() = None;
             if let Some(start) = title_start {
                 let _ = start.send(());
@@ -1554,6 +1591,8 @@ impl Control {
 enum Action {
     GoalDraft(String),
     GoalContinue,
+    /// Whatever waits for root to be idle.
+    Wake,
     Queued,
     Send(String, Vec<Attachment>),
     Mail,
@@ -2442,6 +2481,10 @@ impl State {
         self.drain_local_commands()?;
         self.deliver_queue(false)?;
         self.deliver_settings()?;
+        self.drain_mail(true)
+    }
+    /// `answering`: the turn that takes the mail runs the model on it.
+    fn drain_mail(&self, answering: bool) -> Result<(), EngineError> {
         let mut mail_since = self.control.mail_since.lock().unwrap();
         let messages = self
             .control
@@ -2454,6 +2497,9 @@ impl State {
             .unwrap_or_default();
         mail_since.remove(&self.agent_id);
         drop(mail_since);
+        if !answering && self.agent_id == "root" && messages.iter().any(|m| mail::wants_turn(m)) {
+            self.control.set_mail_taken(true);
+        }
         for text in messages {
             self.control
                 .commit(&self.agent_id, HistoryEvent::SystemReminder { text })?;
@@ -3936,7 +3982,10 @@ async fn compact(
     state.reload()?;
     state.await_model(cancel).await?;
     state.pair_interrupted_calls()?;
-    state.drain_mailbox()?;
+    // The user's messages wait for a turn that answers them; mail it takes gets one after.
+    state.drain_local_commands()?;
+    state.deliver_settings()?;
+    state.drain_mail(false)?;
     let mut model = state.model()?;
     let window = model.context_window().unwrap_or(65536);
     model.reserve_output(model.output_reservation().min((window / 8).max(256)));

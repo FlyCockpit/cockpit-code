@@ -795,6 +795,18 @@ pub enum EngineEvent {
     },
     /// The session's frontend queue changed; query Session::queued_messages.
     QueueChanged,
+    /// A compaction waits for root's turn to end, or a waiting one changed.
+    CompactionQueued {
+        compaction: crate::QueuedCompaction,
+    },
+    /// The queued compaction starts; its turn follows.
+    CompactionStarted {
+        compaction: crate::QueuedCompaction,
+    },
+    /// The queued compaction will not run.
+    CompactionDropped {
+        compaction: crate::QueuedCompaction,
+    },
     QueuedMessageDelivered {
         message: crate::QueuedMessage,
     },

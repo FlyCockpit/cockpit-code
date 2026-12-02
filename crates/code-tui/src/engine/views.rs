@@ -400,6 +400,16 @@ pub enum UiEvent {
     Interrupted,
     /// The engine's queue changed (delivered, reclassified); redraw.
     QueueChanged,
+    CompactionQueued {
+        focus: Option<String>,
+        model: Option<String>,
+    },
+    CompactionStarted {
+        model: Option<String>,
+    },
+    CompactionDropped {
+        model: Option<String>,
+    },
     /// A durably recorded root user message for composer recall.
     UserRecorded(String),
     Usage(Usage),

@@ -54,6 +54,10 @@ enum Lifecycle {
     Other,
 }
 impl GoalRun {
+    /// Its turns follow each other on their own.
+    pub(crate) fn executing(&self) -> bool {
+        self.disposition == "running" && self.phase != "drafting"
+    }
     /// A draft waits for owner approval while it is paused; whatever paused it
     /// again (a cancel, `/goal pause`) does not change that. A cleared draft is
     /// no longer approvable.
@@ -608,6 +612,8 @@ fn continuation(run: &GoalRun) -> String {
             .unwrap_or("Address the first open acceptance or findings criterion.")
     )
 }
+/// The stop reason of a goal turn that makes way for a queued compaction.
+pub(crate) const COMPACTING: &str = "compacting";
 pub(crate) async fn drive(
     state: &mut State,
     action: Action,
@@ -679,7 +685,9 @@ pub(crate) async fn drive(
             return Ok(result);
         }
         Action::Queued => {
-            state.deliver_queue(true)?;
+            if !state.deliver_queue(true)? {
+                return Ok(COMPACTING.into());
+            }
             None
         }
         _ => None,
@@ -692,10 +700,7 @@ pub(crate) async fn drive(
         return crate::run(state, next, tx, cancel, barrier).await;
     }
     loop {
-        let goal = state
-            .control
-            .goal_state()
-            .filter(|g| g.disposition == "running" && g.phase != "drafting");
+        let goal = state.control.goal_state().filter(|g| g.executing());
         if goal.is_some() {
             if state.control.goal_limits()? {
                 return Ok("goal-paused".into());
@@ -771,6 +776,9 @@ pub(crate) async fn drive(
                     let changed = state.control.changed.notified();
                     tokio::pin!(changed);
                     changed.as_mut().enable();
+                    if state.control.compaction_queued() {
+                        return Ok(COMPACTING.into());
+                    }
                     if state.control.root_mail_pending() || !state.control.runtime.has_unfinished()
                     {
                         break;
@@ -863,7 +871,9 @@ pub(crate) async fn drive(
         if g.disposition != "running" {
             return Ok("goal-paused".into());
         }
-        state.deliver_queue(true)?;
+        if !state.deliver_queue(true)? {
+            return Ok(COMPACTING.into());
+        }
     }
 }
 fn usage_limit(e: &EngineError) -> bool {

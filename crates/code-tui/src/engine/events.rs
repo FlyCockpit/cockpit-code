@@ -309,6 +309,16 @@ pub(super) fn translate(event: EngineEvent) -> Option<UiEvent> {
             reason,
         },
         EngineEvent::QueueChanged => UiEvent::QueueChanged,
+        EngineEvent::CompactionQueued { compaction } => UiEvent::CompactionQueued {
+            focus: compaction.focus,
+            model: compaction.model,
+        },
+        EngineEvent::CompactionStarted { compaction } => UiEvent::CompactionStarted {
+            model: compaction.model,
+        },
+        EngineEvent::CompactionDropped { compaction } => UiEvent::CompactionDropped {
+            model: compaction.model,
+        },
         EngineEvent::QueuedMessageDelivered { message } => UiEvent::Message {
             from: "user".into(),
             to: message.agent,
