@@ -78,6 +78,21 @@ pub fn unresolved(store: &ConfigStore, id: &str, role: Role) -> Option<Problem> 
     }
 }
 
+/// How many requests to a model may run at once, in words.
+pub fn concurrency(provider: &Provider, model: &ModelConfig) -> String {
+    match (
+        provider.max_concurrent_contexts,
+        model.max_concurrent_contexts,
+    ) {
+        (None, None) => "unlimited".into(),
+        (None, Some(own)) => own.to_string(),
+        (Some(shared), own) => {
+            let least = own.map_or(shared, |own| own.min(shared));
+            format!("{least} (provider limit {shared}, shared by its models)")
+        }
+    }
+}
+
 /// What `permissions::validate_model` requires of the safety model at session startup.
 fn safety_capable(config: &ModelConfig) -> bool {
     let caps = &config.capabilities;
@@ -203,6 +218,24 @@ mod tests {
         assert_eq!(findings.errors.len(), 2, "{findings:?}");
         assert!(findings.errors[0].starts_with("no usable model"));
         assert!(findings.errors[1].contains("provider p was skipped"));
+    }
+
+    #[test]
+    fn concurrency_is_the_least_limit_that_applies() {
+        let dir = TempDir::new("concurrency");
+        let free = r#"{"type":"command","command":{"argv":["true"]},"models":{"m":{},"one":{"maxConcurrentContexts":1}}}"#;
+        let shared = r#"{"type":"command","command":{"argv":["true"]},"maxConcurrentContexts":2,"models":{"m":{},"one":{"maxConcurrentContexts":1},"many":{"maxConcurrentContexts":9}}}"#;
+        let store = store(dir.path(), "{}", &[("free", free), ("shared", shared)]);
+        for (id, text) in [
+            ("free/m", "unlimited"),
+            ("free/one", "1"),
+            ("shared/m", "2 (provider limit 2, shared by its models)"),
+            ("shared/one", "1 (provider limit 2, shared by its models)"),
+            ("shared/many", "2 (provider limit 2, shared by its models)"),
+        ] {
+            let (provider, model) = store.model(id).unwrap();
+            assert_eq!(concurrency(provider, model), text, "{id}");
+        }
     }
 
     #[test]

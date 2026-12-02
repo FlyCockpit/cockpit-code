@@ -36,6 +36,8 @@ A command provider runs a CLI once per model turn (no shell; argv only). Use it 
 | `timeoutSecs` | int | |
 | `discover` | `{argv, ttlSecs}` | Optional. Prints one JSON document describing the models; values in the provider file override discovered ones field by field. Success TTL defaults to 86400s; failures are cached for 300s. Refresh or a provider-file edit bypasses either cache. |
 
+Any number of processes may run at once unless the provider or a model sets `maxConcurrentContexts` (see `providers.md`).
+
 ## Placeholders
 
 `{message}`, `{conversationId}`, `{cacheKey}`, `{deltaFile}`, `{providerConversationId}`, `{turnId}`, `{parentConversationId}`, `{depth}`, `{isSubagent}`, `{agent}`, `{model}`, `{provider}`, `{systemPrompt}` / `{systemPromptFile}`, `{messagesFile}` / `{messages_json}`, `{transcriptFile}` / `{transcript}`, `{toolsFile}`, `{attachmentsDir}`, `{maxTokens}`, `{temperature}`, `{reasoningEffort}`, `{cwd}`, `{permissionMode}`, `{outputFile}`.

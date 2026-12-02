@@ -250,7 +250,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         for (id, p) in store.providers() {
             println!("provider {id} type={:?} enabled={}", p.kind, p.enabled);
             for (_, _, model, c) in store.models().filter(|(pid, ..)| *pid == id) {
-                println!("  model {id}/{model} type={:?}", c.kind.unwrap_or(p.kind));
+                println!(
+                    "  model {id}/{model} type={:?} concurrency={}",
+                    c.kind.unwrap_or(p.kind),
+                    doctor::concurrency(p, c)
+                );
                 for warning in code_engine::tool_names::warnings(&store, &format!("{id}/{model}")) {
                     println!("  warning: {warning}");
                 }

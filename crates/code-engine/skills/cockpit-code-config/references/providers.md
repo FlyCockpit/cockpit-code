@@ -23,7 +23,7 @@ in [config-json.md](config-json.md).
 | `allowInSubagents` | bool | `true` | `false` hides all its models from subagents. |
 | `promptCaching` | `auto` \| `1h` \| `off` | `auto` | Anthropic cache policy. |
 | `timeouts` | `{firstTokenSecs, idleSecs}` | `120`, `300` | Both must be positive. A request that times out, is cut off, or gets a 5xx or rate limit after reaching the provider is retried at most 8 times with backoff, because each retry resends the whole prompt. With a fallback model, a timeout, cut-off stream or 5xx is retried once and then the turn switches to the fallback. Only a connection that never opens (offline, DNS, refused, or a timeout while the provider is unreachable) keeps waiting for the network without a limit. |
-| `maxConcurrentContexts` | positive int | unlimited | For servers that hold one model/context at a time (llama.cpp, llama-swap). Requests queue for a slot; shared by all the provider's models. |
+| `maxConcurrentContexts` | positive int | unlimited | For servers that hold one model/context at a time (llama.cpp, llama-swap). Opt-in for every `type`, `command` included. Requests queue for a slot; the limit caps all the provider's models together, and a model's own limit also applies. A safety model that shares a limited provider with the agents shares its slots; reviews go first but still wait for model calls in flight, so leave it unlimited or on another provider where the server allows. `cockpit-code doctor` prints each model's effective limit. |
 | `reportedCost` | object | none | Read billed cost from responses; see below. A model can override it. |
 | `command` | object | none | Only for `type: "command"`; see `command-providers.md`. Replaces `baseUrl`/`headers`. |
 | `models` | object | `{}` | Model key → model entry. |
@@ -56,7 +56,7 @@ in [config-json.md](config-json.md).
 | `benchmarks` | object | `{}` | Benchmark key → number. Register keys in `config.json` `benchmarks`. |
 | `compactAt` | number 0..1 | 0.8 | Subagent autocompaction threshold. |
 | `selfEvaluateWrites` | positive int | `1` (off) | N > 1: for each `write`/`edit` this model proposes, N candidates are generated in hidden forks sharing the author's cache and an evaluator picks one. Costs extra requests. |
-| `maxConcurrentContexts` | positive int | unlimited | Per-model concurrency limit (see provider field). |
+| `maxConcurrentContexts` | positive int | unlimited | Caps this model only. It never raises the provider's limit; when both are set, both apply. |
 | `imageRequest` | `modalities` \| `tool` | `modalities` | Media models only: how `generate` asks for an image. `modalities` sends `{"modalities": ["image", "text"]}` (models with native image output, e.g. via OpenRouter); `tool` sends `{"tools": [{"type": "image_generation"}]}` (OpenAI's own API). |
 | `generateParams` | object | none | Media models only, escape hatch: JSON merged last into the `generate` request body; its keys override the `imageRequest` defaults. |
 

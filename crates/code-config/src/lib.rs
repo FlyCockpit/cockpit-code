@@ -915,13 +915,9 @@ impl Provider {
     pub fn command_env(&self) -> Option<&BTreeMap<String, String>> {
         self.resolved_command.as_ref().map(|c| &c.env)
     }
-    /// This provider as `model` runs it: the model's dialect wins, and a
-    /// command without an explicit limit runs one context at a time.
+    /// This provider as `model` runs it: the model's dialect wins.
     pub fn for_model(mut self, model: &ModelConfig) -> Self {
         self.kind = model.kind.unwrap_or(self.kind);
-        if self.kind == ProviderType::Command && self.max_concurrent_contexts.is_none() {
-            self.max_concurrent_contexts = Some(1);
-        }
         self
     }
     /// A copy that caches prompts as a frozen model did when it was chosen.

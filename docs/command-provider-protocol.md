@@ -184,9 +184,13 @@ and the model description carries a warning. Context uses both reported
 local context-limit guess. The current TUI drops the source flag and retains its
 previous window; showing an explicit unknown meter needs TUI integration.
 
-Command providers default to **one provider slot**, shared across their models.
-Explicit `maxConcurrentContexts` overrides it; model ceilings also apply. Parent
-reservations yield to children and short calls using the existing scheduler.
+Command providers run any number of processes at once, like every other provider
+type. `maxConcurrentContexts` is an opt-in limit: on the provider it caps all its
+models together, on a model it caps that model, and both apply. An agent holds a slot
+only for one model call, not while it runs tools, and yields to children and short
+calls. Safety reviews go ahead of queued agents and wait only for model calls in
+flight, so a limited safety model on the agents' own provider slows reviews but
+cannot deadlock them. `cockpit-code doctor` prints each model's effective limit.
 Exclusive mode constrains command models exactly as it constrains HTTP models.
 Quota events also update the provider usage cache; frontends read `provider_usage()` and use `refresh_usage()` for a forced background refresh. See [usage and soft budgets](usage-protocol.md).
 
