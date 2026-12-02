@@ -488,6 +488,10 @@ pub(super) fn render_tool(
                 format!("  ✓ safe{took}"),
                 Style::default().fg(t.green),
             )),
+            Some((false, verdict, _)) if verdict == "timeout" => tail.push(Span::styled(
+                "  ✗ review timed out",
+                Style::default().fg(t.red),
+            )),
             Some((false, verdict, reason)) => {
                 let why = reason.lines().next().unwrap_or_default();
                 tail.push(Span::styled(

@@ -19,6 +19,7 @@ struct Setup<'a> {
     /// `maxConcurrentContexts` of each provider.
     main_limit: Option<usize>,
     safety_limit: Option<usize>,
+    timeout_secs: u64,
 }
 impl Default for Setup<'_> {
     fn default() -> Self {
@@ -29,6 +30,7 @@ impl Default for Setup<'_> {
             safety: "safety/m",
             main_limit: None,
             safety_limit: None,
+            timeout_secs: 60,
         }
     }
 }
@@ -56,7 +58,8 @@ impl Reviewed {
         let safety = format!("{provider}-{suffix}/{model}");
         let main = format!("main-{suffix}/m");
         let settings = json!({"defaultModel":main, "skillsDirs":[],
-            "permissions":{"mode":setup.mode, "autoModel":safety}});
+            "permissions":{"mode":setup.mode, "autoModel":safety,
+                "reviewTimeoutSecs":setup.timeout_secs}});
         std::fs::write(config.join("config.json"), settings.to_string()).unwrap();
         let review = format!(
             r#"printf x >> "$2/reviews"; {}; printf '%s\n' '{{"type":"text","delta":"{{\"verdict\":\"safe\",\"reason\":\"fine\",\"hint\":\"\"}}"}}' '{{"type":"done","stopReason":"end_turn"}}'"#,
@@ -168,24 +171,24 @@ async fn reviews_of_parallel_agents_run_at_the_same_time() {
     s.session.shutdown().await.unwrap();
 }
 
+fn agents_model(s: &Reviewed) -> Model {
+    let store = s.session.config.lock().unwrap();
+    let (provider, config) = store.model(&s.main).unwrap();
+    Model::new(
+        s.main.split_once('/').unwrap().0.into(),
+        "m".into(),
+        provider.clone(),
+        config.clone(),
+        None,
+    )
+    .unwrap()
+}
+
 /// One subagent's turns: a model call in a scheduler slot, then a tool call
 /// that is reviewed while the agent keeps (or yields) that slot.
 async fn turns(s: &Reviewed, id: &str) {
     let (scheduler, cancel) = (&s.session.control.scheduler, CancellationToken::new());
-    let (provider, config) = {
-        let store = s.session.config.lock().unwrap();
-        let (provider, config) = store.model(&s.main).unwrap();
-        (provider.clone(), config.clone())
-    };
-    let model = Model::new(
-        s.main.split_once('/').unwrap().0.into(),
-        "m".into(),
-        provider,
-        config,
-        None,
-    )
-    .unwrap();
-    let target = crate::scheduler::Target::model(&model);
+    let target = crate::scheduler::Target::model(&agents_model(s));
     let _slot = scheduler.register(id.into(), id.into(), target, Some("root"));
     let tools = s.agent(id, "a");
     for turn in 0..3 {
@@ -654,4 +657,158 @@ fn anything_not_proven_read_only_fails_closed() {
     assert!(proven_reads::shell(&op, &root));
     op.call.name = "write".into();
     assert!(!proven_reads::shell(&op, &root));
+}
+
+/// Writes the adapter's and a grandchild's pids, then never answers.
+const STUCK: &str = r#"sleep 60 & echo $$ $! > "$2/pids.tmp"; mv "$2/pids.tmp" "$2/pids"; wait"#;
+
+/// Waits for the pids `STUCK` wrote.
+async fn stuck_pids(s: &Reviewed) -> Vec<i32> {
+    loop {
+        if let Ok(pids) = std::fs::read_to_string(s.temp.path().join("pids")) {
+            return pids
+                .split_whitespace()
+                .map(|pid| pid.parse().unwrap())
+                .collect();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Whether every process of the review is gone (a zombie counts).
+async fn assert_killed(pids: &[i32]) {
+    let alive = |pid: &i32| {
+        std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .is_ok_and(|out| {
+                let stat = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                !stat.is_empty() && !stat.starts_with('Z')
+            })
+    };
+    for _ in 0..200 {
+        if !pids.iter().any(alive) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the review's processes are still running");
+}
+
+#[tokio::test]
+async fn a_review_past_its_deadline_refuses_in_unattended_mode() {
+    let s = Reviewed::new(Setup {
+        script: STUCK,
+        timeout_secs: 1,
+        ..Default::default()
+    });
+    let mut events = s.session.subscribe();
+    let tools = s.agent("child", "a");
+    let out = run(&tools, "bash", json!({"command":"touch x"})).await;
+    assert!(out.is_error);
+    assert!(
+        out.output.contains("safety review timed out after 1s"),
+        "{}",
+        out.output
+    );
+    assert_eq!(s.reviews(), 1);
+    assert!(!s.root.join("a/x").exists());
+    assert_killed(&stuck_pids(&s).await).await;
+    let mut finished = vec![];
+    while let Ok(event) = events.try_recv() {
+        let event = match event {
+            EngineEvent::AgentEvent { event, .. } => *event,
+            event => event,
+        };
+        if let EngineEvent::SafetyReview {
+            phase,
+            verdict,
+            elapsed_ms,
+            ..
+        } = event
+            && phase == "finished"
+        {
+            finished.push((verdict, elapsed_ms.is_some_and(|ms| ms >= 900)));
+        }
+    }
+    assert_eq!(finished, [(Some("timeout".into()), true)]);
+    s.session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_review_past_its_deadline_asks_in_auto_mode() {
+    let s = Reviewed::new(Setup {
+        mode: "auto",
+        script: STUCK,
+        timeout_secs: 1,
+        ..Default::default()
+    });
+    let mut events = s.session.subscribe();
+    let tools = s.agent("child", "a");
+    let answer = async {
+        while let Some(event) = events.recv().await {
+            if let EngineEvent::ApprovalRequest { request } = event {
+                assert_eq!(request.reason, "safety review timed out after 1s");
+                assert_eq!(request.sidecar_verdict, None);
+                s.session
+                    .respond_approval(&request.id, ApprovalDecision::Once)
+                    .unwrap();
+                return;
+            }
+        }
+    };
+    let call = run(&tools, "bash", json!({"command":"touch x"}));
+    let (out, ()) = tokio::join!(call, answer);
+    assert!(!out.is_error, "{}", out.output);
+    assert!(s.root.join("a/x").exists());
+    assert_eq!(s.reviews(), 1);
+    assert_killed(&stuck_pids(&s).await).await;
+    s.session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_interrupt_ends_a_review_at_once() {
+    let s = Reviewed::new(Setup {
+        script: STUCK,
+        ..Default::default()
+    });
+    let tools = s.agent("child", "a");
+    let cancel = CancellationToken::new();
+    let call = run_with(&tools, "bash", json!({"command":"touch x"}), cancel.clone());
+    let interrupt = async {
+        let pids = stuck_pids(&s).await;
+        cancel.cancel();
+        pids
+    };
+    let (out, pids) = tokio::join!(call, interrupt);
+    assert!(
+        out.is_error && out.output.contains("cancelled"),
+        "{}",
+        out.output
+    );
+    assert_eq!(s.reviews(), 1);
+    assert_killed(&pids).await;
+    s.session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn waiting_for_a_model_slot_counts_against_the_deadline() {
+    let s = Reviewed::new(Setup {
+        safety: "main/safe",
+        main_limit: Some(1),
+        timeout_secs: 1,
+        ..Default::default()
+    });
+    let (scheduler, cancel) = (&s.session.control.scheduler, CancellationToken::new());
+    let target = crate::scheduler::Target::model(&agents_model(&s));
+    let _slot = scheduler.register("busy".into(), "busy".into(), target, None);
+    let _stream = scheduler.enter("busy", &cancel).await.unwrap();
+    let out = run(&s.agent("child", "a"), "bash", json!({"command":"touch x"})).await;
+    assert!(
+        out.output.contains("safety review timed out after 1s"),
+        "{}",
+        out.output
+    );
+    assert_eq!(s.reviews(), 0);
+    s.session.shutdown().await.unwrap();
 }

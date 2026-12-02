@@ -738,18 +738,30 @@ impl SessionGate {
         };
         review("started", None, None);
         let safety_only = self.final_checks.lock().unwrap().contains(&call_key(op));
-        let result = self
-            .sidecar_request(op, cancel, id.as_deref(), safety_only)
-            .await;
-        review(
-            "finished",
-            result.as_ref().ok().map(|v| v.verdict.name().into()),
-            Some(match &result {
-                Ok(v) => v.reason.clone(),
-                Err(e) => e.to_string(),
-            }),
-        );
-        result.map_err(|_| ReviewFailure("safety model unavailable".into()))
+        // Everything a review waits for counts: project guidance, the model's
+        // slot and every request. Dropping the review at the deadline kills a
+        // command provider's process group.
+        let limit = self.review_timeout();
+        let result = tokio::time::timeout(
+            limit,
+            self.sidecar_request(op, cancel, id.as_deref(), safety_only),
+        )
+        .await;
+        let timed_out = || format!("safety review timed out after {}s", limit.as_secs());
+        let (verdict, reason) = match &result {
+            Ok(Ok(v)) => (Some(v.verdict.name().into()), v.reason.clone()),
+            Ok(Err(e)) => (None, e.to_string()),
+            Err(_) => (Some("timeout".into()), timed_out()),
+        };
+        review("finished", verdict, Some(reason));
+        match result {
+            Ok(result) => result.map_err(|_| ReviewFailure("safety model unavailable".into())),
+            Err(_) => Err(ReviewFailure(timed_out())),
+        }
+    }
+    fn review_timeout(&self) -> std::time::Duration {
+        let config = self.config.lock().unwrap();
+        std::time::Duration::from_secs(config.config().permissions.review_timeout_secs)
     }
     async fn sidecar_request(
         &self,
@@ -820,8 +832,10 @@ impl SessionGate {
                 "\n\nTrusted project reviewer guidance:\n{project}"
             ));
         }
-        let verdict: SafetyVerdict = serde_json::from_value(
-            crate::reviewer::check(
+        let verdict = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("cancelled"),
+            verdict = crate::reviewer::check(
                 &self.libraries,
                 &self.control,
                 &model,
@@ -831,10 +845,10 @@ impl SessionGate {
                 &op.agent_id,
                 safety_only,
                 cancel,
-            )
-            .await?,
-        )
-        .map_err(|_| anyhow::anyhow!("reviewer returned invalid verdict"))?;
+            ) => verdict?,
+        };
+        let verdict: SafetyVerdict = serde_json::from_value(verdict)
+            .map_err(|_| anyhow::anyhow!("reviewer returned invalid verdict"))?;
         let approval_id = uuid::Uuid::new_v4().to_string();
         self.control.commit(
             &op.agent_id,
@@ -1081,26 +1095,37 @@ impl SessionGate {
         };
         if matches!(verdict.verdict, Verdict::Improve) {
             self.final_checks.lock().unwrap().insert(call_key(op));
-            let selected = crate::variations::select(
-                &self.control,
-                &snapshot,
-                op,
-                snapshot.config().permissions.auto_variations,
-                &verdict.hint,
-                &verdict.focuses,
-                "improve",
-                cancel,
+            let limit = self.review_timeout();
+            let selected = tokio::time::timeout(
+                limit,
+                crate::variations::select(
+                    &self.control,
+                    &snapshot,
+                    op,
+                    snapshot.config().permissions.auto_variations,
+                    &verdict.hint,
+                    &verdict.focuses,
+                    "improve",
+                    cancel,
+                ),
             )
             .await;
             if cancel.is_cancelled() {
                 bail!("cancelled");
             }
-            let (call, note) = selected.ok().flatten().unwrap_or_else(|| {
-                (
-                    op.call.clone(),
-                    "improvement selection unavailable; kept the reviewed original".into(),
-                )
-            });
+            let why = match &selected {
+                Err(_) => format!("timed out after {}s", limit.as_secs()),
+                Ok(_) => "unavailable".into(),
+            };
+            let (call, note) = selected
+                .ok()
+                .and_then(|selected| selected.ok().flatten())
+                .unwrap_or_else(|| {
+                    (
+                        op.call.clone(),
+                        format!("improvement selection {why}; kept the reviewed original"),
+                    )
+                });
             // The original was judged safe; only a substitute needs a check.
             if call.name == op.call.name && call.arguments == op.call.arguments {
                 self.remember(op, Ok(verdict));

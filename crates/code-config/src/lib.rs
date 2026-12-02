@@ -135,6 +135,8 @@ pub struct Permissions {
     pub mode: PermissionMode,
     pub auto_model: Option<String>,
     pub auto_variations: usize,
+    /// How long one safety review may take, waits included.
+    pub review_timeout_secs: u64,
     pub prompts: PermissionPrompts,
 }
 impl Default for Permissions {
@@ -145,6 +147,7 @@ impl Default for Permissions {
             mode: PermissionMode::Manual,
             auto_model: None,
             auto_variations: three(),
+            review_timeout_secs: 60,
             prompts: PermissionPrompts::default(),
         }
     }
@@ -396,6 +399,11 @@ impl Config {
         }
         if !(1..=5).contains(&self.guidance.max_items) {
             return Err(ConfigError::Invalid("guidance.maxItems must be 1–5".into()));
+        }
+        if !(1..=3600).contains(&self.permissions.review_timeout_secs) {
+            return Err(ConfigError::Invalid(
+                "permissions.reviewTimeoutSecs must be 1–3600".into(),
+            ));
         }
         validate_web(&self.web)?;
         if self.generate.max_output_bytes == 0 {
@@ -1736,6 +1744,18 @@ fn validate_web(web: &WebConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_review_deadline_is_bounded() {
+        let config = |secs: u64| -> Config {
+            serde_json::from_value(serde_json::json!({"permissions":{"reviewTimeoutSecs":secs}}))
+                .unwrap()
+        };
+        assert_eq!(Config::default().permissions.review_timeout_secs, 60);
+        for (secs, ok) in [(0, false), (1, true), (3600, true), (3601, false)] {
+            assert_eq!(config(secs).validate().is_ok(), ok, "{secs}");
+        }
+    }
 
     #[test]
     fn command_resolution_keeps_noncredential_expansions_visible() {
