@@ -20,6 +20,8 @@ struct Setup<'a> {
     main_limit: Option<usize>,
     safety_limit: Option<usize>,
     timeout_secs: u64,
+    /// `selfEvaluateWrites` of the agents' model.
+    candidates: usize,
 }
 impl Default for Setup<'_> {
     fn default() -> Self {
@@ -31,6 +33,7 @@ impl Default for Setup<'_> {
             main_limit: None,
             safety_limit: None,
             timeout_secs: 60,
+            candidates: 1,
         }
     }
 }
@@ -73,7 +76,8 @@ impl Reviewed {
             ("main", main_script, setup.main_limit),
             ("safety", review, setup.safety_limit),
         ] {
-            let model = json!({"capabilities":{"input":["text"], "output":["text"], "tools":true}});
+            let model = json!({"capabilities":{"input":["text"], "output":["text"], "tools":true},
+                "selfEvaluateWrites":setup.candidates});
             let mut value = json!({"type":"command", "command":{
                 "argv":["sh", "-c", format!("cat > /dev/null; {script}"), "adapter", "{messagesFile}", base, "{model}"],
                 "output":"jsonl",
@@ -790,6 +794,46 @@ async fn a_review_past_its_deadline_refuses_in_unattended_mode() {
         }
     }
     assert_eq!(finished, [(Some("timeout".into()), true)]);
+    s.session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_self_evaluation_past_the_review_deadline_keeps_the_original() {
+    let main = format!(
+        r#"if grep -q "Proposed next action" "$1"; then trap '' INT; printf '%s\n' '{{"type":"usage","inputTokens":1234,"outputTokens":5}}'; {STUCK}; elif [ -f "$2/project/made" ]; then printf '%s\n' '{{"type":"text","delta":"done"}}' '{{"type":"done","stopReason":"end_turn"}}'; else printf '%s\n' '{{"type":"tool_call","id":"c1","name":"write","arguments":{{"path":"made","content":"original"}}}}' '{{"type":"done","stopReason":"tool_use"}}'; fi"#
+    );
+    let s = Reviewed::new(Setup {
+        main: &main,
+        timeout_secs: 1,
+        candidates: 2,
+        ..Default::default()
+    });
+    let mut turn = s.session.send("go");
+    let mut outputs = vec![];
+    while let Some(event) = turn.recv().await {
+        match event {
+            EngineEvent::ToolEnd { output, .. } => outputs.push(output),
+            EngineEvent::TurnEnd { .. } => break,
+            _ => {}
+        }
+    }
+    let made = std::fs::read_to_string(s.root.join("made"));
+    assert_eq!(made.unwrap(), "original");
+    assert!(
+        outputs[0].contains("self-evaluation timed out; kept the original"),
+        "{outputs:?}"
+    );
+    assert_eq!(s.reviews(), 1);
+    assert_killed(&stuck_pids(&s).await).await;
+    // What the stopped selection reported still counts.
+    let usage = s.session.control.journal.lock().unwrap().histories["root"]
+        .iter()
+        .filter_map(|event| match event {
+            HistoryEvent::Usage { usage } if usage.kind == "self_eval" => usage.tokens.input_tokens,
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(usage, [1234]);
     s.session.shutdown().await.unwrap();
 }
 

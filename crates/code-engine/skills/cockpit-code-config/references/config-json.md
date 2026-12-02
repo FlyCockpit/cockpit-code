@@ -31,7 +31,7 @@ Every key is optional. Unknown keys are ignored. A syntax error in `config.json`
 | `permissions.mode` | `manual` | `manual` \| `auto` \| `unattended` \| `yolo`. |
 | `permissions.autoModel` | none | Safety sidecar for `auto`/`unattended`; must take and produce text. |
 | `permissions.autoVariations` | `3` | Candidates generated when the sidecar answers "improve". |
-| `permissions.reviewTimeoutSecs` | `60` | 1–3600. Deadline of one safety review, including waits for project guidance trust and a model slot, and of the "improve" selection after it. On timeout `auto` asks you and `unattended` refuses the call with "safety review timed out after 60s"; a timed-out selection keeps the reviewed original. |
+| `permissions.reviewTimeoutSecs` | `60` | 1–3600. Deadline of one safety review, including waits for project guidance trust and a model slot, and of the "improve" selection after it. A `selfEvaluateWrites` selection has the same deadline of its own. On timeout `auto` asks you and `unattended` refuses the call with "safety review timed out after 60s"; a timed-out selection keeps the original. |
 | (not configurable) | | In `auto`/`unattended`, `read`, `grep` and `glob` inside the session root and shell lists of simple read-only commands (`cd DIR; head f`, `git log \| head`) there need no review unless a path looks like a credential. Other reads are reviewed; one judged safe covers that tool in that directory for the session, never hidden or credential files. |
 | `permissions.prompts.toolCall` / `.writeEdit` | built-in | Markdown files replacing the safety prompts; relative to `CONFIG`. |
 | `subagents.mode` | `"tree"` | `subagents` is an object; mode is `"tree"` or `"flat"`. |

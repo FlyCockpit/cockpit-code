@@ -55,7 +55,7 @@ in [config-json.md](config-json.md).
 | `reportedCost` | object | provider's | Overrides the provider's locator. |
 | `benchmarks` | object | `{}` | Benchmark key → number. Register keys in `config.json` `benchmarks`. |
 | `compactAt` | number 0..1 | 0.8 | Subagent autocompaction threshold. |
-| `selfEvaluateWrites` | positive int | `1` (off) | N > 1: for each `write`/`edit` this model proposes, N candidates are generated in hidden forks sharing the author's cache and an evaluator picks one. Costs extra requests. |
+| `selfEvaluateWrites` | positive int | `1` (off) | N > 1: for each `write`/`edit` this model proposes, N candidates are generated in hidden forks sharing the author's cache and an evaluator picks one. Costs extra requests; past `permissions.reviewTimeoutSecs` the original is kept. |
 | `maxConcurrentContexts` | positive int | unlimited | Caps this model only. It never raises the provider's limit; when both are set, both apply. |
 | `imageRequest` | `modalities` \| `tool` | `modalities` | Media models only: how `generate` asks for an image. `modalities` sends `{"modalities": ["image", "text"]}` (models with native image output, e.g. via OpenRouter); `tool` sends `{"tools": [{"type": "image_generation"}]}` (OpenAI's own API). |
 | `generateParams` | object | none | Media models only, escape hatch: JSON merged last into the `generate` request body; its keys override the `imageRequest` defaults. |

@@ -821,7 +821,7 @@ pub(super) async fn attempt(
         Err(error) => {
             // A tool call waits for a review; nothing it wrote is kept.
             let grace = match request.kind.as_str() {
-                "safety" | "improve" => Duration::ZERO,
+                "safety" | "improve" | "self_eval" => Duration::ZERO,
                 _ => Duration::from_secs(5),
             };
             group.stop(&mut child, grace).await;

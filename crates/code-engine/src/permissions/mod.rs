@@ -1180,7 +1180,9 @@ impl SessionGate {
                 .get(&op.agent_id)
                 .map(|r| r.config.self_evaluate_writes)
                 .unwrap_or(1);
-            return match crate::variations::select(
+            let deadline = tokio::time::Instant::now() + self.review_timeout();
+            let stop = cancel.child_token();
+            let selection = crate::variations::select(
                 &self.control,
                 &snapshot,
                 op,
@@ -1188,14 +1190,20 @@ impl SessionGate {
                 "",
                 &[],
                 "self_eval",
-                cancel,
-            )
-            .await
-            {
-                Ok(selected) => Ok(selected),
-                Err(_) if cancel.is_cancelled() => bail!("cancelled"),
-                Err(_) => Ok(None),
-            };
+                &stop,
+            );
+            let selected = bounded(selection, cancel, &stop, deadline).await;
+            if cancel.is_cancelled() {
+                bail!("cancelled");
+            }
+            return Ok(match selected {
+                Ok(selected) => selected.ok().flatten(),
+                // The original is kept, and reviewed as usual.
+                Err(_) => Some((
+                    op.call.clone(),
+                    "self-evaluation timed out; kept the original".into(),
+                )),
+            });
         }
         let mode = self
             .control
