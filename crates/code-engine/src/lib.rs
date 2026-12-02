@@ -4225,6 +4225,27 @@ mod test_support {
         .unwrap();
         (temp, store)
     }
+
+    /// Refuses everything, and keeps the paths as requested.
+    #[derive(Default)]
+    pub(crate) struct RefusingGate(std::sync::Mutex<Vec<String>>);
+    impl RefusingGate {
+        pub(crate) fn requested(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+    #[async_trait::async_trait]
+    impl crate::tools::PermissionGate for RefusingGate {
+        async fn authorize(
+            &self,
+            op: &crate::tools::PreparedOperation,
+            _: &tokio_util::sync::CancellationToken,
+        ) -> anyhow::Result<()> {
+            let path = op.requested.arguments["path"].as_str();
+            self.0.lock().unwrap().push(path.unwrap_or_default().into());
+            anyhow::bail!("refused")
+        }
+    }
 }
 
 #[cfg(test)]

@@ -492,13 +492,12 @@ impl ToolBox {
         path: &Path,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let path = self
-            .resolver
-            .resolve(path.to_str().context("path is not UTF-8")?)?;
+        let named = path.to_str().context("path is not UTF-8")?;
+        let path = self.resolver.resolve(named)?;
         let call = crate::schema::ToolCall {
             id: uuid::Uuid::new_v4().to_string(),
             name: "read".into(),
-            arguments: json!({"path":path}),
+            arguments: json!({"path":named}),
             complete: true,
         };
         let mut op = PreparedOperation::metadata(call, self.cwd.clone(), Some(path.clone()));
@@ -612,7 +611,7 @@ impl ToolBox {
                 .resolver
                 .resolve(path.to_str().context("LSP path is not UTF-8")?)?;
             if !resolved.starts_with(&self.cwd) && resolved != file {
-                self.authorize_read_path(&resolved, cancel).await?;
+                self.authorize_read_path(&path, cancel).await?;
             }
         }
         Ok(json!({"operation":operation,"language":language,"root":root,"readOnly":true,"rangeEncoding":"0-based UTF-16","result":result}).to_string())

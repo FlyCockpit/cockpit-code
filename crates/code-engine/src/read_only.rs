@@ -434,7 +434,11 @@ pub(crate) struct CheckAccess {
     pub barrier: Arc<CommitBarrier>,
 }
 impl CheckAccess {
-    async fn run(&self, args: &Value, cancel: &CancellationToken) -> Result<String, EngineError> {
+    pub(crate) async fn run(
+        &self,
+        args: &Value,
+        cancel: &CancellationToken,
+    ) -> Result<String, EngineError> {
         let id = args["id"]
             .as_str()
             .ok_or_else(|| EngineError::bad("goal_check requires criterion id"))?;
@@ -444,8 +448,9 @@ impl CheckAccess {
             .find(|(key, _)| key == id)
             .ok_or_else(|| EngineError::bad("goal_check may run only an existing contract check"))?
             .1;
+        let named = check.cwd.as_ref().and_then(|p| p.to_str()).unwrap_or(".");
         let cwd = crate::paths::Resolver::new(self.cwd.clone())
-            .resolve(check.cwd.as_ref().and_then(|p| p.to_str()).unwrap_or("."))
+            .resolve(named)
             .map_err(|e| EngineError::bad(e.to_string()))?;
         crate::paths::Resolver::new(self.cwd.clone())
             .validate(&cwd)
@@ -454,7 +459,7 @@ impl CheckAccess {
             let call = ToolCall {
                 id: uuid::Uuid::new_v4().to_string(),
                 name: "read".into(),
-                arguments: json!({"path":cwd}),
+                arguments: json!({"path":named}),
                 complete: true,
             };
             let mut op = PreparedOperation::metadata(call, self.cwd.clone(), Some(cwd.clone()));

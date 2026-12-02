@@ -132,7 +132,7 @@ async fn execute_with(mut ctx: Context<'_>, limits: Limits) -> Result<Generated>
             read.call.name = "read".into();
             read.requested.name = "read".into();
             read.call.arguments = json!({"path": path});
-            read.requested.arguments = read.call.arguments.clone();
+            read.requested.arguments = json!({"path": raw});
             read.target = Some(path.clone());
             read.command = None;
             ctx.gate.authorize(&read, ctx.cancel).await?;
@@ -1074,6 +1074,41 @@ mod tests {
             }),
             server,
         )
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_input_is_judged_by_its_requested_name() {
+        let (dir, session) = generation_session(command_provider_config());
+        let outside = tempfile::tempdir().unwrap();
+        let data = outside.path().join("data.png");
+        std::fs::write(&data, "x").unwrap();
+        let link = outside.path().join(".env");
+        std::os::unix::fs::symlink(&data, &link).unwrap();
+        let gate = crate::test_support::RefusingGate::default();
+        let snapshot = session.control.config.lock().unwrap().clone();
+        let call = crate::schema::ToolCall {
+            id: "c".into(),
+            name: "generate".into(),
+            arguments: json!({"kind":"image", "prompt":"p", "model":"p/m", "inputs":[link]}),
+            complete: true,
+        };
+        let result = execute(Context {
+            control: &session.control,
+            gate: &gate,
+            barrier: &CommitBarrier::default(),
+            op: PreparedOperation::metadata(call, session.cwd(), None),
+            snapshot,
+            session_id: session.id(),
+            agent_id: "root".into(),
+            assets: dir.path().join("assets"),
+            temp: dir.path().join("tmp"),
+            cancel: &CancellationToken::new(),
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(gate.requested(), [link.to_str().unwrap()]);
+        session.shutdown().await.unwrap();
     }
 
     #[cfg(unix)]

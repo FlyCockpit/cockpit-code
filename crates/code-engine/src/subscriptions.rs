@@ -570,14 +570,15 @@ pub(crate) async fn task_subscriptions(
         .unwrap_or_else(|| state.cwd.clone());
     let resolver = crate::paths::Resolver::new(cwd.clone());
     for raw in paths {
+        let named = raw.to_string_lossy();
         let path = resolver
-            .resolve(&raw.to_string_lossy())
+            .resolve(&named)
             .map_err(|e| EngineError::bad(e.to_string()))?;
         if !path.starts_with(&cwd) {
             let call = ToolCall {
                 id: uuid::Uuid::new_v4().to_string(),
                 name: "read".into(),
-                arguments: serde_json::json!({"path":path}),
+                arguments: serde_json::json!({"path":named}),
                 complete: true,
             };
             let mut operation = state.metadata_operation(call, Some(path));

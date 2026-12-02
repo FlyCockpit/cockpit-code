@@ -35,6 +35,8 @@ pub struct ScopeRequest {
     /// An edit's `old_string` before matching, if the match changed it, so
     /// applying repeats that match.
     pub requested_old_string: Option<String>,
+    /// The path as requested, so applying judges its name as well.
+    pub requested_path: Option<PathBuf>,
     pub expected_hash: Option<String>,
     pub job_id: Option<String>,
     pub parent_call_id: Option<String>,
@@ -62,6 +64,7 @@ pub enum ScopeDecision {
 pub(crate) struct ScopePermit {
     pub request_id: String,
     pub path: PathBuf,
+    pub requested_path: Option<PathBuf>,
 }
 tokio::task_local! { static SCOPE_EXECUTOR: String; }
 pub(crate) fn execution_owner(author: &str) -> String {
@@ -374,6 +377,7 @@ impl Control {
                         op.call.name == "edit" && op.call.arguments["old_string"] != **old
                     })
                     .map(str::to_owned),
+                requested_path: op.named(),
                 expected_hash: op.expected_digest(),
                 job_id: op.job_id.clone(),
                 parent_call_id: op.parent_call_id.clone(),
@@ -787,14 +791,15 @@ pub(crate) async fn execute(
             let paths: Vec<PathBuf> = serde_json::from_value(args["subscribe"].clone())
                 .map_err(|e| EngineError::bad(e.to_string()))?;
             for path in &paths {
+                let named = path.to_string_lossy();
                 let path = crate::paths::Resolver::new(state.cwd.clone())
-                    .resolve(&path.to_string_lossy())
+                    .resolve(&named)
                     .map_err(|e| EngineError::bad(e.to_string()))?;
                 if !path.starts_with(&state.cwd) {
                     let call = ToolCall {
                         id: uuid::Uuid::new_v4().to_string(),
                         name: "read".into(),
-                        arguments: json!({"path":path}),
+                        arguments: json!({"path":named}),
                         complete: true,
                     };
                     state
@@ -1160,6 +1165,7 @@ mod tests {
                 complete: true,
             },
             requested_old_string: None,
+            requested_path: None,
             expected_hash: None,
             job_id: None,
             parent_call_id: None,
@@ -1295,6 +1301,70 @@ mod tests {
         assert!(output.contains("match stage line_trim"), "{output}");
         assert!(output.contains("[1/2]\na \nb\n[2/2]\na  \nb"), "{output}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "x\nx\n");
+        session.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn applying_a_write_judges_the_requested_name() {
+        let (temp, store) = crate::test_support::store(json!({}));
+        let cwd = temp.path().canonicalize().unwrap();
+        let session = Session::create(store, cwd.clone(), Default::default()).unwrap();
+        {
+            let mut journal = session.control.journal.lock().unwrap();
+            let mut child = journal.agents["root"].clone();
+            child.agent_id = "child".into();
+            child.parent_id = Some("root".into());
+            journal.agents.insert("child".into(), child);
+            journal.contexts.insert("child".into(), 1);
+            let scope = AgentScope {
+                paths: vec![cwd.join("owned")],
+                exclusive: true,
+                grants: BTreeMap::new(),
+            };
+            journal.scopes.insert("child".into(), scope);
+        }
+        std::fs::write(cwd.join("f"), "a\n").unwrap();
+        std::os::unix::fs::symlink(cwd.join("f"), cwd.join(".env")).unwrap();
+        let gate: Arc<dyn PermissionGate> = Arc::new(crate::tools::YoloGate);
+        let tools = ToolBox::attached(cwd.clone(), gate, &session.control).fork_for_agent(
+            "child".into(),
+            "child".into(),
+            cwd.clone(),
+        );
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        for (name, arguments) in [
+            ("read", json!({"path":".env"})),
+            ("write", json!({"path":".env","content":"b\n"})),
+        ] {
+            let call = ToolCall {
+                id: name.into(),
+                name: name.into(),
+                arguments,
+                complete: true,
+            };
+            let cancel = CancellationToken::new();
+            let output = tools.execute(call, cancel, Arc::default(), &tx).await;
+            assert!(!output.is_error, "{}", output.output);
+        }
+        let id = session.pending_scope_requests()[0].id.clone();
+        // Only the name counts, as it was: another file at the same place
+        // below the cwd does not replace it.
+        std::fs::remove_file(cwd.join(".env")).unwrap();
+        let suffix: PathBuf = cwd.join(".env").components().skip(2).collect();
+        std::fs::create_dir_all(cwd.join(&suffix).parent().unwrap()).unwrap();
+        std::fs::write(cwd.join(&suffix), "other").unwrap();
+        let gate = Arc::new(crate::test_support::RefusingGate::default());
+        let _ = resolve(
+            session.control.clone(),
+            gate.clone(),
+            Some("root"),
+            &id,
+            ScopeDecision::Apply,
+            &CancellationToken::new(),
+            Arc::default(),
+        )
+        .await;
+        assert_eq!(gate.requested(), [cwd.join(".env").to_str().unwrap()]);
         session.shutdown().await.unwrap();
     }
 }

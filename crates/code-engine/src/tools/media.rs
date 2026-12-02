@@ -151,6 +151,7 @@ async fn run(
         call.arguments["path"] = json!(path);
     }
     let mut op = state.metadata_operation(call.clone(), target.clone());
+    op.requested.arguments = args.clone();
     if let Some(url) = args["url"].as_str() {
         let parsed = reqwest::Url::parse(url)?;
         if !matches!(parsed.scheme(), "http" | "https") {

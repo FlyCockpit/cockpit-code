@@ -1065,8 +1065,9 @@ pub(crate) async fn run_check(
     barrier: Arc<CommitBarrier>,
     tx: &crate::model::EventSender,
 ) -> Result<crate::tools::ToolOutput, EngineError> {
+    let named = check.cwd.as_ref().and_then(|p| p.to_str()).unwrap_or(".");
     let cwd = crate::paths::Resolver::new(state.cwd.clone())
-        .resolve(check.cwd.as_ref().and_then(|p| p.to_str()).unwrap_or("."))
+        .resolve(named)
         .map_err(|e| EngineError::bad(e.to_string()))?;
     let resolver = crate::paths::Resolver::new(state.cwd.clone());
     resolver
@@ -1076,7 +1077,7 @@ pub(crate) async fn run_check(
         let call = ToolCall {
             id: id(),
             name: "read".into(),
-            arguments: json!({"path":cwd}),
+            arguments: json!({"path":named}),
             complete: true,
         };
         state

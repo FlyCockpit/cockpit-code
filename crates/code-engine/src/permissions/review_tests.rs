@@ -1137,3 +1137,127 @@ fn an_ignore_file_that_blocks_cannot_hang_a_search() {
         });
     });
 }
+
+#[tokio::test]
+async fn a_write_is_not_pre_read_unreviewed_through_a_credential_name() {
+    let s = Reviewed::new(Setup::default());
+    let tools = s.agent("child", "a");
+    let outside = s.temp.path().canonicalize().unwrap().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let data = outside.join("data.txt");
+    std::fs::write(&data, "one\n").unwrap();
+    std::os::unix::fs::symlink(&data, outside.join(".env")).unwrap();
+    run(&tools, "read", json!({"path":data})).await;
+    assert_eq!(s.reviews(), 1);
+    // That covers the directory, so this reviews at most the edit itself.
+    let edit =
+        |name: &str| json!({"path":outside.join(name), "old_string":"one", "new_string":"two"});
+    let before = s.reviews();
+    run(&tools, "edit", edit("data.txt")).await;
+    let plain = s.reviews() - before;
+    std::fs::write(&data, "one\n").unwrap();
+    run(&tools, "read", json!({"path":data})).await;
+    let before = s.reviews();
+    run(&tools, "edit", edit(".env")).await;
+    assert_eq!(s.reviews() - before, plain + 1);
+    // The same for a path a tool derives or passes on.
+    let before = s.reviews();
+    let cancel = CancellationToken::new();
+    for (name, reviews) in [("data.txt", 0), (".env", 1)] {
+        tools
+            .authorize_read_path(&outside.join(name), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(s.reviews() - before, reviews, "{name}");
+    }
+    s.session.shutdown().await.unwrap();
+}
+
+#[test]
+fn a_revision_of_the_same_path_keeps_its_requested_name() {
+    let (_temp, root, _) = layout();
+    let op = |path: &Path| {
+        let call = ToolCall {
+            id: "c".into(),
+            name: "write".into(),
+            arguments: json!({"path":path, "content":"x"}),
+            complete: true,
+        };
+        let target = path.canonicalize().unwrap();
+        PreparedOperation::metadata(call, root.clone(), Some(target))
+    };
+    let linked = root.join(".env.link");
+    let mut same = op(&root.join("f.txt"));
+    same.keep_name(&linked);
+    assert_eq!(same.requested.arguments["path"], json!(linked));
+    // A name at least as strict that the revision chose itself counts.
+    let mut named = op(&linked);
+    for weaker in ["f.txt", ".npmrc"] {
+        named.keep_name(&root.join(weaker));
+        assert_eq!(named.named().as_ref(), Some(&linked));
+    }
+    // The name does not follow what is there later.
+    std::fs::remove_file(&linked).unwrap();
+    let suffix: PathBuf = linked.components().skip(2).collect();
+    std::fs::create_dir_all(root.join(&suffix).parent().unwrap()).unwrap();
+    std::fs::write(root.join(&suffix), "other").unwrap();
+    assert_eq!(same.named(), Some(linked));
+}
+
+#[tokio::test]
+async fn a_derived_read_is_judged_by_its_requested_name() {
+    let s = Reviewed::new(Setup::default());
+    std::os::unix::fs::symlink(s.root.join("b"), s.root.join(".env")).unwrap();
+    let gate = Arc::new(crate::test_support::RefusingGate::default());
+    let cancel = CancellationToken::new();
+    let check = crate::goal::CriterionCheck {
+        command: "true".into(),
+        cwd: Some("../.env".into()),
+        timeout_secs: None,
+    };
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut state = s.session.state.lock().await;
+    state.gate = gate.clone();
+    state.cwd = s.root.join("a");
+    let barrier = Arc::<CommitBarrier>::default();
+    let checked = crate::goal::run_check(&state, &check, &cancel, barrier.clone(), &tx).await;
+    assert!(checked.is_err());
+    let subscribe = json!({"action":"subscribe", "subscribe":["../.env"]});
+    let subscribed = crate::scopes::execute(&state, &subscribe, &cancel, barrier).await;
+    assert!(subscribed.is_err());
+    let paths = [PathBuf::from("../.env")];
+    let child = crate::subscriptions::task_subscriptions(&state, "c", &paths, &cancel).await;
+    assert!(child.is_err());
+    assert_eq!(gate.requested(), ["../.env"; 3]);
+    drop(state);
+    s.session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_check_directory_is_judged_by_its_requested_name() {
+    let s = Reviewed::new(Setup::default());
+    let cancel = CancellationToken::new();
+    std::os::unix::fs::symlink(s.root.join("b"), s.root.join(".env")).unwrap();
+    let gate = Arc::new(crate::test_support::RefusingGate::default());
+    let check = crate::goal::CriterionCheck {
+        command: "true".into(),
+        cwd: Some("../.env".into()),
+        timeout_secs: None,
+    };
+    let model = agents_model(&s);
+    let slot = s.session.control.scheduler.short("root", &model, &cancel);
+    let access = crate::read_only::CheckAccess {
+        slot: Arc::new(slot.await.unwrap()),
+        checks: vec![("c".into(), check)],
+        gate: gate.clone(),
+        tools: s.agent("child", "a"),
+        cwd: s.root.join("a"),
+        control: s.session.control.clone(),
+        agent_id: "child".into(),
+        barrier: Arc::default(),
+    };
+    assert!(access.run(&json!({"id":"c"}), &cancel).await.is_err());
+    assert_eq!(gate.requested(), ["../.env"]);
+    drop(access);
+    s.session.shutdown().await.unwrap();
+}

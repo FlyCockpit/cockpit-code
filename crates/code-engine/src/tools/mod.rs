@@ -74,6 +74,9 @@ pub struct PreparedOperation {
     /// The text a non-exact edit match replaces.
     #[serde(skip)]
     replaced: Option<String>,
+    /// [`Self::named`] as it was when the call was made.
+    #[serde(skip)]
+    name: Option<PathBuf>,
 }
 impl PreparedOperation {
     pub(crate) fn expected_digest(&self) -> Option<String> {
@@ -138,6 +141,50 @@ impl PreparedOperation {
             space: None,
             unreviewed: None,
             replaced: None,
+            name: None,
+        }
+    }
+    /// The read a write or edit of existing text needs first. Like the write,
+    /// it is judged by the path as requested too.
+    fn pre_read(&self) -> Self {
+        let mut read = self.clone();
+        read.call.name = "read".into();
+        read.requested.name = "read".into();
+        read.call.arguments = json!({"path": self.target});
+        read.requested.arguments = json!({"path": self.requested.arguments["path"]});
+        read
+    }
+    /// The path as requested, expanded and decoded but with its symlinks kept.
+    pub(crate) fn named(&self) -> Option<PathBuf> {
+        let field = match self.call.name.as_str() {
+            "generate" => "outPath",
+            _ => "path",
+        };
+        let raw = self.requested.arguments[field].as_str().unwrap_or(".");
+        self.name.clone().or_else(|| {
+            crate::paths::Resolver::new(self.cwd.clone())
+                .named(raw)
+                .ok()
+        })
+    }
+    /// Also judges this operation by an earlier name of its path, where that
+    /// is the stricter of the two: a revision or a scope request starts from
+    /// the resolved path.
+    pub(crate) fn keep_name(&mut self, earlier: &Path) {
+        let strictness = |path: &Path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if crate::permissions::credential_path(path) {
+                2
+            } else {
+                usize::from(name.starts_with('.'))
+            }
+        };
+        if self
+            .named()
+            .is_some_and(|name| strictness(earlier) > strictness(&name))
+        {
+            self.requested.arguments["path"] = json!(earlier);
+            self.name = Some(earlier.to_owned());
         }
     }
     pub fn outside(&self) -> bool {
@@ -153,20 +200,8 @@ impl PreparedOperation {
             .then(|| spaces.unreviewed().map(Path::to_owned))
             .flatten();
         self.space = match (self.call.name.as_str(), &self.target) {
-            (name @ ("write" | "edit" | "generate"), Some(path)) => {
-                let field = if name == "generate" {
-                    "outPath"
-                } else {
-                    "path"
-                };
-                let named = self.requested.arguments[field]
-                    .as_str()
-                    .and_then(|raw| {
-                        crate::paths::Resolver::new(self.cwd.clone())
-                            .named(raw)
-                            .ok()
-                    })
-                    .unwrap_or_else(|| path.clone());
+            ("write" | "edit" | "generate", Some(path)) => {
+                let named = self.named().unwrap_or_else(|| path.clone());
                 let credential = crate::permissions::credential_path(&named)
                     || crate::permissions::credential_path(path);
                 spaces
@@ -449,7 +484,7 @@ impl ToolBox {
         }
     }
     /// The session's frozen shells.
-    fn shells(&self) -> Shells {
+    pub(crate) fn shells(&self) -> Shells {
         match self.control.upgrade() {
             Some(control) => control.shells(),
             None => Shells::resolve(),
@@ -661,6 +696,42 @@ impl ToolBox {
         }
         Ok(None)
     }
+    /// The operation a call asks for, not yet authorized. The call may revise
+    /// `before`.
+    pub(crate) fn prepare(
+        &self,
+        call: ToolCall,
+        before: Option<&PreparedOperation>,
+        shells: &Shells,
+    ) -> Result<PreparedOperation> {
+        let target = self.target(&call)?;
+        let mut op =
+            PreparedOperation::metadata(call, self.cwd.clone(), target).with_shells(shells);
+        op.agent_id = self.agent_id.clone();
+        op.breadcrumb = self.breadcrumb.clone();
+        op.job_id = self.job_id.clone();
+        op.parent_call_id = self.parent_call_id.clone();
+        // Its symlinks may change before the call runs.
+        op.name = op.named();
+        // Every name counts: one that leads out is refused, and one that does
+        // not count as inside decides.
+        self.locate(&mut op)?;
+        let inside = op.in_space();
+        let revised = before.filter(|before| before.target == op.target);
+        let permit = self.scope_permit.as_ref();
+        for earlier in [
+            revised.and_then(PreparedOperation::named),
+            permit.and_then(|permit| permit.requested_path.clone()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            op.keep_name(&earlier);
+        }
+        self.locate(&mut op)?;
+        op.space = op.space.filter(|_| inside);
+        Ok(op)
+    }
     pub async fn execute(
         &self,
         call: ToolCall,
@@ -679,14 +750,7 @@ impl ToolBox {
                 BashLimits::new(&call.arguments)?;
                 shells.select(shell_arg(&call.arguments)?)?;
             }
-            let mut prepared =
-                PreparedOperation::metadata(call, self.cwd.clone(), self.target(&canonical)?)
-                    .with_shells(&shells);
-            prepared.agent_id = self.agent_id.clone();
-            prepared.breadcrumb = self.breadcrumb.clone();
-            prepared.job_id = self.job_id.clone();
-            prepared.parent_call_id = self.parent_call_id.clone();
-            self.locate(&mut prepared)?;
+            let mut prepared = self.prepare(call, None, &shells)?;
             if let Some(control) = self.control.upgrade() {
                 let dir = control.outputs_dir();
                 if prepared
@@ -704,12 +768,7 @@ impl ToolBox {
                 && matches!(prepared.call.name.as_str(), "write" | "edit")
                 && prepared.target.as_ref().is_some_and(|p| p.exists())
             {
-                let mut read = prepared.clone();
-                read.call.name = "read".into();
-                read.requested.name = "read".into();
-                read.call.arguments = json!({"path": read.target});
-                read.requested.arguments = read.call.arguments.clone();
-                self.gate.authorize(&read, &cancel).await?;
+                self.gate.authorize(&prepared.pre_read(), &cancel).await?;
             }
             if matches!(prepared.call.name.as_str(), "write" | "edit") {
                 let this = self.clone();
@@ -730,26 +789,12 @@ impl ToolBox {
                         variation_notes.push(note);
                         continue;
                     }
-                    prepared = PreparedOperation::metadata(
-                        call.clone(),
-                        self.cwd.clone(),
-                        self.target(&call)?,
-                    )
-                    .with_shells(&shells);
-                    prepared.agent_id = self.agent_id.clone();
-                    prepared.breadcrumb = self.breadcrumb.clone();
-                    prepared.job_id = self.job_id.clone();
-                    prepared.parent_call_id = self.parent_call_id.clone();
-                    self.locate(&mut prepared)?;
+                    prepared = self.prepare(call, Some(&prepared), &shells)?;
                     if prepared.outside()
                         && matches!(prepared.call.name.as_str(), "write" | "edit")
                         && prepared.target.as_ref().is_some_and(|p| p.exists())
                     {
-                        let mut read = prepared.clone();
-                        read.call.name = "read".into();
-                        read.requested.name = "read".into();
-                        read.call.arguments = json!({"path":read.target});
-                        self.gate.authorize(&read, &cancel).await?;
+                        self.gate.authorize(&prepared.pre_read(), &cancel).await?;
                     }
                     if matches!(prepared.call.name.as_str(), "write" | "edit") {
                         let this = self.clone();
@@ -876,6 +921,7 @@ impl ToolBox {
         self.scope_permit = Some(Arc::new(crate::scopes::ScopePermit {
             request_id: request.id.clone(),
             path: request.path.clone(),
+            requested_path: request.requested_path.clone(),
         }));
         Ok(())
     }
@@ -1218,6 +1264,7 @@ impl ToolBox {
             .require_git(false)
             .sort_by_file_path(|a, b| a.cmp(b))
             .max_filesize(Some(32 * 1024 * 1024));
+        let refused = ignore_files::guard(&mut walk, &root)?;
         let mut errors = Vec::new();
         for entry in walk.build() {
             if cancel.is_cancelled() {
@@ -1232,7 +1279,6 @@ impl ToolBox {
             };
             if !entry.file_type().is_some_and(|t| t.is_file()) {
                 continue;
-        let refused = ignore_files::guard(&mut walk, &root)?;
             }
             let path = entry.path();
             let rel = path.strip_prefix(&root).unwrap_or(path);
@@ -1275,6 +1321,12 @@ impl ToolBox {
                 break;
             }
         }
+        errors.extend(refused.lock().unwrap().iter().map(|file| {
+            format!(
+                "{}: ignore file is not a small regular file; its directory was skipped",
+                file.display()
+            )
+        }));
         let mut output = page.finish("[no matches in this range]");
         if !errors.is_empty() {
             output.push_str(&format!(
@@ -1289,12 +1341,6 @@ impl ToolBox {
         &self,
         call_id: &str,
         args: &Value,
-        errors.extend(refused.lock().unwrap().iter().map(|file| {
-            format!(
-                "{}: ignore file is not a small regular file; its directory was skipped",
-                file.display()
-            )
-        }));
         cancel: &CancellationToken,
         job: Arc<crate::jobs::JobHandle>,
     ) -> Result<String> {

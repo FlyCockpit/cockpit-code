@@ -274,3 +274,37 @@ async fn scratch_inside_the_project_is_private_deleted_and_reviewed() {
     assert!(!held.scratch().exists());
     s.session.shutdown().await.unwrap();
 }
+
+/// A revision is judged by the name first requested and by its own.
+#[tokio::test]
+async fn a_revision_through_a_temporary_link_out_is_refused() {
+    let s = Reviewed::new(Setup::default());
+    let base = s.temp.path().canonicalize().unwrap();
+    let tmp = base.join("tmp-dir");
+    std::fs::DirBuilder::new().mode(0o700).create(&tmp).unwrap();
+    std::fs::write(s.root.join("a/data.txt"), "one").unwrap();
+    std::os::unix::fs::symlink(s.root.join("a/data.txt"), s.root.join("a/.env")).unwrap();
+    std::os::unix::fs::symlink(s.root.join("a"), tmp.join("escape")).unwrap();
+    let spaces = crate::spaces::Spaces::with_temp(
+        &s.session.control.directories,
+        &s.session.id(),
+        &s.root,
+        vec![tmp.clone()],
+    );
+    let tools = s.agent("child", "a").with_spaces(spaces);
+    let prepare = |path: PathBuf, before: Option<&PreparedOperation>| {
+        let call = ToolCall {
+            id: "c".into(),
+            name: "write".into(),
+            arguments: json!({"path":path, "content":"two"}),
+            complete: true,
+        };
+        tools.prepare(call, before, &tools.shells())
+    };
+    let before = prepare(s.root.join("a/.env"), None).unwrap();
+    let same = prepare(s.root.join("a/data.txt"), Some(&before)).unwrap();
+    assert_eq!(same.named(), Some(s.root.join("a/.env")));
+    let error = prepare(tmp.join("escape/data.txt"), Some(&before)).unwrap_err();
+    assert!(error.to_string().contains("through a symlink"), "{error}");
+    s.session.shutdown().await.unwrap();
+}

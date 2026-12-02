@@ -35,7 +35,7 @@ pub(super) fn directory(op: &PreparedOperation) -> Option<Directory> {
         path.file_name()
             .is_some_and(|name| name.to_string_lossy().starts_with('.'))
     };
-    let hidden = is_hidden(path) || requested(op).is_none_or(|path| is_hidden(&path));
+    let hidden = is_hidden(path) || op.named().is_none_or(|path| is_hidden(&path));
     (matches!(op.call.name.as_str(), "read" | "grep" | "glob")
         && !hidden
         && !names_credential(op)
@@ -45,16 +45,10 @@ pub(super) fn directory(op: &PreparedOperation) -> Option<Directory> {
     .then(|| (op.call.name.clone(), dir.to_owned()))
 }
 
-/// The path as requested, expanded and decoded but with its symlinks kept.
-fn requested(op: &PreparedOperation) -> Option<PathBuf> {
-    let raw = op.requested.arguments["path"].as_str().unwrap_or(".");
-    Resolver::new(op.cwd.clone()).named(raw).ok()
-}
-
 /// Whether the path as requested or as resolved looks like a credential: a
 /// link of either kind counts.
 fn names_credential(op: &PreparedOperation) -> bool {
-    requested(op).is_none_or(|path| credential_path(&path))
+    op.named().is_none_or(|path| credential_path(&path))
         || op.target.as_deref().is_some_and(credential_path)
 }
 
