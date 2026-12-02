@@ -985,16 +985,26 @@ fn discover_providers(
         .map(|(id, _)| id.clone())
         .collect();
     store.refresh_discovery_many(if refresh { ids.clone() } else { vec![] })?;
-    for id in ids {
+    for id in &ids {
         // Panics like a map index if the reload dropped this provider.
-        let p = store.provider(&id).expect("no entry found for key");
+        let p = store.provider(id).expect("no entry found for key");
         println!(
             "{}",
-            serde_json::json!({"provider":id,"protocol":code_config::discovery::PROTOCOL,"models":p.models,"error":store.discovery_error(&id)})
+            serde_json::json!({"provider":id,"protocol":code_config::discovery::PROTOCOL,"models":p.models,"error":store.discovery_error(id)})
         );
     }
     for warning in store.errors() {
         eprintln!("{warning}");
+    }
+    for id in &ids {
+        let p = store.provider(id).expect("no entry found for key");
+        if let Some(error) = store.discovery_error(id) {
+            eprintln!("{id}: {}", error.explain());
+        } else if p.discovery().is_none() && provider.is_some() {
+            eprintln!("{id}: has no discover command");
+        } else if !p.enabled && provider.is_some() {
+            eprintln!("{id}: is disabled, so its discover command does not run");
+        }
     }
     Ok(())
 }
@@ -1008,10 +1018,13 @@ async fn provider_test(
     if p.kind != ProviderType::Command {
         return Err("provider test requires type: command".into());
     }
-    let (_, _, mid, config) = store
-        .models()
-        .find(|(pid, ..)| *pid == id)
-        .ok_or("provider has no models")?;
+    let (_, _, mid, config) =
+        store.models().find(|(pid, ..)| *pid == id).ok_or_else(|| {
+            match store.discovery_error(id) {
+                Some(error) => format!("provider has no models: {}", error.explain()),
+                None => "provider has no models".into(),
+            }
+        })?;
     let model = Model::new(id.into(), mid.clone(), p.clone(), config.clone(), None)?;
     let mut request = model.prepare(
         "Reply briefly.",

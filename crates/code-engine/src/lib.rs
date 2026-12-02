@@ -1625,7 +1625,12 @@ impl State {
                 }
             }
         }
-        *self.config.lock().unwrap() = self.store.clone();
+        {
+            let mut config = self.config.lock().unwrap();
+            // Background discovery reports to the shared one only.
+            self.store.adopt_failures(&config);
+            *config = self.store.clone();
+        }
         self.control.usage.update_config(&self.store);
         freeze_strict_tools(&mut self.control.journal.lock().unwrap(), &self.store)?;
         let enabled =

@@ -26,14 +26,19 @@ It never needs to implement cockpit-code's tools or approval UI.
 
 Use the same model argument in discovery and inference when overriding the
 helper's default. Static provider models override discovery **field by field**.
-Discovery runs when configuration is loaded or reloaded, using
-`CACHE/discover/PROVIDER.json` until its TTL expires. Disabled providers are not
-executed. `cockpit-code discover [PROVIDER] --refresh` and
-`cockpit-code provider discover PROVIDER --refresh` force refresh. Discovery has a
-30 second process-group deadline and a 4 MiB output limit; failures fall back to
-static models and appear in catalog diagnostics. The current TUI adapter exposes
-these diagnostics and descriptions; a dedicated refresh action/badge needs TUI
-integration.
+Discovery never blocks startup: the last discovered list
+(`CACHE/discover/PROVIDER.json`) is used at once, even past its TTL, and opening a
+session refreshes every enabled discovering provider whose list is missing, past
+`ttlSecs`, or older than the provider file. A fresh list runs no command. The TUI
+shows a provider without any list as "discovering…", updates the model list (and an
+open `/model` picker) when the refresh ends, and reports missing models only after
+nothing is discovering. In `/model`, ctrl+r refreshes every discovering provider.
+A list is never used after `discover.argv`, `command.env` or `command.cwd` changed
+(environment references count by value, credentials by name).
+Disabled providers are not executed. `cockpit-code discover [PROVIDER] --refresh` and
+`cockpit-code provider discover PROVIDER --refresh` force a refresh. Discovery has a
+60 second process-group deadline and a 4 MiB output limit; a failure keeps the last
+good list (or the static models) and shows one warning per provider.
 
 ## Templates and files
 
@@ -206,13 +211,17 @@ Retries use the engine's existing backoff and emit separate usage attempts.
 ## Discovery and live diagnosis
 
 Successful discovery is cached for `discover.ttlSecs` (default 86400). Failures
-are cached separately for 300 seconds, including across process restarts. Static
-models remain available. A provider-file edit or explicit refresh bypasses both
-caches. `ConfigStore::refresh_discovery_many(providers)` reloads once and refreshes
-each selected provider once. `Snapshot.discovery_errors` maps provider IDs to
-`DiscoveryError {kind,message,cached,retry_at}` (camelCase in JSON); the general
+are cached separately for 300 seconds, including across process restarts, and keep
+the last good list; the TUI retries by itself when that time is over. A provider-file
+edit or an explicit refresh bypasses both. `ConfigStore::refresh_discovery_many(providers)`
+reloads once and refreshes each selected provider once. `ConfigStore::discovery_error(id)`
+is a `DiscoveryError {kind,message,cached,retry_at}` (camelCase in JSON); the general
 `errors` config diagnostics remain available. `cockpit-code discover` includes the same
-structured error in each provider row's `error` field (null on success).
+structured error in each provider row's `error` field (null on success). After a run
+that just failed, that field's `diagnosis` and stderr also give the whole reason: the
+program (`discover.argv[0]`), where it was found on PATH, its exit status and the end
+of its stderr. Environment values, configured headers and credentials are replaced
+there, and only the failure kind is cached.
 
 Discovery prints one object with `protocol`, a `models` object and optional
 `account` metadata. Model entries use normal model config fields, including

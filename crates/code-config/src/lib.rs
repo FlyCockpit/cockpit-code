@@ -65,6 +65,28 @@ impl Directories {
             cache: resolve("XDG_CACHE_HOME", ".cache", fallback.join("cache")),
         })
     }
+    /// Default config directories that hold provider files but are not the
+    /// one in use.
+    pub fn unread_configs(&self) -> Vec<PathBuf> {
+        env::var_os("HOME").map_or_else(Vec::new, |home| self.unread_under(Path::new(&home)))
+    }
+    fn unread_under(&self, home: &Path) -> Vec<PathBuf> {
+        let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        [
+            home.join(".config/cockpit-code"),
+            home.join(".cockpit-code"),
+        ]
+        .into_iter()
+        .filter(|dir| real(dir) != real(&self.config))
+        .filter(|dir| {
+            fs::read_dir(dir.join("providers")).is_ok_and(|files| {
+                files
+                    .flatten()
+                    .any(|file| file.path().extension().is_some_and(|e| e == "json"))
+            })
+        })
+        .collect()
+    }
 }
 fn yes() -> bool {
     true
@@ -1334,7 +1356,8 @@ pub struct ConfigStore {
     stamp: Stamp,
 }
 impl ConfigStore {
-    /// Load static configuration and fresh discovery caches without running commands.
+    /// Load static configuration and the last discovered models, however old,
+    /// without running commands.
     pub fn load(directories: Directories) -> Result<Self> {
         let (mut snapshot, stamp) = load(&directories.config)?;
         discovery::enrich(&mut snapshot, &directories, &BTreeSet::new(), false);
@@ -1347,16 +1370,24 @@ impl ConfigStore {
     pub fn refresh_discovery(&mut self, provider: &str) -> Result<()> {
         self.refresh_discovery_many([provider])
     }
-    /// Refresh only this provider, respecting success and failure TTLs.
+    /// Refresh only this provider: when it is due, or always with `force`.
     /// Other command providers never delay a request for this provider.
-    pub fn refresh_discovery_provider(&mut self, provider: &str) -> Result<()> {
+    /// `cancelled` is polled while the command runs.
+    pub fn refresh_discovery_provider(
+        &mut self,
+        provider: &str,
+        force: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<()> {
         let (mut snapshot, stamp) = load(&self.directories.config)?;
+        let refresh = force.then(|| provider.to_owned()).into_iter().collect();
         discovery::enrich_selected(
             &mut snapshot,
             &self.directories,
-            &BTreeSet::new(),
+            &refresh,
             true,
             Some(provider),
+            cancelled,
         );
         self.snapshot = snapshot;
         self.stamp = stamp;
@@ -1408,8 +1439,15 @@ impl ConfigStore {
         }
         let (mut snapshot, stamp) = load(&self.directories.config)?;
         discovery::enrich(&mut snapshot, &self.directories, &BTreeSet::new(), false);
-        self.snapshot = snapshot;
-        self.stamp = stamp;
+        let old = std::mem::replace(
+            self,
+            Self {
+                directories: self.directories.clone(),
+                snapshot,
+                stamp,
+            },
+        );
+        self.adopt_failures(&old);
         Ok(true)
     }
     /// The directories this store loads from (config, data and cache), also

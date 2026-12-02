@@ -34,7 +34,7 @@ A command provider runs a CLI once per model turn (no shell; argv only). Use it 
 | `output` | `text` \| `jsonl` | `text`: stdout is the answer and the CLI runs its own tools. `jsonl`: the `cockpit-code.provider/1` event stream, which lets the model call cockpit-code's tools. |
 | `history` | `full` \| `latest` | `latest` for CLIs that keep their own conversation (use `{deltaFile}`, `{conversationId}`). |
 | `timeoutSecs` | int | |
-| `discover` | `{argv, ttlSecs}` | Optional. Prints one JSON document describing the models; values in the provider file override discovered ones field by field. Success TTL defaults to 86400s; failures are cached for 300s. Refresh or a provider-file edit bypasses either cache. |
+| `discover` | `{argv, ttlSecs}` | Optional. Prints one JSON document describing the models; values in the provider file override discovered ones field by field. Success TTL defaults to 86400s; failures are cached for 300s. Refresh or a provider-file edit bypasses either cache. See Discovery below. |
 
 Any number of processes may run at once unless the provider or a model sets `maxConcurrentContexts` (see `providers.md`).
 
@@ -57,6 +57,17 @@ Exit codes: 0 success, 75 retryable, anything else fatal. Cancellation sends SIG
 ## Checking a command provider
 
 `cockpit-code doctor` shows whether it parsed. `cockpit-code provider test <id>` (when available in your build) runs discovery and a short scripted conversation and prints protocol violations.
+
+## Discovery
+
+Startup never waits for `discover`. The last discovered list is used at once, even past its TTL; opening a session refreshes, in the background, only lists that are missing, past `ttlSecs` or older than the provider file. The TUI shows "discovering…" for a provider without a list and fills the model list in (an open `/model` too) when it arrives; ctrl+r in `/model` refreshes by hand. A failed refresh (60 s deadline) keeps the last good list, warns once and is retried by itself after 300 s. Changing `discover.argv`, `env` or `cwd` drops the old list.
+
+When no model is available, the TUI lists every provider file with its reason: disabled, discovery failed, or no models. `cockpit-code provider discover <id> --refresh` prints the full reason on stderr: whether `discover.argv[0]` was found on PATH (and where), the exit status and the end of its stderr, with environment values, configured headers and credentials replaced. Common fixes: an absolute `argv[0]`, logging the wrapped CLI in, `"enabled": true`.
+
+### macOS prerequisites (Copilot and other wrapped CLIs)
+
+- PATH: a terminal-launched cockpit-code inherits the shell's PATH (`/opt/homebrew/bin`, `~/.local/bin`, nvm/volta shims). One started from the Dock, an editor or launchd gets only `/usr/bin:/bin:/usr/sbin:/sbin`, so use an absolute path in `argv[0]` and `discover.argv[0]`, or set `command.env.PATH`. A `#!/usr/bin/env node` wrapper needs `node` on that PATH too.
+- Login: the wrapped CLI must already be logged in for this user (run it once in a terminal, e.g. `copilot` then `/login`, or pass a token as `${VAR}` in `command.env`). Discovery has no terminal and cannot answer a login or Keychain prompt; it fails or times out.
 
 ## Strictness, attachments and account usage
 

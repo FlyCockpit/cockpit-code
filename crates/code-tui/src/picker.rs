@@ -588,7 +588,7 @@ impl Picker {
                 detail.extend(wrap_lines(
                     vec![Line::from(Span::styled(
                         format!(
-                            "⚠ discovery failed, using static models: {warn}{}",
+                            "⚠ discovery failed, keeping the models known so far: {warn}{}",
                             self.catalog
                                 .provider(&m.provider)
                                 .and_then(|p| p.warning_detail.as_ref())

@@ -58,11 +58,38 @@ pub struct ProviderView {
     pub enabled: bool,
     /// A command provider with model discovery.
     pub discovers: bool,
-    /// The last discovery failure (static models are in use).
+    /// How many models it has, static or discovered.
+    pub models: usize,
+    /// The last discovery failure (the models known before stay in use).
     pub warning: Option<String>,
-    /// Its kind, and whether it came from the 5-minute failure cache with
-    /// the time a retry happens by itself: "timeout · cached · retry 14:32".
+    /// Its kind and the time a retry happens by itself: "timeout · retry 14:32".
     pub warning_detail: Option<String>,
+}
+
+impl ProviderView {
+    /// The discovery failure in one phrase: "discovery timed out (timeout ·
+    /// retry 14:32)".
+    pub fn failure(&self) -> Option<String> {
+        let warning = self.warning.as_ref()?;
+        Some(match &self.warning_detail {
+            Some(detail) => format!("{warning} ({detail})"),
+            None => warning.clone(),
+        })
+    }
+    fn why_no_models(&self) -> String {
+        let refresh = format!("`cockpit-code provider discover {} --refresh`", self.id);
+        if !self.enabled {
+            "disabled; set \"enabled\": true in the file to use it".into()
+        } else if let Some(failure) = self.failure() {
+            format!("{failure}; run {refresh} for the full reason")
+        } else if self.models > 0 {
+            format!("{} models, none usable in this session", self.models)
+        } else if self.discovers {
+            format!("its discover command listed no models; check with {refresh}")
+        } else {
+            "lists no models; add \"models\" to the file".into()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -93,17 +120,52 @@ impl Catalog {
     pub fn provider(&self, id: &str) -> Option<&ProviderView> {
         self.providers.iter().find(|p| p.id == id)
     }
-    /// Explains an empty model list: where providers were looked for, and why.
-    pub fn no_models(&self) -> String {
+    /// Some enabled provider has a model.
+    pub fn has_models(&self) -> bool {
+        self.models.iter().any(|m| m.provider_enabled)
+    }
+    /// Explains an empty model list: what was found where, and for each
+    /// provider why it has no models. `unread` are other config directories
+    /// that hold provider files.
+    pub fn no_models(&self, unread: &[PathBuf]) -> String {
         let dir = self.config_dir.join("providers");
         let via = self
             .config_var
             .map(|v| format!(" ({v} is set)"))
             .unwrap_or_default();
-        format!(
-            "No models configured. Looked in {}/{via}. Add a provider file there, or unset the variable to use the default location.",
-            dir.display()
-        )
+        let dir = format!("{}/", dir.display());
+        let skipped = self.errors.iter().any(|e| e.contains(&dir));
+        let mut lines = vec![match (self.providers.is_empty(), skipped) {
+            (true, true) => {
+                format!("No models available: every provider file in {dir}{via} was skipped.")
+            }
+            (true, false) => {
+                let unset = if self.config_var.is_some() {
+                    ", or unset the variable to use the default location"
+                } else {
+                    ""
+                };
+                format!(
+                    "No models configured. Looked in {dir}{via}. Add a provider file there{unset}."
+                )
+            }
+            (false, _) => format!("No models available. Provider files found in {dir}{via}:"),
+        }];
+        lines.extend(self.providers.iter().map(|p| {
+            let name = if p.label == p.id {
+                format!("{}.json", p.id)
+            } else {
+                format!("{}.json ({})", p.id, p.label)
+            };
+            format!("{name}: {}", p.why_no_models())
+        }));
+        lines.extend(unread.iter().map(|other| {
+            format!(
+                "Provider files in {}/ are not read; move them to {dir} to use them.",
+                other.join("providers").display()
+            )
+        }));
+        lines.join("\n")
     }
     pub fn higher_is_better(&self, key: &str) -> bool {
         self.benchmarks
@@ -283,6 +345,7 @@ pub(super) fn build(snap: &ConfigStore, exclusive: Option<&str>, config_dir: &Pa
                 label: p.label.clone().unwrap_or_else(|| id.clone()),
                 enabled: p.enabled,
                 discovers: p.discovery().is_some(),
+                models: snap.models().filter(|(pid, ..)| *pid == id).count(),
                 warning: failure.map(|e| e.message.clone()),
                 warning_detail: failure.map(|e| {
                     let kind = serde_json::to_value(e.kind)
@@ -290,14 +353,11 @@ pub(super) fn build(snap: &ConfigStore, exclusive: Option<&str>, config_dir: &Pa
                         .and_then(|v| v.as_str().map(str::to_owned))
                         .unwrap_or_default();
                     let mut parts = vec![kind];
-                    if e.cached {
-                        parts.push("cached".into());
-                        if let Some(t) = chrono::DateTime::from_timestamp(e.retry_at as i64, 0) {
-                            parts.push(format!(
-                                "retry {}",
-                                t.with_timezone(&chrono::Local).format("%H:%M")
-                            ));
-                        }
+                    if let Some(t) = chrono::DateTime::from_timestamp(e.retry_at as i64, 0) {
+                        parts.push(format!(
+                            "retry {}",
+                            t.with_timezone(&chrono::Local).format("%H:%M")
+                        ));
                     }
                     parts.join(" · ")
                 }),
@@ -308,9 +368,7 @@ pub(super) fn build(snap: &ConfigStore, exclusive: Option<&str>, config_dir: &Pa
     for e in snap.errors() {
         let (head, rest) = e.split_once(": ").unwrap_or(("", e));
         let model_warning = snap.model(head).is_some() && rest.starts_with("Warning:");
-        let discovery = snap.discovery_error(head).is_some()
-            || (providers.iter().any(|p| p.id == head && p.discovers)
-                && rest.ends_with("using static models"));
+        let discovery = snap.discovery_error(head).is_some();
         if !model_warning && !discovery {
             errors.push(e.clone());
         }

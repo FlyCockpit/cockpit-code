@@ -21,7 +21,8 @@ use crate::composer::Composer;
 use crate::dialog::{Body, Dialog, DialogOption, Outcome};
 use crate::engine::{
     ApprovalChoice, ApprovalView, Catalog, ContractView, Engine, EventRx, GoalView, LockInfo, Mode,
-    OpenError, QuestionView, ReplayItem, Target as EngineTarget, UiEvent, Usage, alive, fmt_cost,
+    OpenError, ProviderView, QuestionView, ReplayItem, Target as EngineTarget, UiEvent, Usage,
+    alive, fmt_cost,
 };
 use crate::forkchat::ForkChat;
 use crate::list::{self, ListPicker};
@@ -268,6 +269,16 @@ enum Prompt {
     Scope(crate::engine::ScopeView, bool),
 }
 
+/// What the transcript last said about an empty model list.
+#[derive(Default, PartialEq)]
+enum ModelsNotice {
+    #[default]
+    None,
+    Discovering,
+    /// No models, with each provider's discovery failure.
+    Missing(Vec<Option<String>>),
+}
+
 pub struct App {
     /// Errors from background engine calls (scope answers).
     async_errors: (
@@ -276,6 +287,9 @@ pub struct App {
     ),
     /// The backup model serving this turn, if one took over.
     backup_model: Option<String>,
+    models_notice: ModelsNotice,
+    /// The discovery failure last warned about, by provider.
+    discovery_warned: BTreeMap<String, Option<String>>,
     /// The `/resume` filter, kept across its rename/delete dialogs.
     resume_filter: String,
     /// The `@` completion popup.
@@ -477,6 +491,8 @@ impl App {
             async_errors: std::sync::mpsc::channel(),
             backup_model: None,
             resume_filter: String::new(),
+            models_notice: ModelsNotice::None,
+            discovery_warned: BTreeMap::new(),
             mentions: Default::default(),
             search: None,
             links: vec![],
@@ -685,36 +701,19 @@ impl App {
         self.overlay = Overlay::Dialog(Box::new(dialog), DialogPurpose::Guidance(g.id.clone()));
     }
 
-    /// Background discovery finished: new catalog; newly failed providers
-    /// get one notice each.
+    /// Background discovery moved on: new catalog, its notices and an open
+    /// picker.
     fn discovery_updated(&mut self) {
         self.engine.discovery_updated();
-        let old: Vec<(String, Option<String>)> = self
-            .catalog
-            .providers
-            .iter()
-            .map(|p| (p.id.clone(), p.warning.clone()))
-            .collect();
         let old_errors = std::mem::take(&mut self.catalog.errors);
         self.catalog = self.engine.catalog();
-        for p in &self.catalog.providers {
-            if let Some(w) = &p.warning
-                && !old
-                    .iter()
-                    .any(|(id, ow)| *id == p.id && ow.as_ref() == Some(w))
-            {
-                self.transcript.notice(
-                    Level::Warn,
-                    format!("model discovery for {} failed: {w} · static models in use · /model shows details", p.label),
-                );
-            }
-        }
         for e in self.catalog.errors.clone() {
             if !old_errors.contains(&e) {
                 self.transcript
                     .notice(Level::Error, format!("config file skipped: {e}"));
             }
         }
+        self.model_notices();
         if let Overlay::Picker(p) = &mut self.overlay {
             p.discovery_updated(self.engine.discovering(), self.catalog.clone());
         }
@@ -865,26 +864,9 @@ impl App {
                 Err(error) => self.transcript.notice(Level::Error, error),
             }
         }
-        if let Some(result) = self.engine.poll_discovery() {
+        if self.engine.retry_discovery() {
             changed = true;
-            match result {
-                Ok(()) => {
-                    let old = std::mem::take(&mut self.catalog.errors);
-                    self.catalog = self.engine.catalog();
-                    for e in self.catalog.errors.clone() {
-                        if !old.contains(&e) {
-                            self.transcript
-                                .notice(Level::Error, format!("config file skipped: {e}"));
-                        }
-                    }
-                }
-                Err(e) => self
-                    .transcript
-                    .notice(Level::Error, format!("model discovery: {e}")),
-            }
-            if let Overlay::Picker(p) = &mut self.overlay {
-                p.discovery_updated(self.engine.discovering(), self.catalog.clone());
-            }
+            self.discovery_updated();
         }
         if self.poll_goal_action() {
             changed = true;
@@ -1176,6 +1158,7 @@ impl App {
             .engine
             .active_model()
             .unwrap_or_else(|| "no model: set defaultModel or use /model".into());
+        self.catalog = self.engine.catalog();
         self.config_notices();
         self.transcript.notice(
             Level::Info,
@@ -1199,15 +1182,83 @@ impl App {
     }
 
     /// Switch sessions; asks first while background work runs (it is stopped).
-    /// Explain a missing model list and skipped provider/MCP files.
+    /// Explain a missing model list, failed discovery and skipped
+    /// provider/MCP files.
     fn config_notices(&mut self) {
-        if self.catalog.models.is_empty() {
-            let text = self.catalog.no_models();
-            self.transcript.notice(Level::Error, text);
-        }
+        self.models_notice = ModelsNotice::None;
+        self.discovery_warned.clear();
+        self.model_notices();
         for e in self.catalog.errors.clone() {
             self.transcript
                 .notice(Level::Error, format!("config file skipped: {e}"));
+        }
+    }
+
+    /// Say what changed about the model list since the last notice: still
+    /// discovering, arrived, or missing (only once nothing is discovering),
+    /// and one warning per provider whose discovery failed.
+    fn model_notices(&mut self) {
+        let discovering = self.engine.discovering();
+        if discovering.is_empty() && !self.catalog.has_models() {
+            // It may have ended since the catalog was built.
+            self.engine.discovery_updated();
+            self.catalog = self.engine.catalog();
+        }
+        if !self.catalog.has_models() {
+            if discovering.is_empty() {
+                // A retry that fails the same way stays quiet.
+                let providers = self.catalog.providers.iter();
+                let missing = ModelsNotice::Missing(providers.map(|p| p.warning.clone()).collect());
+                if self.models_notice != missing {
+                    self.models_notice = missing;
+                    let text = self.catalog.no_models(&self.engine.unread_configs());
+                    self.transcript.notice(Level::Error, text);
+                }
+            } else if self.models_notice == ModelsNotice::None {
+                self.models_notice = ModelsNotice::Discovering;
+                let labels: Vec<&str> = self
+                    .catalog
+                    .providers
+                    .iter()
+                    .filter(|p| discovering.contains(&p.id))
+                    .map(|p| p.label.as_str())
+                    .collect();
+                self.transcript.notice(
+                    Level::Info,
+                    format!(
+                        "discovering models from {}… /model shows them as they arrive",
+                        labels.join(", ")
+                    ),
+                );
+            }
+            return;
+        }
+        if std::mem::take(&mut self.models_notice) != ModelsNotice::None {
+            self.transcript.notice(
+                Level::Info,
+                format!("{} models available · /model", self.catalog.models.len()),
+            );
+        }
+        for p in self.catalog.providers.iter().filter(|p| p.enabled) {
+            let Some(failure) = p.failure() else {
+                if !discovering.contains(&p.id) {
+                    self.discovery_warned.remove(&p.id);
+                }
+                continue;
+            };
+            // A retry that fails the same way stays quiet.
+            let warned = self
+                .discovery_warned
+                .insert(p.id.clone(), p.warning.clone());
+            if warned != Some(p.warning.clone()) {
+                self.transcript.notice(
+                    Level::Warn,
+                    format!(
+                        "model discovery for {} failed: {failure} · keeping the models known so far · /model shows details",
+                        p.label
+                    ),
+                );
+            }
         }
     }
 
@@ -3755,7 +3806,10 @@ impl App {
             "exclusive" => self.exclusive_command(arg),
             "model" => {
                 self.catalog = self.engine.catalog();
-                if self.catalog.models.is_empty() {
+                // Out-of-date discovery caches refresh in the background.
+                self.engine.discover(false);
+                let discovers = |p: &ProviderView| p.discovers && p.enabled;
+                if self.catalog.models.is_empty() && !self.catalog.providers.iter().any(discovers) {
                     self.config_notices();
                     self.scroll = None;
                     return;
@@ -3777,8 +3831,6 @@ impl App {
                 let catalog = self.catalog.clone();
                 let active = self.engine.active_model();
                 let safety = self.engine.safety_model();
-                // Expired discovery caches refresh in the background.
-                self.engine.discover(false);
                 let picker = Picker::new(
                     catalog,
                     active,
@@ -4976,6 +5028,202 @@ mod tests {
     fn app() -> (TestDir, App) {
         let (dir, engine, rx) = test_support::engine();
         (dir, App::new(engine, rx, None))
+    }
+
+    /// A UI whose one command provider discovers with `script`, its provider
+    /// file merged with `extra`.
+    fn discovering(script: &str, extra: serde_json::Value) -> (TestDir, App) {
+        let (dir, engine, _) = test_support::engine();
+        drop(engine);
+        let dirs = code_config::Directories {
+            config: dir.0.join("config"),
+            data: dir.0.join("data"),
+            cache: dir.0.join("cache"),
+        };
+        std::fs::create_dir_all(dirs.config.join("providers")).unwrap();
+        let mut file = serde_json::json!({"type":"command","label":"Copilot","command":{
+            "argv":["false"],"discover":{"argv":["sh","-c",script]}}});
+        for (key, value) in extra.as_object().unwrap() {
+            file[key] = value.clone();
+        }
+        std::fs::write(dirs.config.join("providers/copilot.json"), file.to_string()).unwrap();
+        let (engine, rx) = test_support::at(dirs, dir.0.clone());
+        (dir, App::new(engine, rx, None))
+    }
+    fn listing(models: &str) -> String {
+        format!("printf '%s' '{{\"protocol\":\"cockpit-code.provider/1\",\"models\":{models}}}'")
+    }
+    fn notices(app: &App) -> Vec<String> {
+        app.transcript
+            .kinds()
+            .filter_map(|k| match k {
+                Kind::Notice(level, text) => Some(match level {
+                    Level::Error => format!("error: {text}"),
+                    Level::Warn => format!("warn: {text}"),
+                    _ => text.clone(),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+    /// Feed engine events until no provider is discovering.
+    async fn discovered(app: &mut App) {
+        let mut events = app.events.take().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            while let Ok(event) = events.try_recv() {
+                app.on_engine_event(Some(event));
+            }
+            if app.engine.discovering().is_empty() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "discovery did not finish");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Its event follows the end of the run.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        while let Ok(event) = events.try_recv() {
+            app.on_engine_event(Some(event));
+        }
+        app.events = Some(events);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_first_discovery_is_no_error_and_fills_the_open_picker() {
+        let (_dir, mut app) = discovering(
+            &format!("sleep 2; {}", listing(r#"{"one":{}}"#)),
+            serde_json::json!({}),
+        );
+        let shown = notices(&app);
+        assert!(
+            shown[0].starts_with("discovering models from Copilot…"),
+            "{shown:?}"
+        );
+        app.command("model", "");
+        assert!(matches!(app.overlay, Overlay::Picker(_)));
+        discovered(&mut app).await;
+        let Overlay::Picker(picker) = &mut app.overlay else {
+            panic!("the picker closed")
+        };
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            matches!(picker.handle_key(enter), picker::Action::Activate(id) if id == "copilot/one")
+        );
+        let shown = notices(&app);
+        assert!(shown.iter().all(|n| !n.starts_with("error")), "{shown:?}");
+        assert!(
+            shown.contains(&"1 models available · /model".to_string()),
+            "{shown:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_first_discovery_is_explained_once_it_ended() {
+        let (_dir, mut app) = discovering("sleep 1; exit 3", serde_json::json!({}));
+        assert!(notices(&app).iter().all(|n| !n.starts_with("error")));
+        discovered(&mut app).await;
+        app.discovery_updated();
+        let errors: Vec<_> = notices(&app)
+            .into_iter()
+            .filter(|n| n.starts_with("error"))
+            .collect();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let text = &errors[0];
+        assert!(
+            text.contains("copilot.json (Copilot): discovery exited unsuccessfully (exit · retry "),
+            "{text}"
+        );
+        assert!(
+            text.contains("`cockpit-code provider discover copilot --refresh`"),
+            "{text}"
+        );
+        assert!(!text.contains("Add a provider file"), "{text}");
+        // The picker still opens, to retry from.
+        app.command("model", "");
+        assert!(matches!(app.overlay, Overlay::Picker(_)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_refresh_keeps_the_stale_list_and_warns_quietly() {
+        let (dir, mut app) = discovering(&listing(r#"{"one":{}}"#), serde_json::json!({}));
+        discovered(&mut app).await;
+        drop(app);
+        let dirs = code_config::Directories {
+            config: dir.0.join("config"),
+            data: dir.0.join("data"),
+            cache: dir.0.join("cache"),
+        };
+        // The same command now fails, and its cached list has expired.
+        let path = dirs.config.join("providers/copilot.json");
+        let mut file: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let cache = dirs.cache.join("discover/copilot.json");
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cache).unwrap()).unwrap();
+        let state = dir.0.join("answer");
+        file["command"]["discover"] = serde_json::json!({"argv":["cat", state], "ttlSecs":1});
+        std::fs::write(&path, file.to_string()).unwrap();
+        doc.as_object_mut().unwrap().remove("commandKey");
+        std::fs::write(&state, doc.to_string()).unwrap();
+        let mut store = code_config::ConfigStore::load(dirs.clone()).unwrap();
+        store.refresh_discovery("copilot").unwrap();
+        std::fs::remove_file(&state).unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let (engine, rx) = test_support::at(dirs, dir.0.clone());
+        let mut app = App::new(engine, rx, None);
+        assert!(app.catalog.get("copilot/one").is_some());
+        discovered(&mut app).await;
+        app.discovery_updated();
+        assert!(app.catalog.get("copilot/one").is_some());
+        let shown: Vec<_> = notices(&app)
+            .into_iter()
+            .filter(|n| n.starts_with("warn") || n.starts_with("error"))
+            .collect();
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert!(
+            shown[0].starts_with(
+                "warn: model discovery for Copilot failed: discovery exited unsuccessfully (exit · retry "
+            ),
+            "{shown:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_disabled_provider_is_named_in_the_missing_models_notice() {
+        let (_dir, app) = discovering(
+            "exit 1",
+            serde_json::json!({"enabled":false,"models":{"m":{}}}),
+        );
+        let shown = notices(&app);
+        assert!(
+            shown[0].starts_with("error: No models available. Provider files found in ")
+                && shown[0].contains(
+                    "\ncopilot.json (Copilot): disabled; set \"enabled\": true in the file to use it"
+                ),
+            "{shown:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_provider_files_says_where_to_add_one() {
+        let (_dir, app) = app();
+        let mut catalog = app.catalog.clone();
+        catalog.config_dir = "/c".into();
+        catalog.config_var = None;
+        assert_eq!(
+            catalog.no_models(&[]),
+            "No models configured. Looked in /c/providers/. Add a provider file there."
+        );
+        catalog.config_var = Some("XDG_CONFIG_HOME");
+        assert_eq!(
+            catalog.no_models(&["/h/.cockpit-code".into()]),
+            "No models configured. Looked in /c/providers/ (XDG_CONFIG_HOME is set). Add a provider file there, or unset the variable to use the default location.\nProvider files in /h/.cockpit-code/providers/ are not read; move them to /c/providers/ to use them."
+        );
+        catalog.errors = vec!["/c/providers/p.json: bad".into()];
+        assert_eq!(
+            catalog.no_models(&[]),
+            "No models available: every provider file in /c/providers/ (XDG_CONFIG_HOME is set) was skipped."
+        );
     }
 
     fn question() -> QuestionView {

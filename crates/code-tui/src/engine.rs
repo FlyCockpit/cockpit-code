@@ -28,7 +28,7 @@ mod terminal;
 mod text;
 mod tree;
 mod views;
-pub use catalog::{Catalog, ModelInfo};
+pub use catalog::{Catalog, ModelInfo, ProviderView};
 use convert::{
     cost_of, guidance_sel, guidance_view, job_view, prune_view, queued_view, scope_view,
     structured_items, totals_view, usage_view, user_wire,
@@ -71,12 +71,6 @@ fn parse_fork(s: &str) -> Result<(String, Option<(u32, usize)>), String> {
     Ok((id.into(), Some((context, line))))
 }
 
-/// A background discovery run: its providers and the reloaded store.
-type Discovery = (
-    BTreeSet<String>,
-    std_mpsc::Receiver<Result<ConfigStore, String>>,
-);
-
 /// Owns the engine session plus a config view for the model catalog.
 pub struct Engine {
     directories: Directories,
@@ -91,8 +85,6 @@ pub struct Engine {
     /// `--model` given with a resume/continue/fork: applied by the UI after
     /// the cache-aware confirmation, not at open.
     pub deferred_model: Option<String>,
-    /// A background discovery run: its providers and the reloaded store.
-    discovery: Option<Discovery>,
     model_selection: Option<std_mpsc::Receiver<Result<String, String>>>,
     /// Opting a switched-to session into private terminals failed.
     pub terminal_issue: Option<String>,
@@ -103,7 +95,6 @@ impl Engine {
     /// falls back to a fresh session and is reported for the UI to show.
     pub fn start(launch: Launch) -> Result<(Self, EventRx, Option<OpenError>), String> {
         let directories = Directories::resolve().map_err(|e| e.to_string())?;
-        let store = ConfigStore::load(directories.clone()).map_err(|e| e.to_string())?;
         let cwd = std::fs::canonicalize(&launch.cwd).unwrap_or(launch.cwd.clone());
         let options = SessionOptions {
             model: launch.model.clone(),
@@ -188,6 +179,10 @@ impl Engine {
                 .join(session.id())
                 .join("assets"),
         );
+        // Loaded only now: a discovery that finished before the subscription
+        // is in its cache, a later one announces itself.
+        let mut store = ConfigStore::load(directories.clone()).map_err(|e| e.to_string())?;
+        store.adopt_failures(&session.configuration());
         // A failed open falls back to a new session, which already got the model.
         let deferred_model = deferred_model.filter(|_| issue.is_none());
 
@@ -200,7 +195,6 @@ impl Engine {
                 pending_mode,
                 retired: vec![],
                 deferred_model,
-                discovery: None,
                 model_selection: None,
                 terminal_issue: terminal_issue
                     .map(|e| format!("private terminals unavailable: {}", e.message)),
@@ -242,6 +236,7 @@ impl Engine {
             let _ = old.shutdown().await;
         }));
         let rx = subscribe(&self.session, self.assets_dir());
+        self.discovery_updated();
         if let Some(e) = terminal_issue {
             self.terminal_issue = Some(format!("private terminals unavailable: {e}"));
         }
@@ -453,14 +448,10 @@ impl Engine {
         self.store.reload_if_changed().err().map(|e| e.to_string())
     }
 
-    /// Start model discovery in the background (`ConfigStore`): expired
-    /// providers and failures due for a retry, or every discovering provider
-    /// when `force` (`/model` Ctrl+R). False when nothing needs it or a run
-    /// is already going.
+    /// Start model discovery in the background: providers that are due, or
+    /// every discovering provider when `force` (`/model` Ctrl+R). False when
+    /// nothing needs it. `UiEvent::DiscoveryUpdated` announces each result.
     pub fn discover(&mut self, force: bool) -> bool {
-        if self.discovery.is_some() {
-            return false;
-        }
         let targets: BTreeSet<String> = if force {
             self.catalog()
                 .providers
@@ -469,24 +460,24 @@ impl Engine {
                 .map(|p| p.id)
                 .collect()
         } else {
-            self.store.discovery_expired()
+            self.store.discovery_due()
         };
-        if targets.is_empty() {
-            return false;
-        }
-        let mut store = self.store.clone();
-        let list = targets.clone();
-        let (tx, rx) = std_mpsc::channel();
-        std::thread::spawn(move || {
-            // One enrichment pass forces exactly these providers;
-            // the others keep their caches.
-            let result = store
-                .refresh_discovery_many(&list)
-                .map_err(|e| e.to_string());
-            let _ = tx.send(result.map(|_| store));
-        });
-        self.discovery = Some((targets, rx));
-        true
+        self.session.discover(&targets, force);
+        !targets.is_empty()
+    }
+
+    /// Run discovery again for failures whose retry time has come; true when
+    /// there were any.
+    pub fn retry_discovery(&mut self) -> bool {
+        let retry = self.store.take_expired_failures();
+        // Forced: a failed ctrl+r may have left a list that is still fresh.
+        self.session.discover(&retry, true);
+        !retry.is_empty()
+    }
+
+    /// Default config directories with provider files that are not read.
+    pub fn unread_configs(&self) -> Vec<PathBuf> {
+        self.directories.unread_configs()
     }
 
     /// Where clipboard images are saved before they are sent; the engine
@@ -495,26 +486,9 @@ impl Engine {
         self.directories.cache.join("attachments")
     }
 
-    /// Providers being discovered now: a `/model` refresh, or the engine's
-    /// own background refresh (its expired providers).
+    /// Providers being discovered now.
     pub fn discovering(&self) -> BTreeSet<String> {
-        match &self.discovery {
-            Some((s, _)) => s.clone(),
-            None if self.session.discovery_running() => self.store.discovery_expired(),
-            None => BTreeSet::new(),
-        }
-    }
-
-    /// A finished discovery run: Some(Ok) after the catalog changed.
-    pub fn poll_discovery(&mut self) -> Option<Result<(), String>> {
-        let (_, rx) = self.discovery.as_ref()?;
-        let result = match rx.try_recv() {
-            Ok(r) => r,
-            Err(std_mpsc::TryRecvError::Empty) => return None,
-            Err(std_mpsc::TryRecvError::Disconnected) => Err("discovery stopped".into()),
-        };
-        self.discovery = None;
-        Some(result.map(|store| self.store = store))
+        self.session.discovering()
     }
 
     /// Ask the engine's usage cache to re-run every provider's usage
@@ -772,9 +746,10 @@ impl Engine {
             .map_err(err)
     }
     /// Background discovery finished: re-read the configuration (it only
-    /// reads static models and fresh discovery caches, never runs commands).
+    /// reads static models and discovery caches, never runs commands).
     pub fn discovery_updated(&mut self) {
-        if let Ok(store) = ConfigStore::load(self.directories.clone()) {
+        if let Ok(mut store) = ConfigStore::load(self.directories.clone()) {
+            store.adopt_failures(&self.session.configuration());
             self.store = store;
         }
     }
@@ -1385,6 +1360,27 @@ pub(crate) mod test_support {
         }
     }
 
+    /// A new session on `directories`, opened like `Engine::start` does.
+    pub(crate) fn at(directories: Directories, cwd: PathBuf) -> (Engine, EventRx) {
+        let store = ConfigStore::load(directories.clone()).unwrap();
+        let session =
+            Session::create(store.clone(), cwd.clone(), SessionOptions::default()).unwrap();
+        let rx = subscribe(&session, cwd.clone());
+        let mut engine = Engine {
+            directories,
+            store,
+            session,
+            cwd,
+            pending_mode: None,
+            retired: vec![],
+            deferred_model: None,
+            model_selection: None,
+            terminal_issue: None,
+        };
+        engine.discovery_updated();
+        (engine, rx)
+    }
+
     pub(crate) fn engine() -> (TestDir, Engine, EventRx) {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
@@ -1407,22 +1403,8 @@ pub(crate) mod test_support {
             r#"{"skillsDirs":[]}"#,
         )
         .unwrap();
-        let store = ConfigStore::load(directories.clone()).unwrap();
-        let session =
-            Session::create(store.clone(), path.clone(), SessionOptions::default()).unwrap();
+        let (engine, _) = at(directories, path.clone());
         let (_, rx) = mpsc::unbounded_channel();
-        let engine = Engine {
-            directories,
-            store,
-            session,
-            cwd: path.clone(),
-            pending_mode: None,
-            retired: vec![],
-            deferred_model: None,
-            discovery: None,
-            model_selection: None,
-            terminal_issue: None,
-        };
         (TestDir(path), engine, rx)
     }
 }

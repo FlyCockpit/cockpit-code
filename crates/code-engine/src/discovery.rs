@@ -3,8 +3,8 @@ use crate::{
     Control, Session, State,
     schema::{EngineError, EngineEvent},
 };
-use code_config::ConfigStore;
-use std::{sync::Arc, time::Duration};
+use code_config::{ConfigStore, discovery::DEADLINE};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) fn pending_model(snapshot: &ConfigStore, id: &str) -> bool {
@@ -22,22 +22,23 @@ impl Session {
     pub fn configuration(&self) -> ConfigStore {
         self.config.lock().unwrap().clone()
     }
-    pub fn discovery_running(&self) -> bool {
-        !self.control.discovery_pending.lock().unwrap().is_empty()
+    /// The providers being discovered now.
+    pub fn discovering(&self) -> BTreeSet<String> {
+        self.control.discovery_pending.lock().unwrap().clone()
     }
-    /// Coalesced, nonblocking refresh; each provider runs independently.
+    /// Refresh every provider whose cached list is missing or out of date;
+    /// fresh ones run nothing.
     pub fn refresh_discovery(&self) {
-        let ids: Vec<_> = self
-            .configuration()
-            .providers()
-            .filter(|(_, p)| p.enabled && p.discovery().is_some())
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in ids {
-            self.control.discover_provider(&id);
+        self.discover(&self.configuration().discovery_due(), false);
+    }
+    /// Coalesced, nonblocking refresh of `providers`, each on its own; with
+    /// `force` even a fresh list or a recent failure runs again.
+    pub fn discover(&self, providers: &BTreeSet<String>, force: bool) {
+        for id in providers {
+            self.control.discover_provider(id, force);
         }
     }
-    /// Wait at most 32 seconds for this model's provider; does not hold state/UI locks.
+    /// Wait a little longer than a discover command may run for this model's provider; does not hold state/UI locks.
     pub async fn await_model(&self, id: &str) -> Result<(), EngineError> {
         self.control
             .await_model(id, &CancellationToken::new())
@@ -51,10 +52,13 @@ impl Session {
     }
 }
 impl Control {
-    fn discover_provider(self: &Arc<Self>, id: &str) {
+    fn discover_provider(self: &Arc<Self>, id: &str, force: bool) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        if !force && self.config.lock().unwrap().discovery_waiting(id) {
+            return;
+        }
         let mut work = self.title_work.lock().unwrap();
         if work.closing || !self.discovery_pending.lock().unwrap().insert(id.into()) {
             return;
@@ -62,12 +66,22 @@ impl Control {
         let id = id.to_owned();
         let control = self.clone();
         let dirs = self.directories.clone();
+        let cancel = work.cancel.clone();
         work.tasks.retain(|t| !t.is_finished());
         work.tasks.push(runtime.spawn(async move {
             let provider_id = id.clone();
             let result = tokio::task::spawn_blocking(move || {
                 let mut store = ConfigStore::load(dirs)?;
-                store.refresh_discovery_provider(&provider_id)?;
+                // Closing the session must not wait for a slow command.
+                let cancelled = || cancel.is_cancelled();
+                store.refresh_discovery_provider(&provider_id, force, &cancelled)?;
+                // The file changed under the command: ask the new one.
+                if store
+                    .discovery_error(&provider_id)
+                    .is_some_and(|e| e.kind == code_config::discovery::DiscoveryErrorKind::Changed)
+                {
+                    store.refresh_discovery_provider(&provider_id, force, &cancelled)?;
+                }
                 Ok::<_, code_config::ConfigError>(store)
             })
             .await;
@@ -96,7 +110,7 @@ impl Control {
             return Ok(());
         }
         let provider = id.split_once('/').unwrap().0;
-        self.discover_provider(provider);
+        self.discover_provider(provider, false);
         let wait = async {
             loop {
                 let changed = self.changed.notified();
@@ -108,11 +122,12 @@ impl Control {
                 changed.await;
             }
         };
+        let limit = DEADLINE + Duration::from_secs(2);
         tokio::select! {
             _ = cancel.cancelled() => return Err(EngineError::cancelled()),
-            result = tokio::time::timeout(Duration::from_secs(32), wait) => {
+            result = tokio::time::timeout(limit, wait) => {
                 if result.is_err() {
-                    return Err(EngineError::bad(format!("model discovery for provider {provider} timed out after 32 seconds while waiting for {id}; retry discovery or configure the model explicitly")));
+                    return Err(EngineError::bad(format!("model discovery for provider {provider} timed out after {} seconds while waiting for {id}; retry discovery or configure the model explicitly", limit.as_secs())));
                 }
             }
         }
