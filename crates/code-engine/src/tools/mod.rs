@@ -507,6 +507,13 @@ impl ToolBox {
             .is_none_or(|output| output.yield_to_question())
     }
     /// The foreground run these tools stream into has moved to the background.
+    /// Runs `work` while the result of this call still reaches the model as its own.
+    pub(crate) fn in_foreground<T>(&self, work: impl FnOnce() -> T) -> Option<T> {
+        match &self.foreground {
+            Some(output) => output.in_foreground(work),
+            None => Some(work()),
+        }
+    }
     pub(crate) fn in_background(&self) -> bool {
         self.foreground
             .as_ref()

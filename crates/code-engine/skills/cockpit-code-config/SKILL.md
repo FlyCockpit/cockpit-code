@@ -96,7 +96,7 @@ LSP defaults auto-detect installed Rust, JS/TS, Python, Go and C/C++ servers onl
 
 Use grep for repository text and code for syntax. `tools.search(query=...)` discovers allowed capabilities.
 
-Core includes native code (19 root / 21 tree child / 15 flat child tools before disables (plus terminal when the interactive frontend opts in)). Graph, context_pack and change_impact are script-only in every profile.
+Core includes native code (19 root / 21 tree child / 15 flat child tools before disables (plus terminal when the interactive frontend opts in)). Graph, context_pack, change_impact, release_asset and open_asset are script-only in every profile.
 
 Monty discovery is `tools.list()` (name and one-line summary of every callable tool, no limit) / `tools.search(query=..., limit=10)` / `tools.describe(name=...)`; `mcp.search/describe` are metadata aliases. File text uses grep(pattern=...), including any configured rename. Discovery never exposes disabled or role-forbidden schemas; a failed MCP server is listed as `(unavailable)` with its error. A script's final value must be None or JSON-compatible: anything else is an error that keeps what the script printed.
 

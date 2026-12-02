@@ -121,7 +121,7 @@ pub(super) fn chat_history(
         match h {
             HistoryEvent::ToolMedia { id, inputs } => {
                 let mut content = vec![
-                    json!({"type":"text","text":format!("Media returned by tool call {id}:")}),
+                    json!({"type":"text","text":crate::attachments::tool_media_text(id, inputs)}),
                 ];
                 content.extend(crate::attachments::media_blocks(
                     ProviderType::OpenaiChat,
@@ -184,7 +184,7 @@ pub(super) fn anthropic_history(
         let (role, blocks) = match h {
             HistoryEvent::ToolMedia { id, inputs } => {
                 let mut content = vec![
-                    json!({"type":"text","text":format!("Media returned by tool call {id}:")}),
+                    json!({"type":"text","text":crate::attachments::tool_media_text(id, inputs)}),
                 ];
                 content.extend(crate::attachments::media_blocks(
                     ProviderType::Anthropic,
@@ -284,7 +284,7 @@ pub(super) fn responses_history(
     for h in history {
         match h {
         HistoryEvent::ToolMedia { id, inputs } => {
-            let mut content = vec![json!({"type":"input_text","text":format!("Media returned by tool call {id}:")})];
+            let mut content = vec![json!({"type":"input_text","text":crate::attachments::tool_media_text(id, inputs)})];
             content.extend(crate::attachments::media_blocks(ProviderType::OpenaiResponses, assets, inputs)?);
             out.push(json!({"role":"user","content":content}));
         },

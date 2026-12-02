@@ -183,6 +183,11 @@ impl Output {
     pub fn is_background(&self) -> bool {
         self.sink.lock().unwrap().job.is_some()
     }
+    /// Runs `work` unless the run moved to the background; until `work` is done it cannot.
+    pub fn in_foreground<T>(&self, work: impl FnOnce() -> T) -> Option<T> {
+        let sink = self.sink.lock().unwrap();
+        sink.job.is_none().then(work)
+    }
     pub async fn backgrounded(&self) {
         loop {
             let changed = self.changed.notified();
@@ -412,6 +417,34 @@ mod tests {
         })
         .await
         .expect("the job did not finish")
+    }
+
+    #[tokio::test]
+    async fn nothing_is_delivered_once_a_run_moved_to_the_background() {
+        let (_temp, session) = session("yolo").await;
+        let call = ToolCall {
+            id: "s".into(),
+            name: "script".into(),
+            arguments: json!({"code":"1"}),
+            complete: true,
+        };
+        let output = Output::new(&call).unwrap();
+        assert_eq!(output.in_foreground(|| 1), Some(1));
+        let control = &session.control;
+        let text = "saved".into();
+        control
+            .commit("root", HistoryEvent::SystemReminder { text })
+            .unwrap();
+        let (cancel, barrier) = Default::default();
+        let job = control
+            .start_job("root", "script", "1".into(), None, cancel, barrier)
+            .unwrap();
+        output.adopt(job.clone()).unwrap();
+        assert_eq!(output.in_foreground(|| 1), None);
+        control
+            .finish_job(&job.id, "done", String::new(), None)
+            .unwrap();
+        session.shutdown().await.unwrap();
     }
 
     #[tokio::test]

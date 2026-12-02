@@ -862,7 +862,7 @@ async fn run(
                 emit(None)?;
                 let started = std::time::Instant::now();
                 let mut details = ToolResultDetails::default();
-                let result = dispatch(
+                let mut result = dispatch(
                     state,
                     &callable,
                     &tool,
@@ -876,15 +876,29 @@ async fn run(
                 .await;
                 details.duration_ms =
                     Some(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
-                emit(Some(ToolResultData {
-                    output: match &result {
-                        Ok(Value::String(text)) => text.clone(),
-                        Ok(v) => v.to_string(),
-                        Err(e) => e.clone(),
-                    },
-                    is_error: result.is_err(),
-                    details,
-                }))?;
+                let record = |result: &Result<Value, String>, details| {
+                    emit(Some(ToolResultData {
+                        output: match result {
+                            Ok(Value::String(text)) => text.clone(),
+                            Ok(v) => v.to_string(),
+                            Err(e) => e.clone(),
+                        },
+                        is_error: result.is_err(),
+                        details,
+                    }))
+                };
+                if details.media.is_empty() {
+                    record(&result, details)?;
+                } else if let Some(recorded) = state
+                    .tools
+                    .in_foreground(|| record(&result, details.clone()))
+                {
+                    recorded?;
+                } else {
+                    result = Err("the script moved to the background, where files cannot reach you; open it again in the foreground".into());
+                    details.media.clear();
+                    record(&result, details)?;
+                }
                 let (r, o, p) = tokio::task::spawn_blocking(move || {
                     let p = runtime.resume(result, &mut output);
                     (runtime, output, p)
@@ -905,6 +919,8 @@ fn drafting_allows(name: &str) -> bool {
         "read"
             | "read_image"
             | "read_video"
+            | "open_asset"
+            | "release_asset"
             | "grep"
             | "glob"
             | "history"
@@ -1177,6 +1193,7 @@ async fn dispatch(
                 | "agents"
                 | "decide"
                 | "decisions"
+                | "release_asset"
         ) {
             state
                 .gate

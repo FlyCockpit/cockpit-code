@@ -23,3 +23,7 @@ An interrupt preserves partial assistant text but discards incomplete tool calls
 
 [report] Only long-running children should call `report(partial=True, text=...)` for useful mid-run progress; short tasks finish with a final answer.
 [compact] Use `compact` to summarize your own context; it preserves your contract, open items and background work.
+
+[script,release_asset] Attached images, audio, video, PDFs and other files are shown with an asset ID. After you have taken what you need from one, release it in `script` with `release_asset(asset=..., note=...)`: the note keeps the details your task needs and stands for the file from the next request on. Keep a file only while you are still comparing or working with it; one you do not release leaves your context after a few user turns, or earlier, with a short description at most.
+[script,open_asset] The files stay saved: bring one back with `open_asset(asset=...)` in `script`.
+[read_image] Read a saved image again, or a crop of it, with `read_image(attachment=...)`.

@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 use std::path::{Component, Path};
 
 pub const MAX_BYTES: u64 = 20 * 1024 * 1024;
+/// All attached and viewed files of one session.
+const MAX_SESSION_BYTES: u64 = 1024 * 1024 * 1024;
 type Result<T> = std::result::Result<T, EngineError>;
 
 pub fn mime_type(name: &str) -> &'static str {
@@ -374,7 +376,21 @@ pub(crate) fn store(
         placeholder: None,
     };
     let mut journal = control.journal.lock().unwrap();
-    let dest = journal.dir.join("assets").join(&attachment.path);
+    let assets = journal.dir.join("assets");
+    let saved: u64 = std::fs::read_dir(&assets)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok()?.metadata().ok())
+        .map(|metadata| metadata.len())
+        // What `generate` made has a limit of its own.
+        .filter(|bytes| *bytes <= MAX_BYTES)
+        .sum();
+    if saved + bytes.len() as u64 > MAX_SESSION_BYTES {
+        return Err(EngineError::bad(
+            "the files saved in this session reached 1 GiB; start a new session",
+        ));
+    }
+    let dest = assets.join(&attachment.path);
     journal
         .with_owner(|| {
             use std::io::Write;
@@ -426,6 +442,69 @@ pub(crate) fn media_blocks(
     Ok(out)
 }
 
+/// `image`, `audio`, `video`, `pdf` or `file`.
+pub(crate) fn type_name(attachment: &Attachment) -> &'static str {
+    HelperModels::key(modality(attachment).as_ref())
+}
+/// Names an attached file and the ID it stays available under.
+fn label(attachment: &Attachment) -> String {
+    format!(
+        "[{} {} is asset {}]",
+        type_name(attachment),
+        attachment.name,
+        attachment.path
+    )
+}
+/// Introduces the media that a tool call returned.
+pub(crate) fn tool_media_text(id: &str, inputs: &[MediaInput]) -> String {
+    let mut text = format!("Media returned by tool call {id}:");
+    for input in inputs {
+        if let MediaInput::Attachment { attachment } = input {
+            text.push('\n');
+            text.push_str(&label(attachment));
+        }
+    }
+    text
+}
+/// The asset `id` names: an attachment in `history` by asset ID or file name, or any file
+/// saved in the session by asset ID, which is all that is left of it after compaction.
+pub(crate) fn find(root: &Path, history: &mut [HistoryEvent], id: &str) -> Result<Attachment> {
+    let mut found = std::collections::BTreeMap::new();
+    for a in history
+        .iter_mut()
+        .flat_map(HistoryEvent::attachments_mut)
+        .filter(|a| a.path == id || a.name == id)
+    {
+        // It may be in the context again.
+        let known = found.entry(a.path.clone()).or_insert_with(|| a.clone());
+        if a.placeholder.is_none() {
+            *known = a.clone();
+        }
+    }
+    if found.len() > 1 {
+        let ids: Vec<_> = found.into_keys().collect();
+        return Err(EngineError::bad(format!(
+            "several assets are named '{id}'; use one of the asset IDs {}",
+            ids.join(", ")
+        )));
+    }
+    if let Some((_, attachment)) = found.pop_first() {
+        return Ok(attachment);
+    }
+    let mut attachment = Attachment {
+        path: id.into(),
+        name: id.into(),
+        mime_type: mime_type(id).into(),
+        placeholder: Some(String::new()),
+    };
+    let bytes = read(Some(root), &attachment)
+        .map_err(|_| EngineError::bad(format!("no asset '{id}' in this context")))?;
+    if let Some(mime) = sniff_media(&bytes) {
+        attachment.mime_type = mime.into();
+    }
+    Ok(attachment)
+}
+
 fn placeholder(input: &MediaInput) -> Option<&str> {
     match input {
         MediaInput::Attachment { attachment } => attachment.placeholder.as_deref(),
@@ -473,8 +552,10 @@ pub(crate) fn expand_tool_media(history: &[HistoryEvent]) -> Vec<HistoryEvent> {
         let mut event = event.clone();
         match &mut event {
             HistoryEvent::User { text, attachments } => attachments.retain(|attachment| {
-                if let Some(placeholder) = &attachment.placeholder {
-                    text.push_str(&format!("\n{placeholder}"));
+                text.push('\n');
+                match &attachment.placeholder {
+                    Some(placeholder) => text.push_str(placeholder),
+                    None => text.push_str(&label(attachment)),
                 }
                 attachment.placeholder.is_none()
             }),

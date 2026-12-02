@@ -63,6 +63,7 @@ mod foreground;
 mod goal_review;
 pub use question_chat::{ForkChatMessage, QuestionFork};
 mod read_only;
+mod release;
 mod repair;
 mod reporting;
 mod request_limits;
@@ -138,6 +139,8 @@ pub(crate) struct Control {
     compact_suggestion: Mutex<Option<(String, bool)>>,
     /// Images whose description was started.
     described: Mutex<std::collections::BTreeSet<String>>,
+    /// Held while a release is checked and recorded.
+    releasing: Mutex<()>,
     /// What helper models reported, by helper and asset path.
     helper_reports: Mutex<std::collections::BTreeMap<(String, String), String>>,
     request_limits: request_limits::RequestLimits,
@@ -847,6 +850,7 @@ impl Session {
             idle: Mutex::default(),
             compact_suggestion: Mutex::default(),
             described: Mutex::default(),
+            releasing: Mutex::default(),
             helper_reports: Mutex::default(),
             request_limits: request_limits::RequestLimits::new(&store.directories()),
             config: config.clone(),
@@ -890,7 +894,7 @@ impl Session {
             let j = control.journal.lock().unwrap();
             j.histories
                 .get("root")
-                .filter(|_| j.requests.contains_key("root"))
+                .filter(|_| j.requests.contains_key("root") && !j.shed_since_request("root"))
                 .and_then(|h| {
                     h.iter().rev().find_map(|e| {
                         if let HistoryEvent::Usage { usage } = e {
@@ -3046,6 +3050,7 @@ async fn run(
         if let Some(focus) = requested_focus {
             Box::pin(compact(state, focus, tx, cancel)).await?;
         }
+        state.apply_releases()?;
         Box::pin(state.read_for(&model, cancel)).await?;
         definitions = state.definitions();
         let revision = state.control.request_limits.revision(&model.id());
@@ -3862,6 +3867,8 @@ fn execute_inner<'a>(
             "read"
                 | "read_image"
                 | "read_video"
+                | "open_asset"
+                | "release_asset"
                 | "grep"
                 | "glob"
                 | "history"
@@ -3946,6 +3953,7 @@ fn execute_inner<'a>(
         }
         state.tools.revise_foreground(&call);
         match call.name.as_str(){
+            "release_asset" => state.release_asset(&call.arguments),
             "terminal" => user_terminal::execute(state, &call, &cancel).await,
             "skill" => skill_commands::read(state, &call.arguments, &cancel, barrier.clone(), tx).await,
             "script" => script::execute(state, &call, &cancel, barrier.clone(), tx).await,
@@ -3987,6 +3995,7 @@ fn execute_inner<'a>(
                 call.name.as_str(),
                 "history"
                     | "criteria"
+                    | "release_asset"
                     | "skill"
                     | "question"
                     | "terminal"
@@ -4119,6 +4128,7 @@ async fn compact(
     let window = model.context_window().unwrap_or(65536);
     model.reserve_output(model.output_reservation().min((window / 8).max(256)));
 
+    state.apply_releases()?;
     // Best effort: what stays unread is named in the new context.
     let read = Box::pin(state.read_for(&model, cancel)).await;
     if cancel.is_cancelled() {

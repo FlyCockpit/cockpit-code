@@ -585,6 +585,10 @@ pub(crate) struct Journal {
     pub decisions: BTreeMap<String, crate::DecisionRecord>,
     /// What images show, by asset path.
     descriptions: BTreeMap<String, String>,
+    /// Agents whose media was dropped since their last request.
+    shed: BTreeSet<String>,
+    /// Per agent, the assets released since its last request, with what stands for them.
+    released: BTreeMap<String, BTreeMap<String, String>>,
     /// When each agent's conversation was last sent.
     used: BTreeMap<String, (String, Option<Duration>)>,
     sequence: u64,
@@ -703,6 +707,8 @@ impl Journal {
             decisions: BTreeMap::new(),
             descriptions: BTreeMap::new(),
             used: BTreeMap::new(),
+            shed: BTreeSet::new(),
+            released: BTreeMap::new(),
             sequence: 0,
             turn_id: None,
             attempt_id: None,
@@ -854,6 +860,8 @@ impl Journal {
                 decisions: BTreeMap::new(),
                 descriptions: BTreeMap::new(),
                 used: BTreeMap::new(),
+                shed: BTreeSet::new(),
+                released: BTreeMap::new(),
                 sequence: 0,
                 turn_id: None,
                 attempt_id: None,
@@ -1247,6 +1255,9 @@ impl Journal {
         let HistoryEvent::Usage { usage } = &envelope.event else {
             return;
         };
+        if usage.kind == "agent" && !usage.partial {
+            self.shed.remove(agent);
+        }
         let agent = match usage.kind.as_str() {
             "agent" => agent,
             // Requests of their own.
@@ -1312,6 +1323,14 @@ impl Journal {
             .max()
             .map(|last| last.elapsed().unwrap_or_default())
     }
+    /// Whether `agent`'s last request no longer tells how large its context is.
+    pub fn shed_since_request(&self, agent: &str) -> bool {
+        self.shed.contains(agent)
+    }
+    /// What `agent` released and no request left out yet.
+    pub fn released(&self, agent: &str) -> BTreeMap<String, String> {
+        self.released.get(agent).cloned().unwrap_or_default()
+    }
     /// What the image at this asset path shows, once described.
     pub fn description(&self, path: &str) -> Option<String> {
         self.descriptions.get(path).cloned()
@@ -1348,6 +1367,16 @@ impl Journal {
             }
             HistoryEvent::MediaDescribed { path, description } => {
                 self.descriptions.insert(path.clone(), description.clone());
+            }
+            HistoryEvent::AssetReleased { path, placeholder } => {
+                let released = self.released.entry(agent.into()).or_default();
+                released.insert(path.clone(), placeholder.clone());
+            }
+            HistoryEvent::MediaShed { placeholders } => {
+                self.shed.insert(agent.into());
+                if let Some(released) = self.released.get_mut(agent) {
+                    released.retain(|path, text| placeholders.get(path) != Some(text));
+                }
             }
             HistoryEvent::ToolCall { call } => {
                 self.last_actions

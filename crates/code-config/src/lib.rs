@@ -1,10 +1,12 @@
 //! User-owned JSON configuration. Resolved connection values are deliberately not serializable.
+mod assets;
 mod default_model;
 pub mod discovery;
 pub mod goal;
 mod helper_models;
 pub mod lsp;
 pub mod tools;
+pub use assets::Assets;
 pub use goal::{GoalConfig, GoalLimits, UsageResume};
 pub use helper_models::HelperModels;
 use serde::{Deserialize, Serialize};
@@ -216,6 +218,8 @@ pub struct Config {
     pub generate: GenerateConfig,
     /// Models that read what the active model cannot.
     pub helper_models: HelperModels,
+    /// How long images and other files stay in the context.
+    pub assets: Assets,
     /// How the `edit` tool matches text.
     pub edit: EditConfig,
     pub lsp: lsp::LspConfig,
@@ -327,6 +331,7 @@ impl Default for Config {
             script: ScriptConfig::default(),
             generate: GenerateConfig::default(),
             helper_models: HelperModels::default(),
+            assets: Assets::default(),
             edit: EditConfig::default(),
             lsp: lsp::LspConfig::default(),
             benchmarks: BTreeMap::new(),
@@ -438,6 +443,7 @@ impl Config {
         }
         validate_web(&self.web)?;
         self.helper_models.validate()?;
+        self.assets.validate()?;
         if self.generate.max_output_bytes == 0 {
             return Err(ConfigError::Invalid(
                 "generate.maxOutputBytes must be positive".into(),
@@ -734,6 +740,8 @@ pub struct ModelConfig {
     #[serde(default)]
     pub fallback: Vec<String>,
     pub lsp: Option<lsp::LspOverrides>,
+    #[serde(default)]
+    pub assets: Assets,
     #[serde(default)]
     pub tools: tools::Settings,
     pub autocompact_at_idle: Option<u64>,
@@ -1109,6 +1117,7 @@ impl Provider {
             return Err(ConfigError::Invalid("timeouts must be positive".into()));
         }
         for model in self.models.values_mut() {
+            model.assets.validate()?;
             model.model_prompt = model.model_prompt.clone().or(self.model_prompt.clone());
             model.model_reminder = model.model_reminder.clone().or(self.model_reminder.clone());
             model.model_reminder_turns = model

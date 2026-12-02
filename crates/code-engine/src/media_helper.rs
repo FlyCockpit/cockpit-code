@@ -410,8 +410,11 @@ printf '%s\n' '{"type":"text","delta":"done"}' '{"type":"done","stopReason":"end
         let sent = requests(&root, "dead");
         assert!(sent.iter().all(|r| !r.contains("a red chart")));
         assert!(sent.last().unwrap().contains("\"attachments\":[{"));
-        // The report is kept for the next candidate that needs it.
-        assert_eq!(requests(&root, "eyes").len(), 1);
+        // The report is kept for the next candidate that needs it; the helper may also have
+        // described the image.
+        let eyes = requests(&root, "eyes");
+        let reports = eyes.iter().filter(|r| r.contains("The other model's task"));
+        assert_eq!(reports.count(), 1);
         session.shutdown().await.unwrap();
     }
 

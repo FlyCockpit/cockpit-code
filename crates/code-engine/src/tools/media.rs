@@ -27,10 +27,18 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
         name: "read_video".into(),
         description: "View a video from exactly one path or http(s) URL using the provider's native video input. Unsupported providers return an error; no frame extraction or silent conversion.".into(),
         schema: json!({"type":"object","properties":{"path":{"type":"string","x-cockpit-kind":"path","x-cockpit-aliases":["file","file_path"]},"url":{"type":"string"}},"additionalProperties":false}),
+    }, ToolDefinition {
+        name: "open_asset".into(),
+        description: "Put a saved image, audio, video, PDF or other file of this session back into your context, as it is. asset is the asset ID it was shown under. Foreground scripts only.".into(),
+        schema: json!({"type":"object","properties":{"asset":{"type":"string"}},"required":["asset"],"additionalProperties":false}),
+    }, ToolDefinition {
+        name: "release_asset".into(),
+        description: "Drop an attached image, audio, video, PDF or other file from your context: from the next request on, your note stands for it. asset is its asset ID, or its file name if only one has it; note keeps every detail the task still needs (at most 4000 characters). The file stays saved.".into(),
+        schema: json!({"type":"object","properties":{"asset":{"type":"string"},"note":{"type":"string"}},"required":["asset","note"],"additionalProperties":false}),
     }]
 }
 pub(crate) fn handles(name: &str) -> bool {
-    matches!(name, "read_image" | "read_video")
+    matches!(name, "read_image" | "read_video" | "open_asset")
 }
 pub(crate) fn filter(
     definitions: &mut Vec<ToolDefinition>,
@@ -72,6 +80,20 @@ pub(crate) async fn execute(
         },
     }
 }
+fn refuse_background(state: &State) -> Result<()> {
+    if state
+        .job_id
+        .as_ref()
+        .and_then(|id| state.control.job_record(id).ok())
+        .is_some_and(|job| job.kind == "script")
+        || (state.script_depth > 0 && state.tools.in_background())
+    {
+        bail!(
+            "media inputs require a foreground tool or foreground script so their payload can reach the model"
+        );
+    }
+    Ok(())
+}
 async fn run(
     state: &State,
     call: &mut ToolCall,
@@ -80,6 +102,39 @@ async fn run(
 ) -> Result<(String, MediaInput)> {
     state.control.check_owner()?;
     let model = state.model()?;
+    let assets = state.control.journal.lock().unwrap().dir.join("assets");
+    if call.name == "open_asset" {
+        refuse_background(state)?;
+        let id = call.arguments["asset"].as_str().context("asset required")?;
+        let mut attachment = attachments::find(&assets, &mut state.history(), id)?;
+        let released = state
+            .control
+            .journal
+            .lock()
+            .unwrap()
+            .released(&state.agent_id);
+        if released.contains_key(&attachment.path) {
+            bail!("you released it since your last request; open it again after your next one");
+        }
+        let op = state.metadata_operation(call.clone(), Some(assets.join(&attachment.path)));
+        state.gate.authorize(&op, cancel).await?;
+        let bytes = attachments::read(Some(&assets), &attachment)?;
+        let kind = attachments::content_modality(&attachment, &bytes);
+        if !attachments::accepts(model.capabilities(), kind.as_ref())
+            && state.store.config().helper_model(kind.as_ref()).is_none()
+        {
+            bail!(
+                "the active model does not accept {} input; set helperModels.{} in config.json to a model that does",
+                attachments::type_name(&attachment),
+                HelperModels::key(kind.as_ref())
+            );
+        }
+        attachment.placeholder = None;
+        return Ok((
+            format!("Attached; attachment: {}", attachment.path),
+            MediaInput::Attachment { attachment },
+        ));
+    }
     let video = call.name == "read_video";
     let kind = if video {
         Modality::Video
@@ -102,17 +157,7 @@ async fn run(
     {
         bail!("this provider has no native video input format; no frames were substituted");
     }
-    if state
-        .job_id
-        .as_ref()
-        .and_then(|id| state.control.job_record(id).ok())
-        .is_some_and(|job| job.kind == "script")
-        || (state.script_depth > 0 && state.tools.in_background())
-    {
-        bail!(
-            "media inputs require a foreground tool or foreground script so their payload can reach the model"
-        );
-    }
+    refuse_background(state)?;
     let args = call.arguments.clone();
     let sources = ["path", "url", "attachment"]
         .into_iter()
@@ -124,7 +169,6 @@ async fn run(
             if video { "" } else { " or attachment" }
         );
     }
-    let assets = state.control.journal.lock().unwrap().dir.join("assets");
     let mut source_attachment = None;
     let mut name = args["path"]
         .as_str()
@@ -134,32 +178,7 @@ async fn run(
     let target = if let Some(raw) = args["path"].as_str() {
         Some(state.tools.resolve_path(raw)?)
     } else if let Some(id) = args["attachment"].as_str() {
-        let mut found = std::collections::BTreeMap::new();
-        for event in state.history() {
-            let attachments = match event {
-                HistoryEvent::User { attachments, .. } => attachments,
-                HistoryEvent::ToolResult { details, .. } => details
-                    .media
-                    .into_iter()
-                    .filter_map(|m| match m {
-                        MediaInput::Attachment { attachment } => Some(attachment),
-                        _ => None,
-                    })
-                    .collect(),
-                _ => vec![],
-            };
-            for a in attachments {
-                if a.path == id || a.name == id {
-                    found.insert(a.path.clone(), a);
-                }
-            }
-        }
-        if found.len() != 1 {
-            bail!(
-                "attachment must identify exactly one attachment in this context; use its asset filename if names collide"
-            );
-        }
-        let attachment = found.into_values().next().unwrap();
+        let attachment = attachments::find(&assets, &mut state.history(), id)?;
         let target = assets.join(&attachment.path);
         if let Some((stem, _)) = attachment.name.rsplit_once('.') {
             name = stem.into();

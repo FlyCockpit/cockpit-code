@@ -188,6 +188,11 @@ pub enum HistoryEvent {
         path: String,
         description: String,
     },
+    /// What the agent wants to stand for an asset from its next request on.
+    AssetReleased {
+        path: String,
+        placeholder: String,
+    },
     /// Media dropped from the context: asset path to the text that stands for it.
     MediaShed {
         placeholders: std::collections::BTreeMap<String, String>,
@@ -724,6 +729,7 @@ pub fn reduce(history: &mut Vec<HistoryEvent>, event: &HistoryEvent) {
         HistoryEvent::AgentRequest { .. }
         | HistoryEvent::CompactionDraftRejected { .. }
         | HistoryEvent::MediaDescribed { .. }
+        | HistoryEvent::AssetReleased { .. }
         | HistoryEvent::SettingChange { .. }
         | HistoryEvent::SettingNoticed { .. } => {}
         HistoryEvent::ThinkingUpdate {

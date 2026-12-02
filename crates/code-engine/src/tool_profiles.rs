@@ -73,7 +73,7 @@ pub(crate) fn native(
         .filter(|tool| {
             !matches!(
                 names.canonical(&tool.name),
-                "graph" | "context_pack" | "change_impact"
+                "graph" | "context_pack" | "change_impact" | "open_asset" | "release_asset"
             ) && (profile == Profile::Full
                 || matches!(
                     names.canonical(&tool.name),

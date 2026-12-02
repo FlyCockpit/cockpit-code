@@ -71,7 +71,7 @@ pub(super) fn history(events: &[HistoryEvent]) -> Value {
                 | HistoryEvent::Compaction { summary: text } =>
                     Some(json!({"kind":"user","text":text,"notice":true})),
                 HistoryEvent::ToolMedia { id, inputs } => Some(json!(HistoryEvent::User {
-                    text: format!("Media returned by tool call {id}:"),
+                    text: crate::attachments::tool_media_text(id, inputs),
                     attachments: inputs
                         .iter()
                         .filter_map(|m| match m {

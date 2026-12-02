@@ -55,6 +55,7 @@ in [config-json.md](config-json.md).
 | `billing` | `usage` \| `subscription` | `usage` | `subscription` without `cost` counts as $0. |
 | `reportedCost` | object | provider's | Overrides the provider's locator. |
 | `benchmarks` | object | `{}` | Benchmark key → number. Register keys in `config.json` `benchmarks`. |
+| `assets.keepTurns` | positive int | config.json `assets.keepTurns` (3) | How many user turns this model keeps images and other files (below). |
 | `compactAt` | number 0..1 | 0.8 | Subagent autocompaction threshold. |
 | `rootCompactSuggestAt` | number (0, 1] | provider's, else 0.75 | Part of the context window at which root is told it may suggest `/compact`; reaching it only suggests (an overflow or idle compaction is separate). Also a provider field. |
 | `fallback` | string[] | `[]` | Ordered `provider/model` backups for the current turn after a network, unavailable or billing error. One that is not allowed, cannot read the inputs or is too small for the context is skipped; a billing error skips its whole provider. |
@@ -102,18 +103,33 @@ placed in a provider with `"type": "openai-responses"` and `"baseUrl": "https://
 
 If unsure, write one model, run `cockpit-code doctor --probe <id>`, and use a suggested type. When several dialects are accepted, prefer the vendor's native one (Messages for Anthropic models, Responses for OpenAI reasoning models) and ask the user if it is unclear.
 
-Media budget: when the images and other media in a request exceed 4 MiB as base64 (or
-what leaves the whole request under 5 MiB), the older ones are replaced for good by a note
-with their name and time. What stays is the newest three if they fit half of that, at least the newest one, and whatever the model has not seen yet. Once the prompt
-cache has expired (no reply for `cacheTtlSecs`; at least an hour with `promptCaching: 1h`),
-also across a resume, half of the budget is enough, and a quarter is kept. A request rejected
-as too large (HTTP 413, or a command provider's `context_overflow`) loses its older media,
-then is compacted, and is sent again in the same turn. The model's lower limit is kept in the
-cache directory (`request-limits/`) until its provider file changes. Compaction keeps no media.
-Images are described in the background for that note (usage kind `describe`, on slots no
-agent needs), with the user's request and the tool call that they were added for: every image
-by `helperModels.image` if the agent may use it, else by the agent's own model once media
-fill half of the budget.
+Files in the context: every image, audio, video, PDF or other file that is attached or that a
+tool returns is saved in the session's directory (readable by you only, 20 MiB each, 1 GiB in
+all, deleted with the session) and shown to the agent with an asset ID. In `script` the
+agent calls `release_asset(asset=..., note=...)` (never asks): from the next request on
+`[<type> <asset ID> released: <note>]` stands for the file. It can bring a file back with
+`open_asset(asset=...)` in a foreground script, or read an image again with
+`read_image(attachment=...)`; both follow
+the permission mode, like reading any file outside the session directory. A file it does
+not release leaves after `assets.keepTurns` user turns, together with those that stayed for
+at least half as many, or when the prompt cache has expired (no reply for `cacheTtlSecs`, at
+least an hour with `promptCaching: 1h`, also across a resume) if its turn is over. Video URLs
+are not saved and stay. A note that stands for a file never changes again.
+
+Media budget: when the media in a request exceed 4 MiB as base64 (or what leaves the whole
+request under 5 MiB), the older ones leave too. What stays is the newest three if they fit
+half of that, at least the newest one, and whatever the model has not seen yet. Once the
+prompt cache has expired, half of the budget is enough, and a quarter is kept. A request
+rejected as too large (HTTP 413, or a command provider's `context_overflow`) loses its older
+media, then is compacted, and is sent again in the same turn. The model's lower limit is kept
+in the cache directory (`request-limits/`) until its provider file changes. Compaction keeps
+no media.
+
+Files that leave unreleased are replaced by their name, time and, if there is one, a
+description made in the background (usage kind `describe`, on slots no agent needs) with the
+user's request and the tool call that the file was added for: for every file by the
+`helperModels` entry of its type if the agent may use it, else by the agent's own model once
+media fill half of the budget. Released files are not described.
 
 Idle compaction (TUI/ACP only, root only): provider defaults and model overrides
 `autocompactAtIdle` (optional positive seconds), `autocompactAtIdleMinPercent`

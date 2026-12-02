@@ -728,12 +728,14 @@ async fn launch_child(
     let fresh = context_decision
         .as_ref()
         .is_some_and(|(mode, _)| mode == "fresh");
+    let shed = control.journal.lock().unwrap().shed_since_request(&id);
     let anchor = control
         .journal
         .lock()
         .unwrap()
         .histories
         .get(&id)
+        .filter(|_| !shed)
         .and_then(|history| {
             history.iter().rev().find_map(|event| {
                 if let HistoryEvent::Usage { usage } = event {
