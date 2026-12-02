@@ -27,7 +27,7 @@ Cockpit Code (`cockpit-code`) is a coding agent you can use in three ways. You c
 - **MCP**: connect Model Context Protocol servers over `stdio`, `http` or `sse`.
 - **LSP**: navigation and post-edit diagnostics use the language servers you already have installed for Rust, JS/TS, Python, Go and C/C++. cockpit-code never downloads servers, and you can override or add servers in config.
 - **Sessions**: every session is saved to disk. Resume one with `--resume <id>` or `--continue`, fork it with `--fork <id>[@point]`, and list them with `cockpit-code sessions`. Compact or prune long histories from the TUI or the CLI.
-- **Shell and jobs**: commands run in pipes or a PTY. Long-running commands become background jobs that you and the agent can inspect, send input to or kill.
+- **Shell and jobs**: commands run in pipes or a PTY. Commands still running after 15 seconds (adjustable per call) become background jobs that you and the agent can inspect, send input to or kill.
 - **User terminals**: in the TUI, an agent can hand you a private terminal in a right-hand sidebar, for example to log in or type a password. Press `ctrl+]` to type in it and use `/terminal` to show or hide it. You decide what output, if any, the agent sees.
 - **Extras**: web search and fetch (Firecrawl or TinyFish), a sandboxed Python `script` tool for multi-step tool calls, skills from `~/.agents/skills`, file attachments such as images and PDFs (`--attach` in headless mode), vim keys, and themes.
 

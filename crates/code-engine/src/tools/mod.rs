@@ -342,6 +342,10 @@ impl ToolBox {
             foreground.launched_child(id);
         }
     }
+    /// `id` is the foreground run itself, not a call nested in it.
+    fn owns_foreground(&self, id: &str) -> bool {
+        self.foreground.as_ref().is_some_and(|f| f.owns(id))
+    }
     /// The foreground run these tools stream into has moved to the background.
     pub(crate) fn in_background(&self) -> bool {
         self.foreground
@@ -495,8 +499,8 @@ impl ToolBox {
             ),
             def(
                 "bash",
-                "Run OS commands/processes; script orchestrates harness calls/discovery. Fresh sh -c; optional cwd resolves against your agent cwd. Scope and permission rules are unchanged; no shell state persists. Default timeout 120s, allowed 1–600s; output previews compressed. Large output is saved to a session file for read/grep. tty:true uses a PTY; otherwise pipes. yieldMs (0–30000; tty default 1000) returns output so far and jobId when still running. background:true yields immediately. These jobs have no timeout and end with you; jobs.input(jobId,chars) sends input, empty chars polls; jobs output/wait/kill collects them.",
-                json!({"command":{"type":"string","x-cockpit-aliases":["cmd"]},"timeout_secs":{"type":"integer","minimum":1,"maximum":600,"x-cockpit-aliases":["timeoutSecs"]},"background":{"type":"boolean"},"tty":{"type":"boolean"},"yieldMs":{"type":"integer","minimum":0,"maximum":30000},"cwd":{"type":"string","description":"Working directory, absolute or relative to agent cwd; default agent cwd"}}),
+                "Run OS commands/processes; script orchestrates harness calls/discovery. Fresh sh -c; optional cwd resolves against your agent cwd. Scope and permission rules are unchanged; no shell state persists. Output previews compressed. Large output is saved to a session file for read/grep. A command still running after yieldMs (0–600000 ms; default 15000, tty 1000) continues as a background job: you get its jobId and output so far. background:true does so at once. In script, bash without yieldMs/tty/background waits for the end. timeout_secs (1–600) is a hard kill limit from the start that also applies to background jobs; default none, or 120 when script waits for the end. Jobs end with you; jobs wait/output/kill collects them. tty:true uses a PTY; jobs.input(jobId,chars) sends input to tty/background jobs (in script also yieldMs ones), empty chars polls.",
+                json!({"command":{"type":"string","x-cockpit-aliases":["cmd"]},"timeout_secs":{"type":"integer","minimum":1,"maximum":600,"x-cockpit-aliases":["timeoutSecs"]},"background":{"type":"boolean"},"tty":{"type":"boolean"},"yieldMs":{"type":"integer","minimum":0,"maximum":600000},"cwd":{"type":"string","description":"Working directory, absolute or relative to agent cwd; default agent cwd"}}),
                 json!(["command"]),
             ),
             def(
@@ -602,6 +606,9 @@ impl ToolBox {
             if cancel.is_cancelled() {
                 bail!("cancelled");
             }
+            if call.name == "bash" {
+                BashLimits::new(&call.arguments)?;
+            }
             let mut prepared =
                 PreparedOperation::metadata(call, self.cwd.clone(), self.target(&canonical)?);
             prepared.agent_id = self.agent_id.clone();
@@ -700,7 +707,8 @@ impl ToolBox {
                 "bash" => {
                     if prepared.call.arguments["background"] == true
                         || prepared.call.arguments["tty"] == true
-                        || prepared.call.arguments.get("yieldMs").is_some()
+                        || (prepared.call.arguments["yieldMs"].is_u64()
+                            && !self.owns_foreground(&prepared.call.id))
                     {
                         self.interactive_bash(&prepared.call, &cancel).await
                     } else {
@@ -1215,6 +1223,11 @@ impl ToolBox {
             .control
             .upgrade()
             .context("interactive commands require a session")?;
+        let wait = if call.arguments["background"] == true {
+            0
+        } else {
+            BashLimits::new(&call.arguments)?.wait_ms(1000)
+        };
         let token = CancellationToken::new();
         let job = control.start_job(
             &self.agent_id,
@@ -1245,14 +1258,6 @@ impl ToolBox {
             let report = result.unwrap_or_else(|e| format!("Error: {e:#}"));
             let _ = owner.finish_job(&runner.id, status, report, None);
         }));
-        let wait = if call.arguments["background"] == true {
-            0
-        } else {
-            call.arguments["yieldMs"]
-                .as_u64()
-                .unwrap_or(1000)
-                .min(30000)
-        };
         Ok(control.wait_job_yield(&job.id, wait, cancel).await?)
     }
     async fn run_bash(
@@ -1282,7 +1287,9 @@ impl ToolBox {
             }
             let _ = control;
         }
-        let secs = args["timeout_secs"].as_u64().unwrap_or(120).clamp(1, 600);
+        let limits = BashLimits::new(args)?;
+        let own_run = self.owns_foreground(call_id);
+        let waits = job.is_none() && !own_run;
         let mut cmd = Command::new("sh");
         cmd.arg("-c")
             .arg(command)
@@ -1303,6 +1310,9 @@ impl ToolBox {
         };
         let mut child = cmd.spawn().context("start sh")?;
         let guard = ProcessGroup::new(child.id().context("missing child pid")? as i32);
+        if own_run && let Some(foreground) = &self.foreground {
+            foreground.started(Duration::from_millis(limits.wait_ms(BASH_YIELD_MS)));
+        }
         // Drain every raw byte to disk before bounded preview capture/compression.
         let spool = if job.is_none() {
             Some(Arc::new(Mutex::new(tempfile::tempfile()?)))
@@ -1363,15 +1373,28 @@ impl ToolBox {
             self.foreground.clone(),
             spool.clone(),
         ));
+        // One deadline from the start, also during the grace after an interrupt.
+        let expired = limits.expired(waits, self.foreground.as_deref());
+        tokio::pin!(expired);
         let (status, reason) = tokio::select! {
             status = child.wait() => (status?,None),
-            _ = cancel.cancelled() => { guard.signal(libc::SIGINT); let status = match tokio::time::timeout(Duration::from_secs(5),child.wait()).await { Ok(s) => s?, Err(_) => {guard.signal(libc::SIGKILL);child.wait().await?} }; (status,Some("cancelled")) },
-            _ = async { if job.is_none() { if let Some(foreground) = &self.foreground {
-                    tokio::select! { _ = foreground.backgrounded() => std::future::pending::<()>().await, _ = tokio::time::sleep(Duration::from_secs(secs)) => {} }
-                } else { tokio::time::sleep(Duration::from_secs(secs)).await; } } else { std::future::pending::<()>().await; } } => { guard.signal(libc::SIGINT); let status = match tokio::time::timeout(Duration::from_secs(5),child.wait()).await { Ok(s) => s?, Err(_) => {guard.signal(libc::SIGKILL);child.wait().await?} }; (status,Some("timed out")) },
+            _ = cancel.cancelled() => {
+                guard.signal(libc::SIGINT);
+                let interrupted = tokio::select! {
+                    status = child.wait() => Some(status?),
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => None,
+                    _ = &mut expired => None,
+                };
+                let status = match interrupted {
+                    Some(status) => status,
+                    None => { guard.signal(libc::SIGKILL); child.wait().await? }
+                };
+                (status,Some("cancelled"))
+            },
+            _ = &mut expired => { guard.signal(libc::SIGKILL); (child.wait().await?,Some("timed out")) },
         };
         if let Some(job) = &job {
-            job.input.lock().await.take();
+            job.close_input().await;
             if let Some(control) = self.control.upgrade()
                 && let Some(info) = control.terminals.infos.lock().unwrap().get_mut(&job.id)
             {
@@ -1486,6 +1509,48 @@ impl ToolBox {
         } else {
             bail!("{output}")
         }
+    }
+}
+/// How long a direct bash call waits before its command moves to the background.
+const BASH_YIELD_MS: u64 = 15_000;
+/// How long a bash call waits for its command and how long that may run.
+/// Script calls are not schema-checked, so the ranges are enforced here.
+struct BashLimits {
+    yield_ms: Option<u64>,
+    timeout: Option<Duration>,
+}
+impl BashLimits {
+    fn new(args: &Value) -> Result<Self> {
+        let limit = |key: &str, min: u64, max: u64| match &args[key] {
+            Value::Null => Ok(None),
+            value => value
+                .as_u64()
+                .filter(|n| (min..=max).contains(n))
+                .map(Some)
+                .with_context(|| format!("{key} must be an integer from {min} to {max}")),
+        };
+        Ok(Self {
+            yield_ms: limit("yieldMs", 0, 600_000)?,
+            timeout: limit("timeout_secs", 1, 600)?.map(Duration::from_secs),
+        })
+    }
+    /// Resolves when the command must be killed: at `timeout_secs`, whether or not
+    /// it runs in the background, else after 120 s in a call that waits for the
+    /// end. That default ends when the script around it moves to the background.
+    async fn expired(&self, waits: bool, foreground: Option<&crate::foreground::Output>) {
+        let default = tokio::time::sleep(Duration::from_secs(120));
+        match (self.timeout, foreground) {
+            (Some(limit), _) => tokio::time::sleep(limit).await,
+            (None, _) if !waits => std::future::pending().await,
+            (None, None) => default.await,
+            (None, Some(foreground)) => tokio::select! {
+                _ = foreground.backgrounded() => std::future::pending().await,
+                _ = default => {}
+            },
+        }
+    }
+    fn wait_ms(&self, default: u64) -> u64 {
+        self.yield_ms.unwrap_or(default)
     }
 }
 fn field<'a>(args: &'a Value, key: &str) -> Result<&'a str> {

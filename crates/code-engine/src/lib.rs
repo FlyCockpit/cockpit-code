@@ -3499,8 +3499,7 @@ fn execute<'a>(
         let mut output = if state.script_depth == 0
             && matches!(call.name.as_str(), "bash" | "task" | "script")
             && call.arguments["background"] != true
-            && !(call.name == "bash"
-                && (call.arguments["tty"] == true || call.arguments.get("yieldMs").is_some()))
+            && !(call.name == "bash" && call.arguments["tty"] == true)
         {
             foreground::execute(state, call, cancel, barrier).await
         } else {

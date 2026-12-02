@@ -21,6 +21,7 @@ pub(crate) struct Output {
     changed: tokio::sync::Notify,
     child: Mutex<Option<String>>,
     canonical: Mutex<Option<ToolCall>>,
+    yield_at: Mutex<Option<Instant>>,
 }
 impl Output {
     fn new(call: &ToolCall) -> std::io::Result<Self> {
@@ -32,6 +33,7 @@ impl Output {
             changed: tokio::sync::Notify::new(),
             child: Mutex::default(),
             canonical: Mutex::default(),
+            yield_at: Mutex::default(),
         };
         *output.canonical.lock().unwrap() = Some(call.clone());
         Ok(output)
@@ -45,6 +47,20 @@ impl Output {
         {
             *canonical = Some(call.clone());
         }
+    }
+    /// Whether `id` is this run's own call, not one a script in it makes.
+    pub fn owns(&self, id: &str) -> bool {
+        self.canonical
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|call| call.id == id)
+    }
+    /// This run's own command has started: it moves to the background if it is
+    /// still running after `wait`. Time spent on approval does not count.
+    pub fn started(&self, wait: std::time::Duration) {
+        *self.yield_at.lock().unwrap() = Instant::now().checked_add(wait);
+        self.changed.notify_waiters();
     }
     /// A foreground `task` run remembers the child agent it launched.
     pub fn launched_child(&self, id: &str) {
@@ -103,6 +119,25 @@ impl Output {
         sink.job = Some(job);
         self.changed.notify_waiters();
         Ok(())
+    }
+    fn yield_passed(&self) -> bool {
+        self.yield_at
+            .lock()
+            .unwrap()
+            .is_some_and(|at| at <= Instant::now())
+    }
+    /// Waits until the command has started and its wait is over.
+    async fn yield_due(&self) {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let at = *self.yield_at.lock().unwrap();
+            match at {
+                Some(at) => return tokio::time::sleep_until(at).await,
+                None => changed.await,
+            }
+        }
     }
     pub fn is_background(&self) -> bool {
         self.sink.lock().unwrap().job.is_some()
@@ -166,9 +201,15 @@ pub(crate) async fn execute(
             .control
             .background_deadline(&state.agent_id, started, &config);
         let due = async {
-            match deadline {
-                Some((at, _)) => tokio::time::sleep_until(at).await,
-                None => std::future::pending().await,
+            let steered = async {
+                match deadline {
+                    Some((at, _)) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                _ = steered => {},
+                _ = output.yield_due() => {},
             }
         };
         tokio::select! {
@@ -183,8 +224,8 @@ pub(crate) async fn execute(
             _ = &mut changed => {},
             _ = due => {
                 // Recheck after timer wake: edit, cancellation and reclassification can withdraw it.
-                let Some((at, reason)) = state.control.background_deadline(&state.agent_id, started, &config) else { continue; };
-                if at > Instant::now() { continue; }
+                let steer = state.control.background_deadline(&state.agent_id, started, &config).filter(|(at, _)| *at <= Instant::now());
+                let Some(reason) = steer.map(|(_, reason)| reason).or_else(|| output.yield_passed().then_some("still running")) else { continue; };
                 let (mut canonical, job) = match output.start_job(&call, |canonical, command, child| state.control.start_job(&state.agent_id, &canonical.name, command, child, token.clone(), barrier.clone())) {
                     Ok(started) => started,
                     Err(error) => { barrier.revoke(); token.cancel(); let _ = worker.await; let _ = relay.await; return failure(call, error); }
@@ -211,6 +252,7 @@ pub(crate) async fn execute(
                 state.control.emit_for(&state.agent_id, EngineEvent::MovedToBackground {call_id: call.id, job_id: job.id.clone(), reason: reason.into()});
                 let control = state.control.clone();
                 let runner = job.clone();
+                let streamed = canonical.name == "bash";
                 *job.task.lock().await = Some(tokio::spawn(async move {
                     let result = worker.await;
                     let _ = relay.await;
@@ -218,11 +260,311 @@ pub(crate) async fn execute(
                     let task_status = serde_json::from_str::<serde_json::Value>(&report).ok().and_then(|v| v["status"].as_str().map(str::to_owned));
                     let status = if token.is_cancelled() || task_status.as_deref() == Some("killed") {"killed"} else if error || task_status.as_deref() == Some("failed") {"failed"} else {"done"};
                     let transcript = serde_json::from_str::<serde_json::Value>(&report).ok().and_then(|v| v["transcript"].as_str().map(str::to_owned));
-                    let _ = runner.append(report.as_bytes());
+                    // A bash command's raw output is already in the job's file.
+                    if !streamed { let _ = runner.append(report.as_bytes()); }
                     let _ = control.finish_job(&runner.id, status, report, transcript);
                 }));
-                return ToolOutput { details: Default::default(),canonical_call: canonical, output: serde_json::json!({"jobId": job.id, "status":"running"}).to_string(), is_error: false};
+                let output = if canonical.name == "bash" {
+                    job.set_input(crate::jobs::Input::Closed).await;
+                    state.control.yielded_output(&job.id)
+                } else {
+                    Ok(serde_json::json!({"jobId": job.id, "status":"running"}).to_string())
+                };
+                return match output {
+                    Ok(output) => ToolOutput { details: Default::default(), canonical_call: canonical, output, is_error: false },
+                    Err(error) => failure(canonical, error),
+                };
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    async fn session(mode: &str) -> (tempfile::TempDir, crate::Session) {
+        let (temp, store) = crate::test_support::store(json!({"permissions":{"mode":mode}}));
+        let session =
+            crate::Session::create(store, temp.path().to_owned(), Default::default()).unwrap();
+        (temp, session)
+    }
+    async fn run(state: &State, name: &str, arguments: Value) -> ToolOutput {
+        let call = ToolCall {
+            id: "call-1".into(),
+            name: name.into(),
+            arguments,
+            complete: true,
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        crate::execute(state, call, CancellationToken::new(), Arc::default(), &tx).await
+    }
+    fn result(output: &ToolOutput) -> Value {
+        assert!(!output.is_error, "{}", output.output);
+        serde_json::from_str(&output.output).unwrap()
+    }
+    async fn finished(session: &crate::Session, id: &str) -> JobRecord {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let changed = session.control.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                let job = session.control.job_record(id).unwrap();
+                if !job.running() {
+                    return job;
+                }
+                changed.await;
+            }
+        })
+        .await
+        .expect("the job did not finish")
+    }
+
+    #[tokio::test]
+    async fn a_command_still_running_after_yield_ms_becomes_a_job() {
+        let (temp, session) = session("yolo").await;
+        let state = session.state.lock().await;
+        let output = run(
+            &state,
+            "bash",
+            json!({"command":"echo first; while [ ! -e go ]; do sleep 0.02; done; echo second","yieldMs":1000}),
+        )
+        .await;
+        assert_eq!(output.canonical_call.arguments["background"], true);
+        let value = result(&output);
+        assert_eq!(value["status"], "running");
+        assert_eq!(value["output"], "first\n");
+        let note = value["note"].as_str().unwrap();
+        for action in ["jobs wait", "jobs output", "jobs kill"] {
+            assert!(note.contains(action), "{note}");
+        }
+        assert_eq!(note.lines().count(), 1);
+        let id = value["jobId"].as_str().unwrap();
+        // It was started without stdin, so input is refused instead of waiting.
+        let error = session
+            .control
+            .write_job_input(Some("root"), id, "x")
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("without input"), "{}", error.message);
+        std::fs::write(temp.path().join("go"), "").unwrap();
+        let job = finished(&session, id).await;
+        assert_eq!(job.status, "done");
+        assert!(job.report.unwrap().starts_with("exit: 0\n"));
+        let page: Value =
+            serde_json::from_str(&session.control.jobs_output(id, 0, 8192).unwrap()).unwrap();
+        assert_eq!(page["output"], "first\nsecond\n");
+        drop(state);
+        session.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_command_that_ends_before_the_yield_returns_its_plain_result() {
+        let (_temp, session) = session("yolo").await;
+        let state = session.state.lock().await;
+        for arguments in [
+            json!({"command":"echo done"}),
+            json!({"command":"echo done; cat","yieldMs":600000}),
+        ] {
+            let output = run(&state, "bash", arguments).await;
+            assert!(
+                output.output.starts_with("exit: 0\nstdout:\ndone"),
+                "{}",
+                output.output
+            );
+        }
+        assert!(session.jobs().is_empty());
+        drop(state);
+        session.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_default_yield_is_fifteen_seconds_from_the_start() {
+        let (_temp, session) = session("yolo").await;
+        let state = session.state.lock().await;
+        let call = ToolCall {
+            id: "call-1".into(),
+            name: "bash".into(),
+            arguments: json!({"command":"true"}),
+            complete: true,
+        };
+        let output = Arc::new(Output::new(&call).unwrap());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let before = Instant::now();
+        let result = state
+            .tools
+            .for_foreground(output.clone())
+            .execute(call, CancellationToken::new(), Arc::default(), &tx)
+            .await;
+        assert!(!result.is_error, "{}", result.output);
+        let wait = std::time::Duration::from_secs(15);
+        let at = output.yield_at.lock().unwrap().unwrap();
+        assert!(at >= before + wait && at <= Instant::now() + wait);
+        drop(state);
+        session.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn timeout_secs_kills_background_commands_too() {
+        let (_temp, session) = session("yolo").await;
+        let state = session.state.lock().await;
+        for arguments in [
+            json!({"command":"sleep 60","yieldMs":0,"timeout_secs":1}),
+            json!({"command":"sleep 60","background":true,"timeout_secs":1}),
+        ] {
+            let value = result(&run(&state, "bash", arguments).await);
+            assert_eq!(value["status"], "running");
+            let job = finished(&session, value["jobId"].as_str().unwrap()).await;
+            assert_eq!(job.status, "failed");
+            assert!(job.report.unwrap().contains("(timed out)"));
+        }
+        drop(state);
+        session.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn timeout_secs_leaves_no_time_to_a_command_that_ignores_interrupts() {
+        let (temp, session) = session("yolo").await;
+        let state = session.state.lock().await;
+        let value = result(
+            &run(
+                &state,
+                "bash",
+                json!({"command":"trap '' INT; sleep 2; touch late","yieldMs":0,"timeout_secs":1}),
+            )
+            .await,
+        );
+        let job = finished(&session, value["jobId"].as_str().unwrap()).await;
+        assert_eq!(job.status, "failed");
+        // An interrupt's grace does not outlast the deadline either.
+        let value = result(
+            &run(
+                &state,
+                "bash",
+                json!({"command":"trap '' INT; touch ready; sleep 2; touch late","background":true,"timeout_secs":1}),
+            )
+            .await,
+        );
+        while !temp.path().join("ready").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let id = value["jobId"].as_str().unwrap();
+        session.control.kill_job("root", id).await.unwrap();
+        assert_eq!(finished(&session, id).await.status, "killed");
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert!(!temp.path().join("late").exists());
+        drop(state);
+        session.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn timeout_secs_ends_a_job_with_blocked_input() {
+        let (_temp, session) = session("yolo").await;
+        let state = session.state.lock().await;
+        // The child ignores SIGINT and never reads, so the write fills the pipe.
+        let value = result(
+            &run(
+                &state,
+                "bash",
+                json!({"command":"(trap '' INT; sleep 60) & wait","background":true,"timeout_secs":1}),
+            )
+            .await,
+        );
+        let id = value["jobId"].as_str().unwrap();
+        let chars = "x".repeat(64 * 1024);
+        let write = async {
+            for _ in 0..3 {
+                session
+                    .control
+                    .write_job_input(Some("root"), id, &chars)
+                    .await?;
+            }
+            Ok::<(), EngineError>(())
+        };
+        let (written, job) = tokio::join!(write, finished(&session, id));
+        assert!(written.is_err());
+        assert_eq!(job.status, "failed");
+        assert!(job.report.unwrap().contains("(timed out)"));
+        drop(state);
+        session.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bash_limits_out_of_range_are_refused() {
+        let (_temp, session) = session("yolo").await;
+        let state = session.state.lock().await;
+        for (key, value) in [
+            ("yieldMs", json!(600_001)),
+            ("yieldMs", json!(-1)),
+            ("timeout_secs", json!(0)),
+            ("timeout_secs", json!(601)),
+        ] {
+            let mut arguments = json!({"command":"true","tty":true});
+            arguments[key] = value;
+            let output = run(&state, "bash", arguments).await;
+            assert!(
+                output.is_error && output.output.contains(key),
+                "{}",
+                output.output
+            );
+        }
+        assert!(session.jobs().is_empty());
+        drop(state);
+        session.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn script_bash_waits_for_the_end_unless_it_asks_to_yield() {
+        let (temp, session) = session("yolo").await;
+        let state = session.state.lock().await;
+        let output = run(
+            &state,
+            "script",
+            json!({"code":"[bash(command='echo end'), bash(command='while [ ! -e go ]; do sleep 0.02; done', yieldMs=0)]"}),
+        )
+        .await;
+        assert!(!output.is_error, "{}", output.output);
+        assert!(output.output.contains("exit: 0"), "{}", output.output);
+        let jobs = session.jobs();
+        let job = jobs.iter().find(|j| j.kind == "bash").unwrap();
+        assert!(job.running());
+        std::fs::write(temp.path().join("go"), "").unwrap();
+        assert_eq!(finished(&session, &job.id).await.status, "done");
+        drop(state);
+        session.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn waiting_for_approval_does_not_count_towards_the_yield() {
+        let (temp, session) = session("manual").await;
+        let mut events = session.subscribe();
+        let state = session.state.lock().await;
+        let mut call = Box::pin(run(
+            &state,
+            "bash",
+            json!({"command":"touch made; while [ ! -e go ]; do sleep 0.02; done","yieldMs":0}),
+        ));
+        let id = loop {
+            tokio::select! {
+                output = &mut call => panic!("returned before approval: {}", output.output),
+                event = events.recv() => if let Some(EngineEvent::ApprovalRequest { request }) = event { break request.id },
+            }
+        };
+        tokio::select! {
+            output = &mut call => panic!("returned before approval: {}", output.output),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(300)) => {}
+        }
+        assert!(session.jobs().is_empty());
+        session
+            .respond_approval(&id, ApprovalDecision::Once)
+            .unwrap();
+        let value = result(&call.as_mut().await);
+        drop(call);
+        assert_eq!(value["status"], "running");
+        std::fs::write(temp.path().join("go"), "").unwrap();
+        finished(&session, value["jobId"].as_str().unwrap()).await;
+        drop(state);
+        session.shutdown().await.unwrap();
     }
 }

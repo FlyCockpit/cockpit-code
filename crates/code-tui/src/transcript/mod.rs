@@ -763,7 +763,7 @@ impl Transcript {
             self.tool_end(&call.id, r.output, r.is_error, r.details);
         }
     }
-    /// A steer (or an interrupt) moved foreground call `id` to the
+    /// A steer, an interrupt or a bash wait moved foreground call `id` to the
     /// background as job `job`: from here on it is a background job
     /// row, as if it had been started with `background: true`.
     pub fn moved_to_background(&mut self, id: &str, job: &str, reason: &str) {

@@ -24,6 +24,7 @@ pub(crate) struct JobHandle {
     pub(crate) task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub(crate) input: tokio::sync::Mutex<Option<Input>>,
     input_ready: tokio::sync::Notify,
+    input_closed: CancellationToken,
     read_cursor: Mutex<u64>,
     pub(crate) terminal_tx:
         Mutex<Option<tokio::sync::broadcast::Sender<crate::terminals::TerminalEvent>>>,
@@ -31,11 +32,18 @@ pub(crate) struct JobHandle {
 pub(crate) enum Input {
     Pty(Arc<crate::pty::Pty>),
     Pipe(tokio::process::ChildStdin),
+    /// Started without an input to write to.
+    Closed,
 }
 impl JobHandle {
     pub async fn set_input(&self, input: Input) {
         *self.input.lock().await = Some(input);
         self.input_ready.notify_waiters();
+    }
+    /// Ends a write the command never reads, so its job can finish.
+    pub async fn close_input(&self) {
+        self.input_closed.cancel();
+        self.input.lock().await.take();
     }
     pub fn append(&self, bytes: &[u8]) -> std::io::Result<()> {
         let mut output = self.output.lock().unwrap();
@@ -112,6 +120,7 @@ impl Control {
             task: tokio::sync::Mutex::new(None),
             input: tokio::sync::Mutex::new(None),
             input_ready: tokio::sync::Notify::new(),
+            input_closed: CancellationToken::new(),
             read_cursor: Mutex::new(0),
             terminal_tx: Mutex::new(None),
         });
@@ -393,9 +402,11 @@ impl Control {
             if let Some(input) = input.as_mut() {
                 return tokio::select! {
                     _ = job.cancel.cancelled() => Err(EngineError::cancelled()),
+                    _ = job.input_closed.cancelled() => Err(EngineError::bad("job has finished")),
                     result = async { match input {
                         Input::Pty(pty) => pty.write(chars.as_bytes()).await,
                         Input::Pipe(pipe) => pipe.write_all(chars.as_bytes()).await,
+                        Input::Closed => Err(std::io::Error::other("this command was started without input; start it with tty:true or background:true to send some")),
                     } } => result.map_err(|e| EngineError::bad(e.to_string())),
                 };
             }
@@ -421,6 +432,20 @@ impl Control {
         *cursor = page["nextOffset"].as_u64().unwrap_or(*cursor);
         Ok(result)
     }
+    /// What a yielding bash call returns: the output so far and, while the
+    /// command still runs, how to follow it.
+    pub(crate) fn yielded_output(&self, id: &str) -> Result<String, EngineError> {
+        let page = self.read_job_input(id)?;
+        let mut value: serde_json::Value =
+            serde_json::from_str(&page).map_err(|e| EngineError::bad(e.to_string()))?;
+        if value["status"] == "running" {
+            value["note"] = self
+                .tool_names(&self.job_record(id)?.owner)
+                .rewrite("Still running in the background: jobs wait collects the result, jobs output reads more output, jobs kill stops it.")
+                .into();
+        }
+        Ok(value.to_string())
+    }
     pub(crate) async fn wait_job_yield(
         &self,
         id: &str,
@@ -445,7 +470,7 @@ impl Control {
                 _ = cancel.cancelled() => { self.kill_job(&self.job_record(id)?.owner, id).await?; return Err(EngineError::cancelled()); },
             }
         }
-        self.read_job_input(id)
+        self.yielded_output(id)
     }
 }
 
