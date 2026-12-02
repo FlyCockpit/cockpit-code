@@ -271,9 +271,9 @@ impl Composer {
     pub fn vim_label(&self) -> Option<String> {
         self.vim.as_ref().map(Vim::label)
     }
-    /// A block cursor: vim mode in a non-insert mode.
-    pub fn block_cursor(&self) -> bool {
-        self.vim.as_ref().is_some_and(Vim::block_cursor)
+    /// Whether vim is in insert mode (None: vim is off).
+    pub fn vim_insert(&self) -> Option<bool> {
+        self.vim.as_ref().map(Vim::inserting)
     }
     /// Give `key` to vim mode; [`Outcome::Pass`] when vim is off.
     pub fn vim_key(&mut self, key: KeyEvent) -> Outcome {

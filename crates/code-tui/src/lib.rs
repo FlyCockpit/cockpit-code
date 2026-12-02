@@ -69,6 +69,15 @@ fn drain_burst(mut next: impl FnMut() -> bool) {
     }
 }
 
+/// The cursor shape for vim's state: `None` off, else whether it inserts.
+fn cursor_style(vim_insert: Option<bool>) -> SetCursorStyle {
+    match vim_insert {
+        Some(true) => SetCursorStyle::BlinkingBar,
+        Some(false) => SetCursorStyle::SteadyBlock,
+        None => SetCursorStyle::DefaultUserShape,
+    }
+}
+
 fn restore() {
     let _ = execute!(
         io::stdout(),
@@ -97,7 +106,8 @@ fn reclaim(mouse: bool) -> io::Result<()> {
         out,
         EnterAlternateScreen,
         EnableBracketedPaste,
-        EnableFocusChange
+        EnableFocusChange,
+        SetCursorStyle::DefaultUserShape
     )?;
     if mouse {
         execute!(out, EnableMouseCapture)?;
@@ -306,7 +316,7 @@ async fn event_loop(app: &mut app::App, typed: &[u8]) -> Result<(), String> {
     let mut terminal = ratatui::Terminal::new(backend).map_err(|e| e.to_string())?;
     let mut input = Some(EventStream::new());
     let mut tick = tokio::time::interval(Duration::from_millis(100));
-    let mut block_cursor = false;
+    let mut cursor = SetCursorStyle::DefaultUserShape;
     let mut title = String::new();
     let mut early = Some(typed);
     loop {
@@ -314,13 +324,13 @@ async fn event_loop(app: &mut app::App, typed: &[u8]) -> Result<(), String> {
             // The editor owns the terminal: stop reading input first.
             drop(input.take());
             let mouse = app.mouse;
-            let (input, terminal, block_cursor) = (&mut input, &mut terminal, &mut block_cursor);
+            let (input, terminal, cursor) = (&mut input, &mut terminal, &mut cursor);
             // The terminal is restored before the result is applied.
             app.run_editor(|text| async move {
                 let result = external_edit(mouse, text).await;
                 *input = Some(EventStream::new());
                 let _ = repaint_all(terminal);
-                *block_cursor = false;
+                *cursor = SetCursorStyle::DefaultUserShape;
                 result
             })
             .await;
@@ -337,16 +347,9 @@ async fn event_loop(app: &mut app::App, typed: &[u8]) -> Result<(), String> {
                 execute!(io::stdout(), DisableMouseCapture)
             };
         }
-        if app.redraw(&mut terminal)? && app.block_cursor() != block_cursor {
-            block_cursor = app.block_cursor();
-            let _ = execute!(
-                io::stdout(),
-                if block_cursor {
-                    SetCursorStyle::SteadyBlock
-                } else {
-                    SetCursorStyle::DefaultUserShape
-                }
-            );
+        if app.redraw(&mut terminal)? && cursor_style(app.vim_insert()) != cursor {
+            cursor = cursor_style(app.vim_insert());
+            let _ = execute!(io::stdout(), cursor);
         }
         if app.quit {
             break;
@@ -443,6 +446,13 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn the_cursor_shape_follows_the_vim_mode() {
+        assert_eq!(cursor_style(None), SetCursorStyle::DefaultUserShape);
+        assert_eq!(cursor_style(Some(true)), SetCursorStyle::BlinkingBar);
+        assert_eq!(cursor_style(Some(false)), SetCursorStyle::SteadyBlock);
     }
 
     #[test]

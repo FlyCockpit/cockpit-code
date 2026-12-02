@@ -106,9 +106,8 @@ impl Vim {
             Mode::VisualLine => "-- VISUAL LINE --".into(),
         }
     }
-    /// A block cursor in every mode but insert.
-    pub fn block_cursor(&self) -> bool {
-        self.mode != Mode::Insert
+    pub fn inserting(&self) -> bool {
+        self.mode == Mode::Insert
     }
     fn pending(&self) -> bool {
         self.pending_g

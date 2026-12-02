@@ -1029,7 +1029,7 @@ impl App {
                 Span::styled(
                     label,
                     Style::default()
-                        .fg(if self.composer.block_cursor() {
+                        .fg(if self.composer.vim_insert() == Some(false) {
                             t.link
                         } else {
                             t.green

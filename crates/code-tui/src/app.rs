@@ -4159,9 +4159,13 @@ impl App {
         }
     }
 
-    /// A block cursor while vim is in a non-insert mode.
-    pub fn block_cursor(&self) -> bool {
-        matches!(self.overlay, Overlay::None) && self.composer.block_cursor()
+    /// Whether vim is in insert mode while the composer has the keys
+    /// (None: vim is off, or an overlay is open).
+    pub fn vim_insert(&self) -> Option<bool> {
+        match self.overlay {
+            Overlay::None => self.composer.vim_insert(),
+            _ => None,
+        }
     }
 
     // ---- $EDITOR -----------------------------------------------------------
