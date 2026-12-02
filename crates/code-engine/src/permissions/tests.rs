@@ -63,7 +63,7 @@ fn in_shell(command: &str, cwd: &Path, shell: &str) -> PreparedOperation {
 fn commands_for_shells_the_parser_does_not_know_are_never_classified() {
     let temp = tempfile::tempdir().unwrap();
     let cwd = temp.path().canonicalize().unwrap();
-    for shell in ["zsh", "fish", "ksh", "tcsh"] {
+    for shell in ["zsh", "fish", "ksh", "tcsh", "pwsh", "powershell"] {
         for command in ["ls", "pwd", "git status", "cat README.md", "cargo test", ""] {
             assert!(
                 !static_read_only(command, &cwd, shell),
@@ -154,7 +154,7 @@ fn proven_command_lists_follow_the_shell() {
             let op = in_shell(command, &cwd, shell);
             assert!(proven_reads::shell(&op, &cwd), "{shell}: {command}");
         }
-        for shell in ["zsh", "fish", "ksh", "tcsh"] {
+        for shell in ["zsh", "fish", "ksh", "tcsh", "pwsh", "powershell"] {
             let op = in_shell(command, &cwd, shell);
             assert!(!proven_reads::shell(&op, &cwd), "{shell}: {command}");
         }

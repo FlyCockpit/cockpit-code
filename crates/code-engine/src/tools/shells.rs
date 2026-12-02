@@ -10,8 +10,22 @@ use std::{
 };
 use tokio::process::Command;
 
-/// The first two are the only defaults; the user's login shell is never one.
-const KNOWN: [&str; 6] = ["bash", "sh", "zsh", "fish", "dash", "ksh"];
+/// Shells by name; the first two are the only defaults, and the user's login
+/// shell is never one.
+fn known(windows: bool) -> &'static [&'static str] {
+    if windows {
+        &["pwsh", "powershell", "bash"]
+    } else {
+        &["bash", "sh", "zsh", "fish", "dash", "ksh"]
+    }
+}
+/// Directories whose `bash.exe` starts WSL, which is not a shell of this machine.
+fn starts_wsl(dir: &Path) -> bool {
+    dir.components().any(|part| {
+        let part = part.as_os_str();
+        part.eq_ignore_ascii_case("system32") || part.eq_ignore_ascii_case("windowsapps")
+    })
+}
 
 /// Installed shells and their absolute paths, the default first.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -26,23 +40,33 @@ fn executable(path: &Path) -> bool {
 
 impl Shells {
     pub(crate) fn resolve() -> Self {
-        Self::resolve_in(&std::env::var_os("PATH").unwrap_or_default())
+        Self::resolve_in(&std::env::var_os("PATH").unwrap_or_default(), cfg!(windows))
     }
-    fn resolve_in(path: &OsStr) -> Self {
+    fn resolve_in(path: &OsStr, windows: bool) -> Self {
+        let known = known(windows);
         let dirs: Vec<_> = std::env::split_paths(path)
             .filter(|dir| dir.is_absolute())
             .collect();
-        let mut found: Vec<_> = KNOWN
+        let mut found: Vec<_> = known
             .iter()
             .filter_map(|name| {
-                let path = dirs.iter().map(|d| d.join(name)).find(|p| executable(p))?;
+                let file = if windows {
+                    format!("{name}.exe")
+                } else {
+                    (*name).to_owned()
+                };
+                let path = dirs
+                    .iter()
+                    .filter(|dir| !(windows && *name == "bash" && starts_wsl(dir)))
+                    .map(|dir| dir.join(&file))
+                    .find(|path| executable(path))?;
                 Some(((*name).to_owned(), path))
             })
             .collect();
-        if !found
+        let has_default = found
             .iter()
-            .any(|(name, _)| KNOWN[..2].contains(&name.as_str()))
-        {
+            .any(|(name, _)| known[..2].contains(&name.as_str()));
+        if !windows && !has_default {
             found.insert(0, ("sh".into(), "/bin/sh".into()));
         }
         Self(found)
@@ -82,6 +106,10 @@ impl Shells {
             "bash" => cmd.args(["--noprofile", "--norc", "-p"]),
             "zsh" => cmd.arg("-f"),
             "fish" => cmd.arg("--no-config"),
+            "pwsh" | "powershell" => {
+                cmd.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+                return Ok(cmd);
+            }
             // sh, dash and ksh read startup files only as login or interactive shells.
             _ => &mut cmd,
         };
@@ -136,20 +164,62 @@ mod tests {
     fn bash_is_the_default_then_sh_and_never_another_shell() {
         let temp = tempfile::tempdir().unwrap();
         install(temp.path(), "zsh");
-        let shells = Shells::resolve_in(temp.path().as_os_str());
+        let shells = Shells::resolve_in(temp.path().as_os_str(), false);
         assert_eq!(names(&shells), ["sh", "zsh"]);
         install(temp.path(), "sh");
         install(temp.path(), "tcsh");
-        let shells = Shells::resolve_in(temp.path().as_os_str());
+        let shells = Shells::resolve_in(temp.path().as_os_str(), false);
         assert_eq!(names(&shells), ["sh", "zsh"]);
         install(temp.path(), "bash");
-        let shells = Shells::resolve_in(temp.path().as_os_str());
+        let shells = Shells::resolve_in(temp.path().as_os_str(), false);
         assert_eq!(names(&shells), ["bash", "sh", "zsh"]);
         assert_eq!(shells.select(None).unwrap().0, "bash");
         // A file that is not executable and a relative directory do not count.
         std::fs::write(temp.path().join("fish"), "").unwrap();
-        assert_eq!(names(&Shells::resolve_in(temp.path().as_os_str())).len(), 3);
-        assert_eq!(names(&Shells::resolve_in(OsStr::new("."))), ["sh"]);
+        assert_eq!(
+            names(&Shells::resolve_in(temp.path().as_os_str(), false)).len(),
+            3
+        );
+        assert_eq!(names(&Shells::resolve_in(OsStr::new("."), false)), ["sh"]);
+    }
+
+    #[test]
+    fn windows_offers_the_installed_powershells_and_git_bash() {
+        let temp = tempfile::tempdir().unwrap();
+        let (apps, git) = (temp.path().join("WindowsApps"), temp.path().join("git"));
+        let system = temp.path().join("System32");
+        for dir in [&apps, &git, &system] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let path = std::env::join_paths([&system, &apps, &git]).unwrap();
+        let resolve = || Shells::resolve_in(&path, true);
+        assert!(names(&resolve()).is_empty());
+        // Not Git Bash, and not a shell without its extension.
+        install(&system, "bash.exe");
+        install(&git, "bash");
+        assert!(names(&resolve()).is_empty());
+        install(&system, "powershell.exe");
+        assert_eq!(names(&resolve()), ["powershell"]);
+        install(&git, "bash.exe");
+        install(&git, "sh.exe");
+        let shells = resolve();
+        assert_eq!(names(&shells), ["powershell", "bash"]);
+        assert_eq!(shells.select(Some("bash")).unwrap().1, git.join("bash.exe"));
+        install(&apps, "pwsh.exe");
+        let shells = resolve();
+        assert_eq!(names(&shells), ["pwsh", "powershell", "bash"]);
+        assert_eq!(shells.select(None).unwrap().0, "pwsh");
+        let command = shells.command(None, "Get-Date; 'x y'").unwrap();
+        let args: Vec<_> = command.as_std().get_args().collect();
+        assert_eq!(
+            args,
+            [
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Get-Date; 'x y'"
+            ]
+        );
     }
 
     #[test]
@@ -158,7 +228,7 @@ mod tests {
         for name in ["bash", "zsh"] {
             install(temp.path(), name);
         }
-        let shells = Shells::resolve_in(temp.path().as_os_str());
+        let shells = Shells::resolve_in(temp.path().as_os_str(), false);
         for name in ["tcsh", "fish", "/bin/sh", ""] {
             let error = shells.select(Some(name)).unwrap_err().to_string();
             assert!(error.ends_with("available shells: bash, zsh"), "{error}");
@@ -174,7 +244,7 @@ mod tests {
         for name in ["bash", "dash"] {
             install(temp.path(), name);
         }
-        let shells = Shells::resolve_in(temp.path().as_os_str());
+        let shells = Shells::resolve_in(temp.path().as_os_str(), false);
         // A renamed tool with its generated description keeps the shell names.
         let defaults = crate::tool_defaults::defaults();
         let mut renamed = json!({"shell":defaults["shell"]});
@@ -293,6 +363,29 @@ mod tests {
                     output.output
                 );
             }
+        }
+        {
+            // A default PowerShell is reviewed like a named one.
+            let powershell = json!([["pwsh", "/bin/sh"]]);
+            session.control.journal.lock().unwrap().settings.shells =
+                Some(serde_json::from_value(powershell).unwrap());
+            let state = session.state.lock().await;
+            let call = crate::schema::ToolCall {
+                id: "call-2".into(),
+                name: "shell".into(),
+                arguments: json!({"command":"pwd"}),
+                complete: true,
+            };
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let output =
+                crate::execute(&state, call, Default::default(), Default::default(), &tx).await;
+            assert!(
+                output.is_error && output.output.contains("safety model unavailable"),
+                "{}",
+                output.output
+            );
+            session.control.journal.lock().unwrap().settings.shells =
+                Some(serde_json::from_value(frozen.clone()).unwrap());
         }
         session.shutdown().await.unwrap();
         let session = crate::Session::resume(store, &id, Default::default()).unwrap();
