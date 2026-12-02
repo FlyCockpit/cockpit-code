@@ -71,6 +71,7 @@ mod session_tools;
 pub mod sessions;
 mod setting_notices;
 mod skill_commands;
+mod spaces;
 mod spill;
 pub mod subscriptions;
 pub mod terminals;
@@ -117,6 +118,7 @@ pub struct SessionOptions {
     pub system_prompt: Option<context::ClientPrompt>,
 }
 pub(crate) struct Control {
+    spaces: Arc<spaces::Spaces>,
     data_dir: PathBuf,
     directories: code_config::Directories,
     guidance_selection_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
@@ -702,6 +704,7 @@ impl Drop for SessionLifetime {
         if idle {
             self.control.script_values.lock().unwrap().clear();
             self.control.health_cancel.cancel();
+            self.control.spaces.close();
             let _ = self.control.journal.lock().unwrap().close();
             return;
         }
@@ -819,7 +822,9 @@ impl Session {
         let exclusive_policy = Arc::new(Mutex::new(journal.settings.exclusive.clone()));
         exclusive::register_policy(journal.header.id.clone(), &exclusive_policy);
         let usage = usage::Cache::start(&store);
+        let spaces = spaces::Spaces::new(&store.directories(), &journal.header.id);
         let control = Arc::new_cyclic(|weak: &std::sync::Weak<Control>| Control {
+            spaces: Arc::new(spaces),
             data_dir: store.directories().data,
             directories: store.directories(),
             guidance_turns: Mutex::default(),
@@ -1317,6 +1322,7 @@ impl Session {
                 "running work requires Session::shutdown().await",
             ));
         }
+        self.control.spaces.close();
         self.control.journal.lock().unwrap().close()?;
         self.control.script_values.lock().unwrap().clear();
         Ok(())
@@ -1589,6 +1595,8 @@ async fn shutdown_tree(
     control.mcp.shutdown().await;
     control.lsp.shutdown().await;
     control.script_values.lock().unwrap().clear();
+    let spaces = control.spaces.clone();
+    let _ = tokio::task::spawn_blocking(move || spaces.close()).await;
     control.journal.lock().unwrap().close()
 }
 impl Control {
@@ -2305,7 +2313,7 @@ impl State {
                 .settings
                 .mode
                 .unwrap_or(self.store.config().permissions.mode);
-            self.control.commit(&self.agent_id, HistoryEvent::SystemReminder { text:format!("Current date: {date}. cwd: {}. Permission mode: {:?}. Enabled MCP servers: {}.{}", self.cwd.display(), mode, serde_json::json!(self.control.mcp.statuses().into_iter().filter(|s|s.enabled).map(|s|s.name).collect::<Vec<_>>()), if self.agent_id != "root" { " You are a noninteractive subagent. Finish with a concise report for your parent. Your cwd is your inside-cwd permission boundary." } else { "" }) })?;
+            self.control.commit(&self.agent_id, HistoryEvent::SystemReminder { text:format!("Current date: {date}. cwd: {}. Scratch directory: {}. Permission mode: {:?}. Enabled MCP servers: {}.{}", self.cwd.display(), self.control.spaces.scratch().display(), mode, serde_json::json!(self.control.mcp.statuses().into_iter().filter(|s|s.enabled).map(|s|s.name).collect::<Vec<_>>()), if self.agent_id != "root" { " You are a noninteractive subagent. Finish with a concise report for your parent. Your cwd is your inside-cwd permission boundary." } else { "" }) })?;
             self.context_state.date = date;
         }
         let changed_files = self.tools.context_observations();
@@ -4086,8 +4094,9 @@ async fn compact(
         },
         HistoryEvent::SystemReminder {
             text: format!(
-                "cwd: {}. Continue from this compacted context; the session system prompt is unchanged.",
-                state.cwd.display()
+                "cwd: {}. Scratch directory: {}. Continue from this compacted context; the session system prompt is unchanged.",
+                state.cwd.display(),
+                state.control.spaces.scratch().display()
             ),
         },
         HistoryEvent::Compaction {

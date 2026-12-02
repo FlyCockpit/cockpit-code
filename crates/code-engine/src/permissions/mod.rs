@@ -4,6 +4,8 @@ mod proven_reads;
 #[cfg(test)]
 mod review_tests;
 #[cfg(test)]
+mod space_tests;
+#[cfg(test)]
 mod tests;
 use crate::{
     Control,
@@ -234,6 +236,9 @@ fn command_key(operation: &PreparedOperation) -> Option<String> {
 ///   (`make -C .. -f ../x`, `tar cfC a.tar .. ../x`). A word is never
 ///   resolved against the directory it names itself, so `ls ..` from a
 ///   subdirectory is covered, while `ls .. ../x` asks again.
+///
+/// Scratch and temporary directories never qualify: a word does not tell a
+/// write there from a read, or from running an unreviewed file.
 fn command_in_scope(operation: &PreparedOperation, scope: &Path) -> bool {
     /// More directory bases than this fails closed.
     const MAX_BASES: usize = 64;
@@ -805,6 +810,9 @@ fn operation_key(op: &PreparedOperation) -> String {
     crate::hex::hex(&Sha256::digest(key.to_string().as_bytes()))
 }
 fn needs_review(op: &PreparedOperation) -> bool {
+    if op.in_scratch() {
+        return false;
+    }
     matches!(
         op.call.name.as_str(),
         "bash" | "mcp" | "write" | "edit" | "web_search" | "web_fetch"
@@ -1015,7 +1023,7 @@ impl SessionGate {
                     }
                 })
             });
-            json!({"action":op,"contract":j.contracts.get(&op.agent_id).map(crate::goal::GoalContract::open_context),"latestMessage":latest})
+            json!({"action":op,"contract":j.contracts.get(&op.agent_id).map(crate::goal::GoalContract::open_context),"latestMessage":latest,"scratch":self.control.spaces.scratch()})
         };
         let writes = matches!(op.call.name.as_str(), "write" | "edit");
         let system = snapshot
@@ -1430,7 +1438,8 @@ impl SessionGate {
                 )
                 .await;
         }
-        if !gated || mode == PermissionMode::Yolo {
+        let scratch = !final_check && op.in_scratch();
+        if !gated || scratch || mode == PermissionMode::Yolo {
             return Ok(Decided::Allowed);
         }
         if !final_check && granted(&self.grants.lock().unwrap(), op) {

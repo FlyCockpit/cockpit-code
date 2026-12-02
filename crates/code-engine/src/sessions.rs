@@ -748,6 +748,9 @@ impl Journal {
         let dir = store.directories().data.join("sessions").join(id);
         let _guard = Guard::acquire(&dir)?;
         let header: SessionHeader = read_json(&dir.join("session.json"))?;
+        if header.id != id {
+            return Err(bad("session header id does not match requested id"));
+        }
         let existing = status(&dir, None, false)?;
         if let Some(h) = existing.holder
             && !claim
@@ -1968,6 +1971,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn load_rejects_a_mismatched_header() {
+        let (_temp, store, mut journal) = fixture();
+        journal.ensure_persisted().unwrap();
+        let id = journal.header.id.clone();
+        journal.close().unwrap();
+        let path = journal.dir.join("session.json");
+        let mut header: SessionHeader = read_json(&path).unwrap();
+        header.id = "/elsewhere".into();
+        write_json(&path, &header).unwrap();
+        assert!(Journal::load(&store, &id, false).is_err());
+        assert!(!journal.dir.join("lock.json").exists());
+    }
     #[test]
     fn fork_rejects_a_mismatched_source_header() {
         let (_temp, store, mut journal) = fixture();

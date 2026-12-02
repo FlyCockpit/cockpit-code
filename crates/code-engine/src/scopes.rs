@@ -339,7 +339,7 @@ impl Control {
         op: &PreparedOperation,
         cancel: &CancellationToken,
     ) -> Result<Option<String>, EngineError> {
-        if !matches!(op.call.name.as_str(), "write" | "edit") {
+        if !matches!(op.call.name.as_str(), "write" | "edit") || op.in_space() {
             return Ok(None);
         }
         let Some(path) = &op.target else {

@@ -4,14 +4,21 @@ use std::path::{Component, Path, PathBuf};
 #[derive(Clone)]
 pub struct Resolver {
     pub cwd: PathBuf,
+    /// Absolute paths in here mean what they say.
+    scratch: Option<PathBuf>,
     home: Option<PathBuf>,
 }
 impl Resolver {
     pub fn new(cwd: PathBuf) -> Self {
         Self {
             cwd,
+            scratch: None,
             home: std::env::var_os("HOME").map(PathBuf::from),
         }
+    }
+    pub(crate) fn with_scratch(mut self, scratch: Option<&Path>) -> Self {
+        self.scratch = scratch.map(Path::to_owned);
+        self
     }
     pub fn resolve(&self, raw: &str) -> Result<PathBuf> {
         walk(&self.named(raw)?)
@@ -43,6 +50,7 @@ impl Resolver {
             // Salvage only a unique existing suffix inside cwd. Never redirect
             // a real absolute target or guess a destination for a new file.
             if !expanded.exists()
+                && !self.literal(&expanded)
                 && !expanded
                     .components()
                     .any(|c| matches!(c, Component::ParentDir))
@@ -76,6 +84,12 @@ impl Resolver {
             self.cwd.join(expanded)
         };
         Ok(absolute)
+    }
+    /// Whether an absolute path is never a misspelling of one inside cwd.
+    fn literal(&self, path: &Path) -> bool {
+        self.scratch
+            .as_ref()
+            .is_some_and(|dir| path.starts_with(dir))
     }
     /// The path the shell opens for an argv word it already expanded: joined
     /// to cwd, `..` applied after resolving symlinked prefixes. Unlike

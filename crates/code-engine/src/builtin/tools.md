@@ -12,6 +12,7 @@
 [jobs] Steering can move a running foreground call to a background job without restarting it. Treat its returned jobId as the same execution; handle the new input, and inspect or wait for its normal job notice. Subagents must wait for or kill owned background work before finishing; what remains is killed when they finish. Root-owned work survives user turns until the session closes.
 [decisions,jobs] After starting background work, end your turn and rely on the completion notice; use `jobs` wait only when the next step needs the result.
 An interrupt preserves partial assistant text but discards incomplete tool calls.
+[write] Put temporary files in the session's scratch directory (its path is next to your cwd in the session notice): writes there need no review, and it is deleted when the session closes.
 [bash] There is no delete tool: use `bash` for deletions.
 [write,edit,bash] selfEvaluateWrites applies only to `write` and `edit`; auto-mode improve can also review `bash` deletions.
 

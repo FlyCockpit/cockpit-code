@@ -16,6 +16,7 @@
 //!   `generateParams` is merged last as an escape hatch.
 //! - `command`: uses the command-provider transport with reference attachments and binary outputFile.
 use super::{CommitBarrier, PermissionGate, PreparedOperation, ToolDefinition};
+use crate::spaces::Space;
 use crate::spill::{self, Document, Limits, Spill, Spilled, Text};
 use crate::{paths::Resolver, schema::Tokens, schema::UsageRecord};
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -106,7 +107,8 @@ async fn execute_with(mut ctx: Context<'_>, limits: Limits) -> Result<Generated>
     crate::exclusive::check_request(&ctx.session_id, "generate", &full_id)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    let resolver = Resolver::new(ctx.op.cwd.clone());
+    let spaces = ctx.control.spaces.clone();
+    let resolver = Resolver::new(ctx.op.cwd.clone()).with_scratch(Some(spaces.scratch()));
     let out = args["outPath"]
         .as_str()
         .filter(|p| !p.trim().is_empty())
@@ -141,6 +143,7 @@ async fn execute_with(mut ctx: Context<'_>, limits: Limits) -> Result<Generated>
     // unattended the sidecar reviews it inside cwd too. The default session
     // assets directory is cockpit-code's own storage and is not gated.
     ctx.op.target = out.clone();
+    ctx.op.locate(&spaces)?;
     ctx.op.call.arguments["model"] = json!(full_id);
     ctx.gate.authorize(&ctx.op, ctx.cancel).await?;
     if ctx.cancel.is_cancelled() {
@@ -239,6 +242,7 @@ async fn execute_with(mut ctx: Context<'_>, limits: Limits) -> Result<Generated>
     };
     let bytes = write_new_async(
         &path,
+        ctx.op.space.as_ref(),
         data.into_reader()?,
         limits.ceiling,
         "generated media",
@@ -713,15 +717,17 @@ fn extension(mime: &str, kind: &str) -> &'static str {
     }
 }
 
-/// Copies `source` (at most `ceiling` bytes) into a new temp file in `parent`.
+/// Copies `source` (at most `ceiling` bytes) into a new temp file beside `path`.
 fn stage(
-    parent: &Path,
+    path: &Path,
+    space: Option<&Space>,
     source: &mut dyn Read,
     ceiling: u64,
     what: &str,
     cancel: &CancellationToken,
 ) -> Result<(tempfile::NamedTempFile, u64)> {
-    std::fs::create_dir_all(parent)?;
+    super::create_parents(space, path)?;
+    let parent = path.parent().context("path has no parent")?;
     let mut temp = super::new_file_temp(parent)?;
     let mut buf = vec![0; 64 * 1024];
     let mut total = 0u64;
@@ -756,9 +762,8 @@ fn write_new(
     gate: &dyn PermissionGate,
     cancel: &CancellationToken,
 ) -> Result<u64> {
-    let parent = path.parent().context("path has no parent")?;
-    let (temp, total) = stage(parent, source, ceiling, what, cancel)?;
-    publish(temp, path, barrier, gate, cancel)?;
+    let (temp, total) = stage(path, None, source, ceiling, what, cancel)?;
+    publish(temp, path, None, barrier, gate, cancel)?;
     Ok(total)
 }
 
@@ -767,6 +772,7 @@ fn write_new(
 #[allow(clippy::too_many_arguments)]
 async fn write_new_async(
     path: &Path,
+    space: Option<&Space>,
     mut source: Box<dyn Read + Send>,
     ceiling: u64,
     what: &'static str,
@@ -774,20 +780,29 @@ async fn write_new_async(
     gate: &dyn PermissionGate,
     cancel: &CancellationToken,
 ) -> Result<u64> {
-    let parent = path.parent().context("path has no parent")?.to_path_buf();
+    let (target, located) = (path.to_path_buf(), space.cloned());
     let token = cancel.child_token();
     let _stop = token.clone().drop_guard();
-    let (temp, total) =
-        tokio::task::spawn_blocking(move || stage(&parent, &mut *source, ceiling, what, &token))
-            .await
-            .map_err(|_| anyhow!("generation output task failed"))??;
-    publish(temp, path, barrier, gate, cancel)?;
+    let (temp, total) = tokio::task::spawn_blocking(move || {
+        stage(
+            &target,
+            located.as_ref(),
+            &mut *source,
+            ceiling,
+            what,
+            &token,
+        )
+    })
+    .await
+    .map_err(|_| anyhow!("generation output task failed"))??;
+    publish(temp, path, space, barrier, gate, cancel)?;
     Ok(total)
 }
 
 fn publish(
     temp: tempfile::NamedTempFile,
     path: &Path,
+    space: Option<&Space>,
     barrier: &CommitBarrier,
     gate: &dyn PermissionGate,
     cancel: &CancellationToken,
@@ -797,6 +812,7 @@ fn publish(
             if cancel.is_cancelled() {
                 bail!("cancelled before commit");
             }
+            super::check_space(space, path)?;
             temp.persist_noclobber(path)
                 .map_err(|e| anyhow::anyhow!("{}: {}", path.display(), e.error))?;
             Ok(())
@@ -956,6 +972,7 @@ async fn command_provider(
     };
     let bytes = write_new_async(
         &path,
+        ctx.op.space.as_ref(),
         Box::new(file),
         limits.ceiling,
         "command outputFile",

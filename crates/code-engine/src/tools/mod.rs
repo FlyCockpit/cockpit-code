@@ -14,6 +14,7 @@ pub(crate) mod web;
 use crate::{
     model::EventSender,
     schema::{EditHunk, EngineEvent, FileEdit, HistoryEvent, ToolCall, ToolResultDetails},
+    spaces::{Space, Spaces},
 };
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -64,6 +65,9 @@ pub struct PreparedOperation {
     bytes: Option<Vec<u8>>,
     #[serde(skip)]
     note: String,
+    /// Where outside the cwd a write may go as if inside.
+    #[serde(skip)]
+    space: Option<Space>,
     /// The text a non-exact edit match replaces.
     #[serde(skip)]
     replaced: Option<String>,
@@ -128,13 +132,31 @@ impl PreparedOperation {
             expected: None,
             bytes: None,
             note: String::new(),
+            space: None,
             replaced: None,
         }
     }
     pub fn outside(&self) -> bool {
-        self.target
-            .as_ref()
-            .is_some_and(|p| !p.starts_with(&self.cwd))
+        self.space.is_none()
+            && self
+                .target
+                .as_ref()
+                .is_some_and(|p| !p.starts_with(&self.cwd))
+    }
+    /// Finds the space a write's target lies in.
+    fn locate(&mut self, spaces: &Spaces) -> Result<()> {
+        self.space = match (self.call.name.as_str(), &self.target) {
+            ("write" | "edit" | "generate", Some(path)) => spaces.of(path, &self.cwd)?,
+            _ => None,
+        };
+        Ok(())
+    }
+    /// A write in the session's own scratch directory.
+    pub(crate) fn in_scratch(&self) -> bool {
+        self.space.as_ref().is_some_and(|space| !space.reviewed)
+    }
+    pub(crate) fn in_space(&self) -> bool {
+        self.space.is_some()
     }
     /// The session's shells decide which one a bash call that names none uses.
     pub(crate) fn with_shells(mut self, shells: &Shells) -> Self {
@@ -242,6 +264,7 @@ pub struct ToolBox {
     job_id: Option<String>,
     parent_call_id: Option<String>,
     structured: bool,
+    spaces: Option<Arc<Spaces>>,
     pub(crate) foreground: Option<Arc<crate::foreground::Output>>,
     launch: Option<(crate::tree::Launch, tokio::time::Instant)>,
     gate: Arc<dyn PermissionGate>,
@@ -272,6 +295,7 @@ impl ToolBox {
             job_id: None,
             parent_call_id: None,
             structured: false,
+            spaces: None,
             foreground: None,
             launch: None,
             cwd,
@@ -292,9 +316,12 @@ impl ToolBox {
         gate: Arc<dyn PermissionGate>,
         control: &Arc<crate::Control>,
     ) -> Self {
+        let spaces = control.spaces.clone();
         Self {
             control: Arc::downgrade(control),
             own_writes: control.writes.clone(),
+            resolver: crate::paths::Resolver::new(cwd.clone()).with_scratch(Some(spaces.scratch())),
+            spaces: Some(spaces),
             ..Self::new(cwd, gate)
         }
     }
@@ -315,13 +342,15 @@ impl ToolBox {
         Self {
             control: self.control.clone(),
             scope_permit: None,
-            resolver: crate::paths::Resolver::new(cwd.clone()),
+            resolver: crate::paths::Resolver::new(cwd.clone())
+                .with_scratch(self.spaces.as_ref().map(|s| s.scratch())),
             cwd,
             agent_id,
             breadcrumb,
             job_id: None,
             parent_call_id: None,
             structured: false,
+            spaces: self.spaces.clone(),
             foreground: None,
             launch: None,
             gate: self.gate.clone(),
@@ -502,7 +531,7 @@ impl ToolBox {
             ),
             def(
                 "bash",
-                "Run OS commands/processes; script orchestrates harness calls/discovery. Fresh shell per call, no startup files: \"bash\" if installed, else \"sh\"; shell picks another installed one. Optional cwd resolves against your agent cwd. Scope and permission rules are unchanged; no shell state persists. Files you have read or subscribed to that change while it runs are listed as its changes. Output previews compressed. Large output is saved to a session file for read/grep. A command still running after yieldMs (0–600000 ms; default 15000, tty 1000) continues as a background job: you get its jobId and output so far. background:true does so at once. In script, bash without yieldMs/tty/background waits for the end. timeout_secs (1–600) is a hard kill limit from the start that also applies to background jobs; default none, or 120 when script waits for the end. Jobs end with you; jobs wait/output/kill collects them. tty:true uses a PTY; jobs.input(jobId,chars) sends input to tty/background jobs (in script also yieldMs ones), empty chars polls.",
+                "Run OS commands/processes; script orchestrates harness calls/discovery. Fresh shell per call, no startup files: \"bash\" if installed, else \"sh\"; shell picks another installed one. Optional cwd resolves against your agent cwd. TMPDIR is the session's scratch directory. Scope and permission rules are unchanged; no shell state persists. Files you have read or subscribed to that change while it runs are listed as its changes. Output previews compressed. Large output is saved to a session file for read/grep. A command still running after yieldMs (0–600000 ms; default 15000, tty 1000) continues as a background job: you get its jobId and output so far. background:true does so at once. In script, bash without yieldMs/tty/background waits for the end. timeout_secs (1–600) is a hard kill limit from the start that also applies to background jobs; default none, or 120 when script waits for the end. Jobs end with you; jobs wait/output/kill collects them. tty:true uses a PTY; jobs.input(jobId,chars) sends input to tty/background jobs (in script also yieldMs ones), empty chars polls.",
                 json!({"command":{"type":"string","x-cockpit-aliases":["cmd"]},"timeout_secs":{"type":"integer","minimum":1,"maximum":600,"x-cockpit-aliases":["timeoutSecs"]},"background":{"type":"boolean"},"tty":{"type":"boolean"},"shell":{"type":"string","description":"Installed shell to run command in; the default is listed first"},"yieldMs":{"type":"integer","minimum":0,"maximum":600000},"cwd":{"type":"string","description":"Working directory, absolute or relative to agent cwd; default agent cwd"}}),
                 json!(["command"]),
             ),
@@ -621,6 +650,7 @@ impl ToolBox {
             prepared.breadcrumb = self.breadcrumb.clone();
             prepared.job_id = self.job_id.clone();
             prepared.parent_call_id = self.parent_call_id.clone();
+            self.locate(&mut prepared)?;
             if let Some(control) = self.control.upgrade() {
                 let dir = control.outputs_dir();
                 if prepared
@@ -633,6 +663,7 @@ impl ToolBox {
                 }
             }
             // An outside-cwd edit needs a read decision before reading bytes to compute its diff.
+            // In a space, the stale check tells an agent nothing about bytes it has not read.
             if prepared.outside()
                 && matches!(prepared.call.name.as_str(), "write" | "edit")
                 && prepared.target.as_ref().is_some_and(|p| p.exists())
@@ -673,6 +704,7 @@ impl ToolBox {
                     prepared.breadcrumb = self.breadcrumb.clone();
                     prepared.job_id = self.job_id.clone();
                     prepared.parent_call_id = self.parent_call_id.clone();
+                    self.locate(&mut prepared)?;
                     if prepared.outside()
                         && matches!(prepared.call.name.as_str(), "write" | "edit")
                         && prepared.target.as_ref().is_some_and(|p| p.exists())
@@ -810,6 +842,12 @@ impl ToolBox {
             path: request.path.clone(),
         }));
         Ok(())
+    }
+    fn locate(&self, op: &mut PreparedOperation) -> Result<()> {
+        match &self.spaces {
+            Some(spaces) => op.locate(spaces),
+            None => Ok(()),
+        }
     }
     async fn check_write_scope(
         &self,
@@ -1015,7 +1053,7 @@ impl ToolBox {
         let parent = path.parent().context("path has no parent")?;
         // No closure is abandoned: even slow staging finishes before the turn acknowledges cancel.
         self.resolver.validate(path)?;
-        fs::create_dir_all(parent)?;
+        create_parents(prepared.space.as_ref(), path)?;
         // New files get the ordinary 0666 & !umask mode; replacements keep theirs.
         let mut temp = new_file_temp(parent)?;
         if let Some(control) = self.control.upgrade() {
@@ -1032,6 +1070,7 @@ impl ToolBox {
         barrier.commit(|| {
             self.gate.commit(Box::new(|| {
                 self.resolver.validate(path)?;
+                check_space(prepared.space.as_ref(), path)?;
                 match &prepared.expected {
                     Some(expected) if hash(&read_bytes(path)?) != *expected => {
                         bail!("file changed during approval/preparation; read it again")
@@ -1282,6 +1321,11 @@ impl ToolBox {
         let own_run = self.owns_foreground(call_id);
         let waits = job.is_none() && !own_run;
         let mut cmd = self.shells().command(shell_arg(args)?, command)?;
+        if let Some(spaces) = &self.spaces
+            && spaces.create_scratch().is_ok()
+        {
+            cmd.env("TMPDIR", spaces.scratch());
+        }
         cmd.current_dir(&cwd)
             .stdin(if job.is_some() {
                 Stdio::piped()
@@ -1585,6 +1629,22 @@ fn line_endings(body: &str, old: &[u8]) -> String {
     } else {
         body.to_owned()
     }
+}
+/// The space a write was authorized in still holds `path`.
+fn check_space(space: Option<&Space>, path: &Path) -> Result<()> {
+    if space.is_some_and(|space| !space.holds(path)) {
+        bail!("prepared path changed; retry the operation");
+    }
+    Ok(())
+}
+fn create_parents(space: Option<&Space>, path: &Path) -> Result<()> {
+    check_space(space, path)?;
+    let parent = path.parent().context("path has no parent")?;
+    match space {
+        Some(space) => space.create_parents(path)?,
+        None => fs::create_dir_all(parent)?,
+    }
+    Ok(())
 }
 /// A staging file created with mode 0666 filtered by the process umask, so a
 /// file persisted from it looks like any newly created user file (tempfile's

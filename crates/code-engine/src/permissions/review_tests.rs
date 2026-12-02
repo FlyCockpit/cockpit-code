@@ -8,24 +8,24 @@ use crate::{
 };
 use std::time::Duration;
 
-struct Setup<'a> {
-    mode: &'a str,
+pub(super) struct Setup<'a> {
+    pub(super) mode: &'a str,
     /// Runs in each review (`$1` is the messages file, `$2` the directory of
     /// the `reviews` log) before it answers safe.
-    script: &'a str,
+    pub(super) script: &'a str,
     /// Runs in each call of the agents' model.
-    main: &'a str,
+    pub(super) main: &'a str,
     /// `main/safe` shares the agents' provider, `safety/m` has its own.
-    safety: &'a str,
+    pub(super) safety: &'a str,
     /// `maxConcurrentContexts` of each provider.
-    main_limit: Option<usize>,
-    safety_limit: Option<usize>,
-    timeout_secs: u64,
+    pub(super) main_limit: Option<usize>,
+    pub(super) safety_limit: Option<usize>,
+    pub(super) timeout_secs: u64,
     /// `selfEvaluateWrites` of the agents' model.
-    candidates: usize,
+    pub(super) candidates: usize,
     /// The safety provider's discover command (`$1` is the fixture directory)
     /// instead of static models.
-    discover: Option<&'a str>,
+    pub(super) discover: Option<&'a str>,
 }
 impl Default for Setup<'_> {
     fn default() -> Self {
@@ -42,10 +42,10 @@ impl Default for Setup<'_> {
         }
     }
 }
-struct Reviewed {
-    temp: tempfile::TempDir,
-    root: PathBuf,
-    session: Session,
+pub(super) struct Reviewed {
+    pub(super) temp: tempfile::TempDir,
+    pub(super) root: PathBuf,
+    pub(super) session: Session,
     gate: Arc<dyn PermissionGate>,
     safety: String,
     /// The agents' model. Scheduler slots are shared by the whole process, so
@@ -53,7 +53,7 @@ struct Reviewed {
     main: String,
 }
 impl Reviewed {
-    fn new(setup: Setup) -> Self {
+    pub(super) fn new(setup: Setup) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().canonicalize().unwrap();
         let (config, root) = (base.join("config"), base.join("project"));
@@ -121,10 +121,10 @@ impl Reviewed {
             main,
         }
     }
-    fn reviews(&self) -> usize {
+    pub(super) fn reviews(&self) -> usize {
         std::fs::read(self.temp.path().join("reviews")).map_or(0, |log| log.len())
     }
-    fn agent(&self, id: &str, cwd: &str) -> ToolBox {
+    pub(super) fn agent(&self, id: &str, cwd: &str) -> ToolBox {
         self.session
             .control
             .journal
@@ -145,7 +145,7 @@ impl Reviewed {
     }
 }
 
-async fn run(tools: &ToolBox, name: &str, arguments: serde_json::Value) -> ToolOutput {
+pub(super) async fn run(tools: &ToolBox, name: &str, arguments: serde_json::Value) -> ToolOutput {
     run_with(tools, name, arguments, CancellationToken::new()).await
 }
 
