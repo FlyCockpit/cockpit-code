@@ -68,6 +68,8 @@ pub struct PreparedOperation {
     /// Where outside the cwd a write may go as if inside.
     #[serde(skip)]
     space: Option<Space>,
+    #[serde(skip)]
+    unreviewed: Option<PathBuf>,
     /// The text a non-exact edit match replaces.
     #[serde(skip)]
     replaced: Option<String>,
@@ -133,6 +135,7 @@ impl PreparedOperation {
             bytes: None,
             note: String::new(),
             space: None,
+            unreviewed: None,
             replaced: None,
         }
     }
@@ -144,12 +147,38 @@ impl PreparedOperation {
                 .is_some_and(|p| !p.starts_with(&self.cwd))
     }
     /// Finds the space a write's target lies in.
-    fn locate(&mut self, spaces: &Spaces) -> Result<()> {
+    pub(crate) fn locate(&mut self, spaces: &Spaces) -> Result<()> {
+        self.unreviewed = (self.call.name == "bash")
+            .then(|| spaces.unreviewed().map(Path::to_owned))
+            .flatten();
         self.space = match (self.call.name.as_str(), &self.target) {
-            ("write" | "edit" | "generate", Some(path)) => spaces.of(path, &self.cwd)?,
+            (name @ ("write" | "edit" | "generate"), Some(path)) => {
+                let field = if name == "generate" {
+                    "outPath"
+                } else {
+                    "path"
+                };
+                let named = self.requested.arguments[field]
+                    .as_str()
+                    .and_then(|raw| {
+                        crate::paths::Resolver::new(self.cwd.clone())
+                            .named(raw)
+                            .ok()
+                    })
+                    .unwrap_or_else(|| path.clone());
+                let credential = crate::permissions::credential_path(&named)
+                    || crate::permissions::credential_path(path);
+                spaces
+                    .of(&named, path, &self.cwd)?
+                    .filter(|space| !(space.reviewed && credential))
+            }
             _ => None,
         };
         Ok(())
+    }
+    /// Where files are written without review, for a shell command.
+    pub(crate) fn unreviewed(&self) -> Option<&Path> {
+        self.unreviewed.as_deref()
     }
     /// A write in the session's own scratch directory.
     pub(crate) fn in_scratch(&self) -> bool {
@@ -320,7 +349,8 @@ impl ToolBox {
         Self {
             control: Arc::downgrade(control),
             own_writes: control.writes.clone(),
-            resolver: crate::paths::Resolver::new(cwd.clone()).with_scratch(Some(spaces.scratch())),
+            resolver: crate::paths::Resolver::new(cwd.clone())
+                .with_scratch(Some(spaces.scratch_base())),
             spaces: Some(spaces),
             ..Self::new(cwd, gate)
         }
@@ -343,7 +373,7 @@ impl ToolBox {
             control: self.control.clone(),
             scope_permit: None,
             resolver: crate::paths::Resolver::new(cwd.clone())
-                .with_scratch(self.spaces.as_ref().map(|s| s.scratch())),
+                .with_scratch(self.spaces.as_ref().map(|s| s.scratch_base())),
             cwd,
             agent_id,
             breadcrumb,
@@ -400,6 +430,11 @@ impl ToolBox {
         if let Some((launch, _)) = &self.launch {
             let _ = launch.set(finished);
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn with_spaces(mut self, spaces: Spaces) -> Self {
+        self.spaces = Some(Arc::new(spaces));
+        self
     }
     /// Keeps the foreground run's call in step with the dispatcher's resolved call.
     pub(crate) fn revise_foreground(&self, call: &ToolCall) {

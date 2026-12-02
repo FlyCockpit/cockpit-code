@@ -108,7 +108,7 @@ async fn execute_with(mut ctx: Context<'_>, limits: Limits) -> Result<Generated>
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     let spaces = ctx.control.spaces.clone();
-    let resolver = Resolver::new(ctx.op.cwd.clone()).with_scratch(Some(spaces.scratch()));
+    let resolver = Resolver::new(ctx.op.cwd.clone()).with_scratch(Some(spaces.scratch_base()));
     let out = args["outPath"]
         .as_str()
         .filter(|p| !p.trim().is_empty())

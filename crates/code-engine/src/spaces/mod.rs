@@ -1,25 +1,63 @@
 //! Directories outside an agent's cwd that it may write in as if inside.
 mod owned;
 mod scratch;
+mod temp;
 use scratch::Scratch;
 use std::{
     io,
     path::{Path, PathBuf},
 };
+use temp::Temp;
 
 /// What a session may write in beyond its agents' cwds.
 pub(crate) struct Spaces {
     scratch: Scratch,
+    /// The project's commands may run files in the scratch directory.
+    scratch_in_project: bool,
+    temp: Temp,
 }
 impl Spaces {
-    pub(crate) fn new(directories: &code_config::Directories, session: &str) -> Self {
+    /// `project` is the session's own directory.
+    pub(crate) fn new(
+        directories: &code_config::Directories,
+        session: &str,
+        project: &Path,
+    ) -> Self {
+        Self::with_temp(directories, session, project, crate::paths::temp_dirs())
+    }
+    pub(crate) fn with_temp(
+        directories: &code_config::Directories,
+        session: &str,
+        project: &Path,
+        temp: Vec<PathBuf>,
+    ) -> Self {
+        let own = [&directories.config, &directories.data, &directories.cache];
+        let scratch = Scratch::new(&directories.cache, session);
         Self {
-            scratch: Scratch::new(&directories.cache, session),
+            scratch_in_project: scratch.path().starts_with(project),
+            scratch,
+            temp: Temp::new(temp, own.map(PathBuf::clone).into(), project),
         }
+    }
+    /// The scratch directory, unless its writes are reviewed.
+    pub(crate) fn unreviewed(&self) -> Option<&Path> {
+        (!self.scratch_in_project).then(|| self.scratch())
+    }
+    /// Never part of a temporary directory.
+    pub(crate) fn own(&self) -> &[PathBuf] {
+        self.temp.own()
+    }
+    /// The temporary directories writes may go to.
+    pub(crate) fn temp(&self) -> &[PathBuf] {
+        self.temp.roots()
     }
     /// The session's scratch directory, which may not exist yet.
     pub(crate) fn scratch(&self) -> &Path {
         self.scratch.path()
+    }
+    /// The scratch directories of all sessions.
+    pub(crate) fn scratch_base(&self) -> &Path {
+        self.scratch.base()
     }
     pub(crate) fn create_scratch(&self) -> io::Result<()> {
         self.scratch.create()
@@ -29,23 +67,48 @@ impl Spaces {
         self.scratch.close();
     }
     /// The space a resolved write target lies in. Refused in the scratch
-    /// directory of another session, unless the agent works in it.
-    pub(crate) fn of(&self, target: &Path, cwd: &Path) -> anyhow::Result<Option<Space>> {
-        if target.starts_with(cwd) {
-            return Ok(None);
-        }
-        if self.scratch.belongs_to_another(target) {
+    /// directory of another session, unless the agent works in it, and when
+    /// symlinks lead the `named` path out of a temporary directory.
+    pub(crate) fn of(
+        &self,
+        named: &Path,
+        target: &Path,
+        cwd: &Path,
+    ) -> anyhow::Result<Option<Space>> {
+        let inside = target.starts_with(cwd);
+        if !inside && self.scratch.belongs_to_another(target) {
             anyhow::bail!("this is another session's scratch directory; writes there are refused");
         }
-        let space = Space {
-            root: self.scratch().to_owned(),
-            reviewed: false,
-        };
-        Ok((target.starts_with(&space.root)
-            && self.create_scratch().is_ok()
-            && space.holds(target))
-        .then_some(space))
+        if self.temp.escapes(named) {
+            anyhow::bail!(
+                "{} leaves the temporary directory through a symlink; writes there are refused (it leads to {})",
+                named.display(),
+                target.display()
+            );
+        }
+        if target.starts_with(self.scratch()) {
+            let space = Space {
+                root: self.scratch().to_owned(),
+                reviewed: inside || self.scratch_in_project,
+            };
+            return Ok((self.create_scratch().is_ok() && space.holds(target)).then_some(space));
+        }
+        if inside {
+            return Ok(None);
+        }
+        Ok(self.temp.root_of(target).map(|root| Space {
+            root: root.to_owned(),
+            reviewed: true,
+        }))
     }
+}
+
+/// Absolute, with every symlink resolved, whether it exists or not.
+fn resolve(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    crate::paths::Resolver::new(PathBuf::from("/"))
+        .resolve_literal(&path.to_string_lossy())
+        .unwrap_or(path)
 }
 
 /// A directory a write may go to without being outside.

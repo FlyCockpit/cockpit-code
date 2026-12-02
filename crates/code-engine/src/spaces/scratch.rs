@@ -47,6 +47,9 @@ impl Scratch {
     pub(super) fn path(&self) -> &Path {
         &self.path
     }
+    pub(super) fn base(&self) -> &Path {
+        &self.base
+    }
     pub(super) fn belongs_to_another(&self, path: &Path) -> bool {
         path.starts_with(&self.base) && !path.starts_with(&self.path)
     }
@@ -59,11 +62,9 @@ impl Scratch {
             return Ok(());
         }
         state.held = None;
-        if let Some(parent) = self.base.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        make_private(&self.base)?;
-        if !owned::private(&fs::symlink_metadata(&self.base)?) {
+        if !owned::create_anchored(&self.base)?
+            || !owned::private(&fs::symlink_metadata(&self.base)?)
+        {
             return Err(io::Error::other("the scratch directory is not private"));
         }
         for _ in 0..50 {
@@ -102,10 +103,7 @@ impl Scratch {
 }
 
 fn base(cache: &Path) -> PathBuf {
-    let base = cache.join("scratch");
-    crate::paths::Resolver::new(PathBuf::from("/"))
-        .resolve_literal(&cache.to_string_lossy())
-        .map_or(base, |cache| cache.join("scratch"))
+    super::resolve(cache).join("scratch")
 }
 fn make_private(dir: &Path) -> io::Result<()> {
     match fs::DirBuilder::new().mode(0o700).create(dir) {
@@ -145,7 +143,8 @@ fn delete_unused(path: &Path) -> bool {
 }
 /// Deletes the directories of sessions that crashed.
 fn sweep(base: &Path) {
-    if !fs::symlink_metadata(base).is_ok_and(|meta| owned::private(&meta)) {
+    if !fs::symlink_metadata(base).is_ok_and(|meta| owned::private(&meta)) || !owned::anchored(base)
+    {
         return;
     }
     for entry in fs::read_dir(base).into_iter().flatten().flatten() {
@@ -160,9 +159,16 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
+    /// Whatever the umask, nobody else can replace anything in it.
+    fn private_temp() -> tempfile::TempDir {
+        let temp = tempfile::tempdir().unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        temp
+    }
+
     #[test]
     fn is_private_made_on_demand_and_deleted_on_close() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_temp();
         let scratch = Scratch::new(temp.path(), "session");
         assert!(!scratch.path().exists());
         scratch.create().unwrap();
@@ -184,7 +190,7 @@ mod tests {
 
     #[test]
     fn only_unused_directories_are_swept_and_no_symlink_is_followed() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_temp();
         let live = Scratch::new(temp.path(), "live");
         live.create().unwrap();
         fs::write(live.path().join("kept"), "").unwrap();
@@ -195,7 +201,14 @@ mod tests {
         fs::create_dir(&stale).unwrap();
         symlink(&outside, stale.join("link")).unwrap();
         symlink(&outside, live.base.join("linked")).unwrap();
-        sweep(&live.base);
+        // A sweep that a new session started may be deleting it already.
+        for _ in 0..100 {
+            sweep(&live.base);
+            if !stale.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert!(!stale.exists());
         assert!(live.path().join("kept").exists());
         assert!(outside.join("kept").exists());
@@ -209,7 +222,7 @@ mod tests {
 
     #[test]
     fn a_planted_symlink_or_shared_base_is_not_used() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_temp();
         let outside = temp.path().join("outside");
         fs::create_dir(&outside).unwrap();
         let scratch = Scratch::new(temp.path(), "session");
@@ -221,6 +234,21 @@ mod tests {
         fs::create_dir(scratch.base.join("stale")).unwrap();
         sweep(&scratch.base);
         assert!(scratch.base.join("stale").exists());
+        assert!(scratch.create().is_err());
+    }
+
+    #[test]
+    fn a_cache_others_can_replace_is_not_used_or_swept() {
+        let temp = private_temp();
+        let shared = temp.path().join("shared");
+        let scratch = Scratch::new(&shared.join("cache"), "session");
+        scratch.create().unwrap();
+        fs::create_dir(scratch.base.join("stale")).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o775)).unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        sweep(&scratch.base);
+        assert!(scratch.base.join("stale").exists());
+        scratch.state.lock().unwrap().held = None;
         assert!(scratch.create().is_err());
     }
 }

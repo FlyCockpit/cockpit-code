@@ -237,8 +237,9 @@ fn command_key(operation: &PreparedOperation) -> Option<String> {
 ///   resolved against the directory it names itself, so `ls ..` from a
 ///   subdirectory is covered, while `ls .. ../x` asks again.
 ///
-/// Scratch and temporary directories never qualify: a word does not tell a
-/// write there from a read, or from running an unreviewed file.
+/// Scratch and temporary directories never qualify, nor does a scope around
+/// files written without review: a word does not tell a write there from a
+/// read, or from running such a file.
 fn command_in_scope(operation: &PreparedOperation, scope: &Path) -> bool {
     /// More directory bases than this fails closed.
     const MAX_BASES: usize = 64;
@@ -246,6 +247,11 @@ fn command_in_scope(operation: &PreparedOperation, scope: &Path) -> bool {
         return false;
     };
     let cwd = operation.effective_cwd();
+    let unreviewed = operation.unreviewed();
+    // Programs walk the directory they run in.
+    if unreviewed.is_some_and(|dir| dir.starts_with(scope)) {
+        return false;
+    }
     if c.dynamic_args || credential_path(cwd) {
         return false;
     }
@@ -282,6 +288,7 @@ fn command_in_scope(operation: &PreparedOperation, scope: &Path) -> bool {
                 return false;
             };
             if !path.starts_with(scope)
+                || unreviewed.is_some_and(|dir| path.starts_with(dir))
                 || credential_path(&path)
                 || credential_path(&base.join(word))
             {
@@ -677,7 +684,7 @@ fn path_candidates(word: &str) -> impl Iterator<Item = &str> {
         .map(move |(index, _)| &cluster[index..]);
     std::iter::once(word).chain(value).chain(attached)
 }
-fn credential_path(path: &Path) -> bool {
+pub(crate) fn credential_path(path: &Path) -> bool {
     let parts = path
         .components()
         .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
@@ -1023,7 +1030,7 @@ impl SessionGate {
                     }
                 })
             });
-            json!({"action":op,"contract":j.contracts.get(&op.agent_id).map(crate::goal::GoalContract::open_context),"latestMessage":latest,"scratch":self.control.spaces.scratch()})
+            json!({"action":op,"contract":j.contracts.get(&op.agent_id).map(crate::goal::GoalContract::open_context),"latestMessage":latest,"scratch":self.control.spaces.scratch(),"tempDirs":self.control.spaces.temp(),"ownDirs":self.control.spaces.own(),"countsAsInside":op.in_space()})
         };
         let writes = matches!(op.call.name.as_str(), "write" | "edit");
         let system = snapshot

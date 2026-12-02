@@ -56,6 +56,9 @@ impl Reviewed {
     pub(super) fn new(setup: Setup) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().canonicalize().unwrap();
+        // Scratch is used only where no other user can replace it.
+        let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        std::fs::set_permissions(&base, private).unwrap();
         let (config, root) = (base.join("config"), base.join("project"));
         std::fs::create_dir_all(config.join("providers")).unwrap();
         std::fs::create_dir_all(root.join("a/sub")).unwrap();

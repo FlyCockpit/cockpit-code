@@ -1,6 +1,7 @@
 //! Writes in directories that count as inside the cwd.
 use super::review_tests::{Reviewed, Setup, run};
 use super::*;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 
 #[tokio::test]
 async fn scratch_writes_need_no_review_and_the_directory_goes_with_the_session() {
@@ -103,6 +104,8 @@ async fn only_plain_files_of_the_own_scratch_directory_skip_review() {
     // Another session's scratch directory is refused in every mode.
     let other = scratch.parent().unwrap().join("other");
     std::fs::create_dir(&other).unwrap();
+    // Not even when the project has a file of that name.
+    std::fs::write(s.root.join("new"), "project").unwrap();
     let before = s.reviews();
     let out = run(
         &tools,
@@ -117,23 +120,157 @@ async fn only_plain_files_of_the_own_scratch_directory_skip_review() {
 }
 
 #[tokio::test]
-async fn a_shell_grant_does_not_cover_the_scratch_directory() {
+async fn a_shell_grant_covers_neither_scratch_nor_temporary_directories() {
     let s = Reviewed::new(Setup::default());
-    let scratch = s.session.control.spaces.scratch();
-    let op = |command: String| {
+    let spaces = &s.session.control.spaces;
+    spaces.create_scratch().unwrap();
+    let scratch = spaces.scratch();
+    let op = |command: String, cwd: &Path| {
         let call = ToolCall {
             id: "c".into(),
             name: "bash".into(),
             arguments: json!({"command":command}),
             complete: true,
         };
-        PreparedOperation::metadata(call, s.root.clone(), None)
+        let mut op = PreparedOperation::metadata(call, cwd.to_owned(), None);
+        op.locate(spaces).unwrap();
+        op
     };
-    let grants = BTreeSet::from([grant(&op("make all".into())).unwrap()]);
-    assert!(granted(&grants, &op("make all".into())));
-    assert!(!granted(
-        &grants,
-        &op(format!("make all -C {}", scratch.display()))
-    ));
+    let grants = BTreeSet::from([grant(&op("make all".into(), &s.root)).unwrap()]);
+    assert!(granted(&grants, &op("make all".into(), &s.root)));
+    for dir in [scratch, Path::new("/tmp"), &std::env::temp_dir()] {
+        let command = format!("make all -C {}", dir.display());
+        assert!(!granted(&grants, &op(command, &s.root)));
+    }
+    // An agent that works in or around it gets no grant to run its files.
+    for cwd in [scratch, scratch.parent().unwrap()] {
+        assert_eq!(grant(&op("make all".into(), cwd)), None);
+    }
+    s.session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn temporary_directories_follow_the_rules_inside_the_cwd_for_writes_only() {
+    // Reviews of: a write, an edit of it, a read of something else there.
+    for (mode, reviews) in [
+        ("unattended", [1, 2, 3]),
+        ("auto", [1, 2, 3]),
+        ("manual", [0; 3]),
+    ] {
+        let s = Reviewed::new(Setup {
+            mode,
+            ..Setup::default()
+        });
+        let base = s.temp.path().canonicalize().unwrap();
+        let tmp = base.join("tmp-dir_1");
+        std::fs::DirBuilder::new().mode(0o700).create(&tmp).unwrap();
+        std::fs::write(tmp.join("theirs"), "kept").unwrap();
+        std::os::unix::fs::symlink(&base, tmp.join("out")).unwrap();
+        std::os::unix::fs::symlink(s.root.join("a"), tmp.join("in")).unwrap();
+        std::os::unix::fs::symlink(tmp.join("theirs"), tmp.join(".env")).unwrap();
+        let spaces = crate::spaces::Spaces::with_temp(
+            &s.session.control.directories,
+            &s.session.id(),
+            &s.root,
+            vec![tmp.clone()],
+        );
+        let inside = |name: &str| {
+            let path = tmp.join(name);
+            let call = ToolCall {
+                id: "c".into(),
+                name: "write".into(),
+                arguments: json!({"path":path}),
+                complete: true,
+            };
+            let target = path.canonicalize().unwrap();
+            let mut op = PreparedOperation::metadata(call, s.root.clone(), Some(target));
+            op.locate(&spaces).unwrap();
+            op.in_space()
+        };
+        // A link with a credential-shaped name counts as one.
+        assert!(inside("theirs") && !inside(".env"));
+        let tools = s.agent("child", "a").with_spaces(spaces);
+        let path = tmp.join("new/notes.md");
+        let out = run(&tools, "write", json!({"path":path, "content":"one"})).await;
+        assert!(!out.is_error, "{}", out.output);
+        assert_eq!(s.reviews(), reviews[0]);
+        let out = run(
+            &tools,
+            "edit",
+            json!({"path":path, "old_string":"one", "new_string":"two"}),
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.output);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
+        assert_eq!(s.reviews(), reviews[1]);
+        // Credential-shaped names stay outside: the owner is asked.
+        let out = run(
+            &tools,
+            "write",
+            json!({"path":tmp.join(".ssh/config"), "content":"x"}),
+        )
+        .await;
+        assert!(out.output.contains("pending"), "{}", out.output);
+        assert!(!tmp.join(".ssh").exists());
+        // Unread content is neither replaced nor shown.
+        let out = run(
+            &tools,
+            "edit",
+            json!({"path":tmp.join("theirs"), "old_string":"x", "new_string":"y"}),
+        )
+        .await;
+        assert!(
+            out.is_error && !out.output.contains("kept"),
+            "{}",
+            out.output
+        );
+        let out = run(
+            &tools,
+            "write",
+            json!({"path":tmp.join("out/new"), "content":"x"}),
+        )
+        .await;
+        assert!(out.output.contains("through a symlink"), "{}", out.output);
+        assert!(!base.join("new").exists());
+        // Into the agent's own cwd as well: anyone may have planted the link.
+        let out = run(
+            &tools,
+            "write",
+            json!({"path":tmp.join("in/new"), "content":"x"}),
+        )
+        .await;
+        assert!(out.output.contains("through a symlink"), "{}", out.output);
+        assert!(!s.root.join("a/new").exists());
+        assert_eq!(s.reviews(), reviews[1]);
+        if mode != "manual" {
+            run(&tools, "read", json!({"path":tmp.join("theirs")})).await;
+            assert_eq!(s.reviews(), reviews[2]);
+        }
+        s.session.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn scratch_inside_the_project_is_private_deleted_and_reviewed() {
+    let s = Reviewed::new(Setup::default());
+    let directories = code_config::Directories {
+        cache: s.root.join("cache"),
+        ..s.session.control.directories.clone()
+    };
+    let spaces = || crate::spaces::Spaces::new(&directories, "session", &s.root);
+    let held = spaces();
+    let tools = s.agent("child", "a").with_spaces(spaces());
+    let path = held.scratch().join("sub/file");
+    let out = run(&tools, "write", json!({"path":path, "content":"x"})).await;
+    assert!(!out.is_error, "{}", out.output);
+    // A session grant for a program here could run the file.
+    assert_eq!(s.reviews(), 1);
+    for dir in [held.scratch(), held.scratch().parent().unwrap()] {
+        assert_eq!(std::fs::metadata(dir).unwrap().mode() & 0o777, 0o700);
+    }
+    drop(tools);
+    held.create_scratch().unwrap();
+    held.close();
+    assert!(!held.scratch().exists());
     s.session.shutdown().await.unwrap();
 }

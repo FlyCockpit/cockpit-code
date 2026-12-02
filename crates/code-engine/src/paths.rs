@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 #[derive(Clone)]
 pub struct Resolver {
     pub cwd: PathBuf,
-    /// Absolute paths in here mean what they say.
+    /// The scratch directories of all sessions.
     scratch: Option<PathBuf>,
     home: Option<PathBuf>,
 }
@@ -85,11 +85,18 @@ impl Resolver {
         };
         Ok(absolute)
     }
-    /// Whether an absolute path is never a misspelling of one inside cwd.
+    /// Whether an absolute path is never a misspelling of one inside cwd: it
+    /// lies, as spelled or with its symlinks resolved, among the scratch or
+    /// temporary directories.
     fn literal(&self, path: &Path) -> bool {
-        self.scratch
-            .as_ref()
-            .is_some_and(|dir| path.starts_with(dir))
+        let real = walk(path);
+        let temp = temp_dirs().into_iter().flat_map(|dir| {
+            let real = std::fs::canonicalize(&dir).ok();
+            std::iter::once(dir).chain(real)
+        });
+        self.scratch.iter().cloned().chain(temp).any(|dir| {
+            path.starts_with(&dir) || real.as_ref().is_ok_and(|real| real.starts_with(&dir))
+        })
     }
     /// The path the shell opens for an argv word it already expanded: joined
     /// to cwd, `..` applied after resolving symlinked prefixes. Unlike
@@ -104,6 +111,12 @@ impl Resolver {
         }
         Ok(())
     }
+}
+
+/// `/tmp` and the temporary directory Cockpit Code was started with. Shell
+/// commands get another `TMPDIR`; this process keeps its own.
+pub(crate) fn temp_dirs() -> Vec<PathBuf> {
+    vec![PathBuf::from("/tmp"), std::env::temp_dir()]
 }
 
 /// Lexical walk that resolves each existing symlinked prefix before `..`.

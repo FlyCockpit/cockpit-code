@@ -822,7 +822,7 @@ impl Session {
         let exclusive_policy = Arc::new(Mutex::new(journal.settings.exclusive.clone()));
         exclusive::register_policy(journal.header.id.clone(), &exclusive_policy);
         let usage = usage::Cache::start(&store);
-        let spaces = spaces::Spaces::new(&store.directories(), &journal.header.id);
+        let spaces = spaces::Spaces::new(&store.directories(), &journal.header.id, &cwd);
         let control = Arc::new_cyclic(|weak: &std::sync::Weak<Control>| Control {
             spaces: Arc::new(spaces),
             data_dir: store.directories().data,
