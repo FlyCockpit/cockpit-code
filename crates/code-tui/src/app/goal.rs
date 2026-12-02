@@ -372,7 +372,7 @@ impl App {
                         DialogOption::new("edit", "Accept with my edit")
                             .key('e')
                             .guarded()
-                            .describe("edit the text below, then enter"),
+                            .describe("edit the text below first"),
                         DialogOption::new("reject", "Reject")
                             .key('r')
                             .describe("the criterion stays as it is"),

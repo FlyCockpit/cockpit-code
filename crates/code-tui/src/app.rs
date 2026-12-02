@@ -3914,7 +3914,10 @@ impl App {
                 let current = self.engine.effort().unwrap_or_else(|| "default".into());
                 let dialog = Dialog::new(
                     format!("Effort · {}", m.label),
-                    Body::Markdown("Applies from the next model call. Ctrl+E cycles.".into()),
+                    Body::Markdown(
+                        "Applies from the next model call. Ctrl+E cycles outside this dialog."
+                            .into(),
+                    ),
                     options,
                 )
                 .select(&current);
@@ -3955,7 +3958,7 @@ impl App {
                 let dialog = Dialog::new(
                     "Permission mode",
                     Body::Markdown(
-                        "Applies to this session from the next tool call. Shift+Tab cycles.".into(),
+                        "Applies to this session from the next tool call. Shift+Tab cycles outside this dialog.".into(),
                     ),
                     options,
                 )
@@ -5003,7 +5006,7 @@ const HELP: &str = "**Keys**
 | shift+enter, alt+enter, ctrl+j | newline |
 | ↑ / ↓ | history at the top / bottom logical line; Up first restores Esc-cleared text, then earlier session user messages; Down returns to the draft |
 | esc | dismiss popups/selections first; clear and save input; on an empty box drop a queued `/compact`, else stop the running turn (Up restores cleared text) |
-| ctrl+c | cancel the turn; twice when idle to quit |
+| ctrl+c | cancel the turn; when idle clear the composer, then twice to quit |
 | shift+tab | cycle permission mode (manual → auto → unattended → yolo) |
 | ctrl+e | cycle effort |
 | ctrl+r | show or hide reasoning |
@@ -5019,6 +5022,7 @@ const HELP: &str = "**Keys**
 | ctrl+v | attach the clipboard's image (pasting or dropping an image path, or typing `@path` then space, attaches a file too) |
 | ctrl+d (in /model) | make the selected model the default of new sessions (`defaultModel` in config.json; in `/model safety` the safety model, `permissions.autoModel`) |
 | ctrl+r (in /model) | re-run model discovery for command providers |
+| ctrl+o, ctrl+p, ctrl+s, ctrl+b (in /model) | toggle the model or its provider for subagents; make it the safety model; sort by benchmark |
 | /vim | vim keys in the composer: esc switches insert to normal; normal-mode esc clears input, then on an empty box stops the turn, i/a/o insert, v/V visual, d/c/y + motion or text object, p/P put |
 | pgup / pgdn, wheel | scroll (the wheel scrolls a thinking/result box under the pointer first); home / end jump (composer empty) |
 | F12 | toggle mouse capture: off gives the terminal's native selection |
@@ -5042,7 +5046,7 @@ While a child's transcript is open, the composer sends it a steering message (de
 
 **Attention**: when an approval, question, proposal, roadblock or trust prompt starts waiting, or a turn finishes, the terminal bell rings (tmux flags the window) and the window title gets a `●` marker until you come back; `attention: desktop` in config.json also sends an OSC 9 / OSC 777 desktop notification, `attention: off` disables it.
 
-**Commands** `/model` `/effort` `/permissions` `/compact [focus]` (queued while a turn runs, before any queued message; again replaces the focus; `/compact cancel` drops it) `/resume` (`/session`, `/sessions`) `/fork` `/new` `/rename <title>` `/goal [text|pause|resume|edit|clear]` `/criteria` `/agents` `/decisions` `/subagents [tree|flat]` `/jobs` `/terminal` `/mcp` `/answer` `/btw [question]` `/diff [staged|turn]` `/guidance` `/prune` `/cost` `/copy` `/mouse` `/vim` `/exclusive [model|off]` `/help` `/quit` (`/exit`)
+**Commands** `/model` `/effort` `/permissions` `/compact [focus]` (queued while a turn runs, before any queued message; again replaces the focus; `/compact cancel` drops it) `/resume` (`/session`, `/sessions`) `/fork` `/new` `/rename <title>` `/goal [text|pause|resume|edit|clear|status]` `/criteria` `/agents` `/decisions` `/subagents [tree|flat]` `/jobs` `/terminal` `/mcp` `/answer` `/btw [question]` `/diff [staged|turn]` `/guidance` `/prune` `/cost` `/usage` `/copy` `/mouse` `/vim` `/exclusive [model|off]` `/help` `/quit` (`/exit`)
 
 **Scopes**: a child given `scope` dirs writes only there; a write outside asks the owner. Requests show as `⇄ scope request` rows (click for the diff); the owner answers apply/reject/grant, or escalates with a reason; only then a dialog offers apply · reject with a reason · grant scope (esc puts it off, `/answer` reopens it). Watched-path changes show as `✎` rows (who changed what; click for the diffs). The agent strip shows a viewed child's scope and watched paths.
 
