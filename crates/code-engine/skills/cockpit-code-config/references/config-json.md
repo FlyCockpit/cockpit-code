@@ -85,13 +85,13 @@ in DATA and changes need renewed trust. Headless ignores untrusted project text.
 Agent edits always require approval, including yolo.
 
 Tool definitions live in `CONFIG/tools.json`, keyed by canonical tool:
-`{"read":{"name":"inspect_file","description":"Read a file.","parameters":{"path":{"description":"File path"}}},"bash":{"enabled":false}}`.
+`{"read":{"name":"inspect_file","description":"Read a file.","parameters":{"path":{"description":"File path"}}},"shell":{"enabled":false}}`.
 Provider and model `tools` maps override individual global fields (model wins).
 The separate native tier setting is `"tools":{"profile":"full"}` or `"core"`
 in config.json. Provider/model `tools` objects may mix `profile` with canonical
 tool overrides, for example `"tools":{"profile":"core","grep":{"name":"find_text"},"lsp":{"enabled":false}}`.
 Profile precedence is model, provider, global; the default remains `full`.
-Core exposes 19 root tools (read, write, edit, bash, grep, glob, code, script, history,
+Core exposes 19 root tools (read, write, edit, shell, grep, glob, code, script, history,
 question, answer, escalate, message, task, agents, jobs, scope, criteria, skill).
 Tree children add report/compact; flat children drop task/agents/message/answer/
 escalate and retain compact (15 tools). Disabled tools reduce those counts.
@@ -113,9 +113,11 @@ while exclusive `blockNetwork` is on. Start a new session
 to apply changed tiers/overrides. Keep full unless per-model comparison supports
 core; it is opt-in.
 Only name/description/parameter descriptions/enabled may change; shape is fixed.
-Names must be unique Python identifiers and avoid reserved keywords/namespaces.
+Names must be unique Python identifiers and avoid reserved keywords/namespaces (only `shell` may be named bash).
 Changes apply to new agent profiles; Monty keeps canonical aliases. `init` writes
 managed defaults and upgrades untouched entries, preserving edits and deletions.
+The `shell` tool was once named bash: rename an edited entry of that name to `shell`
+(`doctor` reports it). A session from before keeps the name it was frozen with.
 
 LSP auto-detects installed binaries for project languages at session start (gitignore-aware scan, up to 100,000 entries). Shipped names are `rust` (rust-analyzer), `typescript` (typescript-language-server --stdio), `python` (basedpyright-langserver --stdio, then pyright-langserver), `go` (gopls), `cpp` (clangd). No servers are downloaded. `init`/`doctor` show detections and missing-binary install hints for observed languages.
 
@@ -139,4 +141,4 @@ Discovery accepts `tools.list()` (name and one-line summary of every callable to
 
 ### Interactive engine tools
 
-`bash` adds tty (boolean), yieldMs (0–600000 integer, default 15000, tty default 1000), timeout_secs (1–600 integer, a hard kill limit that also applies to background jobs; default none, 120 in a script that waits), shell (an installed sh, bash, zsh, fish, dash or ksh; default bash, else sh) and cwd (string relative to agent cwd). jobs adds action input with jobId/chars; input is permission-gated as a mutation, including empty polls. These are tool arguments, not global config keys. `terminal` is a tool configurable via `tools.terminal` (rename, description, enabled), eligible only with an explicitly capable interactive frontend, never in headless/ACP, and refused while the session is unattended. `{"terminal":{"enabled":false}}` in `tools.json` disables it in new sessions. There is no config override for frontend capability, private sharing limits, or the script store cap. Monty store/load are reserved names for new tool renames; state is per agent, memory-only, ≤1 MiB/1024 keys and cleared at agent end/restart. Frozen native/catalog schemas and descriptions stay unchanged in existing sessions.
+`shell` adds tty (boolean), yieldMs (0–600000 integer, default 15000, tty default 1000), timeout_secs (1–600 integer, a hard kill limit that also applies to background jobs; default none, 120 in a script that waits), shell (an installed sh, bash, zsh, fish, dash or ksh; default bash, else sh) and cwd (string relative to agent cwd). jobs adds action input with jobId/chars; input is permission-gated as a mutation, including empty polls. These are tool arguments, not global config keys. `terminal` is a tool configurable via `tools.terminal` (rename, description, enabled), eligible only with an explicitly capable interactive frontend, never in headless/ACP, and refused while the session is unattended. `{"terminal":{"enabled":false}}` in `tools.json` disables it in new sessions. There is no config override for frontend capability, private sharing limits, or the script store cap. Monty store/load are reserved names for new tool renames; state is per agent, memory-only, ≤1 MiB/1024 keys and cleared at agent end/restart. Frozen native/catalog schemas and descriptions stay unchanged in existing sessions.

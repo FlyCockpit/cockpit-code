@@ -7,7 +7,7 @@ Find the code, callers, files or directory structure requested by the brief.
 [lsp] Use `lsp` when semantic identity matters.
 [history] Retrieve earlier exchanges or child answers with targeted `history` before hunting journal files.
 Use ordinary source reads to confirm behavior.
-[bash] Use read-only `bash` when no other tool can express a query.
+[shell] Use read-only `shell` when no other tool can express a query.
 Stop when you have the answer.
 
 Output:

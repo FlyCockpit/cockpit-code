@@ -61,6 +61,19 @@ pub fn install(config: &Path, data: &Path, force: bool) -> std::io::Result<bool>
         .as_object_mut()
         .ok_or_else(|| std::io::Error::other("tools.json must be an object"))?;
     let mut changed = !exists || force;
+    // An untouched default of a tool that was renamed gives way to the new name's.
+    let renamed: Vec<_> = pins
+        .keys()
+        .filter(|name| crate::tool_names::current(name) != *name)
+        .cloned()
+        .collect();
+    for name in renamed {
+        let pin = pins.remove(&name);
+        if entries.get(&name).map(|v| Value::from(hash(v))) == pin {
+            entries.remove(&name);
+            changed = true;
+        }
+    }
     for (name, default) in defaults().as_object().unwrap() {
         let current = entries.get(name);
         let managed = current
@@ -118,5 +131,36 @@ mod tests {
         let after: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert_eq!(after["search"], value["search"]);
         assert_eq!(after["unknown"], value["unknown"]);
+    }
+
+    #[test]
+    fn a_renamed_tools_untouched_default_gives_way_to_the_new_name() {
+        for edited in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let config = temp.path().join("config");
+            let data = temp.path().join("data");
+            install(&config, &data, false).unwrap();
+            let path = config.join("tools.json");
+            let marker = data.join("tool-defaults.json");
+            let read = |path: &Path| -> Value {
+                serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+            };
+            // As written before the rename.
+            let (mut value, mut pins) = (read(&path), read(&marker));
+            let entries = value.as_object_mut().unwrap();
+            entries.remove("shell");
+            entries.insert("bash".into(), json!({"name":"bash"}));
+            pins.as_object_mut().unwrap().remove("shell");
+            pins["bash"] = json!(hash(&json!({"name":"bash"})));
+            if edited {
+                value["bash"]["enabled"] = json!(false);
+            }
+            fs::write(&path, value.to_string()).unwrap();
+            fs::write(&marker, pins.to_string()).unwrap();
+            assert!(install(&config, &data, false).unwrap());
+            let after = read(&path);
+            assert_eq!(after["shell"], defaults()["shell"]);
+            assert_eq!(after.get("bash").is_some(), edited);
+        }
     }
 }

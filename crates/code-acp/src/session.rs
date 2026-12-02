@@ -93,7 +93,7 @@ pub const MODES: [(PermissionMode, &str, &str, &str); 4] = [
         PermissionMode::Manual,
         "manual",
         "Manual",
-        "Ask before bash, scripts and outside-cwd access",
+        "Ask before shell commands, scripts and outside-cwd access",
     ),
     (
         PermissionMode::Auto,
@@ -1714,7 +1714,7 @@ mod tests {
             std::fs::create_dir(config.join("providers")).unwrap();
             std::fs::write(config.join("providers/p.json"), json!({
                 "type":"command", "command":{
-                    "argv":["sh", "-c", r#"printf '%s\n' '{"type":"tool_call","id":"call","name":"bash","arguments":{"command":"true"}}' '{"type":"done","stopReason":"tool_use"}'"#],
+                    "argv":["sh", "-c", r#"printf '%s\n' '{"type":"tool_call","id":"call","name":"shell","arguments":{"command":"true"}}' '{"type":"done","stopReason":"tool_use"}'"#],
                     "output":"jsonl",
                 },
                 "models":{"m":{"capabilities":{"output":["text"],"tools":true}}},
@@ -1755,7 +1755,7 @@ mod tests {
             cwd,
             EngineEvent::ToolStart {
                 call: serde_json::from_value(
-                    json!({"id":"call","name":"bash","arguments":{},"complete":true}),
+                    json!({"id":"call","name":"shell","arguments":{},"complete":true}),
                 )
                 .unwrap(),
             },
@@ -1768,7 +1768,7 @@ mod tests {
             cwd,
             EngineEvent::ToolEnd {
                 id: "call".into(),
-                name: "bash".into(),
+                name: "shell".into(),
                 output: "done".into(),
                 is_error,
                 details: Default::default(),
@@ -1843,7 +1843,7 @@ mod tests {
         let (_root, acp, mut frames) = approval_session(false);
         let req: ApprovalRequest = serde_json::from_value(json!({
             "id":"retired", "callId":"call", "agentId":"root", "breadcrumb":"root",
-            "tool":"bash", "requested":{}, "resolved":{}, "reason":"approval"
+            "tool":"shell", "requested":{}, "resolved":{}, "reason":"approval"
         }))
         .unwrap();
         for synthetic in [false, true] {
@@ -1882,7 +1882,7 @@ mod tests {
     fn an_unavailable_safety_model_offers_retry_and_manual() {
         let options = |unavailable: bool| {
             let req: ApprovalRequest = serde_json::from_value(json!({
-                "id":"a", "callId":"call", "agentId":"root", "breadcrumb":"root", "tool":"bash",
+                "id":"a", "callId":"call", "agentId":"root", "breadcrumb":"root", "tool":"shell",
                 "requested":{}, "resolved":{}, "reason":"no model",
                 "safetyUnavailable":unavailable
             }))
@@ -1911,7 +1911,7 @@ mod tests {
         let mut view = View::default();
         let req: ApprovalRequest = serde_json::from_value(json!({
             "id":"a", "callId":"call", "agentId":"child", "breadcrumb":"child",
-            "tool":"bash", "requested":{}, "resolved":{}, "reason":"approval"
+            "tool":"shell", "requested":{}, "resolved":{}, "reason":"approval"
         }))
         .unwrap();
         acp.event(

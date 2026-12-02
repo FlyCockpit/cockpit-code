@@ -770,7 +770,7 @@ async fn resolve(
     Ok(request)
 }
 pub(crate) fn definition() -> crate::tools::ToolDefinition {
-    crate::tools::ToolDefinition {name:"scope".into(),description:"Inspect write scopes and pending requests. Out-of-scope write/edit returns a durable request without waiting by default. Owner resolve: apply, reject with reason, grant directory scope (omitted/empty defaults to the changed file directory), or escalate with why to ask the user. No user dialog unless escalated. Apply revalidates the edit and still requires normal permissions; grant lets requester re-read/retry. Only requester may wait. Bash is unrestricted by scopes.".into(),schema:json!({"type":"object","properties":{"action":{"type":"string","enum":["show","requests","resolve","wait","subscribe"]},"requestId":{"type":"string"},"decision":{"type":"string","enum":["apply","reject","grant","escalate"]},"reason":{"type":"string"},"why":{"type":"string"},"scope":{"type":"array","items":{"type":"string"}},"subscribe":{"type":"array","items":{"type":"string"}}},"required":["action"],"additionalProperties":false})}
+    crate::tools::ToolDefinition {name:"scope".into(),description:"Inspect write scopes and pending requests. Out-of-scope write/edit returns a durable request without waiting by default. Owner resolve: apply, reject with reason, grant directory scope (omitted/empty defaults to the changed file directory), or escalate with why to ask the user. No user dialog unless escalated. Apply revalidates the edit and still requires normal permissions; grant lets requester re-read/retry. Only requester may wait. `shell` is unrestricted by scopes.".into(),schema:json!({"type":"object","properties":{"action":{"type":"string","enum":["show","requests","resolve","wait","subscribe"]},"requestId":{"type":"string"},"decision":{"type":"string","enum":["apply","reject","grant","escalate"]},"reason":{"type":"string"},"why":{"type":"string"},"scope":{"type":"array","items":{"type":"string"}},"subscribe":{"type":"array","items":{"type":"string"}}},"required":["action"],"additionalProperties":false})}
 }
 pub(crate) async fn execute(
     state: &State,
@@ -1107,7 +1107,7 @@ impl Control {
         let j = self.journal.lock().unwrap();
         let requests=j.scope_requests.values().filter(|r|matches!(r.status.as_str(),"pending"|"applying") && (r.requester==agent || r.owner==agent)).map(|r|json!({"id":r.id,"requester":r.requester,"owner":r.owner,"path":r.path,"status":r.status,"wait":r.wait,"escalation":r.escalation})).collect::<Vec<_>>();
         format!(
-            "Authoritative write scope and unresolved requests: {}. Use scope.requests() for full request payloads. Reads and bash are unrestricted by scopes; ordinary permissions still apply.",
+            "Authoritative write scope and unresolved requests: {}. Use scope.requests() for full request payloads. Reads and `shell` are unrestricted by scopes; ordinary permissions still apply.",
             json!({"scope":effective(&j,agent),"requests":requests})
         )
     }

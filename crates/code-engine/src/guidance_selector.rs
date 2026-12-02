@@ -379,7 +379,7 @@ async fn select(
     };
     let names = state.tool_names();
     let script_name = names.configured("script");
-    let forbidden = ["read", "write", "edit", "bash", "task"]
+    let forbidden = ["read", "write", "edit", "shell", "task"]
         .iter()
         .map(|name| names.configured(name))
         .collect::<Vec<_>>()

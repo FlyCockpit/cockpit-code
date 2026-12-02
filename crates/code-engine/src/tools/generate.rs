@@ -118,7 +118,7 @@ async fn execute_with(mut ctx: Context<'_>, limits: Limits) -> Result<Generated>
         resolver.validate(path)?;
         if path.exists() {
             bail!(
-                "{} already exists; choose a new outPath (or delete the old file with bash)",
+                "{} already exists; choose a new outPath (or delete the old file with `shell`)",
                 path.display()
             );
         }

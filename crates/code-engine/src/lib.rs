@@ -2186,11 +2186,15 @@ impl State {
             (existing, shared, global, role, client)
         };
         let mut context = if let Some(existing) = existing {
+            existing.refuse_shadowed()?;
             existing
         } else {
             let mut context = if let Some(shared) = shared {
                 shared.for_role(role)
             } else {
+                if global.is_none() {
+                    tool_names::refuse_historic(&tool_names::snapshots(&self.store))?;
+                }
                 context::FrozenContext::capture(
                     &self.store,
                     &self.cwd,
@@ -3725,9 +3729,9 @@ fn execute<'a>(
         let progress = goal_controller::mutating_call(&call, &state.cwd);
         let started = std::time::Instant::now();
         let mut output = if state.script_depth == 0
-            && matches!(call.name.as_str(), "bash" | "task" | "script")
+            && matches!(call.name.as_str(), "shell" | "task" | "script")
             && call.arguments["background"] != true
-            && !(call.name == "bash" && call.arguments["tty"] == true)
+            && !(call.name == "shell" && call.arguments["tty"] == true)
         {
             foreground::execute(state, call, cancel, barrier).await
         } else {
@@ -3774,7 +3778,7 @@ fn execute_raw<'a>(
         }
         let check = matches!(
             call.name.as_str(),
-            "bash" | "script" | "write" | "edit" | "generate"
+            "shell" | "script" | "write" | "edit" | "generate"
         );
         let id = call.id.clone();
         let writing = matches!(call.name.as_str(), "write" | "edit");
@@ -4617,18 +4621,18 @@ mod tests {
                 gate.authorize(&operation, &cancel).await
             })
         };
-        let bash = ask("bash", serde_json::json!({"command":"touch x"}), None);
+        let shell = ask("shell", serde_json::json!({"command":"touch x"}), None);
         while let Some(event) = events.recv().await {
             if let EngineEvent::ApprovalRequest { .. } = event {
                 break;
             }
         }
         // Queued behind it, so it asks only after the switch.
-        let queued = ask("bash", serde_json::json!({"command":"touch y"}), None);
+        let queued = ask("shell", serde_json::json!({"command":"touch y"}), None);
         session.set_mode(PermissionMode::Unattended).unwrap();
         // Switching straight back does not revive what was refused.
         session.set_mode(PermissionMode::Manual).unwrap();
-        let error = bash.await.unwrap().unwrap_err().to_string();
+        let error = shell.await.unwrap().unwrap_err().to_string();
         assert!(error.contains(UNATTENDED_DENIED), "{error}");
         session.set_mode(PermissionMode::Unattended).unwrap();
         let error = queued.await.unwrap().unwrap_err().to_string();

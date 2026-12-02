@@ -13,6 +13,7 @@ use crate::engine::{FileEdit, ReviewWait, SummaryAt, ToolCall, ToolResultData, T
 use crate::rows::{Meta, Row};
 use crate::theme::theme;
 use calls::{partial_field, pending_key};
+use code_engine::tool_names::current;
 pub use entry::PageKey;
 use entry::{Clip, Entry, Kind, Stream};
 use ratatui::text::{Line, Span};
@@ -82,6 +83,8 @@ pub struct Tool {
     pub waited: Duration,
     /// Waiting for an approval since then.
     pub wait_from: Option<Instant>,
+    /// A `!command` the user ran: the model never sees its output.
+    pub local: bool,
 }
 
 impl Tool {
@@ -705,7 +708,7 @@ impl Transcript {
     pub fn tool_start(&mut self, id: String, name: String, args: Value) {
         let tool = Tool {
             id: id.clone(),
-            name: name.clone(),
+            name: current(&name).to_owned(),
             args,
             output: None,
             is_error: false,
@@ -719,6 +722,7 @@ impl Transcript {
             moved: None,
             waited: Duration::ZERO,
             wait_from: None,
+            local: false,
         };
         // The pending row turns into the real row in place.
         let live = |e: &Entry, keep: &dyn Fn(&Pending) -> bool| {
@@ -739,10 +743,27 @@ impl Transcript {
             None => self.push(Kind::Tool(Box::new(tool))),
         }
     }
+    /// The row of a `!command` the user runs, shaped like a shell call. It
+    /// never takes the place of a call being written.
+    pub fn local_command(&mut self, id: String, command: &str) {
+        self.replayed_tool(
+            id,
+            "shell".into(),
+            serde_json::json!({ "command": command }),
+        );
+        if let Some(row) = self.entries.last_mut() {
+            row.update_tool(|t| {
+                t.duration = None;
+                t.replayed = false;
+                t.local = true;
+                true
+            });
+        }
+    }
     pub fn replayed_tool(&mut self, id: String, name: String, args: Value) {
         self.push(Kind::Tool(Box::new(Tool {
             id,
-            name,
+            name: current(&name).to_owned(),
             args,
             output: None,
             is_error: false,
@@ -756,6 +777,7 @@ impl Transcript {
             moved: None,
             waited: Duration::ZERO,
             wait_from: None,
+            local: false,
         })));
     }
     /// The engine supplies the exact call awaiting approval and, for a
@@ -835,7 +857,7 @@ impl Transcript {
             self.tool_end(&call.id, r.output, r.is_error, r.details);
         }
     }
-    /// A steer, an interrupt or a bash wait moved foreground call `id` to the
+    /// A steer, an interrupt or a shell wait moved foreground call `id` to the
     /// background as job `job`: from here on it is a background job
     /// row, as if it had been started with `background: true`.
     pub fn moved_to_background(&mut self, id: &str, job: &str, reason: &str) {
@@ -923,7 +945,7 @@ impl Transcript {
                 None => {
                     t.inner.push(Inner {
                         id: call.id.clone(),
-                        name: call.name.clone(),
+                        name: current(&call.name).to_owned(),
                         args: call.arguments.clone(),
                         output: None,
                         is_error: false,

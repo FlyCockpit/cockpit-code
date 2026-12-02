@@ -76,7 +76,7 @@ async fn a_cold_cache_is_discovered_before_the_first_review() {
         let s = setup(mode, &discover);
         let mut events = s.session.subscribe();
         let tools = s.agent("child", "a");
-        let call = run(&tools, "bash", json!({"command":"touch x"}));
+        let call = run(&tools, "shell", json!({"command":"touch x"}));
         tokio::pin!(call);
         let early = tokio::time::timeout(Duration::from_millis(300), &mut call).await;
         assert!(early.is_err(), "decided before discovery ended");
@@ -104,7 +104,7 @@ async fn unattended_refuses_when_the_safety_model_cannot_be_found() {
         let s = setup("unattended", &discover);
         let tools = s.agent("child", "a");
         for _ in 0..2 {
-            let out = run(&tools, "bash", json!({"command":"touch x"})).await;
+            let out = run(&tools, "shell", json!({"command":"touch x"})).await;
             assert!(out.is_error);
             assert!(
                 out.output.contains("safety model unavailable") && out.output.contains(why),
@@ -132,7 +132,12 @@ async fn only_unattended_counts_discovery_against_the_review_deadline() {
         })
     };
     let s = start("unattended");
-    let out = run(&s.agent("child", "a"), "bash", json!({"command":"touch x"})).await;
+    let out = run(
+        &s.agent("child", "a"),
+        "shell",
+        json!({"command":"touch x"}),
+    )
+    .await;
     assert!(
         out.output
             .contains("safety review timed out after 1s: still discovering safety model"),
@@ -145,7 +150,7 @@ async fn only_unattended_counts_discovery_against_the_review_deadline() {
 
     let s = start("auto");
     let tools = s.agent("child", "a");
-    let call = run(&tools, "bash", json!({"command":"touch x"}));
+    let call = run(&tools, "shell", json!({"command":"touch x"}));
     tokio::pin!(call);
     let early = tokio::time::timeout(Duration::from_millis(2500), &mut call).await;
     assert!(early.is_err(), "not queued until discovery ended");
@@ -157,7 +162,7 @@ async fn only_unattended_counts_discovery_against_the_review_deadline() {
     // Nor does a session that becomes unattended wait on.
     let s = start("auto");
     let tools = s.agent("child", "a");
-    let call = run(&tools, "bash", json!({"command":"touch x"}));
+    let call = run(&tools, "shell", json!({"command":"touch x"}));
     tokio::pin!(call);
     let early = tokio::time::timeout(Duration::from_millis(300), &mut call).await;
     assert!(early.is_err());
@@ -173,7 +178,7 @@ async fn attended_the_user_may_retry_the_discovery() {
     let s = setup("auto", &discover);
     let mut events = s.session.subscribe();
     let tools = s.agent("child", "a");
-    let call = run(&tools, "bash", json!({"command":"touch x"}));
+    let call = run(&tools, "shell", json!({"command":"touch x"}));
     let answers = async {
         for retry in [false, true] {
             let request = asked(&mut events).await;
@@ -211,8 +216,8 @@ async fn attended_the_user_may_choose_another_safety_model() {
     };
     // Both calls are decided by the one choice.
     let (left, right, ()) = tokio::join!(
-        run(&a, "bash", json!({"command":"touch x"})),
-        run(&b, "bash", json!({"command":"touch y"})),
+        run(&a, "shell", json!({"command":"touch x"})),
+        run(&b, "shell", json!({"command":"touch y"})),
         choose,
     );
     assert!(!left.is_error, "{}", left.output);
@@ -230,7 +235,7 @@ async fn attended_the_user_may_switch_to_manual_approvals() {
     let s = setup("auto", &discover);
     let mut events = s.session.subscribe();
     let tools = s.agent("child", "a");
-    let call = run(&tools, "bash", json!({"command":"touch x"}));
+    let call = run(&tools, "shell", json!({"command":"touch x"}));
     let answers = async {
         assert!(asked(&mut events).await.safety_unavailable);
         s.session.set_mode(PermissionMode::Manual).unwrap();
@@ -262,7 +267,7 @@ async fn a_model_chosen_with_manual_mode_does_not_decide() {
     s.agent("child", "a");
     let call = ToolCall {
         id: "c".into(),
-        name: "bash".into(),
+        name: "shell".into(),
         arguments: json!({"command":"touch x"}),
         complete: true,
     };
@@ -304,7 +309,7 @@ async fn a_review_does_not_decide_once_the_user_approves_calls() {
     let mut events = s.session.subscribe();
     let call = ToolCall {
         id: "c".into(),
-        name: "bash".into(),
+        name: "shell".into(),
         arguments: json!({"command":"touch x"}),
         complete: true,
     };
@@ -335,7 +340,7 @@ async fn a_choice_ends_the_wait_for_the_discovery() {
     let discover = slow();
     let s = setup("auto", &discover);
     let tools = s.agent("child", "a");
-    let call = run(&tools, "bash", json!({"command":"touch x"}));
+    let call = run(&tools, "shell", json!({"command":"touch x"}));
     tokio::pin!(call);
     let early = tokio::time::timeout(Duration::from_millis(300), &mut call).await;
     assert!(early.is_err());
@@ -349,7 +354,7 @@ async fn a_choice_ends_the_wait_for_the_discovery() {
     let s = setup("auto", &discover);
     let mut waiting = s.session.subscribe();
     let tools = s.agent("child", "a");
-    let call = run(&tools, "bash", json!({"command":"touch x"}));
+    let call = run(&tools, "shell", json!({"command":"touch x"}));
     tokio::pin!(call);
     let early = tokio::time::timeout(Duration::from_millis(300), &mut call).await;
     assert!(early.is_err());
@@ -374,7 +379,7 @@ async fn a_cache_invalidated_mid_session_is_discovered_again() {
     go(&s);
     let tools = s.agent("child", "a");
     for file in ["x", "y"] {
-        let out = run(&tools, "bash", json!({"command":format!("touch {file}")})).await;
+        let out = run(&tools, "shell", json!({"command":format!("touch {file}")})).await;
         assert!(!out.is_error, "{}", out.output);
         std::fs::remove_dir_all(s.temp.path().join("cache/discover")).unwrap();
         s.session.reload_configuration().unwrap();
@@ -392,7 +397,7 @@ async fn a_fresh_list_without_the_model_is_discovered_once_more() {
     );
     let s = setup("unattended", &discover);
     let tools = s.agent("child", "a");
-    let out = run(&tools, "bash", json!({"command":"touch x"})).await;
+    let out = run(&tools, "shell", json!({"command":"touch x"})).await;
     assert!(out.is_error && runs(&s) == 1, "{}", out.output);
     let store = ConfigStore::load(s.session.configuration().directories()).unwrap();
     s.session.shutdown().await.unwrap();

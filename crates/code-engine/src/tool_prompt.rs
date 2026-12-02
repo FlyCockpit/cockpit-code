@@ -4,7 +4,7 @@
 //! `[task,message]` appears only for an agent that has both tools. Only root has
 //! `decisions`, so that tool also marks guidance for root alone. Code spans in
 //! guidance use canonical tool names and are shown with the configured ones.
-use crate::tool_definition::{Names, ToolDefinition};
+use crate::tool_definition::{Names, ToolDefinition, current_role};
 use regex::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
@@ -25,12 +25,17 @@ pub(crate) struct AgentTools<'a> {
 impl AgentTools<'_> {
     /// Role text, the generated tool section, then the shared tool guidance.
     pub fn instructions(&self, role: &str) -> String {
-        [self.guidance(role), self.section(), self.guidance(GUIDANCE)]
-            .iter()
-            .map(|part| part.trim())
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n")
+        let role = current_role(role);
+        [
+            self.guidance(&role),
+            self.section(),
+            self.guidance(GUIDANCE),
+        ]
+        .iter()
+        .map(|part| part.trim())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
             + "\n"
     }
     /// Engine-owned text without the lines whose tools this agent lacks.
@@ -231,12 +236,12 @@ mod tests {
             )
         };
         sets.push(("no script", off(&["script"])));
-        sets.push(("no jobs or bash", off(&["jobs", "bash"])));
+        sets.push(("no jobs or shell", off(&["jobs", "shell"])));
         sets.push(("no task or criteria", off(&["task", "criteria"])));
         sets.push((
             "reading only",
             off(&[
-                "write", "edit", "bash", "question", "message", "answer", "escalate", "models",
+                "write", "edit", "shell", "question", "message", "answer", "escalate", "models",
                 "history", "code", "graph", "lsp", "compact", "report", "skill", "glob",
             ]),
         ));

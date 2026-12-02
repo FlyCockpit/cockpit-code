@@ -345,7 +345,7 @@ pub(crate) async fn execute(
                 state.control.emit_for(&state.agent_id, EngineEvent::MovedToBackground {call_id: call.id, job_id: job.id.clone(), reason: reason.into()});
                 let control = state.control.clone();
                 let runner = job.clone();
-                let streamed = canonical.name == "bash";
+                let streamed = canonical.name == "shell";
                 *job.task.lock().await = Some(tokio::spawn(async move {
                     let result = worker.await;
                     let _ = relay.await;
@@ -353,11 +353,11 @@ pub(crate) async fn execute(
                     let task_status = serde_json::from_str::<serde_json::Value>(&report).ok().and_then(|v| v["status"].as_str().map(str::to_owned));
                     let status = if token.is_cancelled() || task_status.as_deref() == Some("killed") {"killed"} else if error || task_status.as_deref() == Some("failed") {"failed"} else {"done"};
                     let transcript = serde_json::from_str::<serde_json::Value>(&report).ok().and_then(|v| v["transcript"].as_str().map(str::to_owned));
-                    // A bash command's raw output is already in the job's file.
+                    // A shell command's raw output is already in the job's file.
                     if !streamed { let _ = runner.append(report.as_bytes()); }
                     let _ = control.finish_job(&runner.id, status, report, transcript);
                 }));
-                let output = if canonical.name == "bash" {
+                let output = if canonical.name == "shell" {
                     job.set_input(crate::jobs::Input::Closed).await;
                     state.control.yielded_output(&job.id)
                 } else {
@@ -420,7 +420,7 @@ mod tests {
         let state = session.state.lock().await;
         let output = run(
             &state,
-            "bash",
+            "shell",
             json!({"command":"echo first; while [ ! -e go ]; do sleep 0.02; done; echo second","yieldMs":1000}),
         )
         .await;
@@ -497,7 +497,7 @@ mod tests {
             json!({"command":"echo done"}),
             json!({"command":"echo done; cat","yieldMs":600000}),
         ] {
-            let output = run(&state, "bash", arguments).await;
+            let output = run(&state, "shell", arguments).await;
             assert!(
                 output.output.starts_with("exit: 0\nstdout:\ndone"),
                 "{}",
@@ -515,7 +515,7 @@ mod tests {
         let state = session.state.lock().await;
         let call = ToolCall {
             id: "call-1".into(),
-            name: "bash".into(),
+            name: "shell".into(),
             arguments: json!({"command":"true"}),
             complete: true,
         };
@@ -543,7 +543,7 @@ mod tests {
             json!({"command":"sleep 60","yieldMs":0,"timeout_secs":1}),
             json!({"command":"sleep 60","background":true,"timeout_secs":1}),
         ] {
-            let value = result(&run(&state, "bash", arguments).await);
+            let value = result(&run(&state, "shell", arguments).await);
             assert_eq!(value["status"], "running");
             let job = finished(&session, value["jobId"].as_str().unwrap()).await;
             assert_eq!(job.status, "failed");
@@ -560,7 +560,7 @@ mod tests {
         let value = result(
             &run(
                 &state,
-                "bash",
+                "shell",
                 json!({"command":"trap '' INT; sleep 2; touch late","yieldMs":0,"timeout_secs":1}),
             )
             .await,
@@ -571,7 +571,7 @@ mod tests {
         let value = result(
             &run(
                 &state,
-                "bash",
+                "shell",
                 json!({"command":"trap '' INT; touch ready; sleep 2; touch late","background":true,"timeout_secs":1}),
             )
             .await,
@@ -596,7 +596,7 @@ mod tests {
         let value = result(
             &run(
                 &state,
-                "bash",
+                "shell",
                 json!({"command":"(trap '' INT; sleep 60) & wait","background":true,"timeout_secs":1}),
             )
             .await,
@@ -621,7 +621,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bash_limits_out_of_range_are_refused() {
+    async fn shell_limits_out_of_range_are_refused() {
         let (_temp, session) = session("yolo").await;
         let state = session.state.lock().await;
         for (key, value) in [
@@ -632,7 +632,7 @@ mod tests {
         ] {
             let mut arguments = json!({"command":"true","tty":true});
             arguments[key] = value;
-            let output = run(&state, "bash", arguments).await;
+            let output = run(&state, "shell", arguments).await;
             assert!(
                 output.is_error && output.output.contains(key),
                 "{}",
@@ -645,19 +645,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn script_bash_waits_for_the_end_unless_it_asks_to_yield() {
+    async fn script_shell_waits_for_the_end_unless_it_asks_to_yield() {
         let (temp, session) = session("yolo").await;
         let state = session.state.lock().await;
         let output = run(
             &state,
             "script",
-            json!({"code":"[bash(command='echo end'), bash(command='while [ ! -e go ]; do sleep 0.02; done', yieldMs=0)]"}),
+            json!({"code":"[shell(command='echo end'), shell(command='while [ ! -e go ]; do sleep 0.02; done', yieldMs=0)]"}),
         )
         .await;
         assert!(!output.is_error, "{}", output.output);
         assert!(output.output.contains("exit: 0"), "{}", output.output);
         let jobs = session.jobs();
-        let job = jobs.iter().find(|j| j.kind == "bash").unwrap();
+        let job = jobs.iter().find(|j| j.kind == "shell").unwrap();
         assert!(job.running());
         std::fs::write(temp.path().join("go"), "").unwrap();
         assert_eq!(finished(&session, &job.id).await.status, "done");
@@ -672,7 +672,7 @@ mod tests {
         let state = session.state.lock().await;
         let mut call = Box::pin(run(
             &state,
-            "bash",
+            "shell",
             json!({"command":"touch made; while [ ! -e go ]; do sleep 0.02; done","yieldMs":0}),
         ));
         let id = loop {

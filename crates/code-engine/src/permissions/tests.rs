@@ -33,11 +33,11 @@ fn grant_key(operation: &PreparedOperation) -> Option<String> {
     grant(operation).map(|g| g.key)
 }
 
-fn bash(command: &str, cwd: &Path, target: Option<PathBuf>) -> PreparedOperation {
+fn shell(command: &str, cwd: &Path, target: Option<PathBuf>) -> PreparedOperation {
     PreparedOperation::metadata(
         ToolCall {
             id: "permission-test".into(),
-            name: "bash".into(),
+            name: "shell".into(),
             arguments: json!({"command": command}),
             complete: true,
         },
@@ -50,7 +50,7 @@ fn in_shell(command: &str, cwd: &Path, shell: &str) -> PreparedOperation {
     PreparedOperation::metadata(
         ToolCall {
             id: "permission-test".into(),
-            name: "bash".into(),
+            name: "shell".into(),
             arguments: json!({"command": command, "shell": shell}),
             complete: true,
         },
@@ -236,7 +236,7 @@ fn redirects_and_assignments_cannot_use_bare_command_approval() {
         }
         assert!(!static_read_only(command, &cwd, "bash"), "{command}");
         for target in [None, Some(cwd.clone())] {
-            let op = bash(command, &cwd, target);
+            let op = shell(command, &cwd, target);
             assert_eq!(command_key(&op), None, "{command}");
             assert_eq!(grant_key(&op), None, "{command}");
             assert!(crate::goal_controller::mutating_call(&op.call, &cwd));
@@ -270,7 +270,7 @@ fn plain_read_only_commands_remain_auto_allowed() {
         "cat 'a && b'",
     ] {
         assert!(static_read_only(command, &cwd, "bash"), "{command}");
-        let op = bash(command, &cwd, Some(cwd.clone()));
+        let op = shell(command, &cwd, Some(cwd.clone()));
         assert!(grant_key(&op).is_some(), "{command}");
         assert!(!crate::goal_controller::mutating_call(&op.call, &cwd));
     }
@@ -302,7 +302,7 @@ fn substitutions_wrappers_and_compounds_cannot_receive_grants() {
         "ls && pwd",
         "(ls)",
     ] {
-        let op = bash(command, &cwd, Some(cwd.clone()));
+        let op = shell(command, &cwd, Some(cwd.clone()));
         assert!(!static_read_only(command, &cwd, "bash"), "{command}");
         assert_eq!(grant_key(&op), None, "{command}");
     }
@@ -321,11 +321,11 @@ fn commandless_effects_never_become_empty_or_grantable() {
     ] {
         assert_eq!(classify(command), Classification::EffectsOnly, "{command}");
         assert!(!static_read_only(command, cwd, "bash"), "{command}");
-        assert_eq!(grant_key(&bash(command, cwd, None)), None);
+        assert_eq!(grant_key(&shell(command, cwd, None)), None);
     }
     for command in ["", "  ", "# comment"] {
         assert_eq!(classify(command), Classification::Empty);
-        assert_eq!(grant_key(&bash(command, cwd, None)), None);
+        assert_eq!(grant_key(&shell(command, cwd, None)), None);
     }
 }
 
@@ -335,11 +335,11 @@ fn session_grants_do_not_widen_to_effects_or_higher_risk() {
     let cwd = temp.path().canonicalize().unwrap();
     let mut grants = BTreeSet::new();
     for command in ["ls", "cat", "git reset", "dd if=input"] {
-        let op = bash(command, &cwd, Some(cwd.clone()));
+        let op = shell(command, &cwd, Some(cwd.clone()));
         grants.insert(grant(&op).expect(command));
         assert!(granted(&grants, &op), "{command}");
     }
-    // A bash target is its execution directory. Even an old or synthetic
+    // A shell target is its execution directory. Even an old or synthetic
     // path grant must not substitute for a refused command grant.
     grants.insert(Grant {
         key: format!("path:bash:{}", cwd.display()),
@@ -353,7 +353,7 @@ fn session_grants_do_not_widen_to_effects_or_higher_risk() {
         "chown root a",
         "sh -c ls",
     ]) {
-        let op = bash(command, &cwd, Some(cwd.clone()));
+        let op = shell(command, &cwd, Some(cwd.clone()));
         assert_eq!(grant_key(&op), None, "{command}");
         assert!(!granted(&grants, &op), "{command}");
     }
@@ -371,7 +371,7 @@ fn session_grants_do_not_widen_to_effects_or_higher_risk() {
 fn argument_quoting_and_expansion_cannot_hide_risk_or_execution_options() {
     let temp = tempfile::tempdir().unwrap();
     let cwd = temp.path().canonicalize().unwrap();
-    let ordinary = bash("git reset", &cwd, Some(cwd.clone()));
+    let ordinary = shell("git reset", &cwd, Some(cwd.clone()));
     let grants = BTreeSet::from([grant(&ordinary).unwrap()]);
     for command in [
         "git reset '--hard'",
@@ -387,8 +387,8 @@ fn argument_quoting_and_expansion_cannot_hide_risk_or_execution_options() {
             classification.simple_commands()[0].risk.tier,
             RiskTier::Destructive
         );
-        assert_eq!(grant_key(&bash(command, &cwd, Some(cwd.clone()))), None);
-        assert!(!granted(&grants, &bash(command, &cwd, Some(cwd.clone()))));
+        assert_eq!(grant_key(&shell(command, &cwd, Some(cwd.clone()))), None);
+        assert!(!granted(&grants, &shell(command, &cwd, Some(cwd.clone()))));
     }
     for command in [
         "git reset $FLAGS",
@@ -400,7 +400,7 @@ fn argument_quoting_and_expansion_cannot_hide_risk_or_execution_options() {
             classify(command).simple_commands()[0].risk.tier,
             RiskTier::Dynamic
         );
-        assert_eq!(grant_key(&bash(command, &cwd, Some(cwd.clone()))), None);
+        assert_eq!(grant_key(&shell(command, &cwd, Some(cwd.clone()))), None);
     }
     for command in [
         "git '-c' core.pager=evil status",
@@ -409,7 +409,7 @@ fn argument_quoting_and_expansion_cannot_hide_risk_or_execution_options() {
         "/usr/bin/git '-c' core.pager=evil status",
     ] {
         assert!(classify(command).simple_commands()[0].execution_bearing_option);
-        assert_eq!(grant_key(&bash(command, &cwd, Some(cwd.clone()))), None);
+        assert_eq!(grant_key(&shell(command, &cwd, Some(cwd.clone()))), None);
         assert!(!static_read_only(command, &cwd, "bash"));
     }
 }
@@ -426,7 +426,7 @@ async fn output_policy_rejects_redirects_and_assignments_around_artifact_reads()
     std::fs::write(&artifact, "artifact").unwrap();
     let read = format!("cat '{}'", artifact.display());
     assert!(
-        gate.output_policy(&bash(&read, &cwd, None))
+        gate.output_policy(&shell(&read, &cwd, None))
             .unwrap()
             .is_some()
     );
@@ -438,7 +438,7 @@ async fn output_policy_rejects_redirects_and_assignments_around_artifact_reads()
         "cat artifact.txt > out".to_owned(),
         "FOO=bar cat artifact.txt".to_owned(),
     ] {
-        let op = bash(&command, &cwd, Some(outputs.clone()));
+        let op = shell(&command, &cwd, Some(outputs.clone()));
         assert!(gate.output_policy(&op).is_err(), "{command}");
     }
     assert_eq!(std::fs::read_to_string(artifact).unwrap(), "artifact");
@@ -469,7 +469,7 @@ fn partially_quoted_execution_flags_are_never_read_only_or_grantable() {
     std::fs::write(cwd.join("file"), "x").unwrap();
     let mut grants = BTreeSet::new();
     for plain in ["rg needle file", "git diff", "git log", "grep needle file"] {
-        grants.insert(grant(&bash(plain, &cwd, Some(cwd.clone()))).unwrap());
+        grants.insert(grant(&shell(plain, &cwd, Some(cwd.clone()))).unwrap());
     }
     for (template, flag) in [
         ("rg {} needle file", "pre=sh"),
@@ -492,7 +492,7 @@ fn partially_quoted_execution_flags_are_never_read_only_or_grantable() {
             let info = &classification.simple_commands()[0];
             assert!(info.execution_bearing_option, "{command}");
             assert!(!static_read_only(&command, &cwd, "bash"), "{command}");
-            let op = bash(&command, &cwd, Some(cwd.clone()));
+            let op = shell(&command, &cwd, Some(cwd.clone()));
             assert_eq!(grant_key(&op), None, "{command}");
             assert!(!granted(&grants, &op), "{command}");
         }
@@ -637,7 +637,7 @@ fn inline_interpreter_programs_and_command_options_get_no_grant_key() {
         "make test",
         "make -j4",
     ] {
-        grants.insert(grant(&bash(command, &cwd, Some(cwd.clone()))).expect(command));
+        grants.insert(grant(&shell(command, &cwd, Some(cwd.clone()))).expect(command));
     }
     for command in [
         "python3 -c 'import os'",
@@ -748,7 +748,7 @@ fn inline_interpreter_programs_and_command_options_get_no_grant_key() {
         "make CC='touch m;'",
         "gmake SHELL=/tmp/evil",
     ] {
-        let op = bash(command, &cwd, Some(cwd.clone()));
+        let op = shell(command, &cwd, Some(cwd.clone()));
         assert_eq!(grant_key(&op), None, "{command}");
         assert!(!granted(&grants, &op), "{command}");
         assert!(!static_read_only(command, &cwd, "bash"), "{command}");
@@ -776,7 +776,7 @@ async fn output_policy_reads_partially_quoted_output_paths() {
     let read = format!("cat {hidden}/artifact.txt");
     assert!(!read.contains(&dir));
     assert!(
-        gate.output_policy(&bash(&read, &cwd, None))
+        gate.output_policy(&shell(&read, &cwd, None))
             .unwrap()
             .is_some()
     );
@@ -812,7 +812,7 @@ async fn output_policy_reads_partially_quoted_output_paths() {
         format!(": > {hidden}/README.md"),
     ] {
         assert!(!command.contains(&dir), "{command}");
-        let op = bash(&command, &cwd, None);
+        let op = shell(&command, &cwd, None);
         assert!(gate.output_policy(&op).is_err(), "{command}");
     }
     assert_eq!(
@@ -850,7 +850,7 @@ fn destructive_flag_abbreviations_and_clusters_raise_the_tier() {
     let cwd = temp.path().canonicalize().unwrap();
     let mut grants = BTreeSet::new();
     for plain in ["git reset", "git clean -n", "git push", "docker rm c"] {
-        grants.insert(grant(&bash(plain, &cwd, Some(cwd.clone()))).expect(plain));
+        grants.insert(grant(&shell(plain, &cwd, Some(cwd.clone()))).expect(plain));
     }
     for command in [
         "git reset --har HEAD",
@@ -870,7 +870,7 @@ fn destructive_flag_abbreviations_and_clusters_raise_the_tier() {
     ] {
         let tier = classify(command).simple_commands()[0].risk.tier;
         assert_eq!(tier, RiskTier::Destructive, "{command}");
-        let op = bash(command, &cwd, Some(cwd.clone()));
+        let op = shell(command, &cwd, Some(cwd.clone()));
         assert_eq!(grant_key(&op), None, "{command}");
         assert!(!granted(&grants, &op), "{command}");
     }
@@ -939,7 +939,7 @@ fn session_grants_cover_reads_only_inside_the_approved_cwd() {
         ("python3 script.py", "python3"),
     ] {
         let mut grants = BTreeSet::new();
-        let op = bash(approved, &cwd, Some(cwd.clone()));
+        let op = shell(approved, &cwd, Some(cwd.clone()));
         let approved_grant = grant(&op).expect(approved);
         assert_eq!(
             approved_grant.scope.as_deref(),
@@ -958,7 +958,7 @@ fn session_grants_cover_reads_only_inside_the_approved_cwd() {
             format!("{program} {inside_abs}"),
             format!("{program} ''{inside_abs}"),
         ] {
-            let op = bash(&inside, &cwd, Some(cwd.clone()));
+            let op = shell(&inside, &cwd, Some(cwd.clone()));
             assert!(granted(&grants, &op), "inside: {inside}");
         }
         for outside_read in [
@@ -983,7 +983,7 @@ fn session_grants_cover_reads_only_inside_the_approved_cwd() {
             format!("{program} /etc/passwd"),
             format!("{program} *"),
         ] {
-            let op = bash(&outside_read, &cwd, Some(cwd.clone()));
+            let op = shell(&outside_read, &cwd, Some(cwd.clone()));
             // Same program key, so only the scope refuses it (dynamic words
             // such as `~` and `*` have no key at all).
             let key = command_key(&op);
@@ -1002,7 +1002,7 @@ fn session_grants_cover_reads_only_inside_the_approved_cwd() {
 /// program key approved in `cwd`. The key always matches (the command must
 /// be grantable at all), so only the scope can refuse it.
 fn scoped_grant_covers(command: &str, cwd: &Path, run_in: &Path) -> bool {
-    let op = bash(command, cwd, Some(run_in.to_owned()));
+    let op = shell(command, cwd, Some(run_in.to_owned()));
     let key = command_key(&op).unwrap_or_else(|| panic!("{command} has no grant key"));
     let grants = BTreeSet::from([Grant {
         key,
@@ -1121,11 +1121,11 @@ fn session_grants_check_option_values_program_paths_and_the_run_directory() {
     }
     // A grant approved in one cwd does not follow the agent to another.
     let grants =
-        BTreeSet::from([grant(&bash("rg needle README.md", &cwd, Some(cwd.clone()))).unwrap()]);
+        BTreeSet::from([grant(&shell("rg needle README.md", &cwd, Some(cwd.clone()))).unwrap()]);
     let other = root.join("other");
     std::fs::create_dir_all(&other).unwrap();
     std::fs::write(other.join("README.md"), "x").unwrap();
-    let elsewhere = bash("rg needle README.md", &other, Some(other.clone()));
+    let elsewhere = shell("rg needle README.md", &other, Some(other.clone()));
     assert_eq!(command_key(&elsewhere), Some("bash:rg:needle".into()));
     assert!(!granted(&grants, &elsewhere));
 }
@@ -1204,7 +1204,7 @@ fn key_material_programs_never_receive_session_grants() {
         "pass show x",
         "security find-generic-password -s x",
     ] {
-        let op = bash(command, &cwd, Some(cwd.clone()));
+        let op = shell(command, &cwd, Some(cwd.clone()));
         assert_eq!(command_key(&op), None, "{command}");
         assert_eq!(grant(&op), None, "{command}");
     }
@@ -1268,15 +1268,15 @@ fn session_grants_cover_absolute_paths_inside_a_root_with_separators() {
         assert!(!scoped_grant_covers(&command, &cwd, &cwd), "{command}");
     }
     // The directory as the agent's cwd spells it (macOS: /var, /private/var).
-    let mut op = bash(&format!("cat {}/README.md", alias.display()), &alias, None);
+    let mut op = shell(&format!("cat {}/README.md", alias.display()), &alias, None);
     let grants = BTreeSet::from([Grant {
         key: "bash:cat:".into(),
         scope: Some(cwd.clone()),
     }]);
     assert!(granted(&grants, &op));
-    op = bash(&format!("cat {abs}/README.md"), &alias, None);
+    op = shell(&format!("cat {abs}/README.md"), &alias, None);
     assert!(granted(&grants, &op));
-    op = bash(
+    op = shell(
         &format!("cat {}/../outside.txt", alias.display()),
         &alias,
         None,
@@ -1287,7 +1287,7 @@ fn session_grants_cover_absolute_paths_inside_a_root_with_separators() {
         assert!(forms.contains(&form.display().to_string()), "{forms:?}");
     }
     for form in root_forms(&cwd, &cwd) {
-        let op = bash(&format!("cat {form}/README.md"), &cwd, None);
+        let op = shell(&format!("cat {form}/README.md"), &cwd, None);
         assert!(granted(&grants, &op), "{form}");
     }
     // `#` starts a fragment in a URL: curl would open what is before it.

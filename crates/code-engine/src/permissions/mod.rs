@@ -107,7 +107,7 @@ impl SessionGate {
             if matches!(op.call.name.as_str(), "read" | "grep" | "glob") {
                 return Ok(Some(()));
             }
-            if op.call.name != "bash" {
+            if op.call.name != "shell" {
                 bail!("session output files are read-only; writes there are refused");
             }
         }
@@ -520,7 +520,7 @@ fn grant(operation: &PreparedOperation) -> Option<Grant> {
             scope: None,
         });
     }
-    if operation.call.name == "bash" {
+    if operation.call.name == "shell" {
         return Some(Grant {
             key: command_key(operation)?,
             scope: Some(command_scope(operation)?),
@@ -532,7 +532,7 @@ fn grant(operation: &PreparedOperation) -> Option<Grant> {
     })
 }
 fn granted(grants: &BTreeSet<Grant>, operation: &PreparedOperation) -> bool {
-    if operation.call.name == "bash" {
+    if operation.call.name == "shell" {
         let Some(key) = command_key(operation) else {
             return false;
         };
@@ -825,7 +825,7 @@ fn needs_review(op: &PreparedOperation) -> bool {
     }
     matches!(
         op.call.name.as_str(),
-        "bash" | "mcp" | "write" | "edit" | "web_search" | "web_fetch"
+        "shell" | "mcp" | "write" | "edit" | "web_search" | "web_fetch"
     ) || (op.call.name == "jobs" && op.call.arguments["action"] == "input")
         || op.outside()
         || web_tool(op)
@@ -1149,7 +1149,7 @@ impl SessionGate {
         let force_once = crate::guidance::protected_write(op);
         // Every approval surface shows the reason; name a shell the call chose.
         let reason = match op.call.arguments["shell"].as_str() {
-            Some(shell) if op.call.name == "bash" => format!("runs in {shell}: {reason}"),
+            Some(shell) if op.call.name == "shell" => format!("runs in {shell}: {reason}"),
             _ => reason,
         };
         if !force_once && granted(&self.grants.lock().unwrap(), op) {
@@ -1430,7 +1430,7 @@ impl SessionGate {
         let key = call_key(op);
         let final_check = self.final_checks.lock().unwrap().contains(&key);
         let gated = final_check
-            || op.call.name == "bash"
+            || op.call.name == "shell"
             || (op.call.name == "jobs" && op.call.arguments["action"] == "input")
             || op.outside()
             || op.call.name == "mcp"

@@ -1093,7 +1093,7 @@ pub(crate) async fn run_check(
     );
     let call = ToolCall {
         id: id(),
-        name: "bash".into(),
+        name: "shell".into(),
         arguments: json!({"command":check.command,"timeout_secs":check.timeout_secs.unwrap_or(120)}),
         complete: true,
     };
@@ -1107,7 +1107,7 @@ pub(crate) async fn run_check(
         HistoryEvent::ToolResult {
             details: Default::default(),
             id: output.canonical_call.id.clone(),
-            name: "bash".into(),
+            name: "shell".into(),
             output: output.output.clone(),
             is_error: output.is_error,
         },

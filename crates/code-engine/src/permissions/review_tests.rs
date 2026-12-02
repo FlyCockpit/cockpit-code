@@ -184,8 +184,8 @@ async fn reviews_of_parallel_agents_run_at_the_same_time() {
     });
     let (a, b) = (s.agent("one", "a"), s.agent("two", "b"));
     let (left, right) = tokio::join!(
-        run(&a, "bash", json!({"command":"touch x"})),
-        run(&b, "bash", json!({"command":"touch y"})),
+        run(&a, "shell", json!({"command":"touch x"})),
+        run(&b, "shell", json!({"command":"touch y"})),
     );
     assert!(!left.is_error, "{}", left.output);
     assert!(!right.is_error, "{}", right.output);
@@ -219,7 +219,7 @@ async fn turns(s: &Reviewed, id: &str) {
         drop(stream);
         let out = run(
             &tools,
-            "bash",
+            "shell",
             json!({"command":format!("touch {id}-{turn}")}),
         )
         .await;
@@ -275,11 +275,11 @@ async fn a_subagents_reads_inside_the_session_root_need_no_review() {
         ("grep", json!({"pattern":"two", "path":s.root})),
         ("glob", json!({"pattern":"*.txt", "path":s.root})),
         (
-            "bash",
+            "shell",
             json!({"command":format!("cd {}; head -1 shared.txt", s.root.display())}),
         ),
-        ("bash", json!({"command":"cat ../shared.txt | head -n 1"})),
-        ("bash", json!({"command":"ls", "cwd":s.root.join("b")})),
+        ("shell", json!({"command":"cat ../shared.txt | head -n 1"})),
+        ("shell", json!({"command":"ls", "cwd":s.root.join("b")})),
     ] {
         let out = run(&tools, name, arguments.clone()).await;
         assert!(!out.is_error, "{name} {arguments}: {}", out.output);
@@ -299,7 +299,7 @@ async fn a_subagents_reads_inside_the_session_root_need_no_review() {
     assert_eq!(s.reviews(), 2);
     run(
         &tools,
-        "bash",
+        "shell",
         json!({"command":"cat ../shared.txt > copy.txt"}),
     )
     .await;
@@ -366,7 +366,12 @@ async fn a_failed_review_is_not_retried_for_the_same_call() {
                 }
             }
         };
-        let call = run_with(&tools, "bash", json!({"command":"touch x"}), cancel.clone());
+        let call = run_with(
+            &tools,
+            "shell",
+            json!({"command":"touch x"}),
+            cancel.clone(),
+        );
         if mode == "auto" {
             assert!(tokio::join!(call, asked).0.is_error);
         } else {
@@ -380,7 +385,7 @@ async fn a_failed_review_is_not_retried_for_the_same_call() {
 
 #[tokio::test]
 async fn a_background_command_is_reviewed_once() {
-    let main = r#"if grep -q jobId "$1"; then printf '%s\n' '{"type":"text","delta":"done"}' '{"type":"done","stopReason":"end_turn"}'; else printf '%s\n' '{"type":"tool_call","id":"c1","name":"bash","arguments":{"command":"touch made","background":true}}' '{"type":"done","stopReason":"tool_use"}'; fi"#;
+    let main = r#"if grep -q jobId "$1"; then printf '%s\n' '{"type":"text","delta":"done"}' '{"type":"done","stopReason":"end_turn"}'; else printf '%s\n' '{"type":"tool_call","id":"c1","name":"shell","arguments":{"command":"touch made","background":true}}' '{"type":"done","stopReason":"tool_use"}'; fi"#;
     let s = Reviewed::new(Setup {
         main,
         ..Default::default()
@@ -404,7 +409,7 @@ async fn an_improved_call_is_checked_again_only_when_it_changed() {
         let mut op = PreparedOperation::metadata(
             ToolCall {
                 id: "call".into(),
-                name: "bash".into(),
+                name: "shell".into(),
                 arguments: json!({"command":command}),
                 complete: true,
             },
@@ -459,7 +464,7 @@ fn shell_is_proven(command: &str, cwd: &Path, root: &Path) -> bool {
     let op = PreparedOperation::metadata(
         ToolCall {
             id: "c".into(),
-            name: "bash".into(),
+            name: "shell".into(),
             arguments: json!({"command":command}),
             complete: true,
         },
@@ -732,11 +737,11 @@ fn anything_not_proven_read_only_fails_closed() {
     ] {
         assert!(!shell_is_proven(&command, &cwd, &root), "{command:?}");
     }
-    // Only bash, and never on a terminal, where git starts its pager.
+    // Only shell, and never on a terminal, where git starts its pager.
     let mut op = PreparedOperation::metadata(
         ToolCall {
             id: "c".into(),
-            name: "bash".into(),
+            name: "shell".into(),
             arguments: json!({"command":"git log", "tty":true}),
             complete: true,
         },
@@ -795,7 +800,7 @@ async fn a_review_past_its_deadline_refuses_in_unattended_mode() {
     });
     let mut events = s.session.subscribe();
     let tools = s.agent("child", "a");
-    let out = run(&tools, "bash", json!({"command":"touch x"})).await;
+    let out = run(&tools, "shell", json!({"command":"touch x"})).await;
     assert!(out.is_error);
     assert!(
         out.output.contains("safety review timed out after 1s"),
@@ -888,7 +893,7 @@ async fn a_review_past_its_deadline_asks_in_auto_mode() {
             }
         }
     };
-    let call = run(&tools, "bash", json!({"command":"touch x"}));
+    let call = run(&tools, "shell", json!({"command":"touch x"}));
     let (out, ()) = tokio::join!(call, answer);
     assert!(!out.is_error, "{}", out.output);
     assert!(s.root.join("a/x").exists());
@@ -905,7 +910,12 @@ async fn an_interrupt_ends_a_review_at_once() {
     });
     let tools = s.agent("child", "a");
     let cancel = CancellationToken::new();
-    let call = run_with(&tools, "bash", json!({"command":"touch x"}), cancel.clone());
+    let call = run_with(
+        &tools,
+        "shell",
+        json!({"command":"touch x"}),
+        cancel.clone(),
+    );
     let interrupt = async {
         let pids = stuck_pids(&s).await;
         cancel.cancel();
@@ -934,7 +944,12 @@ async fn waiting_for_a_model_slot_counts_against_the_deadline() {
     let target = crate::scheduler::Target::model(&agents_model(&s));
     let _slot = scheduler.register("busy".into(), "busy".into(), target, None);
     let _stream = scheduler.enter("busy", &cancel).await.unwrap();
-    let out = run(&s.agent("child", "a"), "bash", json!({"command":"touch x"})).await;
+    let out = run(
+        &s.agent("child", "a"),
+        "shell",
+        json!({"command":"touch x"}),
+    )
+    .await;
     assert!(
         out.output.contains("safety review timed out after 1s"),
         "{}",
@@ -994,7 +1009,12 @@ async fn a_reviewer_that_only_reads_is_stopped() {
         ..Default::default()
     });
     std::fs::write(s.root.join("a/a.txt"), "a\n").unwrap();
-    let out = run(&s.agent("child", "a"), "bash", json!({"command":"touch x"})).await;
+    let out = run(
+        &s.agent("child", "a"),
+        "shell",
+        json!({"command":"touch x"}),
+    )
+    .await;
     assert!(
         out.output.contains("safety model unavailable"),
         "{}",
@@ -1013,7 +1033,12 @@ async fn a_timed_out_review_keeps_the_usage_it_reported() {
         ..Default::default()
     });
     let started = std::time::Instant::now();
-    let out = run(&s.agent("child", "a"), "bash", json!({"command":"touch x"})).await;
+    let out = run(
+        &s.agent("child", "a"),
+        "shell",
+        json!({"command":"touch x"}),
+    )
+    .await;
     assert!(out.output.contains("timed out after 1s"), "{}", out.output);
     assert!(started.elapsed() < Duration::from_secs(5));
     let usage = s.session.control.journal.lock().unwrap().histories["child"]
@@ -1034,7 +1059,12 @@ async fn a_guidance_fifo_cannot_hang_a_review() {
     let guidance = s.root.join("a/.cockpit-code/reviewer-guidance.md");
     let made = std::process::Command::new("mkfifo").arg(guidance).status();
     assert!(made.unwrap().success());
-    let out = run(&s.agent("child", "a"), "bash", json!({"command":"touch x"})).await;
+    let out = run(
+        &s.agent("child", "a"),
+        "shell",
+        json!({"command":"touch x"}),
+    )
+    .await;
     assert!(
         out.output.contains("safety model unavailable"),
         "{}",

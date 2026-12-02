@@ -80,7 +80,7 @@ pub(crate) fn native(
                     "read"
                         | "write"
                         | "edit"
-                        | "bash"
+                        | "shell"
                         | "grep"
                         | "glob"
                         | "code"

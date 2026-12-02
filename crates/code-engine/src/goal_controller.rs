@@ -623,7 +623,7 @@ pub(crate) async fn drive(
 ) -> Result<String, EngineError> {
     if let Action::GoalDraft(text) = action {
         let directive = format!(
-            "Draft a criteria contract for this objective: {text}\nThe user explicitly chose /goal, so criteria are required even for a small objective; ordinary trivial tasks do not need criteria. This is a READ-ONLY planning turn. You may use read/grep/glob/history/models and script containing those calls plus criteria. Record the objective and add acceptance/findings/rejection/nonGoal/assumedScope/step criteria with criteria actions. Choose findings criteria for investigation/review areas: completion needs evidence per finding, or checked-clean with evidence. Choose acceptance with check {{command,cwd?,timeoutSecs?}} when an executable check fits. Do not implement the task, run bash, mark criteria met, delegate, or write files. Finish once the draft is recorded for owner approval."
+            "Draft a criteria contract for this objective: {text}\nThe user explicitly chose /goal, so criteria are required even for a small objective; ordinary trivial tasks do not need criteria. This is a READ-ONLY planning turn. You may use read/grep/glob/history/models and script containing those calls plus criteria. Record the objective and add acceptance/findings/rejection/nonGoal/assumedScope/step criteria with criteria actions. Choose findings criteria for investigation/review areas: completion needs evidence per finding, or checked-clean with evidence. Choose acceptance with check {{command,cwd?,timeoutSecs?}} when an executable check fits. Do not implement the task, run `shell`, mark criteria met, delegate, or write files. Finish once the draft is recorded for owner approval."
         );
         let mut prompt = Some((crate::injection::notice(&directive), vec![]));
         let result = loop {
@@ -941,7 +941,7 @@ pub(crate) fn mutating_call(call: &ToolCall, cwd: &std::path::Path) -> bool {
         "write" | "edit" | "task" | "generate" => true,
         "agents" => matches!(call.arguments["action"].as_str(), Some("stop" | "finalize")),
         "decide" => true,
-        "bash" => !call.arguments["command"].as_str().is_some_and(|c| {
+        "shell" => !call.arguments["command"].as_str().is_some_and(|c| {
             let shell = call.arguments["shell"].as_str().unwrap_or("bash");
             crate::permissions::static_read_only(c, cwd, shell)
         }),
@@ -1065,7 +1065,7 @@ mod tests {
             for name in ["read", "script", "store"] {
                 assert!(names.contains(&json!(name)), "{name}");
             }
-            for name in ["write", "bash", "task"] {
+            for name in ["write", "shell", "task"] {
                 assert!(!names.contains(&json!(name)), "{name}");
             }
         }

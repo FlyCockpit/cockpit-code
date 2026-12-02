@@ -37,7 +37,7 @@ impl Mode {
     }
     pub fn describe(self) -> &'static str {
         match self {
-            Mode::Manual => "ask before bash, scripts and outside-cwd access",
+            Mode::Manual => "ask before shell commands, scripts and outside-cwd access",
             Mode::Auto => "safety model approves; unsafe calls ask you",
             Mode::Unattended => "safety model decides; unsafe calls are rejected",
             Mode::Yolo => "run everything without asking",
@@ -186,7 +186,7 @@ pub struct AgentView {
     pub call_id: Option<String>,
 }
 
-/// A background job (bash command or background subagent).
+/// A background job (shell command or background subagent).
 #[derive(Debug, Clone)]
 pub struct JobView {
     pub id: String,

@@ -362,7 +362,7 @@ mod tests {
         assert!(frames.try_recv().is_err());
         let request: ApprovalRequest = serde_json::from_value(json!({
             "id":"a", "callId":"call", "agentId":"root", "breadcrumb":"root",
-            "tool":"bash", "requested":{}, "resolved":{}, "reason":"approval"
+            "tool":"shell", "requested":{}, "resolved":{}, "reason":"approval"
         }))
         .unwrap();
         view.defer(request.clone());

@@ -53,7 +53,7 @@ fn names_credential(op: &PreparedOperation) -> bool {
 /// A list of read-only commands (see [`classify::plain_lists_in`]) that all stay
 /// inside the agent's cwd and the session root.
 pub(super) fn shell(op: &PreparedOperation, root: &Path) -> bool {
-    let Some(command) = op.command.as_deref().filter(|_| op.call.name == "bash") else {
+    let Some(command) = op.command.as_deref().filter(|_| op.call.name == "shell") else {
         return false;
     };
     // On a terminal git runs its configured pager.

@@ -368,7 +368,7 @@ impl MontyRuntime {
                         output,
                         cancel: &self.cancel,
                     };
-                    progress=call.resume(ExtFunctionResult::Error(MontyException::new(ExcType::RuntimeError,Some("script OS access requires builtin tools such as read(path=...) or bash(command=...)".into()))),PrintWriter::Callback(&mut printer))?;
+                    progress=call.resume(ExtFunctionResult::Error(MontyException::new(ExcType::RuntimeError,Some("script OS access requires builtin tools such as read(path=...) or shell(command=...)".into()))),PrintWriter::Callback(&mut printer))?;
                 }
                 RunProgress::ResolveFutures(_) => {
                     bail!("pending futures unsupported; use sequential host calls")
@@ -441,7 +441,7 @@ impl ScriptRuntime for MontyRuntime {
 }
 
 pub(crate) fn definition() -> ToolDefinition {
-    ToolDefinition { name:"script".into(),description:"Batch/filter harness calls in bounded Monty Python; each VM starts fresh; store(key,value)/load(key) retain agent-local JSON between calls (1 MiB, 1024 keys; cleared at agent end/restart). Use bash for OS commands. No host imports/packages or top-level return. Functions use keyword arguments; action tools have methods. Known tool: call directly or inspect tools.describe(name=...) for its schema. tools.list() returns name/summary of every callable tool (dir() is blocked); tools.search(query=...) returns a list of dicts; tools.describe returns a dict with schema. grep(pattern=...) searches files. mcp.search/describe are discovery aliases. Extensions: graph for relationship shortlists, context_pack for scoped maps, change_impact for explicit diff impact, available lsp for semantic identity, web_fetch for external pages, models for unfamiliar child models, decide/decisions for lasting choices. Native code finds definitions/outlines; history recovers exchanges. Inspect a schema with tools.describe(name='graph'), then call graph(kind='deps',path='src/main.ts'). Batch/filter before printing bounded answers; skills.search/read finds/reads skills. MCP: mcp.SERVER.TOOL(...). Inner calls retain permissions. background returns jobId for jobs output/wait/kill; CPU/call budgets exclude approval waits. Canonical names remain aliases.".into(),schema:json!({"type":"object","properties":{"code":{"type":"string"},"background":{"type":"boolean"},"cpuSecs":{"type":"integer","minimum":1},"maxCalls":{"type":"integer","minimum":1}},"required":["code"],"additionalProperties":false}) }
+    ToolDefinition { name:"script".into(),description:"Batch/filter harness calls in bounded Monty Python; each VM starts fresh; store(key,value)/load(key) retain agent-local JSON between calls (1 MiB, 1024 keys; cleared at agent end/restart). Use `shell` for OS commands. No host imports/packages or top-level return. Functions use keyword arguments; action tools have methods. Known tool: call directly or inspect tools.describe(name=...) for its schema. tools.list() returns name/summary of every callable tool (dir() is blocked); tools.search(query=...) returns a list of dicts; tools.describe returns a dict with schema. grep(pattern=...) searches files. mcp.search/describe are discovery aliases. Extensions: graph for relationship shortlists, context_pack for scoped maps, change_impact for explicit diff impact, available lsp for semantic identity, web_fetch for external pages, models for unfamiliar child models, decide/decisions for lasting choices. Native code finds definitions/outlines; history recovers exchanges. Inspect a schema with tools.describe(name='graph'), then call graph(kind='deps',path='src/main.ts'). Batch/filter before printing bounded answers; skills.search/read finds/reads skills. MCP: mcp.SERVER.TOOL(...). Inner calls retain permissions. background returns jobId for jobs output/wait/kill; CPU/call budgets exclude approval waits. Canonical names remain aliases.".into(),schema:json!({"type":"object","properties":{"code":{"type":"string"},"background":{"type":"boolean"},"cpuSecs":{"type":"integer","minimum":1},"maxCalls":{"type":"integer","minimum":1}},"required":["code"],"additionalProperties":false}) }
 }
 fn definitions(state: &State) -> Vec<ToolDefinition> {
     state.available_definitions()
@@ -966,7 +966,7 @@ async fn dispatch(
         }
         let drafting = state.agent_id=="root" && state.control.goal_state().is_some_and(|g|g.phase=="drafting");
         if drafting && !drafting_allows(name) {
-            bail!("Goal drafting is read-only; MCP, bash, write/edit and task calls are unavailable. Use read, grep, glob, history, models or criteria draft actions.");
+            bail!("Goal drafting is read-only; MCP, `shell`, write/edit and task calls are unavailable. Use read, grep, glob, history, models or criteria draft actions.");
         }
         if name == "skills.search" || name == "skills.read" {
             let context = state
@@ -1164,7 +1164,7 @@ async fn dispatch(
                 | "edit"
                 | "grep"
                 | "glob"
-                | "bash"
+                | "shell"
                 | "script"
                 | "lsp"
                 | "code"

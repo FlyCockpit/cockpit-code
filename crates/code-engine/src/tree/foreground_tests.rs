@@ -626,7 +626,7 @@ async fn a_background_childs_job_wait_lets_its_parent_use_the_slot() {
         .tools(&[(id, name, background)]);
     scene.call("KID-A", 1).await.tools(&[(
         "b",
-        "bash",
+        "shell",
         json!({"command":"sleep 60","background":true}),
     )]);
     let child = scene.call("KID-A", 2).await;

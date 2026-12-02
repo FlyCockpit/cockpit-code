@@ -6,6 +6,7 @@ use code_engine::permissions::session_choice;
 use code_engine::schema::{
     ApprovalDecision, ApprovalRequest, QuestionAnswer, QuestionKind, QuestionSpec,
 };
+use code_engine::tool_names;
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 
@@ -91,10 +92,10 @@ fn arg<'a>(args: &'a Value, key: &str) -> &'a str {
 
 /// ACP `ToolKind` for an engine tool.
 pub fn tool_kind(name: &str) -> &'static str {
-    match name {
+    match tool_names::current(name) {
         "read" | "history" => "read",
         "write" | "edit" => "edit",
-        "bash" => "execute",
+        "shell" => "execute",
         "grep" | "glob" => "search",
         "task" | "question" | "criteria" | "message" | "decide" => "think",
         "agents" | "decisions" => "read",
@@ -121,11 +122,11 @@ fn show_path<'a>(path: &'a str, cwd: Option<&Path>) -> &'a str {
 
 pub fn tool_title(name: &str, args: &Value, cwd: Option<&Path>) -> String {
     let path = show_path(arg(args, "path"), cwd);
-    match name {
+    match tool_names::current(name) {
         "read" => format!("Read {path}"),
         "write" => format!("Write {path}"),
         "edit" => format!("Edit {path}"),
-        "bash" => {
+        "shell" => {
             let mut cmd = first_line(arg(args, "command"), 100);
             if let Some(shell) = args["shell"].as_str() {
                 cmd.push_str(&format!(" ({shell})"));
@@ -186,10 +187,10 @@ pub fn edit_locations(details: &code_engine::schema::ToolResultDetails) -> Vec<V
 }
 
 /// Content shown when a call starts: the proposed diff for write/edit, the
-/// command for bash, the code for script. `old_file` is the current text of a
+/// command for shell, the code for script. `old_file` is the current text of a
 /// file about to be replaced by `write`.
 pub fn start_content(name: &str, args: &Value, cwd: &Path, old_file: Option<String>) -> Vec<Value> {
-    match name {
+    match tool_names::current(name) {
         "write" => vec![diff_content(
             &abs(cwd, arg(args, "path")),
             old_file,
@@ -200,7 +201,7 @@ pub fn start_content(name: &str, args: &Value, cwd: &Path, old_file: Option<Stri
             Some(arg(args, "old_string").to_string()),
             arg(args, "new_string").to_string(),
         )],
-        "bash" => vec![text_content(&format!(
+        "shell" => vec![text_content(&format!(
             "```sh\n{}\n```",
             arg(args, "command")
         ))],
@@ -546,4 +547,20 @@ pub fn answer_summary(a: &QuestionAnswer) -> String {
         parts.push(format!("({n})"));
     }
     parts.join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_call_from_before_the_rename_maps_like_a_shell_call() {
+        let args = json!({"command": "make", "shell": "zsh"});
+        for name in ["shell", "bash"] {
+            assert_eq!(tool_kind(name), "execute");
+            assert_eq!(tool_title(name, &args, None), "make (zsh)");
+            let content = start_content(name, &args, Path::new("/"), None);
+            assert_eq!(content, vec![text_content("```sh\nmake\n```")]);
+        }
+    }
 }

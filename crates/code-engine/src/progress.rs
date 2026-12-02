@@ -65,7 +65,7 @@ pub(crate) fn facts(control: &Control, agent: &str) -> String {
         {
             edits.insert(path.to_owned());
         }
-        if name == "bash"
+        if name == "shell"
             && let Some(command) = call.arguments["command"].as_str()
         {
             let verification = contract

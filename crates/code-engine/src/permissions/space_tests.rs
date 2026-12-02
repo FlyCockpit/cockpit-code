@@ -37,13 +37,13 @@ async fn scratch_writes_need_no_review_and_the_directory_goes_with_the_session()
 }
 
 #[tokio::test]
-async fn bash_gets_the_scratch_directory_as_tmpdir() {
+async fn shell_gets_the_scratch_directory_as_tmpdir() {
     let s = Reviewed::new(Setup::default());
     let tools = s.agent("child", "a");
     for tty in [false, true] {
         let out = run(
             &tools,
-            "bash",
+            "shell",
             json!({"command":"touch \"$TMPDIR/.made\" && printf '<%s>' \"$TMPDIR\"", "tty":tty}),
         )
         .await;
@@ -128,7 +128,7 @@ async fn a_shell_grant_covers_neither_scratch_nor_temporary_directories() {
     let op = |command: String, cwd: &Path| {
         let call = ToolCall {
             id: "c".into(),
-            name: "bash".into(),
+            name: "shell".into(),
             arguments: json!({"command":command}),
             complete: true,
         };

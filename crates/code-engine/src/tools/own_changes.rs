@@ -76,8 +76,8 @@ struct Before {
     command: Command,
 }
 impl ToolBox {
-    /// Runs a bash call. Its result lists the files the agent knows that changed meanwhile.
-    pub(super) async fn watched_bash(
+    /// Runs a shell call. Its result lists the files the agent knows that changed meanwhile.
+    pub(super) async fn watched_shell(
         &self,
         call_id: &str,
         args: &Value,
@@ -85,7 +85,7 @@ impl ToolBox {
         job: Option<Arc<JobHandle>>,
     ) -> Result<String> {
         let before = self.before_command(args);
-        let result = self.run_bash(call_id, args, cancel, job).await;
+        let result = self.run_shell(call_id, args, cancel, job).await;
         let changes = self.after_command(before, args);
         // Within the cap, so that it does not cut the command's own output.
         let used = match &result {
@@ -385,8 +385,8 @@ mod tests {
             )
             .await
     }
-    async fn bash(tools: &ToolBox, command: &str) -> String {
-        run(tools, "bash", json!({"command":command})).await.output
+    async fn shell(tools: &ToolBox, command: &str) -> String {
+        run(tools, "shell", json!({"command":command})).await.output
     }
     /// A directory with the files `f` and `g`, both read.
     async fn scene() -> (tempfile::TempDir, ToolBox) {
@@ -427,21 +427,21 @@ mod tests {
     #[tokio::test]
     async fn a_commands_changes_are_its_agents_own() {
         let (_dir, tools) = scene().await;
-        let output = bash(&tools, "printf 'one\\nTWO\\n' | tee f; rm g; false").await;
+        let output = shell(&tools, "printf 'one\\nTWO\\n' | tee f; rm g; false").await;
         assert!(output.contains("taken as its changes:\n"), "{output}");
         assert!(output.contains("f changed:\n") && output.contains("-two\n+TWO"));
         assert!(output.contains("g deleted"));
         assert!(observed(&tools).is_empty());
         let edit = json!({"path":"f","old_string":"TWO","new_string":"three"});
         assert!(!run(&tools, "edit", edit).await.is_error);
-        assert!(!bash(&tools, "cat f").await.contains("taken as"));
+        assert!(!shell(&tools, "cat f").await.contains("taken as"));
     }
 
     #[tokio::test]
     async fn changes_outside_a_command_are_still_external() {
         let (_dir, tools) = scene().await;
         std::fs::write(tools.cwd.join("f"), "user\n").unwrap();
-        let output = bash(&tools, "printf 'one\\n' | tee f").await;
+        let output = shell(&tools, "printf 'one\\n' | tee f").await;
         assert!(!output.contains("taken as"), "{output}");
         assert_eq!(observed(&tools), ["f"]);
         read(&tools).await;
@@ -459,7 +459,7 @@ mod tests {
             assert!(!run(&other, "write", args).await.is_error);
             std::fs::write(tools.cwd.join("go"), "").unwrap();
         };
-        let (output, ()) = tokio::join!(bash(&tools, WAIT), write);
+        let (output, ()) = tokio::join!(shell(&tools, WAIT), write);
         assert!(!output.contains("taken as"), "{output}");
         assert_eq!(observed(&tools), ["f"]);
         assert!(observed(&other).is_empty());
@@ -474,7 +474,7 @@ mod tests {
             assert!(!run(&other, "write", args).await.is_error);
             std::fs::write(tools.cwd.join("go"), "").unwrap();
         };
-        let (output, ()) = tokio::join!(bash(&tools, WAIT), again);
+        let (output, ()) = tokio::join!(shell(&tools, WAIT), again);
         assert!(!output.contains("taken as"), "{output}");
         assert_eq!(observed(&tools), ["f"]);
     }
@@ -502,7 +502,7 @@ mod tests {
             std::fs::write(cwd.join("go"), "").unwrap();
         };
         let command = format!(": > f; {WAIT}");
-        let (output, ()) = tokio::join!(bash(&tools, &command), write);
+        let (output, ()) = tokio::join!(shell(&tools, &command), write);
         assert!(!output.contains("f changed"), "{output}");
         let source = {
             let j = session.control.journal.lock().unwrap();
@@ -541,14 +541,14 @@ mod tests {
             tools.own_writes.lock().unwrap().dropped = u64::MAX;
             std::fs::write(tools.cwd.join("go"), "").unwrap();
         };
-        let (output, ()) = tokio::join!(bash(&tools, WAIT), write);
+        let (output, ()) = tokio::join!(shell(&tools, WAIT), write);
         assert!(!output.contains("taken as"), "{output}");
         assert_eq!(observed(&tools), ["f"]);
         tools.own_writes.lock().unwrap().dropped = 0;
         // Once re-read, an announced revision counts as own again.
         read(&tools).await;
-        bash(&tools, "printf y | tee f").await;
-        let output = bash(&tools, "printf x | tee f").await;
+        shell(&tools, "printf y | tee f").await;
+        let output = shell(&tools, "printf x | tee f").await;
         assert!(output.contains("f changed"), "{output}");
     }
 
@@ -558,13 +558,13 @@ mod tests {
         let other = tools.fork_for_agent("other".into(), "other".into(), tools.cwd.clone());
         let write = async {
             until("the command", || running(&tools, 1)).await;
-            bash(
+            shell(
                 &other,
                 "printf x | tee ./f; printf x | tee \"$(printf '\\147')\"; touch go",
             )
             .await
         };
-        let (output, theirs) = tokio::join!(bash(&tools, WAIT), write);
+        let (output, theirs) = tokio::join!(shell(&tools, WAIT), write);
         assert!(!output.contains("taken as"), "{output}");
         assert_eq!(observed(&tools), ["f", "g"]);
         assert!(theirs.contains("f changed"), "{theirs}");
@@ -590,7 +590,12 @@ mod tests {
         let tools = ToolBox::attached(cwd.clone(), Arc::new(YoloGate), &session.control);
         read(&tools).await;
         let command = format!("printf x | tee f; {WAIT}; printf x | tee g");
-        let output = run(&tools, "bash", json!({"command":command,"background":true})).await;
+        let output = run(
+            &tools,
+            "shell",
+            json!({"command":command,"background":true}),
+        )
+        .await;
         assert!(!output.is_error, "{}", output.output);
         until("the change", || {
             std::fs::read_to_string(cwd.join("f")).is_ok_and(|text| text == "x")
@@ -633,7 +638,7 @@ mod tests {
             std::fs::write(cwd.join("go"), "").unwrap();
         };
         let command = format!("printf x | tee f; {WAIT}");
-        let (output, ()) = tokio::join!(bash(&other, &command), deliver);
+        let (output, ()) = tokio::join!(shell(&other, &command), deliver);
         assert!(output.contains("f changed"), "{output}");
         assert!(!pending());
         session.shutdown().await.unwrap();
@@ -653,7 +658,7 @@ mod tests {
             .set_subscriptions("root", vec![cwd.clone()])
             .unwrap();
         let tools = ToolBox::attached(cwd.clone(), Arc::new(YoloGate), &session.control);
-        let output = bash(&tools, "printf x | tee f; printf x | tee new; rm -r sub").await;
+        let output = shell(&tools, "printf x | tee f; printf x | tee new; rm -r sub").await;
         for change in ["f changed:", "new changed", "old changed"] {
             assert!(output.contains(change), "{change}: {output}");
         }

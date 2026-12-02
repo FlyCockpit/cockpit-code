@@ -70,8 +70,7 @@ fn call_arg(name: &str, a: &Value) -> String {
             p
         }
         "write" | "edit" => s("path"),
-        "shell" => s("command").lines().next().unwrap_or_default().to_string(),
-        "bash" => {
+        "shell" => {
             let mut cmd = s("command").lines().next().unwrap_or_default().to_string();
             if let Some(shell) = a["shell"].as_str() {
                 cmd.push_str(&format!("  ({shell})"));
@@ -364,10 +363,10 @@ fn tamper_flag(out: &str) -> (Option<String>, Option<String>) {
     )
 }
 
-/// A bash result (`[Error: ]exit: N\nstdout:\n…\nstderr:\n…`) for
+/// A shell result (`[Error: ]exit: N\nstdout:\n…\nstderr:\n…`) for
 /// display: stdout, then stderr, then the exit status when it is not 0.
 /// The model still gets the labelled original.
-fn bash_display(out: &str) -> Option<String> {
+fn shell_display(out: &str) -> Option<String> {
     let rest = out.strip_prefix("Error: ").unwrap_or(out);
     let (status, rest) = rest.strip_prefix("exit: ")?.split_once('\n')?;
     let rest = rest.strip_prefix("stdout:\n")?;
@@ -403,7 +402,7 @@ fn script_display(out: &str) -> Option<String> {
         None | Some(Value::Null) => {}
         Some(Value::String(s)) => {
             let s = crate::engine::strip_guidance(s.clone());
-            parts.push(format!("→ {}", bash_display(&s).unwrap_or(s)))
+            parts.push(format!("→ {}", shell_display(&s).unwrap_or(s)))
         }
         Some(v) => parts.push(format!(
             "→ {}",
@@ -571,7 +570,7 @@ pub(super) fn render_tool(
             Style::default().fg(t.link),
         ));
     }
-    if tool.name == "shell" {
+    if tool.local {
         tail.push(Span::styled(
             "  local · output not sent to the model",
             t.faint(),
@@ -603,7 +602,7 @@ pub(super) fn render_tool(
     };
     let tail_w: usize = tail.iter().map(|s| s.content.width()).sum::<usize>() + btn_w;
     let head = format!("  {icon} ");
-    let name = if tool.name == "shell" {
+    let name = if tool.local {
         "! ".to_string()
     } else {
         format!("{} ", tool.name)
@@ -705,18 +704,16 @@ pub(super) fn render_tool(
         )
     };
 
-    // Expanded bash and script rows show the whole command or code,
+    // Expanded shell and script rows show the whole command or code,
     // highlighted, above the output.
     let source = match tool.name.as_str() {
-        "bash" | "shell" => tool.args["command"].as_str().map(|c| ("bash", c)),
+        "shell" => tool.args["command"].as_str().map(|c| ("bash", c)),
         "script" => tool.args["code"].as_str().map(|c| ("python", c)),
         _ => None,
     };
     // A one-line command the header shows whole is not repeated.
     let source = source.filter(|(_, code)| {
-        !matches!(tool.name.as_str(), "bash" | "shell")
-            || code.trim().lines().count() > 1
-            || key_arg(tool).width() > room
+        tool.name != "shell" || code.trim().lines().count() > 1 || key_arg(tool).width() > room
     });
     if expanded && let Some((lang, code)) = source {
         let mut hl = crate::highlight::Highlighter::new(lang);
@@ -921,12 +918,12 @@ pub(super) fn render_tool(
     }
     let mut boxinfo = None;
     if tool.output.is_some() {
-        let bash = match tool.name.as_str() {
-            "bash" | "shell" => bash_display(body),
+        let shell = match tool.name.as_str() {
+            "shell" => shell_display(body),
             "script" => script_display(body),
             _ => None,
         };
-        let output = bash.as_deref().unwrap_or(body);
+        let output = shell.as_deref().unwrap_or(body);
         // The ✗ and the red already say it failed.
         let output = if tool.is_error {
             output.strip_prefix("Error: ").unwrap_or(output)
@@ -1035,7 +1032,7 @@ pub(super) fn render_pending(
 pub(super) fn pending_key(name: &str, args: &str) -> String {
     let keys: &[&str] = match name {
         "read" | "write" | "edit" => &["path", "file_path"],
-        "bash" => &["command"],
+        "shell" => &["command"],
         "grep" | "glob" => &["pattern"],
         "task" => &["prompt", "continue"],
         "question" => &["text"],
@@ -1140,7 +1137,7 @@ mod tests {
         let shown = |waiting, result: Option<(bool, &str, &str)>, secs: Option<f64>| {
             let mut tr = Transcript::default();
             let args = serde_json::json!({"command": "make"});
-            tr.tool_start("call".into(), "bash".into(), args);
+            tr.tool_start("call".into(), "shell".into(), args);
             let result = result.map(|(safe, v, r)| (safe, v.to_string(), r.to_string()));
             let elapsed = secs.map(Duration::from_secs_f64);
             assert!(tr.review("call", "m".into(), waiting, result, elapsed));
@@ -1162,6 +1159,40 @@ mod tests {
         let late = shown(None, Some((false, "timeout", "x")), Some(60.0));
         assert!(late.contains("✗ review timed out"), "{late}");
         assert!(!late.contains("reviewing"), "{late}");
+    }
+
+    #[test]
+    fn a_call_from_before_the_rename_renders_like_a_shell_call() {
+        let args = || serde_json::json!({"command": "make", "shell": "zsh", "background": true});
+        let rows = |name: &str, live: bool| {
+            let mut tr = Transcript::default();
+            if live {
+                tr.tool_start("call".into(), name.into(), args());
+            } else {
+                tr.replayed_tool("call".into(), name.into(), args());
+            }
+            tr.tool_end(
+                "call",
+                "exit: 0\nstdout:\nbuilt\nstderr:\n".into(),
+                false,
+                Default::default(),
+            );
+            let rows = tr[0].render(120, 0);
+            rows.lines.iter().map(|l| l.to_string()).collect::<Vec<_>>()
+        };
+        for live in [true, false] {
+            let shell = rows("shell", live);
+            assert!(shell[0].contains("make  (zsh)  (background)"), "{shell:?}");
+            assert_eq!(rows("bash", live), shell);
+            assert!(!shell[0].contains("local"), "{shell:?}");
+        }
+        let mut tr = Transcript::default();
+        tr.local_command("local".into(), "make");
+        let row = tr[0].render(120, 0).lines[0].to_string();
+        assert!(
+            row.contains("! make") && row.contains("not sent to the model"),
+            "{row}"
+        );
     }
 
     #[test]

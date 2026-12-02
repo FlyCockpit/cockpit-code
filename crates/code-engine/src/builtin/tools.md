@@ -13,8 +13,8 @@
 [decisions,jobs] After starting background work, end your turn and rely on the completion notice; use `jobs` wait only when the next step needs the result.
 An interrupt preserves partial assistant text but discards incomplete tool calls.
 [write] Put temporary files in the session's scratch directory (its path is next to your cwd in the session notice): writes there need no review unless it lies inside your cwd, and it is deleted when the session closes.
-[bash] There is no delete tool: use `bash` for deletions.
-[write,edit,bash] selfEvaluateWrites applies only to `write` and `edit`; auto-mode improve can also review `bash` deletions.
+[shell] There is no delete tool: use `shell` for deletions.
+[write,edit,shell] selfEvaluateWrites applies only to `write` and `edit`; auto-mode improve can also review `shell` deletions.
 
 [criteria] Use `criteria` only for multi-step work or work needing proof; for trivial tasks, just do the work and answer. A child may create them only when its parent passed some with the assignment; otherwise do the work without creating a contract. You may still update and meet passed ones. Record the contract with `criteria.set_objective(objective=...)` and `criteria.add(kind=..., text=...)`, where kind is acceptance, findings, rejection, nonGoal, assumedScope or step. Use steps as your working checklist; there is no separate todo tool. Respect non-goals and assumed scope. Entries owned by the user or your parent can be claimed met or hit, but their requirements cannot be edited or withdrawn: use `criteria.propose(id=..., change=..., reason=...)` for amendments. Never silently deviate: use `criteria.roadblock(reason=..., options=[...])`, or `criteria.hit(id=..., evidence=...)` on a rejection entry, and let the owner decide.
 

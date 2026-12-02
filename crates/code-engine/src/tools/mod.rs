@@ -1,5 +1,4 @@
 //! Builtin tools. Every dispatch passes through PermissionGate; policy is external to tools.
-mod bash_hints;
 mod data_syntax;
 mod edit_match;
 pub(crate) mod elision;
@@ -10,6 +9,7 @@ pub(crate) mod media;
 mod own_changes;
 mod paging;
 pub(crate) mod shell_compress;
+mod shell_hints;
 mod shells;
 pub(crate) mod web;
 use crate::{
@@ -43,7 +43,7 @@ pub use shells::Shells;
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreparedOperation {
-    /// The shell a bash call runs in, empty for other tools.
+    /// The shell a shell call runs in, empty for other tools.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub shell: String,
     pub requested: ToolCall,
@@ -95,7 +95,7 @@ impl PreparedOperation {
             canonical.arguments["path"] = json!(path);
         }
         if let Some(path) = &target {
-            if call.name == "bash" {
+            if call.name == "shell" {
                 canonical.arguments["cwd"] = json!(path);
             } else if call.name == "lsp" {
                 canonical.arguments["file"] = json!(path);
@@ -118,11 +118,11 @@ impl PreparedOperation {
         }
         Self {
             shell: match call.name.as_str() {
-                "bash" => call.arguments["shell"].as_str().unwrap_or("bash"),
+                "shell" => call.arguments["shell"].as_str().unwrap_or("bash"),
                 _ => "",
             }
             .to_owned(),
-            execution_cwd: (call.name == "bash").then(|| target.clone()).flatten(),
+            execution_cwd: (call.name == "shell").then(|| target.clone()).flatten(),
             command: call.arguments["command"].as_str().map(str::to_owned),
             requested: call,
             call: canonical,
@@ -196,7 +196,7 @@ impl PreparedOperation {
     }
     /// Finds the space a write's target lies in.
     pub(crate) fn locate(&mut self, spaces: &Spaces) -> Result<()> {
-        self.unreviewed = (self.call.name == "bash")
+        self.unreviewed = (self.call.name == "shell")
             .then(|| spaces.unreviewed().map(Path::to_owned))
             .flatten();
         self.space = match (self.call.name.as_str(), &self.target) {
@@ -223,9 +223,9 @@ impl PreparedOperation {
     pub(crate) fn in_space(&self) -> bool {
         self.space.is_some()
     }
-    /// The session's shells decide which one a bash call that names none uses.
+    /// The session's shells decide which one a shell call that names none uses.
     pub(crate) fn with_shells(mut self, shells: &Shells) -> Self {
-        if self.call.name == "bash" {
+        if self.call.name == "shell" {
             self.shell = shells.name(self.call.arguments["shell"].as_str());
         }
         self
@@ -340,7 +340,7 @@ pub struct ToolBox {
     announced: Arc<Mutex<HashMap<PathBuf, Vec<u8>>>>,
     lsp: Arc<lsp::Manager>,
     pub(crate) intel: Arc<crate::intel::Manager>,
-    bash_history: Arc<Mutex<HashMap<String, bash_hints::History>>>,
+    shell_history: Arc<Mutex<HashMap<String, shell_hints::History>>>,
     names: Arc<Mutex<crate::tool_names::Names>>,
 }
 pub struct ToolOutput {
@@ -371,7 +371,7 @@ impl ToolBox {
             announced: Arc::default(),
             lsp: Arc::default(),
             intel: Arc::default(),
-            bash_history: Arc::default(),
+            shell_history: Arc::default(),
             names: Arc::default(),
         }
     }
@@ -426,7 +426,7 @@ impl ToolBox {
             announced: Arc::default(),
             lsp: self.lsp.clone(),
             intel: self.intel.clone(),
-            bash_history: self.bash_history.clone(),
+            shell_history: self.shell_history.clone(),
             names: Arc::new(Mutex::new(self.names.lock().unwrap().clone())),
         }
     }
@@ -601,8 +601,8 @@ impl ToolBox {
                 json!(["path", "old_string", "new_string"]),
             ),
             def(
-                "bash",
-                "Run OS commands/processes; script orchestrates harness calls/discovery. Fresh shell per call, no startup files: \"bash\" if installed, else \"sh\"; shell picks another installed one. Optional cwd resolves against your agent cwd. TMPDIR is the session's scratch directory. Scope and permission rules are unchanged; no shell state persists. Files you have read or subscribed to that change while it runs are listed as its changes. Output previews compressed. Large output is saved to a session file for read/grep. A command still running after yieldMs (0–600000 ms; default 15000, tty 1000) continues as a background job: you get its jobId and output so far. background:true does so at once. In script, bash without yieldMs/tty/background waits for the end. timeout_secs (1–600) is a hard kill limit from the start that also applies to background jobs; default none, or 120 when script waits for the end. Jobs end with you; jobs wait/output/kill collects them. tty:true uses a PTY; jobs.input(jobId,chars) sends input to tty/background jobs (in script also yieldMs ones), empty chars polls.",
+                "shell",
+                "Run OS commands/processes; script orchestrates harness calls/discovery. Fresh shell per call, no startup files. Optional cwd resolves against your agent cwd. TMPDIR is the session's scratch directory. Scope and permission rules are unchanged; no shell state persists. Files you have read or subscribed to that change while it runs are listed as its changes. Output previews compressed. Large output is saved to a session file for read/grep. A command still running after yieldMs (0–600000 ms; default 15000, tty 1000) continues as a background job: you get its jobId and output so far. background:true does so at once. In script, `shell` without yieldMs/tty/background waits for the end. timeout_secs (1–600) is a hard kill limit from the start that also applies to background jobs; default none, or 120 when script waits for the end. Jobs end with you; jobs wait/output/kill collects them. tty:true uses a PTY; jobs.input(jobId,chars) sends input to tty/background jobs (in script also yieldMs ones), empty chars polls.",
                 json!({"command":{"type":"string","x-cockpit-aliases":["cmd"]},"timeout_secs":{"type":"integer","minimum":1,"maximum":600,"x-cockpit-aliases":["timeoutSecs"]},"background":{"type":"boolean"},"tty":{"type":"boolean"},"shell":{"type":"string","description":"Installed shell to run command in; the default is listed first"},"yieldMs":{"type":"integer","minimum":0,"maximum":600000},"cwd":{"type":"string","description":"Working directory, absolute or relative to agent cwd; default agent cwd"}}),
                 json!(["command"]),
             ),
@@ -669,7 +669,7 @@ impl ToolBox {
         }
     }
     pub fn target(&self, call: &ToolCall) -> Result<Option<PathBuf>> {
-        if call.name == "bash" {
+        if call.name == "shell" {
             return call.arguments["cwd"]
                 .as_str()
                 .map(|raw| self.resolver.resolve(raw))
@@ -746,8 +746,8 @@ impl ToolBox {
                 bail!("cancelled");
             }
             let shells = self.shells();
-            if call.name == "bash" {
-                BashLimits::new(&call.arguments)?;
+            if call.name == "shell" {
+                ShellLimits::new(&call.arguments)?;
                 shells.select(shell_arg(&call.arguments)?)?;
             }
             let mut prepared = self.prepare(call, None, &shells)?;
@@ -824,15 +824,15 @@ impl ToolBox {
                 name if crate::intel::NAMES.contains(&name) => {
                     self.intelligence(&prepared.call, &cancel).await
                 }
-                "bash" => {
+                "shell" => {
                     if prepared.call.arguments["background"] == true
                         || prepared.call.arguments["tty"] == true
                         || (prepared.call.arguments["yieldMs"].is_u64()
                             && !self.owns_foreground(&prepared.call.id))
                     {
-                        self.interactive_bash(&prepared.call, &cancel).await
+                        self.interactive_shell(&prepared.call, &cancel).await
                     } else {
-                        self.watched_bash(
+                        self.watched_shell(
                             &prepared.call.id,
                             &prepared.call.arguments,
                             &cancel,
@@ -1201,7 +1201,7 @@ impl ToolBox {
                 }
                 let bytes = read_bytes(&path)?;
                 if bytes.contains(&0) {
-                    bail!("binary file; use bash for binary inspection")
+                    bail!("binary file; use `shell` for binary inspection")
                 }
                 let body = std::str::from_utf8(&bytes).context("file is not UTF-8")?;
                 self.saw(&path, hash(&bytes));
@@ -1220,7 +1220,7 @@ impl ToolBox {
             }
             "grep" | "glob" => self.search(call, cancel),
             _ => bail!(
-                "unknown tool {}; available: read, write, edit, bash, grep, glob",
+                "unknown tool {}; available: read, write, edit, `shell`, grep, glob",
                 call.name
             ),
         }
@@ -1335,16 +1335,16 @@ impl ToolBox {
         }
         Ok(output)
     }
-    pub(crate) async fn background_bash(
+    pub(crate) async fn background_shell(
         &self,
         call_id: &str,
         args: &Value,
         cancel: &CancellationToken,
         job: Arc<crate::jobs::JobHandle>,
     ) -> Result<String> {
-        self.watched_bash(call_id, args, cancel, Some(job)).await
+        self.watched_shell(call_id, args, cancel, Some(job)).await
     }
-    async fn interactive_bash(
+    async fn interactive_shell(
         &self,
         call: &crate::schema::ToolCall,
         cancel: &CancellationToken,
@@ -1356,12 +1356,12 @@ impl ToolBox {
         let wait = if call.arguments["background"] == true {
             0
         } else {
-            BashLimits::new(&call.arguments)?.wait_ms(1000)
+            ShellLimits::new(&call.arguments)?.wait_ms(1000)
         };
         let token = CancellationToken::new();
         let job = control.start_job(
             &self.agent_id,
-            "bash",
+            "shell",
             field(&call.arguments, "command")?.into(),
             None,
             token.clone(),
@@ -1376,7 +1376,7 @@ impl ToolBox {
         let owner = control.clone();
         *job.task.lock().await = Some(tokio::spawn(async move {
             let result = toolbox
-                .background_bash(&call_id, &args, &token, runner.clone())
+                .background_shell(&call_id, &args, &token, runner.clone())
                 .await;
             let status = if token.is_cancelled() {
                 "killed"
@@ -1390,7 +1390,7 @@ impl ToolBox {
         }));
         Ok(control.wait_job_yield(&job.id, wait, cancel).await?)
     }
-    async fn run_bash(
+    async fn run_shell(
         &self,
         call_id: &str,
         args: &Value,
@@ -1402,9 +1402,9 @@ impl ToolBox {
         let command = field(args, "command")?;
         let cwd = self.resolver.resolve(args["cwd"].as_str().unwrap_or("."))?;
         if !cwd.is_dir() {
-            bail!("bash cwd must be an existing directory");
+            bail!("`shell` cwd must be an existing directory");
         }
-        let limits = BashLimits::new(args)?;
+        let limits = ShellLimits::new(args)?;
         let own_run = self.owns_foreground(call_id);
         let waits = job.is_none() && !own_run;
         let mut cmd = self.shells().command(shell_arg(args)?, command)?;
@@ -1431,7 +1431,7 @@ impl ToolBox {
         let mut child = cmd.spawn().context("start shell")?;
         let guard = ProcessGroup::new(child.id().context("missing child pid")? as i32);
         if own_run && let Some(foreground) = &self.foreground {
-            foreground.started(Duration::from_millis(limits.wait_ms(BASH_YIELD_MS)));
+            foreground.started(Duration::from_millis(limits.wait_ms(SHELL_YIELD_MS)));
         }
         // Drain every raw byte to disk before bounded preview capture/compression.
         let spool = if job.is_none() {
@@ -1544,11 +1544,11 @@ impl ToolBox {
                 .and_then(|j| j.contexts.get(&self.agent_id))
                 .copied()
                 .unwrap_or(0);
-            let mut histories = self.bash_history.lock().unwrap();
+            let mut histories = self.shell_history.lock().unwrap();
             let history = histories.entry(self.agent_id.clone()).or_default();
             if history.context != context {
                 let names = self.names.lock().unwrap();
-                *history = bash_hints::History::restore(context, |tip| {
+                *history = shell_hints::History::restore(context, |tip| {
                     let tip = names.rewrite(&format!("[tip: {tip}]"));
                     journal
                         .as_ref()
@@ -1566,7 +1566,7 @@ impl ToolBox {
                 });
             }
             drop(journal);
-            bash_hints::append(
+            shell_hints::append(
                 history,
                 command,
                 status.success() && reason.is_none(),
@@ -1605,7 +1605,7 @@ impl ToolBox {
                 control.commit(&self.agent_id, HistoryEvent::JobUpdate { job: record })?;
                 path
             } else {
-                let id = control.store_bash_output(
+                let id = control.store_shell_output(
                     &self.agent_id,
                     command,
                     call_id,
@@ -1624,15 +1624,15 @@ impl ToolBox {
         }
     }
 }
-/// How long a direct bash call waits before its command moves to the background.
-const BASH_YIELD_MS: u64 = 15_000;
-/// How long a bash call waits for its command and how long that may run.
+/// How long a direct shell call waits before its command moves to the background.
+const SHELL_YIELD_MS: u64 = 15_000;
+/// How long a shell call waits for its command and how long that may run.
 /// Script calls are not schema-checked, so the ranges are enforced here.
-struct BashLimits {
+struct ShellLimits {
     yield_ms: Option<u64>,
     timeout: Option<Duration>,
 }
-impl BashLimits {
+impl ShellLimits {
     fn new(args: &Value) -> Result<Self> {
         let limit = |key: &str, min: u64, max: u64| match &args[key] {
             Value::Null => Ok(None),
@@ -1707,7 +1707,7 @@ pub(crate) fn read_bytes(path: &Path) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(MAX + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX {
-        bail!("file exceeds 32 MiB; read a range with bash");
+        bail!("file exceeds 32 MiB; read a range with `shell`");
     }
     Ok(bytes)
 }

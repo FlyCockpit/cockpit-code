@@ -851,7 +851,7 @@ pub(crate) mod tests {
         if child {
             options.push(DialogOption::new("jump", "Jump to agent").key('j'));
         }
-        Dialog::new("Allow bash?", Body::None, options)
+        Dialog::new("Allow shell?", Body::None, options)
             .with_text("feedback for the model")
             .text_option("deny", false)
     }

@@ -75,7 +75,7 @@ impl Control {
         let id = uuid::Uuid::new_v4().to_string();
         let dir = self.journal.lock().unwrap().dir.join("jobs");
         std::fs::create_dir_all(&dir).map_err(|e| EngineError::bad(e.to_string()))?;
-        let output_path = if kind == "bash" {
+        let output_path = if kind == "shell" {
             let outputs = self.outputs_dir();
             std::fs::create_dir_all(&outputs).map_err(|e| EngineError::bad(e.to_string()))?;
             Some(outputs.join(format!("{id}.txt")))
@@ -130,7 +130,7 @@ impl Control {
     }
     /// Completed foreground output: no running handle, completion mail or extra
     /// process. Persist raw bytes before exposing the paging handle.
-    pub(crate) fn store_bash_output(
+    pub(crate) fn store_shell_output(
         &self,
         owner: &str,
         command: &str,
@@ -147,7 +147,7 @@ impl Control {
         let job = JobRecord {
             id: id.clone(),
             owner: owner.into(),
-            kind: "bash-output".into(),
+            kind: "shell-output".into(),
             status: if success { "done" } else { "failed" }.into(),
             command: command.into(),
             agent_id: None,
@@ -377,8 +377,8 @@ impl Control {
         if chars.is_empty() {
             return Ok(());
         }
-        if record.kind != "bash" {
-            return Err(EngineError::bad("only bash jobs accept input"));
+        if record.kind != "shell" {
+            return Err(EngineError::bad("only `shell` jobs accept input"));
         }
         if chars.len() > 64 * 1024 {
             return Err(EngineError::bad("input exceeds 64 KiB"));
@@ -432,7 +432,7 @@ impl Control {
         *cursor = page["nextOffset"].as_u64().unwrap_or(*cursor);
         Ok(result)
     }
-    /// What a yielding bash call returns: the output so far and, while the
+    /// What a yielding shell call returns: the output so far and, while the
     /// command still runs, how to follow it.
     pub(crate) fn yielded_output(&self, id: &str) -> Result<String, EngineError> {
         let page = self.read_job_input(id)?;
@@ -494,7 +494,7 @@ mod tests {
                 },
             )
             .unwrap();
-        for kind in ["bash", "task"] {
+        for kind in ["shell", "task"] {
             let handle = session
                 .control
                 .start_job(
@@ -553,7 +553,7 @@ mod tests {
             .control
             .start_job(
                 "root",
-                "bash",
+                "shell",
                 "test".into(),
                 None,
                 CancellationToken::new(),
@@ -593,7 +593,7 @@ mod tests {
             .control
             .start_job(
                 "root",
-                "bash",
+                "shell",
                 "background".into(),
                 None,
                 CancellationToken::new(),
@@ -609,7 +609,7 @@ mod tests {
         spool.write_all(b"foreground output").unwrap();
         let foreground = source
             .control
-            .store_bash_output("root", "foreground", "call-1", &mut spool, true)
+            .store_shell_output("root", "foreground", "call-1", &mut spool, true)
             .unwrap();
         let (source_id, source_dir) = {
             let j = source.control.journal.lock().unwrap();

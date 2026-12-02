@@ -1,5 +1,7 @@
 //! Frozen display definitions route to canonical implementations at dispatch.
+use crate::tool_definition::HISTORIC_SHELL;
 pub(crate) use crate::tool_definition::Names;
+pub use crate::tool_definition::current;
 use crate::{
     Control, State,
     schema::{EngineError, HistoryEvent},
@@ -8,6 +10,54 @@ use crate::{
 use code_config::{ConfigStore, tools::ToolOverride};
 use std::collections::{BTreeMap, BTreeSet};
 pub(crate) type Overrides = BTreeMap<String, ToolOverride>;
+/// Overrides from a session's journal by current tool name. `offered`: their
+/// surface had the shell tool under its historic name, which it keeps unless it
+/// was configured, so its prompt bytes stay the same.
+pub(crate) fn current_overrides(mut overrides: Overrides, offered: bool) -> Overrides {
+    if overrides.contains_key("shell") {
+        return overrides;
+    }
+    let mut shell = match overrides.remove(HISTORIC_SHELL) {
+        Some(shell) => shell,
+        None if offered => ToolOverride::default(),
+        None => return overrides,
+    };
+    if shell.name.as_deref().is_none_or(|n| n == HISTORIC_SHELL) {
+        shell.name = offered.then(|| HISTORIC_SHELL.to_owned());
+    }
+    overrides.insert("shell".into(), shell);
+    overrides
+}
+/// Whether `tools`, shown under `overrides`, have the shell tool under its
+/// historic canonical name.
+pub(crate) fn historic<'a>(
+    overrides: &Overrides,
+    mut tools: impl Iterator<Item = &'a ToolDefinition>,
+) -> bool {
+    let names = names(overrides);
+    tools.any(|tool| names.canonical(&tool.name) == HISTORIC_SHELL)
+}
+/// See [`crate::context::FrozenContext::refuse_shadowed`]: only possible in a
+/// session from before the shell tool was renamed.
+pub(crate) fn refuse_shadowed(snapshots: &BTreeMap<String, Overrides>) -> Result<(), EngineError> {
+    match snapshots
+        .values()
+        .flatten()
+        .find(|(key, o)| current(key) != "shell" && o.name.as_deref() == Some("shell"))
+    {
+        Some((key, _)) => Err(EngineError::bad(format!(
+            "this session shows its {key} tool as shell, which is now another tool's name; start a new session"
+        ))),
+        None => Ok(()),
+    }
+}
+/// Live overrides never use a historic name.
+pub(crate) fn refuse_historic(snapshots: &BTreeMap<String, Overrides>) -> Result<(), EngineError> {
+    match snapshots.values().find(|o| o.contains_key(HISTORIC_SHELL)) {
+        Some(overrides) => apply(vec![], overrides).map(drop),
+        None => Ok(()),
+    }
+}
 pub(crate) fn snapshots(snapshot: &ConfigStore) -> BTreeMap<String, Overrides> {
     let mut out: BTreeMap<_, _> = snapshot
         .models()
@@ -57,7 +107,13 @@ pub(crate) fn apply(
     let mut seen = BTreeSet::new();
     for (key, o) in overrides {
         if !canonical.contains(key) {
-            return Err(EngineError::bad(format!("unknown tool override {key}")));
+            let hint = match current(key) {
+                name if name != key => format!("; the tool is now named {name}"),
+                _ => String::new(),
+            };
+            return Err(EngineError::bad(format!(
+                "unknown tool override {key}{hint}"
+            )));
         }
         let name = o.name.as_deref().unwrap_or(key);
         if [
@@ -74,6 +130,8 @@ pub(crate) fn apply(
                 .enumerate()
                 .all(|(i, c)| c == b'_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit()))
             || (name != key && canonical.contains(name))
+            // Shown calls of that name are shell calls.
+            || (name == HISTORIC_SHELL && key != "shell")
             || !seen.insert(name)
         {
             return Err(EngineError::bad(format!(
@@ -168,7 +226,7 @@ impl Control {
 pub fn warnings(snapshot: &ConfigStore, id: &str) -> Vec<String> {
     let overrides = snapshot.tool_overrides(id);
     let mut out = vec![];
-    for core in ["read", "edit", "write", "bash"] {
+    for core in ["read", "edit", "write", "shell"] {
         if overrides
             .get(core)
             .is_some_and(|o| o.enabled == Some(false))
@@ -268,5 +326,226 @@ mod tests {
                 .any(|d| d.name == "code" || d.name == "graph" || d.name == "search")
         );
         assert_eq!(names(&overrides).canonical("syntax"), "code");
+    }
+
+    /// Answers "go" with the shell command in `command`, called by the name in
+    /// `as`, and keeps the tools and the messages it was given.
+    #[cfg(unix)]
+    const ADAPTER: &str = r#"cp "$1" "$3/tools"; cp "$2" "$3/messages"; case "$4" in go*) printf '%s\n' "{\"type\":\"tool_call\",\"id\":\"c$$\",\"name\":\"$(cat "$3/as")\",\"arguments\":{\"command\":\"$(cat "$3/command")\"}}" '{"type":"done","stopReason":"tool_use"}';; *) printf '%s\n' '{"type":"text","delta":"done"}' '{"type":"done","stopReason":"end_turn"}';; esac"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_session_from_before_the_rename_keeps_the_name_and_the_gate() {
+        use crate::{EngineEvent, Session};
+        use serde_json::{Value, json};
+        let (temp, store) = crate::test_support::store(json!({
+            "defaultModel":"p/m", "permissions":{"mode":"unattended"}}));
+        let root = temp.path().to_owned();
+        let config = store.directories().config;
+        std::fs::create_dir_all(config.join("providers")).unwrap();
+        let provider = json!({"type":"command", "command":{
+            "argv":["sh", "-c", ADAPTER, "adapter", "{toolsFile}", "{messagesFile}", root, "{message}"],
+            "output":"jsonl"},
+            "models":{"m":{"capabilities":{"input":["text"],"output":["text"],"tools":true}}}});
+        std::fs::write(config.join("providers/p.json"), provider.to_string()).unwrap();
+        let store = ConfigStore::load(store.directories()).unwrap();
+        let turn = async |session: &Session, name: &str, command: &str| {
+            std::fs::write(root.join("as"), name).unwrap();
+            std::fs::write(root.join("command"), command).unwrap();
+            let mut turn = session.send("go");
+            while !matches!(turn.recv().await, Some(EngineEvent::TurnEnd { .. }) | None) {}
+            let tools: Value =
+                serde_json::from_slice(&std::fs::read(root.join("tools")).unwrap()).unwrap();
+            let tools = tools.as_array().unwrap().clone();
+            let names: Vec<_> = tools.iter().map(|t| t["name"].clone()).collect();
+            let result = session.control.journal.lock().unwrap().histories["root"]
+                .iter()
+                .rev()
+                .find_map(|event| match event {
+                    HistoryEvent::ToolResult {
+                        output, is_error, ..
+                    } => Some((*is_error, output.clone())),
+                    _ => None,
+                })
+                .unwrap();
+            (names, result)
+        };
+        let session = Session::create(store.clone(), root.clone(), Default::default()).unwrap();
+        session.rename("t").unwrap();
+        let id = session.id();
+        let (names, (is_error, output)) = turn(&session, "shell", "pwd").await;
+        assert!(!is_error, "{output}");
+        assert!(names.contains(&json!("shell")) && !names.contains(&json!("bash")));
+        // A new session does not know the old name, whoever asks for it.
+        let (_, (is_error, _)) = turn(&session, "bash", "pwd").await;
+        assert!(is_error);
+        session.shutdown().await.unwrap();
+
+        // What the session would look like had it been written before the rename.
+        let contexts = store.directories().data.join("sessions").join(&id);
+        for entry in std::fs::read_dir(contexts.join("agents/root/contexts")).unwrap() {
+            let path = entry.unwrap().path();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let text = text
+                .replace(r#""name":"shell""#, r#""name":"bash""#)
+                .replace(r#"\"name\":\"shell\""#, r#"\"name\":\"bash\""#);
+            std::fs::write(path, text).unwrap();
+        }
+        let session = Session::resume(store.clone(), &id, Default::default()).unwrap();
+        let (names, (is_error, output)) = turn(&session, "bash", "pwd").await;
+        assert!(!is_error, "{output}");
+        assert!(names.contains(&json!("bash")) && !names.contains(&json!("shell")));
+        let messages = std::fs::read_to_string(root.join("messages")).unwrap();
+        assert!(!messages.contains(r#""name":"shell""#), "{messages}");
+        // Its calls meet the same gate: a write needs the safety model.
+        let (_, (is_error, output)) = turn(&session, "bash", "touch made").await;
+        assert!(is_error && output.contains("safety model"), "{output}");
+        assert!(!root.join("made").exists());
+        session.shutdown().await.unwrap();
+
+        // Live configuration gets no alias: neither on nor off by its old name.
+        for tools in [
+            json!({"bash":{"enabled":false}}),
+            json!({"bash":{"enabled":false}, "shell":{"enabled":true}}),
+        ] {
+            std::fs::write(config.join("tools.json"), tools.to_string()).unwrap();
+            let store = ConfigStore::load(store.directories()).unwrap();
+            let session = Session::create(store, root.clone(), Default::default()).unwrap();
+            for _ in 0..2 {
+                let error = session.state.lock().await.freeze_context().unwrap_err();
+                assert!(error.message.ends_with("now named shell"), "{error}");
+            }
+            session.shutdown().await.unwrap();
+        }
+    }
+
+    #[test]
+    fn only_a_surface_offered_the_old_name_keeps_it() {
+        use serde_json::json;
+        let definition = |name: &&str| ToolDefinition {
+            name: name.to_string(),
+            description: String::new(),
+            schema: json!({}),
+        };
+        let overrides = |value| serde_json::from_value::<Overrides>(value).unwrap();
+        let shown = |before, offered: &[&str]| {
+            let before = overrides(before);
+            let offered: Vec<_> = offered.iter().map(definition).collect();
+            let historic = historic(&before, offered.iter());
+            let names = names(&current_overrides(before, historic));
+            assert_eq!(names.canonical(names.configured("shell")), "shell");
+            names.configured("shell").to_owned()
+        };
+        assert_eq!(shown(json!({}), &["read", "bash"]), "bash");
+        assert_eq!(shown(json!({"bash":{}}), &["bash"]), "bash");
+        assert_eq!(shown(json!({"bash":{"name":"bash"}}), &["bash"]), "bash");
+        assert_eq!(shown(json!({"bash":{"name":"run"}}), &["run"]), "run");
+        assert_eq!(shown(json!({"bash":{"name":"run"}}), &[]), "run");
+        // Another tool had the name that is now canonical.
+        let collides = || json!({"grep":{"name":"shell"}});
+        assert_eq!(shown(collides(), &["shell", "bash"]), "bash");
+        assert_eq!(shown(json!({"bash":{"name":"shell"}}), &["shell"]), "shell");
+        for snapshot in [
+            collides(),
+            json!({"bash":{"name":"shell"}}),
+            json!({"shell":{"name":"bash"}}),
+            json!({}),
+        ] {
+            let refused = snapshot == collides();
+            let snapshots = BTreeMap::from([(String::new(), overrides(snapshot))]);
+            assert_eq!(refuse_shadowed(&snapshots).is_err(), refused);
+        }
+        // A fresh surface of the same session, and new sessions.
+        assert_eq!(shown(json!({"bash":{"name":"bash"}}), &[]), "shell");
+        assert_eq!(shown(json!({}), &["shell"]), "shell");
+        assert_eq!(shown(json!({"shell":{"name":"bash"}}), &["bash"]), "bash");
+        let renamed = overrides(json!({"grep":{"name":"bash"}}));
+        assert!(!historic(&renamed, [definition(&"bash")].iter()));
+        assert!(apply(vec![], &renamed).is_err());
+        assert!(apply(vec![], &overrides(json!({"shell":{"name":"bash"}}))).is_ok());
+        let disabled = current_overrides(overrides(json!({"bash":{"enabled":false}})), false);
+        assert_eq!(disabled["shell"].enabled, Some(false));
+        // Both names only come from live configuration, which is refused.
+        let live = json!({"bash":{"enabled":false}, "shell":{"enabled":true}});
+        assert!(current_overrides(overrides(live), false).contains_key("bash"));
+        let error = apply(
+            crate::tool_defaults::definitions(),
+            &overrides(json!({"bash":{"enabled":false}})),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.message,
+            "unknown tool override bash; the tool is now named shell"
+        );
+    }
+
+    #[test]
+    fn the_word_shell_is_rewritten_only_where_code_names_the_tool() {
+        let overrides: Overrides =
+            serde_json::from_value(serde_json::json!({"shell":{"name":"run"}})).unwrap();
+        let names = names(&overrides);
+        for (text, expected) in [
+            ("Fresh shell per call", "Fresh shell per call"),
+            ("use `shell` (curl)", "use `run` (curl)"),
+            ("`shell` starts a shell", "`run` starts a shell"),
+            ("such as shell(command=...)", "such as run(command=...)"),
+        ] {
+            assert_eq!(names.rewrite(text), expected);
+        }
+    }
+
+    /// A check that matches the old tool name would never fire. The program, the
+    /// shell value and the language `bash` are counted, or have files of their own.
+    #[test]
+    fn no_source_uses_the_old_tool_name() {
+        const ABOUT_SHELLS: [&str; 9] = [
+            "code-engine/src/intel/lang.rs",
+            "code-engine/src/permissions/classify.rs",
+            "code-engine/src/permissions/tests.rs",
+            "code-engine/src/tool_defaults.rs",
+            "code-engine/src/tool_definition.rs",
+            "code-engine/src/tool_names.rs",
+            "code-engine/src/tools/shells.rs",
+            "code-engine/src/user_terminal",
+            "code-tui/src/highlight.rs",
+        ];
+        const USES: [(&str, usize); 8] = [
+            ("code-acp/src/mapping.rs", 1),                         // old calls
+            ("code-engine/skills/cockpit-code-config/SKILL.md", 1), // shell value
+            ("code-engine/src/goal_controller.rs", 1),              // default shell
+            ("code-engine/src/guidance_selector.rs", 1),            // file type
+            ("code-engine/src/permissions/mod.rs", 2),              // grant key
+            ("code-engine/src/tools/mod.rs", 1),                    // default shell
+            ("code-tui/src/app.rs", 1),                             // highlighting
+            ("code-tui/src/transcript/calls.rs", 2),                // highlighting, old calls
+        ];
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap();
+        let mut found = std::collections::BTreeMap::new();
+        for entry in ignore::Walk::new(root).flatten() {
+            let path = entry.path();
+            let name = path.strip_prefix(root).unwrap().display().to_string();
+            if !(name.ends_with(".rs") || name.ends_with(".md"))
+                || ABOUT_SHELLS.iter().any(|about| name.starts_with(about))
+            {
+                continue;
+            }
+            let text = std::fs::read_to_string(path).unwrap();
+            let forms = [
+                "\"bash\"",
+                "\\\"bash\\\"",
+                "`bash`",
+                "[bash",
+                ",bash]",
+                "bash(",
+            ];
+            let uses: usize = forms.map(|form| text.matches(form).count()).iter().sum();
+            if uses > 0 {
+                found.insert(name, uses);
+            }
+        }
+        let expected = USES.map(|(name, uses)| (name.to_owned(), uses));
+        assert_eq!(found, expected.into());
     }
 }

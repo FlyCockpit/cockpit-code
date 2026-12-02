@@ -475,7 +475,7 @@ impl CheckAccess {
             .fork_for_agent(self.agent_id.clone(), self.agent_id.clone(), cwd);
         let call = ToolCall {
             id: uuid::Uuid::new_v4().to_string(),
-            name: "bash".into(),
+            name: "shell".into(),
             arguments: json!({"command":check.command,"timeout_secs":check.timeout_secs.unwrap_or(120)}),
             complete: true,
         };
@@ -492,7 +492,7 @@ impl CheckAccess {
             crate::schema::HistoryEvent::ToolResult {
                 details: Default::default(),
                 id: result.canonical_call.id,
-                name: "bash".into(),
+                name: "shell".into(),
                 output: result.output.clone(),
                 is_error: result.is_error,
             },

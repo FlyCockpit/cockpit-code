@@ -233,9 +233,10 @@ impl FrozenContext {
                 })
                 .collect()
         });
-        let tool_overrides = global
-            .map(|g| g.tool_overrides.clone())
-            .unwrap_or_else(|| crate::tool_names::snapshots(store));
+        let tool_overrides = match global {
+            Some(global) => global.inherited_overrides(),
+            None => crate::tool_names::snapshots(store),
+        };
         Ok(Self {
             tool_model: None,
             tool_overrides,
@@ -388,7 +389,38 @@ impl FrozenContext {
         crate::tool_profiles::selected(&self.tool_profiles, model)
     }
     pub(crate) fn overrides(&self, model: &str) -> crate::tool_names::Overrides {
-        crate::tool_names::frozen(&self.tool_overrides, model)
+        let overrides = crate::tool_names::frozen(&self.tool_overrides, model);
+        if self.offered_tools.is_none() {
+            return overrides;
+        }
+        crate::tool_names::current_overrides(overrides, self.offered_historic(model))
+    }
+    /// Whether `model`'s surface, else the one first offered, predates a rename.
+    fn offered_historic(&self, model: &str) -> bool {
+        let (owner, native, catalog) = match self.model_tools.get(model) {
+            Some(native) => (model, Some(native), self.model_catalogs.get(model)),
+            None => (
+                self.tool_model.as_deref().unwrap_or(""),
+                self.offered_tools.as_ref(),
+                self.offered_catalog.as_ref(),
+            ),
+        };
+        let overrides = crate::tool_names::frozen(&self.tool_overrides, owner);
+        let tools = native.into_iter().chain(catalog).flatten();
+        crate::tool_names::historic(&overrides, tools)
+    }
+    /// A session that shows another tool under a name that is now canonical
+    /// would run the wrong one.
+    pub(crate) fn refuse_shadowed(&self) -> Result<(), EngineError> {
+        crate::tool_names::refuse_shadowed(&self.tool_overrides)
+    }
+    /// This session's overrides for a surface that is yet to be frozen.
+    fn inherited_overrides(&self) -> BTreeMap<String, crate::tool_names::Overrides> {
+        let current = |(model, o): (&String, &crate::tool_names::Overrides)| {
+            let overrides = crate::tool_names::current_overrides(o.clone(), false);
+            (model.clone(), overrides)
+        };
+        self.tool_overrides.iter().map(current).collect()
     }
     pub(crate) fn steering(&self, model: &str) -> Option<&ModelSteering> {
         self.model_steering.get(model)
@@ -399,6 +431,7 @@ impl FrozenContext {
     /// The same prompt sources for another role, whose tool surfaces are frozen afresh.
     pub(crate) fn for_role(mut self, role: String) -> Self {
         self.role_prompt = role;
+        self.tool_overrides = self.inherited_overrides();
         self.offered_tools = None;
         self.model_tools.clear();
         self.offered_catalog = None;
@@ -435,7 +468,7 @@ impl FrozenContext {
             code_config::tools::Profile,
         ) -> Result<Surface, EngineError>,
     ) -> Result<(), EngineError> {
-        self.freeze_surface(model, build).map(drop)
+        self.freeze_surface(model, build)
     }
     /// Like [`Self::freeze_model`] for a model discovered later, which also keeps its tool names.
     pub(crate) fn freeze_new_model(
@@ -446,7 +479,9 @@ impl FrozenContext {
             code_config::tools::Profile,
         ) -> Result<Surface, EngineError>,
     ) -> Result<(), EngineError> {
-        let overrides = self.freeze_surface(model.clone(), build)?;
+        // As frozen, so a historic name stays recognisable.
+        let overrides = crate::tool_names::frozen(&self.tool_overrides, &model);
+        self.freeze_surface(model.clone(), build)?;
         self.tool_overrides.insert(model, overrides);
         Ok(())
     }
@@ -457,12 +492,12 @@ impl FrozenContext {
             &crate::tool_names::Overrides,
             code_config::tools::Profile,
         ) -> Result<Surface, EngineError>,
-    ) -> Result<crate::tool_names::Overrides, EngineError> {
+    ) -> Result<(), EngineError> {
         let overrides = self.overrides(&model);
         let (native, catalog) = build(&overrides, self.tool_profile(&model))?;
         self.model_catalogs.insert(model.clone(), catalog);
         self.model_tools.insert(model, native);
-        Ok(overrides)
+        Ok(())
     }
     /// The model the session started with keeps exactly the tools it was offered.
     pub(crate) fn freeze_offered_model(&mut self) -> Result<(), EngineError> {

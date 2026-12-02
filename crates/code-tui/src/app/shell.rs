@@ -1,5 +1,5 @@
 //! `!cmd`: a local shell command run in the session's directory. Its row
-//! shows in the transcript like a bash row, marked local. The output is
+//! shows in the transcript like a shell row, marked local. The output is
 //! never sent to the model or written to the session; when it finishes the
 //! viewed agent is told that it ran (command, exit code, duration,
 //! output size).
@@ -39,11 +39,7 @@ impl App {
         let id = format!("local-shell-{}", self.shell_seq);
         let agent = self.view.clone().unwrap_or_else(|| "root".into());
         if let Some(transcript) = self.transcript_of(&agent) {
-            transcript.tool_start(
-                id.clone(),
-                "shell".into(),
-                serde_json::json!({ "command": cmd }),
-            );
+            transcript.local_command(id.clone(), &cmd);
         }
         self.scroll = None;
         let (tx, rx) = mpsc::channel();
@@ -69,7 +65,7 @@ impl App {
                     let (stderr, n_err) = t.join().unwrap_or_default();
                     let code = c.wait().ok().and_then(|s| s.code());
                     let shown = code.unwrap_or(-1);
-                    // The bash tool's shape, so the row reads the same.
+                    // The shell tool's shape, so the row reads the same.
                     (
                         format!("exit: {shown}\nstdout:\n{stdout}\nstderr:\n{stderr}"),
                         shown != 0,

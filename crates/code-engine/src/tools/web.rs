@@ -504,7 +504,9 @@ async fn direct_fetch(url: &str) -> Result<String> {
     {
         Ok(text)
     } else {
-        bail!("{url} is {content_type}, not a text page; use bash (curl) to download binary files")
+        bail!(
+            "{url} is {content_type}, not a text page; use `shell` (curl) to download binary files"
+        )
     }
 }
 

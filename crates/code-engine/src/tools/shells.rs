@@ -1,4 +1,4 @@
-//! Shells the bash tool can run a command in, resolved once per session.
+//! Shells the shell tool can run a command in, resolved once per session.
 use super::ToolDefinition;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -88,23 +88,24 @@ impl Shells {
         cmd.arg("-c").arg(command);
         Ok(cmd)
     }
-    /// Names this machine's shells in the bash tool the model sees, whatever
+    /// Names this machine's shells in the shell tool the model sees, whatever
     /// name and description the configuration gives it.
     pub(crate) fn describe(
         &self,
         definitions: &mut [ToolDefinition],
         names: &crate::tool_names::Names,
     ) {
-        let Some(bash) = definitions
+        let Some(shell_tool) = definitions
             .iter_mut()
-            .find(|d| names.canonical(&d.name) == "bash")
+            .find(|d| names.canonical(&d.name) == "shell")
         else {
             return;
         };
         let shells: Vec<_> = self.0.iter().map(|(name, _)| name.as_str()).collect();
-        bash.schema["properties"]["shell"]["enum"] = json!(shells);
-        bash.description.push_str(&format!(
-            " Shells on this machine, the default first: {}.",
+        shell_tool.schema["properties"]["shell"]["enum"] = json!(shells);
+        let default = self.name(None);
+        shell_tool.description.push_str(&format!(
+            " Shells on this machine, the default first: {}. Commands run in {default} unless you pass shell.",
             shells.join(", ")
         ));
     }
@@ -176,28 +177,30 @@ mod tests {
         let shells = Shells::resolve_in(temp.path().as_os_str());
         // A renamed tool with its generated description keeps the shell names.
         let defaults = crate::tool_defaults::defaults();
-        let mut renamed = json!({"bash":defaults["bash"]});
-        renamed["bash"]["name"] = json!("run");
-        for overrides in [json!({}), json!({"bash":{"name":"run"}}), renamed] {
+        let mut renamed = json!({"shell":defaults["shell"]});
+        renamed["shell"]["name"] = json!("run");
+        for overrides in [json!({}), json!({"shell":{"name":"run"}}), renamed] {
             let overrides = serde_json::from_value(overrides).unwrap();
             let mut tools =
                 crate::tool_names::apply(super::super::ToolBox::definitions(), &overrides).unwrap();
             let names = crate::tool_names::names(&overrides);
             shells.describe(&mut tools, &names);
-            let bash = tools
+            let shell_tool = tools
                 .iter()
-                .find(|d| names.canonical(&d.name) == "bash")
+                .find(|d| names.canonical(&d.name) == "shell")
                 .unwrap();
             assert!(
-                bash.description
-                    .ends_with("Shells on this machine, the default first: bash, dash.")
+                shell_tool
+                    .description
+                    .ends_with("Shells on this machine, the default first: bash, dash. Commands run in bash unless you pass shell.")
             );
             assert!(
-                bash.description
-                    .contains("\"bash\" if installed, else \"sh\"")
+                shell_tool
+                    .description
+                    .contains("Fresh shell per call, no startup files.")
             );
             assert_eq!(
-                bash.schema["properties"]["shell"]["enum"],
+                shell_tool.schema["properties"]["shell"]["enum"],
                 json!(["bash", "dash"])
             );
         }
@@ -264,7 +267,7 @@ mod tests {
             let run = async |arguments| {
                 let call = crate::schema::ToolCall {
                     id: "call-1".into(),
-                    name: "bash".into(),
+                    name: "shell".into(),
                     arguments,
                     complete: true,
                 };

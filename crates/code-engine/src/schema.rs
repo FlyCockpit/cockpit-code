@@ -1113,7 +1113,7 @@ mod tests {
     fn stored_tool_calls_preserve_incomplete_calls_and_require_completeness() {
         for complete in [false, true] {
             assert_required_fields::<ToolCall>(
-                serde_json::json!({"id":"call", "name":"bash", "arguments":{}, "complete":complete}),
+                serde_json::json!({"id":"call", "name":"shell", "arguments":{}, "complete":complete}),
                 &["complete"],
             );
         }
@@ -1142,7 +1142,7 @@ mod tests {
     fn stored_approval_requests_require_call_identity() {
         assert_required_fields::<ApprovalRequest>(
             serde_json::json!({"id":"approval", "callId":"call", "agentId":"root",
-                "breadcrumb":"root", "tool":"bash", "requested":{}, "resolved":{},
+                "breadcrumb":"root", "tool":"shell", "requested":{}, "resolved":{},
                 "reason":"approval"}),
             &["callId"],
         );

@@ -3,6 +3,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::LazyLock};
 
+/// The name the `shell` tool had in sessions started before it was renamed.
+pub(crate) const HISTORIC_SHELL: &str = "bash";
+/// The current name of a tool named in a session's journal, for display.
+pub fn current(name: &str) -> &str {
+    match name {
+        HISTORIC_SHELL => "shell",
+        name => name,
+    }
+}
+/// Built-in role text from a session's journal, with the current tool names.
+pub(crate) fn current_role(text: &str) -> String {
+    text.replace(&format!("[{HISTORIC_SHELL}]"), "[shell]")
+        .replace(&format!("`{HISTORIC_SHELL}`"), "`shell`")
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolDefinition {
     pub name: String,
@@ -70,8 +84,14 @@ impl Names {
                     }
                     previous = Some(ch);
                 }
+                // "shell" is also a plain word: only code names the tool.
+                let code =
+                    prefix.matches('`').count() % 2 == 1 || text[span.end()..].starts_with('(');
                 // Method/action names, argument keys and literal values are fixed schema.
-                if quote.is_some() || prefix.ends_with(['/', '.']) || suffix.starts_with(['=', ':'])
+                if quote.is_some()
+                    || prefix.ends_with(['/', '.'])
+                    || suffix.starts_with(['=', ':'])
+                    || (&c[0] == "shell" && !code)
                 {
                     c[0].to_owned()
                 } else {
