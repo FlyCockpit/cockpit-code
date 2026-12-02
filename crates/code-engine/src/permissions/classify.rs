@@ -259,6 +259,83 @@ pub fn path_words(command: &str) -> Vec<String> {
     analyze(command).path_words
 }
 
+/// Parses the `sh -c <command>` grammar used by the bash tool.
+fn parse(command: &str) -> Result<ast::Program, String> {
+    let opts = ParserOptions {
+        sh_mode: true,
+        ..ParserOptions::default()
+    };
+    Parser::new(Cursor::new(command.as_bytes().to_vec()), &opts)
+        .parse_program()
+        .map_err(|e| e.to_string())
+}
+
+/// One simple command of a [`plain_list`].
+pub(crate) struct ListCommand {
+    pub info: SimpleCommandInfo,
+    /// Runs in a pipeline of several commands, so in its own subshell.
+    pub piped: bool,
+    /// Runs only when an earlier command failed (`||`).
+    pub after_or: bool,
+}
+
+/// The simple commands of a list that has no other structure: pipelines
+/// joined by `&&`, `||`, `;` or newlines, static words only, and no redirect
+/// except `2>/dev/null` and `2>&1`. None for anything else: substitutions,
+/// assignments, other redirects, `&`, groups, loops, functions, `!`.
+pub(crate) fn plain_list(command: &str) -> Option<Vec<ListCommand>> {
+    let mut commands = vec![];
+    for list in &parse(command).ok()?.complete_commands {
+        for ast::CompoundListItem(and_or, separator) in &list.0 {
+            if !matches!(separator, ast::SeparatorOperator::Sequence) {
+                return None;
+            }
+            let mut after_or = false;
+            for (operator, pipeline) in and_or {
+                after_or |= matches!(operator, ast::PipelineOperator::Or);
+                if pipeline.bang || pipeline.timed.is_some() {
+                    return None;
+                }
+                for command in &pipeline.seq {
+                    let Command::Simple(simple) = command else {
+                        return None;
+                    };
+                    commands.push(ListCommand {
+                        info: plain_simple(simple)?,
+                        piped: pipeline.seq.len() > 1,
+                        after_or,
+                    });
+                }
+            }
+        }
+    }
+    (!commands.is_empty()).then_some(commands)
+}
+
+fn plain_simple(simple: &SimpleCommand) -> Option<SimpleCommandInfo> {
+    let mut simple = simple.clone();
+    if simple.prefix.as_ref().is_some_and(|p| !p.0.is_empty()) {
+        return None;
+    }
+    if let Some(suffix) = &mut simple.suffix {
+        suffix.0.retain(|item| {
+            !matches!(
+                item,
+                CommandPrefixOrSuffixItem::IoRedirect(IoRedirect::File(Some(2), kind, target))
+                    if matches!((kind, target),
+                        (ast::IoFileRedirectKind::Write, IoFileRedirectTarget::Filename(word))
+                            if word.value == "/dev/null")
+                        || matches!((kind, target),
+                            (ast::IoFileRedirectKind::DuplicateOutput, IoFileRedirectTarget::Duplicate(word))
+                                if word.value == "1")
+            )
+        });
+    }
+    let mut acc = Decomposer::default();
+    acc.push_simple(&simple);
+    acc.into_bare_command()
+}
+
 struct Analysis {
     classification: Classification,
     redirect_targets: Vec<String>,
@@ -275,16 +352,9 @@ fn analyze(command: &str) -> Analysis {
         return done(Classification::Empty);
     }
 
-    // Match the `sh -c <command>` grammar used by the bash tool.
-    let opts = ParserOptions {
-        sh_mode: true,
-        ..ParserOptions::default()
-    };
-    let mut parser = Parser::new(Cursor::new(command.as_bytes().to_vec()), &opts);
-
-    let program = match parser.parse_program() {
+    let program = match parse(command) {
         Ok(p) => p,
-        Err(e) => return done(Classification::Unparseable(e.to_string())),
+        Err(e) => return done(Classification::Unparseable(e)),
     };
 
     // A parse that yields no complete commands (e.g. only comments) has
@@ -350,6 +420,11 @@ struct Decomposer {
 }
 
 impl Decomposer {
+    /// The one simple command walked, when nothing around it has effects.
+    fn into_bare_command(mut self) -> Option<SimpleCommandInfo> {
+        let info = self.simple_commands.pop()?;
+        (!self.compound && self.simple_commands.is_empty()).then_some(info)
+    }
     /// Walk a `CompoundList` — a `;`/`&`-separated sequence of and-or
     /// lists. More than one item, or any async (`&`) item, is compound.
     fn walk_compound_list(&mut self, list: &ast::CompoundList) {

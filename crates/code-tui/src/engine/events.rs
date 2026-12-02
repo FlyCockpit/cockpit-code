@@ -270,10 +270,12 @@ pub(super) fn translate(event: EngineEvent) -> Option<UiEvent> {
             phase,
             verdict,
             reason,
+            elapsed_ms,
             ..
         } => UiEvent::SafetyReview {
             call_id,
             model,
+            elapsed: elapsed_ms.map(std::time::Duration::from_millis),
             result: (phase != "started").then(|| {
                 let verdict = verdict.unwrap_or_else(|| "error".into());
                 (verdict == "safe", verdict, reason.unwrap_or_default())

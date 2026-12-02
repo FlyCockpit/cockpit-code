@@ -1848,9 +1848,10 @@ impl App {
                 call_id,
                 model,
                 result,
+                elapsed,
             } => {
                 let label = self.model_label(Some(&model));
-                self.transcript.review(&call_id, label, result);
+                self.transcript.review(&call_id, label, result, elapsed);
             }
             UiEvent::ToolEnd {
                 id,
@@ -2317,12 +2318,13 @@ impl App {
                 call_id,
                 model,
                 result,
+                elapsed,
             } => {
                 let label = self
                     .catalog
                     .get(&model)
                     .map_or(model.clone(), |m| m.label.clone());
-                tr.review(&call_id, label, result);
+                tr.review(&call_id, label, result, elapsed);
             }
             UiEvent::ToolEnd {
                 id,

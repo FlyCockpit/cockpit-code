@@ -893,6 +893,9 @@ pub enum EngineEvent {
         verdict: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        /// How long the review took; set when it finished.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        elapsed_ms: Option<u64>,
     },
     Question {
         question: QuestionRecord,

@@ -377,6 +377,7 @@ pub enum UiEvent {
         call_id: String,
         model: String,
         result: Option<(bool, String, String)>,
+        elapsed: Option<std::time::Duration>,
     },
     ToolEnd {
         id: String,

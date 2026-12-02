@@ -1,5 +1,6 @@
 //! Session-only policy and no-history model safety gate, lifted from Cockpit with DB/redaction removed.
 pub mod classify;
+mod proven_reads;
 #[cfg(test)]
 mod review_tests;
 #[cfg(test)]
@@ -87,8 +88,8 @@ pub(crate) struct SessionGate {
     grants: Mutex<BTreeSet<Grant>>,
     approval_queue: tokio::sync::Mutex<()>,
     libraries: Mutex<crate::reviewer::Libraries>,
-    prechecks: Mutex<HashMap<String, (String, SafetyVerdict)>>,
-    final_checks: Mutex<BTreeSet<String>>,
+    prechecks: Mutex<HashMap<CallKey, (String, Review)>>,
+    final_checks: Mutex<BTreeSet<CallKey>>,
 }
 impl SessionGate {
     /// Some means a proven artifact read. An artifact write always fails before mode/grants.
@@ -481,16 +482,40 @@ fn static_read_only_in(command: &str, cwd: &Path, outputs: Option<&Path>) -> boo
     if simple_commands.len() != 1 {
         return false;
     }
-    let resolver = crate::paths::Resolver::new(cwd.into());
-    let c = &simple_commands[0];
-    if c.wrapper
+    static_simple(&simple_commands[0], cwd, &|p| {
+        (p.starts_with(cwd) || outputs.is_some_and(|dir| p.starts_with(dir))) && !credential_path(p)
+    })
+}
+/// A bare program name with static words and no known way to run or write
+/// anything: the precondition of every static read-only rule.
+fn static_words(c: &classify::SimpleCommandInfo) -> bool {
+    !(c.wrapper
         || c.execution_bearing_option
         || c.dynamic_args
         || c.risk.tier != classify::RiskTier::Ordinary
-        || c.normalized_program.contains('/')
-    {
+        || c.normalized_program.contains('/'))
+}
+/// Whether an argv word is the path (or option) it looks like. Quoted shell
+/// or path syntax (`'~/x'`, `'$HOME'`, `' /etc/x'`) is literal to the program
+/// but could be read differently by it, so it fails closed.
+fn plain_word(arg: &str) -> bool {
+    !(arg.starts_with('~')
+        || arg.trim() != arg
+        || arg.contains([
+            '$', '`', '*', '?', '[', ']', '{', '}', '\\', '<', '>', '(', ')', '\'', '"',
+        ]))
+}
+/// One simple command of the read-only allowlist whose operands, resolved
+/// against `cwd`, are all `readable`.
+fn static_simple(
+    c: &classify::SimpleCommandInfo,
+    cwd: &Path,
+    readable: &dyn Fn(&Path) -> bool,
+) -> bool {
+    if !static_words(c) {
         return false;
     }
+    let resolver = crate::paths::Resolver::new(cwd.into());
     let (allowed, skip) = match c.normalized_program.as_str() {
         "pwd" => (true, 0),
         "ls" | "cat" | "head" | "tail" | "wc" | "rg" | "grep" => (true, 0),
@@ -505,17 +530,10 @@ fn static_read_only_in(command: &str, cwd: &Path, outputs: Option<&Path>) -> boo
     if !allowed {
         return false;
     }
-    // `args` are the words the program receives. Quoted shell or path
-    // syntax (`'~/x'`, `'$HOME'`, `' /etc/x'`) is literal to the program but
-    // the path resolver would read it differently, so it fails closed.
+    // `args` are the words the program receives.
     let mut options = true;
     for arg in c.args.iter().skip(skip) {
-        if arg.starts_with('~')
-            || arg.trim() != arg
-            || arg.contains([
-                '$', '`', '*', '?', '[', ']', '{', '}', '\\', '<', '>', '(', ')', '\'', '"',
-            ])
-        {
+        if !plain_word(arg) {
             return false;
         }
         // Git reads `<rev>:<path>` from the object store, not the work tree.
@@ -552,13 +570,11 @@ fn static_read_only_in(command: &str, cwd: &Path, outputs: Option<&Path>) -> boo
                 "--no-textconv",
             ]
             .contains(&arg.as_str())
+                && !proven_reads::plain_option(c, arg)
             {
                 return false;
             }
-        } else if !resolver.resolve_literal(arg).is_ok_and(|p| {
-            (p.starts_with(cwd) || outputs.is_some_and(|dir| p.starts_with(dir)))
-                && !credential_path(&p)
-        }) {
+        } else if !resolver.resolve_literal(arg).is_ok_and(|p| readable(&p)) {
             return false;
         }
     }
@@ -651,9 +667,28 @@ struct SafetyVerdict {
     reason: String,
     hint: String,
 }
+/// The review of one prepared operation.
+type Review = std::result::Result<SafetyVerdict, ReviewFailure>;
+/// Why a review gave no verdict, in the words the agent or user sees.
+#[derive(Clone, Debug)]
+struct ReviewFailure(String);
+/// Call ids come from providers and may repeat across agents.
+type CallKey = (String, String, String);
+fn call_key(op: &PreparedOperation) -> CallKey {
+    (
+        op.agent_id.clone(),
+        op.call.id.clone(),
+        op.call.name.clone(),
+    )
+}
+/// Identifies everything an operation executes. Only the arguments as first
+/// requested are left out: the canonical call is what runs.
 fn operation_key(op: &PreparedOperation) -> String {
     use sha2::{Digest, Sha256};
-    crate::hex::hex(&Sha256::digest(serde_json::to_vec(op).unwrap()))
+    let mut value = serde_json::to_value(op).unwrap();
+    value.as_object_mut().unwrap().remove("requested");
+    let key = json!([value, op.expected_digest()]);
+    crate::hex::hex(&Sha256::digest(key.to_string().as_bytes()))
 }
 fn needs_review(op: &PreparedOperation) -> bool {
     matches!(
@@ -664,13 +699,28 @@ fn needs_review(op: &PreparedOperation) -> bool {
         || web_tool(op)
 }
 impl SessionGate {
-    async fn sidecar(
-        &self,
-        op: &PreparedOperation,
-        cancel: &CancellationToken,
-    ) -> Result<SafetyVerdict> {
+    /// A read the gate can prove needs no review: inside the session root or
+    /// the agent's cwd, and not credential-shaped.
+    fn proven_read(&self, op: &PreparedOperation) -> bool {
+        if web_tool(op) {
+            return false;
+        }
+        let root = self.control.journal.lock().unwrap().header.cwd.clone();
+        let root = std::fs::canonicalize(&root).unwrap_or(root);
+        proven_reads::file(op, &root) || proven_reads::shell(op, &root)
+    }
+    /// Keeps the review of `op` for its authorization.
+    fn remember(&self, op: &PreparedOperation, review: Review) {
+        let mut prechecks = self.prechecks.lock().unwrap();
+        if prechecks.len() >= 256 {
+            prechecks.clear();
+        }
+        prechecks.insert(call_key(op), (operation_key(op), review));
+    }
+    async fn sidecar(&self, op: &PreparedOperation, cancel: &CancellationToken) -> Review {
         let id = crate::exclusive::safety(&self.control.journal.lock().unwrap().settings);
         let model_id = id.as_deref().unwrap_or("");
+        let started = std::time::Instant::now();
         let review = |phase: &str, verdict: Option<String>, reason: Option<String>| {
             self.control.emit_for(
                 &op.agent_id,
@@ -682,11 +732,12 @@ impl SessionGate {
                     phase: phase.into(),
                     verdict,
                     reason,
+                    elapsed_ms: (phase != "started").then(|| started.elapsed().as_millis() as u64),
                 },
             );
         };
         review("started", None, None);
-        let safety_only = self.final_checks.lock().unwrap().contains(&op.call.id);
+        let safety_only = self.final_checks.lock().unwrap().contains(&call_key(op));
         let result = self
             .sidecar_request(op, cancel, id.as_deref(), safety_only)
             .await;
@@ -698,7 +749,7 @@ impl SessionGate {
                 Err(e) => e.to_string(),
             }),
         );
-        result
+        result.map_err(|_| ReviewFailure("safety model unavailable".into()))
     }
     async fn sidecar_request(
         &self,
@@ -1015,22 +1066,21 @@ impl SessionGate {
         if !matches!(mode, PermissionMode::Auto | PermissionMode::Unattended)
             || !needs_review(op)
             || granted(&self.grants.lock().unwrap(), op)
-            || (!op.outside()
-                && !web_tool(op)
-                && op
-                    .command
-                    .as_ref()
-                    .is_some_and(|c| static_read_only(c, op.effective_cwd())))
+            || self.proven_read(op)
         {
             return Ok(None);
         }
         let verdict = match self.sidecar(op, cancel).await {
             Ok(verdict) => verdict,
             Err(_) if cancel.is_cancelled() => bail!("cancelled"),
-            Err(_) => return Ok(None),
+            // The authorization reports the failure; it is not retried.
+            Err(failure) => {
+                self.remember(op, Err(failure));
+                return Ok(None);
+            }
         };
         if matches!(verdict.verdict, Verdict::Improve) {
-            self.final_checks.lock().unwrap().insert(op.call.id.clone());
+            self.final_checks.lock().unwrap().insert(call_key(op));
             let selected = crate::variations::select(
                 &self.control,
                 &snapshot,
@@ -1045,13 +1095,19 @@ impl SessionGate {
             if cancel.is_cancelled() {
                 bail!("cancelled");
             }
-            return Ok(Some(selected.ok().flatten().unwrap_or_else(||(op.call.clone(),"improvement selection unavailable; retained original for final safety-only check".into()))));
+            let (call, note) = selected.ok().flatten().unwrap_or_else(|| {
+                (
+                    op.call.clone(),
+                    "improvement selection unavailable; kept the reviewed original".into(),
+                )
+            });
+            // The original was judged safe; only a substitute needs a check.
+            if call.name == op.call.name && call.arguments == op.call.arguments {
+                self.remember(op, Ok(verdict));
+            }
+            return Ok(Some((call, note)));
         }
-        let mut prechecks = self.prechecks.lock().unwrap();
-        if prechecks.len() >= 256 {
-            prechecks.clear();
-        }
-        prechecks.insert(op.call.id.clone(), (operation_key(op), verdict));
+        self.remember(op, Ok(verdict));
         Ok(None)
     }
     fn commit_owned(&self, action: Box<dyn FnOnce() -> Result<()> + Send + '_>) -> Result<()> {
@@ -1077,7 +1133,8 @@ impl SessionGate {
         let mode =
             override_mode.unwrap_or_else(|| self.config.lock().unwrap().config().permissions.mode);
         crate::exclusive::check_mode(&self.control.journal.lock().unwrap().settings, mode)?;
-        let final_check = self.final_checks.lock().unwrap().contains(&op.call.id);
+        let key = call_key(op);
+        let final_check = self.final_checks.lock().unwrap().contains(&key);
         let gated = final_check
             || op.call.name == "bash"
             || (op.call.name == "jobs" && op.call.arguments["action"] == "input")
@@ -1108,43 +1165,35 @@ impl SessionGate {
                 .ask(op, "manual permission mode".into(), None, cancel)
                 .await;
         }
-        if !final_check
-            && !op.outside()
-            && !web_tool(op)
-            && op
-                .command
-                .as_ref()
-                .is_some_and(|command| static_read_only(command, op.effective_cwd()))
-        {
+        if !final_check && self.proven_read(op) {
             return Ok(());
         }
         let cached = self
             .prechecks
             .lock()
             .unwrap()
-            .remove(&op.call.id)
-            .filter(|(key, _)| key == &operation_key(op))
-            .map(|(_, v)| v);
-        let verdict = if let Some(verdict) = cached {
-            Ok(verdict)
-        } else {
-            self.sidecar(op, cancel).await
+            .remove(&key)
+            .filter(|(reviewed, _)| reviewed == &operation_key(op))
+            .map(|(_, review)| review);
+        let verdict = match cached {
+            Some(review) => review,
+            None => self.sidecar(op, cancel).await,
         };
-        self.final_checks.lock().unwrap().remove(&op.call.id);
+        self.final_checks.lock().unwrap().remove(&key);
+        if cancel.is_cancelled() {
+            bail!("cancelled");
+        }
         match verdict {
             Ok(verdict) if matches!(verdict.verdict, Verdict::Safe | Verdict::Improve) => Ok(()),
             Ok(verdict) if mode == PermissionMode::Unattended => {
                 bail!("permission denied: {}", verdict.reason)
             }
-            Err(_) if mode == PermissionMode::Unattended => bail!("safety model unavailable"),
+            Err(failure) if mode == PermissionMode::Unattended => bail!(failure.0),
             Ok(verdict) => {
                 self.ask(op, verdict.reason.clone(), Some(verdict), cancel)
                     .await
             }
-            Err(_) => {
-                self.ask(op, "safety model unavailable".into(), None, cancel)
-                    .await
-            }
+            Err(failure) => self.ask(op, failure.0, None, cancel).await,
         }
     }
 }

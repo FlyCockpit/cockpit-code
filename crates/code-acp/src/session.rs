@@ -1337,15 +1337,19 @@ impl AcpSession {
                 phase,
                 verdict,
                 reason,
+                elapsed_ms,
                 ..
             } => {
                 let note = if phase == "started" {
                     format!("Reviewing with {model}…")
                 } else {
                     format!(
-                        "Safety review ({model}): {} {}",
+                        "Safety review ({model}): {} {}{}",
                         verdict.as_deref().unwrap_or("error"),
-                        reason.as_deref().unwrap_or("")
+                        reason.as_deref().unwrap_or(""),
+                        elapsed_ms
+                            .map(|ms| format!(" (reviewed in {:.1}s)", ms as f64 / 1000.0))
+                            .unwrap_or_default()
                     )
                 };
                 v.review(out, sid, call_id, note);

@@ -475,16 +475,23 @@ pub(super) fn render_tool(
     let duration = tool.run_time();
     let mut tail = vec![];
     if let Some(r) = &tool.review {
+        let took = r
+            .elapsed
+            .map(|d| format!(" · reviewed in {}", fmt_duration(d)))
+            .unwrap_or_default();
         match &r.result {
             None => tail.push(Span::styled(
                 format!("  reviewing with {}…", r.model),
                 Style::default().fg(t.link),
             )),
-            Some((true, _, _)) => tail.push(Span::styled("  ✓ safe", Style::default().fg(t.green))),
+            Some((true, _, _)) => tail.push(Span::styled(
+                format!("  ✓ safe{took}"),
+                Style::default().fg(t.green),
+            )),
             Some((false, verdict, reason)) => {
                 let why = reason.lines().next().unwrap_or_default();
                 tail.push(Span::styled(
-                    format!("  ✗ {verdict}: {}", truncate(why, 40)),
+                    format!("  ✗ {verdict}: {}{took}", truncate(why, 40)),
                     Style::default().fg(t.red),
                 ))
             }

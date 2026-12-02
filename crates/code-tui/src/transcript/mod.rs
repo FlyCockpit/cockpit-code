@@ -51,6 +51,8 @@ pub struct Review {
     pub model: String,
     /// None while the review runs; then (safe, verdict, reason).
     pub result: Option<(bool, String, String)>,
+    /// How long the finished review took.
+    pub elapsed: Option<Duration>,
 }
 
 pub struct Tool {
@@ -796,6 +798,7 @@ impl Transcript {
         id: &str,
         model: String,
         result: Option<(bool, String, String)>,
+        elapsed: Option<Duration>,
     ) -> bool {
         let Some(e) = self
             .entries
@@ -806,7 +809,11 @@ impl Transcript {
             return false;
         };
         e.update_tool(|t| {
-            t.review = Some(Review { model, result });
+            t.review = Some(Review {
+                model,
+                result,
+                elapsed,
+            });
             true
         })
     }

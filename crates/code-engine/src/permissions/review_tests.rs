@@ -239,3 +239,419 @@ async fn parallel_agents_and_their_reviews_complete_under_any_limits() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_subagents_reads_inside_the_session_root_need_no_review() {
+    let s = Reviewed::new(Setup::default());
+    let tools = s.agent("child", "a");
+    let shared = s.root.join("shared.txt");
+    for (name, arguments) in [
+        ("read", json!({"path":shared})),
+        ("grep", json!({"pattern":"two", "path":s.root})),
+        ("glob", json!({"pattern":"*.txt", "path":s.root})),
+        (
+            "bash",
+            json!({"command":format!("cd {}; head -1 shared.txt", s.root.display())}),
+        ),
+        ("bash", json!({"command":"cat ../shared.txt | head -n 1"})),
+        ("bash", json!({"command":"ls", "cwd":s.root.join("b")})),
+    ] {
+        let out = run(&tools, name, arguments.clone()).await;
+        assert!(!out.is_error, "{name} {arguments}: {}", out.output);
+    }
+    assert_eq!(s.reviews(), 0);
+    // Credential-shaped and truly outside paths, and writes, are reviewed.
+    std::fs::write(s.root.join(".env"), "K=v\n").unwrap();
+    std::fs::write(s.temp.path().join("outside.txt"), "out\n").unwrap();
+    run(&tools, "read", json!({"path":s.root.join(".env")})).await;
+    assert_eq!(s.reviews(), 1);
+    run(
+        &tools,
+        "read",
+        json!({"path":s.temp.path().join("outside.txt")}),
+    )
+    .await;
+    assert_eq!(s.reviews(), 2);
+    run(
+        &tools,
+        "bash",
+        json!({"command":"cat ../shared.txt > copy.txt"}),
+    )
+    .await;
+    assert_eq!(s.reviews(), 3);
+    // A directory search that would print a credential file is reviewed too.
+    std::fs::write(s.root.join("b/server.pem"), "key\n").unwrap();
+    run(
+        &tools,
+        "grep",
+        json!({"pattern":"key", "path":s.root.join("b")}),
+    )
+    .await;
+    assert_eq!(s.reviews(), 4);
+    s.session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_edit_is_reviewed_once() {
+    let s = Reviewed::new(Setup::default());
+    let tools = s.agent("child", "a");
+    std::fs::write(s.root.join("a/a.txt"), "old\n").unwrap();
+    // Inside the agent's cwd, and outside it but inside the session root.
+    for path in ["a/a.txt", "shared.txt"] {
+        let before = s.reviews();
+        let path = s.root.join(path);
+        assert!(!run(&tools, "read", json!({"path":path})).await.is_error);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let out = run(
+            &tools,
+            "edit",
+            json!({"path":path, "old_string":text.trim(), "new_string":"new"}),
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.output);
+        assert_eq!(s.reviews(), before + 1);
+    }
+    s.session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_review_is_not_retried_for_the_same_call() {
+    for mode in ["unattended", "auto"] {
+        let s = Reviewed::new(Setup {
+            mode,
+            script: "exit 1",
+            ..Default::default()
+        });
+        let tools = s.agent("child", "a");
+        let mut events = s.session.subscribe();
+        let cancel = CancellationToken::new();
+        let asked = async {
+            while let Some(event) = events.recv().await {
+                if let EngineEvent::ApprovalRequest { request } = event {
+                    assert_eq!(request.reason, "safety model unavailable");
+                    cancel.cancel();
+                    return;
+                }
+            }
+        };
+        let call = run_with(&tools, "bash", json!({"command":"touch x"}), cancel.clone());
+        if mode == "auto" {
+            assert!(tokio::join!(call, asked).0.is_error);
+        } else {
+            assert!(call.await.output.contains("safety model unavailable"));
+        }
+        assert_eq!(s.reviews(), 1, "{mode}");
+        assert!(!s.root.join("a/x").exists());
+        s.session.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_background_command_is_reviewed_once() {
+    let main = r#"if grep -q jobId "$1"; then printf '%s\n' '{"type":"text","delta":"done"}' '{"type":"done","stopReason":"end_turn"}'; else printf '%s\n' '{"type":"tool_call","id":"c1","name":"bash","arguments":{"command":"touch made","background":true}}' '{"type":"done","stopReason":"tool_use"}'; fi"#;
+    let s = Reviewed::new(Setup {
+        main,
+        ..Default::default()
+    });
+    let mut turn = s.session.send("go");
+    while let Some(event) = turn.recv().await {
+        if matches!(event, EngineEvent::TurnEnd { .. }) {
+            break;
+        }
+    }
+    assert_eq!(s.reviews(), 1);
+    s.session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_improved_call_is_checked_again_only_when_it_changed() {
+    let s = Reviewed::new(Setup::default());
+    s.agent("other", "a");
+    let gate = SessionGate::new(s.session.control.clone(), s.session.config.clone());
+    let op = |command: &str| {
+        let mut op = PreparedOperation::metadata(
+            ToolCall {
+                id: "call".into(),
+                name: "bash".into(),
+                arguments: json!({"command":command}),
+                complete: true,
+            },
+            s.root.clone(),
+            None,
+        );
+        op.agent_id = "root".into();
+        op
+    };
+    let cancel = CancellationToken::new();
+    let improve = || {
+        Ok(SafetyVerdict {
+            focuses: vec![],
+            verdict: Verdict::Improve,
+            reason: "safe".into(),
+            hint: String::new(),
+        })
+    };
+    let reviewed = op("touch x");
+    let mark = || {
+        gate.final_checks
+            .lock()
+            .unwrap()
+            .insert(call_key(&reviewed));
+        gate.remember(&reviewed, improve());
+    };
+    mark();
+    let mut same = op("touch x");
+    same.requested.arguments = json!({"cmd":"touch x"});
+    gate.authorize(&same, &cancel).await.unwrap();
+    assert_eq!(s.reviews(), 0);
+    // A different effect, agent or directory never reuses the verdict.
+    for change in [
+        (|op: &mut PreparedOperation| op.command = Some("touch y".into()))
+            as fn(&mut PreparedOperation),
+        |op| op.agent_id = "other".into(),
+        |op| op.execution_cwd = Some("/".into()),
+        |op| op.diff = Some("changed".into()),
+        |op| op.call.arguments["timeout_secs"] = json!(5),
+    ] {
+        mark();
+        let before = s.reviews();
+        let mut changed = op("touch x");
+        change(&mut changed);
+        gate.authorize(&changed, &cancel).await.unwrap();
+        assert_eq!(s.reviews(), before + 1);
+    }
+    s.session.shutdown().await.unwrap();
+}
+
+fn shell_is_proven(command: &str, cwd: &Path, root: &Path) -> bool {
+    let op = PreparedOperation::metadata(
+        ToolCall {
+            id: "c".into(),
+            name: "bash".into(),
+            arguments: json!({"command":command}),
+            complete: true,
+        },
+        cwd.to_owned(),
+        None,
+    );
+    proven_reads::shell(&op, root)
+}
+
+fn layout() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let root = base.join("root");
+    std::fs::create_dir_all(root.join("a/sub")).unwrap();
+    std::fs::create_dir_all(root.join(".ssh")).unwrap();
+    std::fs::create_dir_all(root.join("nested/.git")).unwrap();
+    std::fs::create_dir_all(root.join("bare")).unwrap();
+    std::fs::write(root.join("bare/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(base.join("outside")).unwrap();
+    std::fs::write(base.join("outside/o.txt"), "o").unwrap();
+    std::fs::write(root.join("f.txt"), "f").unwrap();
+    std::fs::write(root.join(".env"), "k").unwrap();
+    std::os::unix::fs::symlink(base.join("outside"), root.join("out")).unwrap();
+    std::os::unix::fs::symlink(root.join(".env"), root.join("plain")).unwrap();
+    std::os::unix::fs::symlink(root.join("a/sub"), root.join("link")).unwrap();
+    let cwd = root.join("a");
+    (temp, root, cwd)
+}
+
+#[test]
+fn read_only_lists_are_proven() {
+    let (_temp, root, cwd) = layout();
+    let abs = root.display();
+    for command in [
+        "pwd".to_owned(),
+        format!("cd {abs}; head f.txt"),
+        format!("cd {abs} && head -20 f.txt && echo '---' && tail -n5 f.txt"),
+        format!("cd {abs}\nls -la\n# done"),
+        "cd sub; cat x 2>/dev/null || echo none".to_owned(),
+        "git log --oneline -5 | head -3".to_owned(),
+        "git log | head".to_owned(),
+        "git status --porcelain; git diff --stat".to_owned(),
+        "git show -n1 --name-status 2>&1 | tail -20".to_owned(),
+        "grep -n pat ../f.txt | sort -rn | uniq -c | wc -l".to_owned(),
+        "cut -d: -f1 < /dev/null; true".replace(" < /dev/null", ""),
+        "sed -n 1,20p ../f.txt".to_owned(),
+        "rg -n -A 3 pat .".to_owned(),
+        "rg -nC2 pat || true".replace("-nC2", "-n -C2"),
+        format!("cat '{abs}/f.txt'"),
+        format!("cd {abs}/link && ls"),
+    ] {
+        assert!(shell_is_proven(&command, &cwd, &root), "{command}");
+    }
+}
+
+#[test]
+fn anything_not_proven_read_only_fails_closed() {
+    let (temp, root, cwd) = layout();
+    let base = temp.path().canonicalize().unwrap();
+    let abs = root.display();
+    let outside = base.join("outside");
+    let outside = outside.display();
+    for command in [
+        // Shapes.
+        "cat f & ls".to_owned(),
+        "ls & ".to_owned(),
+        "(ls)".to_owned(),
+        "{ ls; }".to_owned(),
+        "! ls".to_owned(),
+        "if ls; then ls; fi".to_owned(),
+        "for x in a; do ls; done".to_owned(),
+        "ls() { rm x; }; ls".to_owned(),
+        "ls() { rm x; }".to_owned(),
+        "A=1 ls".to_owned(),
+        "A=1; ls".to_owned(),
+        "GIT_PAGER=x git log".to_owned(),
+        "PATH=. ls".to_owned(),
+        "ls; PATH=.; ls".to_owned(),
+        "export PATH=.; ls".to_owned(),
+        "alias ls=rm; ls x".to_owned(),
+        "hash -p ./evil ls; ls".to_owned(),
+        "set -x; ls".to_owned(),
+        "umask 0; ls".to_owned(),
+        "trap 'rm x' EXIT; ls".to_owned(),
+        ". ./x; ls".to_owned(),
+        "eval ls".to_owned(),
+        "ls | xargs rm".to_owned(),
+        "ls | sh".to_owned(),
+        "ls |& cat".to_owned(),
+        // Redirects.
+        "ls > out".to_owned(),
+        "ls >> out".to_owned(),
+        "ls >| out".to_owned(),
+        "ls &> out".to_owned(),
+        "ls 2> err".to_owned(),
+        "ls 2>> /dev/null".to_owned(),
+        "ls >/dev/null".to_owned(),
+        "ls 1>&2".to_owned(),
+        "ls 2>&3".to_owned(),
+        "ls 2>&-".to_owned(),
+        "ls 2>&1 > out".to_owned(),
+        "ls 2>/dev/null/../x".to_owned(),
+        "ls 2>'/dev/null' >x".to_owned(),
+        "cat < f".to_owned(),
+        "cat <<E\nx\nE".to_owned(),
+        "2>&1 ls".to_owned(),
+        "> x".to_owned(),
+        // Dynamic words.
+        "cat $(ls)".to_owned(),
+        "cat `ls`".to_owned(),
+        "cat $X".to_owned(),
+        "cat *".to_owned(),
+        "cat {a,b}".to_owned(),
+        "cat ~/x".to_owned(),
+        "cat <(ls)".to_owned(),
+        "echo $(rm x)".to_owned(),
+        "echo $HOME".to_owned(),
+        "echo \"$SECRET\"".to_owned(),
+        "echo x*".to_owned(),
+        // Writers and executors behind read-only names.
+        "ls | sort -o out".to_owned(),
+        "ls | sort -oout".to_owned(),
+        "ls | sort -ro out".to_owned(),
+        "ls | sort --output=out".to_owned(),
+        "ls | sort -T /tmp".to_owned(),
+        "ls | sort --compress-program=sh".to_owned(),
+        "sort f.txt".to_owned(),
+        "ls | uniq - out".to_owned(),
+        "ls | uniq -c in out".to_owned(),
+        "cut -f1 f.txt".to_owned(),
+        "ls | tee out".to_owned(),
+        "rg --pre=sh x".to_owned(),
+        "rg --pre sh x".to_owned(),
+        "rg -f /etc/passwd x".to_owned(),
+        "rg -L x".to_owned(),
+        "rg -z x".to_owned(),
+        "rg -uu x".to_owned(),
+        "grep -r x .".to_owned(),
+        "grep -f/etc/passwd x".to_owned(),
+        "rg -A -- -f x".to_owned(),
+        "rg x -m".to_owned(),
+        "git log --output=x".to_owned(),
+        "git log --output x".to_owned(),
+        "git log --ext-diff".to_owned(),
+        "git log --textconv".to_owned(),
+        "git show --format=%G?".to_owned(),
+        "git diff -Ox".to_owned(),
+        "git -c core.pager=sh log".to_owned(),
+        "git --git-dir=x log".to_owned(),
+        "git -C x log".to_owned(),
+        "git --paginate log".to_owned(),
+        "git commit".to_owned(),
+        "git branch x".to_owned(),
+        "sed -n 1p -i ../f.txt".to_owned(),
+        "sed -n '1,2p;w out' ../f.txt".to_owned(),
+        "sed -n 1e ../f.txt".to_owned(),
+        "sed -n 1,2,3p ../f.txt".to_owned(),
+        "sed -n p ../f.txt".to_owned(),
+        "sed -i 1p ../f.txt".to_owned(),
+        "sed -n 1p ../.env".to_owned(),
+        "/bin/ls".to_owned(),
+        "./ls".to_owned(),
+        "tail -f ../f.txt".to_owned(),
+        // Paths.
+        format!("cat {outside}/o.txt"),
+        "cat ../out/o.txt".to_owned(),
+        "cat ../.env".to_owned(),
+        "cat ../plain".to_owned(),
+        "ls ../.ssh".to_owned(),
+        format!("cd {abs}; cat .env"),
+        format!("cd {abs}; cat ../outside/o.txt"),
+        format!("cd {abs} && cat out/o.txt"),
+        // cd tracking.
+        "cd".to_owned(),
+        "cd -".to_owned(),
+        "cd ~".to_owned(),
+        "cd ..".to_owned(),
+        "cd sub/..".to_owned(),
+        "cd ''".to_owned(),
+        "cd -P sub".to_owned(),
+        "cd sub extra".to_owned(),
+        "cd $X; ls".to_owned(),
+        "cd missing; ls".to_owned(),
+        format!("cd {outside}; ls"),
+        format!("cd {abs}/out; cat o.txt"),
+        format!("cd {abs}/.ssh; ls"),
+        format!("cd {abs} | cat"),
+        format!("ls | cd {abs}"),
+        format!("ls || cd {abs}"),
+        format!("false || ls && cd {abs}"),
+        // Another repository's configuration.
+        format!("cd {abs}/nested; git status"),
+        format!("cd {abs}/nested && git log"),
+        format!("cd {abs}/bare && git log"),
+        // Separators the parser and the shell could read differently.
+        "ls\rrm x".to_owned(),
+        "ls\u{85}rm".to_owned(),
+        "ls\u{a0}rm".to_owned(),
+        "ls\u{2028}rm".to_owned(),
+        "ls \\\n; rm x".to_owned(),
+        "ls\nrm x".to_owned(),
+        "ls; rm x".to_owned(),
+        "ls && rm x".to_owned(),
+        "'ls;rm x'".to_owned(),
+        "".to_owned(),
+        "# nothing".to_owned(),
+        std::iter::repeat_n("ls", 33).collect::<Vec<_>>().join(";"),
+    ] {
+        assert!(!shell_is_proven(&command, &cwd, &root), "{command:?}");
+    }
+    // Only bash, and never on a terminal, where git starts its pager.
+    let mut op = PreparedOperation::metadata(
+        ToolCall {
+            id: "c".into(),
+            name: "bash".into(),
+            arguments: json!({"command":"git log", "tty":true}),
+            complete: true,
+        },
+        cwd.clone(),
+        None,
+    );
+    assert!(!proven_reads::shell(&op, &root));
+    op.call.arguments["tty"] = json!(false);
+    assert!(proven_reads::shell(&op, &root));
+    op.call.name = "write".into();
+    assert!(!proven_reads::shell(&op, &root));
+}

@@ -3713,13 +3713,6 @@ fn execute_inner<'a>(
             .map_err(|e| EngineError::bad(format!("{e:#}")))?;
             return Ok(generated.output);
         }
-        if call.name == "bash" && call.arguments["background"] == true {
-            let operation = state.metadata_operation(call.clone(), None);
-            if let Some((revised,note)) = state.gate.revise(&operation,true,&cancel).await.map_err(|e|EngineError::bad(e.to_string()))? {
-                call = revised;
-                variation_note = Some(note);
-            }
-        }
         let mut approved_target = None;
         if let Some((target,scope)) = external_metadata(state,&call)? {
             let mut operation = state.metadata_operation(call.clone(),Some(target));
