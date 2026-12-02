@@ -6212,7 +6212,7 @@ echo '{"type":"done","stopReason":"tool_use"}'"#,
         let (_dir, mut app) = live_app(&format!(
             r#"cat > /dev/null
 if grep -q "TRANSCRIPT DATA" "$1"; then
-  echo '{{"type":"text","delta":"Objective: o\nDecisions and constraints: none\nCompleted work and evidence: none\nFiles and important facts: f\nUnfinished work and next steps: none"}}'
+  printf '%s\n' '{{"type":"text","delta":"Objective: o\nDecisions and constraints: none\nCompleted work and evidence: none\nFiles and important facts: f\nUnfinished work and next steps: none"}}'
 else
   until [ -e {gate} ]; do sleep 0.02; done
   echo '{{"type":"text","delta":"done"}}'
@@ -6231,6 +6231,11 @@ echo '{{"type":"done","stopReason":"end_turn"}}'"#,
         std::fs::write(&gate, "").unwrap();
         shows(&mut app, "model → m").await;
         std::fs::remove_file(&gate).unwrap();
+        assert!(
+            app.transcript
+                .kinds()
+                .any(|k| matches!(k, Kind::Compacted(_)))
+        );
         assert!(!app.running && !app.compacting && app.pending_switch.is_none());
     }
 
