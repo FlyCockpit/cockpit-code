@@ -48,6 +48,7 @@ in [config-json.md](config-json.md).
 | `capabilities.input` | subset of `text`,`image`,`video`,`audio`,`pdf`,`file` | `[]` | UTF-8 attachments are always inlined as text. Other binaries require their media type, or `file` for non-media files. |
 | `capabilities.output` | subset of `text`,`image`,`video`,`audio` | `[]` | Use `["text"]` for normal chat models. |
 | `capabilities.tools` | bool | `false` | Native tool calling. |
+| `capabilities.assistantPrefill` | bool | `false` | The model accepts a request that ends with an assistant message and continues it. Without it, every request ends with user input or a tool result. |
 | `allowInSubagents` | bool | provider's | |
 | `cost` | `{inputPerMTok, outputPerMTok, cacheReadPerMTok?, cacheWritePerMTok?}` | none | USD per million tokens; finite and ≥ 0. |
 | `strictTools` | bool | provider/dialect default | Override provider strictness for this model; fixed for the session. |

@@ -554,6 +554,8 @@ pub struct Capabilities {
     pub file_input: bool,
     pub output: Vec<Modality>,
     pub tools: bool,
+    /// A request may end with an assistant message for the model to continue.
+    pub assistant_prefill: bool,
 }
 // Keep the existing Modality enum exhaustive for frontend consumers. Generic
 // files are an input capability, not a generated-media/output modality.
@@ -563,6 +565,11 @@ struct CapabilitiesJson {
     input: Vec<String>,
     output: Vec<Modality>,
     tools: bool,
+    #[serde(
+        rename = "assistantPrefill",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    assistant_prefill: bool,
 }
 impl Serialize for Capabilities {
     fn serialize<S: serde::Serializer>(
@@ -587,6 +594,7 @@ impl Serialize for Capabilities {
             input,
             output: self.output.clone(),
             tools: self.tools,
+            assistant_prefill: self.assistant_prefill,
         }
         .serialize(serializer)
     }
@@ -613,6 +621,7 @@ impl<'de> Deserialize<'de> for Capabilities {
             file_input,
             output: raw.output,
             tools: raw.tools,
+            assistant_prefill: raw.assistant_prefill,
         })
     }
 }

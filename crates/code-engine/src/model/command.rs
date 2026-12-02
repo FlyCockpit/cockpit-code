@@ -57,6 +57,8 @@ impl<'a> Target<'a> {
 }
 
 /// Only replayable conversation events. Metadata and credentials never enter model history.
+/// Engine notices and compaction summaries are user messages marked `notice`: wrappers would give any other role to
+/// the provider as instructions, and the model would not see them as input.
 pub(super) fn history(events: &[HistoryEvent]) -> Value {
     json!(
         events
@@ -64,9 +66,11 @@ pub(super) fn history(events: &[HistoryEvent]) -> Value {
             .filter_map(|e| match e {
                 HistoryEvent::User { .. }
                 | HistoryEvent::Assistant { .. }
-                | HistoryEvent::SystemReminder { .. }
-                | HistoryEvent::ToolResult { .. } => Some(e.clone()),
-                HistoryEvent::ToolMedia { id, inputs } => Some(HistoryEvent::User {
+                | HistoryEvent::ToolResult { .. } => Some(json!(e)),
+                HistoryEvent::SystemReminder { text }
+                | HistoryEvent::Compaction { summary: text } =>
+                    Some(json!({"kind":"user","text":text,"notice":true})),
+                HistoryEvent::ToolMedia { id, inputs } => Some(json!(HistoryEvent::User {
                     text: format!("Media returned by tool call {id}:"),
                     attachments: inputs
                         .iter()
@@ -75,11 +79,7 @@ pub(super) fn history(events: &[HistoryEvent]) -> Value {
                             _ => None,
                         })
                         .collect(),
-                }),
-                HistoryEvent::Compaction { summary } => Some(HistoryEvent::User {
-                    text: summary.clone(),
-                    attachments: vec![]
-                }),
+                })),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -167,6 +167,30 @@ async fn read_text_output(path: &std::path::Path, cap: u64) -> Result<String> {
     }
     String::from_utf8(bytes).map_err(io_error)
 }
+/// The newest user or tool-result text. A turn that notices alone started has its notices.
+fn newest_message(all: &[Value]) -> String {
+    let input = |m: &Value| match m["kind"].as_str() {
+        Some("user") if m["notice"] != true => m["text"].as_str().map(str::to_owned),
+        Some("tool_result") => m["output"].as_str().map(str::to_owned),
+        _ => None,
+    };
+    let turn = all
+        .iter()
+        .rposition(|m| m["kind"] == "assistant")
+        .map_or(0, |i| i + 1);
+    let notices = all[turn..]
+        .iter()
+        .filter(|m| m["notice"] == true)
+        .filter_map(|m| m["text"].as_str())
+        .collect::<Vec<_>>();
+    if let Some(text) = all[turn..].iter().rev().find_map(input) {
+        text
+    } else if notices.is_empty() {
+        all.iter().rev().find_map(input).unwrap_or_default()
+    } else {
+        notices.join("\n\n")
+    }
+}
 fn hash(value: &Value) -> String {
     crate::hex::hex(&Sha256::digest(value.to_string().as_bytes()))
 }
@@ -251,16 +275,7 @@ fn prepare(model: &Target<'_>, request: &PreparedRequest) -> Result<Invocation> 
     ] {
         vars.insert(name.into(), value);
     }
-    let message = all
-        .iter()
-        .rev()
-        .find_map(|m| match m["kind"].as_str() {
-            Some("user") => m["text"].as_str(),
-            Some("tool_result") => m["output"].as_str(),
-            _ => None,
-        })
-        .unwrap_or("");
-    vars.insert("message".into(), message.into());
+    vars.insert("message".into(), newest_message(all));
     let transcript = all
         .iter()
         .map(|m| match m["kind"].as_str() {
@@ -910,6 +925,40 @@ pub(super) async fn attempt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notices_are_user_messages_and_fill_message_only_when_nothing_else_is_new() {
+        let notice = |text: &str| HistoryEvent::SystemReminder { text: text.into() };
+        let user = |text: &str| HistoryEvent::User {
+            text: text.into(),
+            attachments: vec![],
+        };
+        let reply = HistoryEvent::Assistant {
+            text: "ok".into(),
+            reasoning: vec![],
+            tool_calls: vec![],
+            replay: None,
+            status: CompletionStatus::EndTurn,
+            native_reason: "end_turn".into(),
+        };
+        let message = |events: &[HistoryEvent]| newest_message(history(events).as_array().unwrap());
+        let mut events = vec![user("hi"), notice("cwd")];
+        assert_eq!(message(&events), "hi");
+        events.extend([reply, notice("job done"), notice("scope")]);
+        let items = history(&events);
+        assert_eq!(
+            items[3],
+            json!({"kind":"user","text":"job done","notice":true})
+        );
+        assert_eq!(message(&events), "job done\n\nscope");
+        events.push(user("next"));
+        assert_eq!(message(&events), "next");
+        let summary = HistoryEvent::Compaction {
+            summary: "summary".into(),
+        };
+        let events = [summary, notice("job done")];
+        assert_eq!(message(&events), "summary\n\njob done");
+    }
 
     #[test]
     fn accumulated_command_text_is_capped() {

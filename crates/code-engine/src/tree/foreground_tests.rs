@@ -139,10 +139,17 @@ impl Scene {
         )
         .await;
         let request = std::fs::read(dir.join("request")).unwrap();
-        Call {
-            request: serde_json::from_slice(&request).unwrap(),
-            reply,
-        }
+        let request: Vec<Value> = serde_json::from_slice(&request).unwrap();
+        // Like a provider without prefill, behind a wrapper that sends only these two
+        // kinds as input.
+        let last = request.iter().rfind(|e| {
+            matches!(
+                e["kind"].as_str(),
+                Some("user" | "assistant" | "tool_result")
+            )
+        });
+        assert_ne!(last.unwrap()["kind"], "assistant", "{agent} call {n}");
+        Call { request, reply }
     }
     /// The child whose task carries `marker`.
     fn child(&self, marker: &str) -> sessions::AgentRecord {
@@ -533,6 +540,49 @@ async fn a_message_ends_roots_job_wait_and_the_job_is_collected_later() {
         .filter(|event| matches!(event, HistoryEvent::SystemReminder { text } if text.contains(&notice)))
         .count();
     assert_eq!(notices, 1);
+    scene.session.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_that_finishes_while_root_is_idle_wakes_it_with_user_input() {
+    let mut scene = Scene::new(json!({}));
+    // No title call shares the scripted ones.
+    scene.session.rename("named").unwrap();
+    let _turn = scene.session.send("ROOT-START");
+    let (id, name, mut background) = task("a", "KID-A");
+    background["background"] = json!(true);
+    scene
+        .call("ROOT-START", 1)
+        .await
+        .tools(&[(id, name, background)]);
+    let child = scene.call("KID-A", 1).await;
+    let root = scene.call("ROOT-START", 2).await;
+    root.text("we can keep talking meanwhile");
+    let idle = || (!scene.session.is_active()).then_some(());
+    until("turn end", idle).await;
+    child.text("report-of-A");
+    let mut woken = scene.call("ROOT-START", 3).await;
+    let job = woken.value("a")["jobId"].as_str().unwrap().to_owned();
+    let notice = format!("Job {job} done");
+    assert_eq!(woken.count(&notice), 1, "{}", scene.seen());
+    // A journal whose wake-up request failed goes on with the user's next message.
+    let error = json!({"type":"error","message":"no prefill","kind":"bad_request"});
+    writeln!(woken.reply, "{error}").unwrap();
+    drop(woken);
+    until("failed turn end", idle).await;
+    let id = scene.session.id();
+    let store = scene.session.config.lock().unwrap().clone();
+    scene.session.shutdown().await.unwrap();
+    scene.session = Session::resume(store, &id, Default::default()).unwrap();
+    assert!(!scene.session.has_pending_mail());
+    assert!(!scene.dir("ROOT-START", 4).exists());
+    let _turn = scene.session.send("AND-NOW");
+    let idle = || (!scene.session.is_active()).then_some(());
+    let root = scene.call("ROOT-START", 4).await;
+    assert_eq!((root.count(&notice), root.count("AND-NOW")), (1, 1));
+    root.text("done");
+    until("turn end", idle).await;
+    assert!(!scene.dir("ROOT-START", 5).exists());
     scene.session.shutdown().await.unwrap();
 }
 

@@ -1,8 +1,115 @@
 //! Rendering conversation history into each provider wire's message items.
-use super::Result;
+use super::{PreparedRequest, Result, command, count_request_tokens};
 use crate::schema::*;
 use code_config::ProviderType;
 use serde_json::{Value, json};
+
+/// Stands where a provider needs a user message and the conversation has none.
+const NO_INPUT: &str = "(No new user message.)";
+
+fn rendered(event: &HistoryEvent) -> bool {
+    matches!(
+        event,
+        HistoryEvent::User { .. }
+            | HistoryEvent::Assistant { .. }
+            | HistoryEvent::SystemReminder { .. }
+            | HistoryEvent::Compaction { .. }
+            | HistoryEvent::ToolResult { .. }
+            | HistoryEvent::ToolMedia { .. }
+    )
+}
+pub(super) fn no_input() -> HistoryEvent {
+    HistoryEvent::User {
+        text: NO_INPUT.into(),
+        attachments: vec![],
+    }
+}
+/// Puts a user message before an assistant message that has none, exactly where
+/// `ending_with_input` put it when that message was requested.
+/// `open`: the history before these events is empty or ends with an assistant message; also
+/// returned for the history after them. Prefill needs none of it.
+pub(super) fn separate_replies(
+    history: Vec<HistoryEvent>,
+    mut open: bool,
+    prefill: bool,
+) -> (Vec<HistoryEvent>, bool) {
+    if prefill {
+        return (history, false);
+    }
+    let mut out = Vec::with_capacity(history.len());
+    for event in history {
+        if rendered(&event) {
+            let reply = matches!(event, HistoryEvent::Assistant { .. });
+            if reply && open {
+                out.push(no_input());
+            }
+            open = reply;
+        }
+        out.push(event);
+    }
+    (out, open)
+}
+
+/// Append a user message without rewriting the frozen author's bytes.
+pub(crate) fn append_user(request: &PreparedRequest, text: &str) -> Result<PreparedRequest> {
+    if request.wire == ProviderType::Command && request.command_context.latest {
+        return Err(EngineError::bad("history: latest disables hidden forks"));
+    }
+    append(
+        request,
+        &[HistoryEvent::User {
+            text: text.into(),
+            attachments: vec![],
+        }],
+    )
+}
+/// Preserve every byte of the previous input, including native replay and cache policy.
+pub(crate) fn append(
+    request: &PreparedRequest,
+    history: &[HistoryEvent],
+) -> Result<PreparedRequest> {
+    let sanitized =
+        crate::attachments::expand_tool_media(&crate::tool_names::sanitize_history(history));
+    let (history, wants_input) =
+        separate_replies(sanitized, request.wants_input, request.assistant_prefill);
+    let history = history.as_slice();
+    let items = match request.wire {
+        ProviderType::Anthropic => anthropic_history(history, None, request.assets_dir.as_deref())?,
+        ProviderType::OpenaiChat => {
+            let mut items = chat_history("", history, request.assets_dir.as_deref())?;
+            items.as_array_mut().unwrap().remove(0);
+            items
+        }
+        ProviderType::Command => command::history(history),
+        _ => responses_history(history, request.assets_dir.as_deref())?,
+    };
+    let items = items.as_array().unwrap();
+    let mut next = request.clone();
+    next.body.truncate(next.body.len() - 2);
+    for (index, item) in items.iter().enumerate() {
+        if request.history_items > 0 || index > 0 {
+            next.body.push(b',');
+        }
+        next.body
+            .extend(serde_json::to_vec(item).map_err(|e| EngineError::bad(e.to_string()))?);
+    }
+    next.body.extend_from_slice(b"]}");
+    next.history_items += items.len();
+    next.wants_input = wants_input;
+    next.input_estimate = count_request_tokens(&next.body);
+    Ok(next)
+}
+/// What goes to the provider: without declared prefill support no request ends with
+/// an assistant message, whatever its history ends with.
+pub(super) fn ending_with_input(
+    request: &PreparedRequest,
+) -> Result<std::borrow::Cow<'_, PreparedRequest>> {
+    Ok(if request.wants_input {
+        std::borrow::Cow::Owned(append(request, &[no_input()])?)
+    } else {
+        std::borrow::Cow::Borrowed(request)
+    })
+}
 
 pub(super) fn chat_history(
     system: &str,
@@ -198,4 +305,159 @@ pub(super) fn responses_history(
     }
     }
     Ok(json!(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Model;
+    use super::*;
+
+    const WIRES: [&str; 4] = ["anthropic", "openai-chat", "openai-responses", "command"];
+
+    fn model(wire: &str, prefill: bool) -> Model {
+        let mut provider = json!({"type":wire,"promptCaching":"off"});
+        if wire == "command" {
+            provider["command"] = json!({"argv":["true"],"output":"jsonl"});
+        } else {
+            provider["baseUrl"] = json!("http://127.0.0.1:1");
+        }
+        provider["models"] = json!({"m":{"capabilities":
+            {"input":["text"],"output":["text"],"assistantPrefill":prefill}}});
+        let (_dir, store) = crate::test_support::store(json!({}));
+        let providers = store.directories().config.join("providers");
+        std::fs::create_dir_all(&providers).unwrap();
+        std::fs::write(providers.join("p.json"), provider.to_string()).unwrap();
+        let store = code_config::ConfigStore::load(store.directories()).unwrap();
+        let (provider, config) = store.model("p/m").unwrap();
+        let (provider, config) = (provider.clone(), config.clone());
+        Model::new("p".into(), "m".into(), provider, config, None).unwrap()
+    }
+    fn user(text: &str) -> HistoryEvent {
+        HistoryEvent::User {
+            text: text.into(),
+            attachments: vec![],
+        }
+    }
+    fn notice(text: &str) -> HistoryEvent {
+        HistoryEvent::SystemReminder {
+            text: crate::injection::notice(text),
+        }
+    }
+    fn reply(text: &str) -> HistoryEvent {
+        HistoryEvent::Assistant {
+            text: text.into(),
+            reasoning: vec![],
+            tool_calls: vec![],
+            replay: None,
+            status: CompletionStatus::EndTurn,
+            native_reason: "end_turn".into(),
+        }
+    }
+    fn prepare(model: &Model, history: &[HistoryEvent]) -> PreparedRequest {
+        model.prepare("system", &[], history, "session").unwrap()
+    }
+    /// The last message of what would be sent, as a strict provider sees it.
+    fn last(request: &PreparedRequest) -> (String, String) {
+        let sent = ending_with_input(request).unwrap();
+        let body: Value = serde_json::from_slice(&sent.body).unwrap();
+        let items = body.get("messages").unwrap_or(&body["input"]);
+        let item = items.as_array().unwrap().last().unwrap();
+        let role = item.get("role").unwrap_or(&item["kind"]);
+        (role.as_str().unwrap().into(), item.to_string())
+    }
+
+    #[test]
+    fn every_dialect_ends_with_user_input() {
+        for wire in WIRES {
+            let model = model(wire, false);
+            for (name, history) in [
+                (
+                    "idle wake-up from a background job",
+                    vec![
+                        user("go"),
+                        reply("meanwhile"),
+                        notice("Message from jobs: END"),
+                        notice("END"),
+                    ],
+                ),
+                (
+                    "mailbox message",
+                    vec![user("go"), reply("ok"), notice("Message from child: END")],
+                ),
+                (
+                    "settings notice",
+                    vec![user("go"), reply("ok"), notice("Permission mode: END")],
+                ),
+                (
+                    "compaction resume",
+                    vec![HistoryEvent::Compaction {
+                        summary: crate::injection::notice("summary END"),
+                    }],
+                ),
+                (
+                    "compaction resume with kept replies",
+                    vec![
+                        HistoryEvent::Compaction {
+                            summary: crate::injection::notice("summary"),
+                        },
+                        reply("kept"),
+                        notice("END"),
+                    ],
+                ),
+            ] {
+                let (role, item) = last(&prepare(&model, &history));
+                assert_eq!(role, "user", "{wire}: {name}");
+                assert!(item.contains("END"), "{wire}: {name}: {item}");
+            }
+            // Nothing at all after the reply, or at all.
+            for history in [&[user("go"), reply("ok")][..], &[]] {
+                let (role, item) = last(&prepare(&model, history));
+                assert_eq!(role, "user", "{wire}");
+                assert!(item.contains(NO_INPUT), "{wire}: {item}");
+            }
+            // A continued child appends to the request it already sent.
+            let first = prepare(&model, &[user("task")]);
+            for (tail, text) in [
+                (vec![reply("report"), notice("END")], "END"),
+                (vec![reply("partial")], NO_INPUT),
+            ] {
+                let next = append(&first, &tail).unwrap();
+                assert!(first.shares_author_prefix(&next));
+                let (role, item) = last(&next);
+                assert_eq!(role, "user", "{wire}");
+                assert!(item.contains(text), "{wire}: {item}");
+            }
+        }
+    }
+
+    #[test]
+    fn later_requests_keep_the_bytes_already_sent() {
+        for wire in WIRES {
+            let model = model(wire, false);
+            let first = prepare(&model, &[user("go"), reply("one")]);
+            let sent = ending_with_input(&first).unwrap();
+            let rebuilt = prepare(
+                &model,
+                &[user("go"), reply("one"), reply("two"), user("more")],
+            );
+            assert!(sent.shares_author_prefix(&rebuilt), "{wire}");
+            let continued = append(&first, &[reply("two"), user("more")]).unwrap();
+            assert_eq!(continued.body, rebuilt.body, "{wire}");
+            // A saved request knows how it ends.
+            let saved: PreparedRequest =
+                serde_json::from_value(serde_json::to_value(&first).unwrap()).unwrap();
+            assert_eq!(ending_with_input(&saved).unwrap().body, sent.body, "{wire}");
+        }
+    }
+
+    #[test]
+    fn declared_prefill_ends_with_the_assistant() {
+        for wire in WIRES {
+            let model = model(wire, true);
+            let first = prepare(&model, &[user("go"), reply("one")]);
+            assert_eq!(last(&first).0, "assistant", "{wire}");
+            let next = append(&first, &[reply("two")]).unwrap();
+            assert!(!String::from_utf8(next.body).unwrap().contains(NO_INPUT));
+        }
+    }
 }

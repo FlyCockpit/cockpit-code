@@ -48,6 +48,10 @@ Any number of processes may run at once unless the provider or a model sets `max
 - `@{systemPromptFile}`-style prefixes are literal text kept in the argument.
 - `{outputFile}`: the CLI may write its final answer there instead of stdout. Media models use it: `generate` asks the CLI to write the image/audio/video to `{outputFile}`.
 
+## Messages
+
+`{messagesFile}` and `{deltaFile}` hold `user`, `assistant` and `tool_result` events. Engine notices (a finished background job, agent mail, a changed setting, a compaction summary) are `user` events with `"notice": true`: the wrapper must send them as user messages where they stand, or a turn that a notice started ends with an assistant message and providers without prefill reject it.
+
 ## jsonl events (one JSON object per stdout line)
 
 `start {model, providerConversationId?}`, `text {delta}`, `reasoning {delta?, details?: array, summary?}`, `tool_call {id, name, arguments}`, `usage {inputTokens, outputTokens, cacheReadTokens?, cacheWriteTokens?, reasoningTokens?, contextUsed?, contextWindow?, costUsd?}`, `quota {usedPercent?, remaining?, resetsAt?, label?}`, `error {message, retryable, retryAfterSecs?, kind?}`, and a required final `done {stopReason}` (`end_turn|tool_use|max_tokens|cancelled`).

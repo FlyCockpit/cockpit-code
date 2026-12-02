@@ -472,7 +472,7 @@ impl Session {
                 return Err(error);
             }
         };
-        record.request = record.request.with_user_tail(&text)?;
+        record.request = crate::model::history::append_user(&record.request, &text)?;
         if !self.control.fork_busy.lock().unwrap().insert(id.into()) {
             return Err(EngineError::bad("question fork is already responding"));
         }
@@ -781,7 +781,7 @@ async fn converse(
                 is_error,
             });
         }
-        record.request = record.request.with_history_tail(&tail)?;
+        record.request = crate::model::history::append(&record.request, &tail)?;
         let answer = proposed.lock().unwrap().take();
         if let Some((answers, summary)) = answer {
             let envelope = {

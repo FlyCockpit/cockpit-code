@@ -82,7 +82,7 @@ impl HiddenFork {
                 self.model.config.compact_at.unwrap_or(0.8)
             )
         );
-        let mut request = self.author.with_user_tail(&tail)?;
+        let mut request = crate::model::history::append_user(&self.author, &tail)?;
         request.agent_id = self.agent_id.clone();
         request.kind = self.purpose.clone();
         request.retry_limit = 0;
@@ -252,8 +252,10 @@ impl HiddenFork {
                     .is_multiple_of(self.model.config.model_reminder_turns.unwrap_or(10).max(1))
                 && let Some(text) = &self.model.config.model_reminder
             {
-                request = request
-                    .with_user_tail(&crate::injection::notice(format!("Model reminder: {text}")))?;
+                request = crate::model::history::append_user(
+                    &request,
+                    &crate::injection::notice(format!("Model reminder: {text}")),
+                )?;
             }
             if self.max_steps.is_some_and(|limit| *steps >= limit) {
                 return Err(EngineError::bad(
@@ -347,7 +349,31 @@ impl HiddenFork {
                 return Ok(());
             }
             if completion.tool_calls.is_empty() && matches!(task, ForkTask::Guidance { .. }) {
-                request=request.with_history_tail(&[HistoryEvent::Assistant{text:completion.text,reasoning:completion.reasoning,tool_calls:vec![],replay:completion.replay,status:completion.status,native_reason:completion.stop_reason},HistoryEvent::User{text:crate::injection::notice(format!("Finish through {} calling inject(ids=[...],reason='...'); use inject(ids=[],reason='no applicable items') when nothing applies. Prose does not complete selection.",self.author.offered_tools.iter().find(|t|self.author.canonical_tool_name(&t.name)=="script").map(|t|t.name.as_str()).unwrap_or("script"))),attachments:vec![]}])?;
+                request = crate::model::history::append(
+                    &request,
+                    &[
+                        HistoryEvent::Assistant {
+                            text: completion.text,
+                            reasoning: completion.reasoning,
+                            tool_calls: vec![],
+                            replay: completion.replay,
+                            status: completion.status,
+                            native_reason: completion.stop_reason,
+                        },
+                        HistoryEvent::User {
+                            text: crate::injection::notice(format!(
+                                "Finish through {} calling inject(ids=[...],reason='...'); use inject(ids=[],reason='no applicable items') when nothing applies. Prose does not complete selection.",
+                                self.author
+                                    .offered_tools
+                                    .iter()
+                                    .find(|t| self.author.canonical_tool_name(&t.name) == "script")
+                                    .map(|t| t.name.as_str())
+                                    .unwrap_or("script")
+                            )),
+                            attachments: vec![],
+                        },
+                    ],
+                )?;
                 continue;
             }
             if completion.tool_calls.is_empty() {
@@ -474,7 +500,7 @@ impl HiddenFork {
                     self.model.config.compact_at.unwrap_or(0.8),
                 ));
             }
-            request = request.with_history_tail(&tail)?;
+            request = crate::model::history::append(&request, &tail)?;
         }
     }
     async fn script(

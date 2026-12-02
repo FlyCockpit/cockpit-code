@@ -67,6 +67,12 @@ pub struct PreparedRequest {
     wire: ProviderType,
     cache: Option<Value>,
     history_items: usize,
+    /// The history is empty or ends with an assistant message, and the model takes no
+    /// prefill.
+    #[serde(default)]
+    wants_input: bool,
+    #[serde(default)]
+    assistant_prefill: bool,
     pub offered_tools: Vec<ToolDefinition>,
     #[serde(default)]
     pub capability_catalog: Option<Vec<ToolDefinition>>,
@@ -205,16 +211,6 @@ impl PreparedRequest {
         self.input_estimate = count_request_tokens(&self.body);
         Ok(self)
     }
-    /// Append a user message without rewriting the frozen author's bytes.
-    pub fn with_user_tail(&self, text: &str) -> Result<Self> {
-        if self.wire == ProviderType::Command && self.command_context.latest {
-            return Err(EngineError::bad("history: latest disables hidden forks"));
-        }
-        self.with_history_tail(&[HistoryEvent::User {
-            text: text.into(),
-            attachments: vec![],
-        }])
-    }
     /// Hidden forks must preserve both the complete author history and request options.
     pub fn verify_fork_prefix(&self, branch: &Self) -> Result<()> {
         if self.body.len() < 2
@@ -230,38 +226,6 @@ impl PreparedRequest {
             ));
         }
         Ok(())
-    }
-    /// Preserve every byte of the previous input, including native replay and cache policy.
-    pub(crate) fn with_history_tail(&self, history: &[HistoryEvent]) -> Result<Self> {
-        let sanitized =
-            crate::attachments::expand_tool_media(&crate::tool_names::sanitize_history(history));
-        let history = sanitized.as_slice();
-        let items = match self.wire {
-            ProviderType::Anthropic => {
-                anthropic_history(history, None, self.assets_dir.as_deref())?
-            }
-            ProviderType::OpenaiChat => {
-                let mut items = chat_history("", history, self.assets_dir.as_deref())?;
-                items.as_array_mut().unwrap().remove(0);
-                items
-            }
-            ProviderType::Command => command::history(history),
-            _ => responses_history(history, self.assets_dir.as_deref())?,
-        };
-        let items = items.as_array().unwrap();
-        let mut next = self.clone();
-        next.body.truncate(next.body.len() - 2);
-        for (index, item) in items.iter().enumerate() {
-            if self.history_items > 0 || index > 0 {
-                next.body.push(b',');
-            }
-            next.body
-                .extend(serde_json::to_vec(item).map_err(|e| EngineError::bad(e.to_string()))?);
-        }
-        next.body.extend_from_slice(b"]}");
-        next.history_items += items.len();
-        next.input_estimate = count_request_tokens(&next.body);
-        Ok(next)
     }
     /// Disable tool choice for a final report while retaining tools[] byte-for-byte.
     /// Command providers are additionally enforced by the engine dispatcher.
@@ -483,7 +447,12 @@ impl Model {
                 reasoning.clear();
             }
         }
-        let history = crate::attachments::expand_tool_media(&history);
+        let assistant_prefill = self.config.capabilities.assistant_prefill;
+        let (history, wants_input) = history::separate_replies(
+            crate::attachments::expand_tool_media(&history),
+            true,
+            assistant_prefill,
+        );
         let history = history.as_slice();
         let strict = self.provider.strict_tools(&self.config);
         let schema = |t: &ToolDefinition| {
@@ -643,6 +612,8 @@ impl Model {
                 None
             },
             history_items: messages.as_array().map_or(0, Vec::len),
+            wants_input,
+            assistant_prefill,
             offered_tools: if offered { tools.to_vec() } else { vec![] },
             capability_catalog: None,
             session_id: session_id.into(),
@@ -675,6 +646,7 @@ impl Model {
         tx: &EventSender,
         cancel: &CancellationToken,
     ) -> Result<Completion> {
+        let request = &*history::ending_with_input(request)?;
         // Adapted from FlyCockpit's Cockpit: restart build+drain, never resume partial JSON/tool args.
         let retry_limit = request.retry_limit.min(crate::retry::MAX_RETRIES);
         let mut attempt = 0usize;

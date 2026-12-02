@@ -255,7 +255,7 @@ pub(crate) async fn check(
                     ),
                 });
             }
-            request = request.with_history_tail(&tail)?;
+            request = crate::model::history::append(&request, &tail)?;
         }
     }
     .await;

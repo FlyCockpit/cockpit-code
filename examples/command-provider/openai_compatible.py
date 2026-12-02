@@ -33,9 +33,7 @@ def chat_messages(events, attachments_dir=None):
     result = []
     for event in events:
         kind = event["kind"]
-        if kind == "system_reminder":
-            result.append({"role": "system", "content": event.get("text", "")})
-        elif kind == "user":
+        if kind == "user":
             parts = [{"type": "text", "text": event["text"]}]
             for attachment in event.get("attachments", []):
                 if not attachments_dir:

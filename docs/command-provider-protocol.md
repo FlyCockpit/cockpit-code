@@ -51,7 +51,7 @@ and closed afterward. With no stdin template, the executable sees EOF.
 
 | Variable | Value |
 | --- | --- |
-| `{message}` | Newest user or tool-result text |
+| `{message}` | Newest user or tool-result text; in a turn that engine notices alone started, the notices |
 | `{conversationId}` | Stable per-agent conversation/replay identity `session:agent`; hidden forks retain the author's identity; utility lineages add a suffix |
 | `{cacheKey}` | Prompt-cache routing key `session:family`; family is frozen role/model/profile plus a short hash of system prompt/tools. Compatible siblings share it; hidden forks retain their author's key. Utility lineages add a suffix. |
 | `{deltaFile}` | Canonical messages added since this model/provider/agent's successful invocation |
@@ -84,8 +84,13 @@ Canonical messages are conversation events from cockpit-code's schema:
 ]
 ```
 
-Journal metadata is excluded. Engine notices retain `kind:"system_reminder"` and their
-original `<system-message id="…">` blocks. Translate them at their chronological position (for example, to inline developer messages); do not hoist later notices into the initial instructions. Reasoning events may include opaque `details[]`, retained in canonical reasoning blocks. They return unchanged in `{messagesFile}` and `{deltaFile}` across resume and fork. `priorThinking: drop|summarize` applies only to plaintext reasoning; opaque details are preserved.
+Journal metadata is excluded. Engine notices (a finished background job, agent mail, a
+changed setting, a compaction summary) are user messages with `"notice":true` and keep their original
+`<system-message id="…">` blocks. Translate them like other user messages, at their
+chronological position: never drop them or hoist them into the instructions, because they
+can be all that is new in a turn. The messages never end with an assistant message unless
+the model sets `capabilities.assistantPrefill`; wrappers must keep that true of what they
+send upstream. Reasoning events may include opaque `details[]`, retained in canonical reasoning blocks. They return unchanged in `{messagesFile}` and `{deltaFile}` across resume and fork. `priorThinking: drop|summarize` applies only to plaintext reasoning; opaque details are preserved.
 The helper translates this schema to the upstream chat API. An attachment-bearing user event is `{"kind":"user","text":"Look at this","attachments":[{"path":"UUID.png","name":"photo.png","mimeType":"image/png"}]}`. Paths are single filenames relative to SESSION/assets/ and to `{attachmentsDir}`; input bytes never appear in the canonical journal. Files are copied into the private request directory before invocation. Full and latest-history requests include the files referenced by their history. Frontends import attachments with `Session::attach_file` / `attach_bytes` and use `send_with_attachments` / `queue_message_with_attachments`. Unsupported `capabilities.input` fails before spawning the command. The helper accepts `--attachments-dir {attachmentsDir}`.
 
 UTF-8 attachments are always allowed, independently of `capabilities.input`, and

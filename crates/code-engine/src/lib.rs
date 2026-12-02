@@ -1800,7 +1800,7 @@ impl State {
                 {
                     let mut prior = profile.request.clone();
                     prior.assets_dir = Some(assets.clone());
-                    prior.with_history_tail(&history[profile.history_len..])?
+                    model::history::append(&prior, &history[profile.history_len..])?
                 } else {
                     model.prepare_with_assets(
                         &self.prompt(Some(model)),
