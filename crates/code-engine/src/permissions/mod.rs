@@ -95,7 +95,7 @@ pub(crate) struct SessionGate {
     final_checks: Mutex<BTreeSet<CallKey>>,
     /// Directories outside the session root where a read was judged safe.
     /// They end when the approval ledger changes.
-    safe_reads: Mutex<(u64, BTreeSet<proven_reads::Directory>)>,
+    safe_reads: Mutex<(Stamp, BTreeSet<proven_reads::Directory>)>,
 }
 impl SessionGate {
     /// Some means a proven artifact read. An artifact write always fails before mode/grants.
@@ -883,15 +883,16 @@ impl SessionGate {
     /// user's words say about one agent, file or occasion, while the cache is shared
     /// by all agents and covers whole directories.
     fn safe_directory(&self, dir: &proven_reads::Directory) -> bool {
-        let version = {
+        let stamp = {
             let j = self.control.journal.lock().unwrap();
             if j.unread_words().is_some() || j.approvals_speak() {
                 return false;
             }
-            j.approval_stamp().0
+            j.approval_stamp()
         };
+        // Kept under what the user said and the ledger had, as verdicts are.
         let reads = self.safe_reads.lock().unwrap();
-        reads.0 == version && reads.1.contains(dir)
+        reads.0 == stamp && reads.1.contains(dir)
     }
     /// What a review of `op` is kept under: it answers for the same operation and
     /// the same words of the user.
@@ -933,23 +934,42 @@ impl SessionGate {
         op: &PreparedOperation,
         j: &crate::sessions::Journal,
     ) -> Result<serde_json::Value> {
-        let history = j.histories.get(&op.agent_id);
+        let agent = op.agent_id.as_str();
+        let history = j.histories.get(agent);
+        // The latest message, who sent it, and whether the user can have: root's own
+        // messages come from the user or the harness, a subagent's from its parent
+        // too, and another agent's message is that agent's.
         let latest = history.and_then(|h| {
-            h.iter().rev().find_map(|e| {
-                if let HistoryEvent::User { text, .. } | HistoryEvent::Message { text, .. } = e {
-                    Some(text)
-                } else {
-                    None
+            h.iter().rev().find_map(|e| match e {
+                HistoryEvent::User { text, .. } if agent == "root" => {
+                    Some((text, "harness", Some(true)))
                 }
+                HistoryEvent::User { text, .. } => Some((text, "parent", Some(false))),
+                // What it sent another agent is no message to it.
+                HistoryEvent::Message { text, from, to } if to == agent => {
+                    Some((text, from.as_str(), (from == "user").then_some(true)))
+                }
+                _ => None,
             })
         });
+        let shown = latest.map(|(text, from, user)| match user {
+            Some(trusted) => (j.shown_latest(agent, text, trusted), from),
+            None => ((j.shown_copy(agent, text), false), from),
+        });
+        let (latest, from) = match shown {
+            Some(((text, true), _)) => (Some(text), Some("user")),
+            // Only words the harness recorded as the user's are theirs.
+            Some(((text, false), "user")) => (Some(text), Some("harness")),
+            Some(((text, false), from)) => (Some(text), Some(from)),
+            None => (None, None),
+        };
         // A goal's contract may hold what the user typed, or copy it anywhere.
-        let contract = j.contracts.get(&op.agent_id).map(|c| {
+        let contract = j.contracts.get(agent).map(|c| {
             let mut contract = c.open_context();
-            shown_contract(&mut contract, &|t| j.scrubbed(&j.unvoided(&op.agent_id, t)));
+            shown_contract(&mut contract, &|t| j.shown_copy(agent, t));
             contract
         });
-        let mut context = json!({"action":op,"contract":contract,"latestMessage":latest.map(|text| j.scrubbed(&j.unvoided(&op.agent_id, text))),"approvalLedger":j.approval_context()?,"scratch":self.control.spaces.scratch(),"tempDirs":self.control.spaces.temp(),"ownDirs":self.control.spaces.own(),"countsAsInside":op.in_space()});
+        let mut context = json!({"action":op,"contract":contract,"latestMessage":latest,"latestMessageFrom":from,"approvalLedger":j.approval_context(agent)?,"scratch":self.control.spaces.scratch(),"tempDirs":self.control.spaces.temp(),"ownDirs":self.control.spaces.own(),"countsAsInside":op.in_space()});
         // A subagent's own history has only its parent's words.
         if op.agent_id != "root" {
             context["recentUserMessages"] = j.recent_words();
@@ -1092,8 +1112,8 @@ impl SessionGate {
             && let Some(dir) = proven_reads::directory(op)
         {
             let mut reads = self.safe_reads.lock().unwrap();
-            if reads.0 != stamp.0 || reads.1.len() >= 256 {
-                *reads = (stamp.0, BTreeSet::new());
+            if reads.0 != stamp || reads.1.len() >= 256 {
+                *reads = (stamp, BTreeSet::new());
             }
             reads.1.insert(dir);
         }

@@ -38,6 +38,19 @@ pub(super) struct Progress {
 /// because the reviews waiting for it ran out of time, is kept unread: no review
 /// can wait for it.
 const STALLS: u32 = 2;
+impl Progress {
+    /// Keeps what `message` has read, whatever became of the call that read it: a
+    /// part may finish as its reading is stopped, or while it winds down. Whether
+    /// it got further.
+    fn keep(&mut self, message: &Reading) -> bool {
+        let (done, entries) = message.progress();
+        if done <= self.done {
+            return false;
+        }
+        (self.done, self.entries, self.stalls) = (done, entries, 0);
+        true
+    }
+}
 impl WordsReader {
     fn progress(&mut self, words: &UserWords) -> &mut Progress {
         let progress = self.progress.take().filter(|p| p.message == words.message);
@@ -252,12 +265,7 @@ impl Control {
             }
             let late = reader.late;
             let progress = reader.progress(words);
-            // Kept even if it finished as the reading was being stopped.
-            if matches!(read, Ok(Ok(()))) {
-                (progress.done, progress.entries) = message.progress();
-                progress.stalls = 0;
-                further = true;
-            }
+            further |= progress.keep(&message);
             if cancel.is_cancelled() {
                 progress.stalls += u32::from(!further && late);
                 return Err(EngineError::cancelled());
@@ -311,5 +319,36 @@ impl Session {
             quote: entry.quote.clone(),
             agent: entry.agent.clone(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_stopped_reading_read_is_kept() {
+        let text = format!("{}\n\nYou may push.", "filler ".repeat(8 * 1024));
+        let words = UserWords {
+            message: "m".into(),
+            sequence: 1,
+            agent: "root".into(),
+            time: "t".into(),
+            text,
+        };
+        let mut reader = WordsReader::default();
+        let progress = reader.progress(&words);
+        progress.stalls = 1;
+        let mut message = Reading::resume(&words, 0, vec![]);
+        assert!(!progress.keep(&message));
+        assert_eq!(progress.stalls, 1);
+        // The first part was answered, however the call that read it ended.
+        message
+            .answer(r#"{"permissions":[],"restrictions":[]}"#)
+            .unwrap();
+        assert!(message.request().is_some());
+        assert!(progress.keep(&message));
+        assert_eq!((progress.done, progress.stalls), (message.progress().0, 0));
+        assert!(!progress.keep(&message));
     }
 }

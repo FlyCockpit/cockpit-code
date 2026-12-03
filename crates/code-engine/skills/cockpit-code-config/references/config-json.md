@@ -100,7 +100,11 @@ judges each action and never extends it to a broader one. A permission for one t
 is not kept, and reviews see it marked as for one time only. A permission in a paragraph
 over 800 characters or a message over 48 KiB is not kept; the newest 60 permissions and every restriction are.
 While there are any, or a permission that was not kept (for one time, or too long),
-every read outside the session directory is reviewed anew.
+every read outside the session directory is reviewed anew, and each new message of
+yours drops the outside reads kept before it. Reviews also learn who wrote the latest
+message the agent got (`user`, its `parent`, another agent, or the `harness`): only
+your own messages speak for you. Where an agent copies the words of a permission that
+ended, a review sees them as ended, unless you said them again to that agent or to root.
 A new message's reading runs beside your turn. Reviews wait for it within their own
 deadline, and a review that a new message or a revocation overtakes runs again. With
 `maxConcurrentContexts` on the safety model or its provider, and in `manual` and

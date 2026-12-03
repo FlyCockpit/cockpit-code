@@ -632,24 +632,35 @@ impl Journal {
                 .redact(&words.text, words.sequence, &words.agent)
         })
     }
-    /// Text from `agent`'s history or contract, as reviews see it: what the user
-    /// typed in it without what ended since, and marked where it allows nothing.
-    pub(crate) fn unvoided(&self, agent: &str, text: &str) -> String {
+    /// The latest message `agent` got, as reviews of it see it, and whether the user
+    /// typed it. `trusted`: only the user or the harness can have written it; another
+    /// agent could, and then only the user's latest words to `agent` are theirs (a
+    /// copy of those says nothing new). The user's message is shown as the ledger has
+    /// it, without what ended since and marked where it allows nothing, and without
+    /// anything else the text carries. Other text is [`Self::shown_copy`].
+    pub(crate) fn shown_latest(&self, agent: &str, text: &str, trusted: bool) -> (String, bool) {
         let typed = crate::user_words::typed(text).unwrap_or_default();
-        // The engine adds a tag to the text it delivers.
-        let words = self.user_words.iter().rev().find(|w| {
-            let tag = typed.strip_prefix(&w.text).map(str::trim_start);
-            w.agent == agent && tag.is_some_and(|t| t.is_empty() || t.starts_with("<ctxPercentage"))
-        });
-        let Some(words) = words else {
-            return self.unvoided_inside(agent, text);
-        };
-        let shown = self.ledger.redact(&words.text, words.sequence, agent);
-        if shown == words.text {
-            text.into()
+        let mut said = self.user_words.iter().rev().filter(|w| w.agent == agent);
+        let said = if trusted {
+            said.collect()
         } else {
-            shown
+            said.next().into_iter().collect::<Vec<_>>()
+        };
+        // The engine adds a tag to the text it delivers.
+        let words = said.into_iter().find(|w| {
+            let tag = typed.strip_prefix(&w.text).map(str::trim_start);
+            tag.is_some_and(|t| t.is_empty() || t.starts_with("<ctxPercentage"))
+        });
+        match words {
+            Some(words) => (self.ledger.redact(&words.text, words.sequence, agent), true),
+            None => (self.shown_copy(agent, text), false),
         }
+    }
+    /// Text an agent or the engine wrote, as reviews of `agent` see it: the user's
+    /// words inside it as the ledger has them, and without the words of every
+    /// permission that ended for `agent`, wherever they were copied.
+    pub(crate) fn shown_copy(&self, agent: &str, text: &str) -> String {
+        self.ledger.scrub(&self.unvoided_inside(agent, text), agent)
     }
     /// Words the engine delivers inside other text, such as a notice with a goal or
     /// a roadblock note: shown as typed, as the ledger has them, if anything ended
@@ -677,17 +688,12 @@ impl Journal {
         }
         if shown == typed { text.into() } else { shown }
     }
-    /// `text`, written by an agent or the engine, without the words of
-    /// permissions that ended, wherever they were copied.
-    pub(crate) fn scrubbed(&self, text: &str) -> String {
-        self.ledger.scrub(text)
-    }
-    /// The approval ledger as reviews see it, with what a review kept for its
-    /// operation depends on: the changes of the ledger and the messages the user sent.
+    /// The approval ledger as reviews of `agent` see it.
     pub(crate) fn approval_context(
         &self,
+        agent: &str,
     ) -> std::result::Result<Value, crate::approval_ledger::LedgerFull> {
-        self.ledger.context()
+        self.ledger.context(agent)
     }
     pub(crate) fn approval_stamp(&self) -> (u64, u64) {
         (self.ledger.changes(), self.user_words.len() as u64)

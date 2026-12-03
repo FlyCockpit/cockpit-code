@@ -94,7 +94,7 @@ impl Reviewed {
             let model = json!({"capabilities":{"input":["text"], "output":["text"], "tools":true},
                 "selfEvaluateWrites":setup.candidates});
             let mut value = json!({"type":"command", "command":{
-                "argv":["sh", "-c", format!("cat > /dev/null; {script}"), "adapter", "{messagesFile}", base, "{model}"],
+                "argv":["sh", "-c", format!("cat > /dev/null; {script}"), "adapter", "{messagesFile}", base, "{model}", "{systemPromptFile}"],
                 "output":"jsonl",
             }, "models":{"m":model, "safe":model}});
             if name == "safety"
