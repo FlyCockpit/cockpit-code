@@ -357,6 +357,8 @@ impl Session {
         run.model_config.kind = Some(model.wire());
         run.transition("running", None);
         self.control.save_goal(run)?;
+        // Its drafting turn's prompt is the engine's own.
+        self.control.user_prompted("root", &text)?;
         let generation = self.control.journal.lock().unwrap().header.title_generation;
         let title: String = text
             .split_whitespace()
@@ -552,11 +554,13 @@ impl Session {
         self.control
             .resolve_proposal(agent_id, proposal_id, resolution, text)
     }
+    /// `typed`: the user typed `text`; a front end did not word it for them.
     pub fn resolve_roadblock(
         &self,
         roadblock_id: &str,
         resolution: &str,
         text: Option<String>,
+        typed: bool,
         mut contract: Option<GoalContract>,
     ) -> Result<Option<mpsc::UnboundedReceiver<EngineEvent>>, EngineError> {
         if self.is_active() {
@@ -570,6 +574,9 @@ impl Session {
         }
         self.control
             .resolve_roadblock("root", roadblock_id, resolution, text.clone(), contract)?;
+        if let Some(text) = text.as_deref().filter(|_| typed) {
+            self.control.user_prompted("root", text)?;
+        }
         if let Some(mut run) = self.goal_status() {
             run.contract = self.contract("root");
             if resolution == "stop" {

@@ -54,8 +54,13 @@ impl Session {
             .replace('"', "&quot;")
             .replace('<', "&lt;")
             .replace('>', "&gt;");
+        // Outside the frame: the body is the skill's, the arguments are the user's.
+        let args = match args.trim() {
+            "" => String::new(),
+            args => format!("\n\nArguments: {args}"),
+        };
         Ok(format!(
-            "<skill id=\"{id}\" name=\"{escaped}\">\n{body}\n\nArguments: {args}\n</skill id=\"{id}\">"
+            "<skill id=\"{id}\" name=\"{escaped}\">\n{body}\n</skill id=\"{id}\">{args}"
         ))
     }
     pub fn invoke_skill(

@@ -1625,6 +1625,7 @@ impl AcpSession {
                         record_id.as_deref().unwrap(),
                         &selected,
                         note,
+                        false,
                         None,
                     )
                 }

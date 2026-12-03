@@ -4791,11 +4791,11 @@ impl App {
 }
 
 /// "2 background jobs and 1 subagent are running"
-/// A skill message (`<skill id=… name="N">body … Arguments: A</skill …>`)
+/// A skill message (`<skill id=… name="N">body</skill …>`, then `Arguments: A`)
 /// as the command the user typed: `/N A`.
 fn skill_invocation(text: &str) -> Option<String> {
     let after = text.trim().strip_prefix("<skill id=\"")?;
-    let (_, rest) = after.split_once("\" name=\"")?;
+    let (id, rest) = after.split_once("\" name=\"")?;
     let (name, rest) = rest.split_once("\">")?;
     let name = name
         .replace("&quot;", "\"")
@@ -4803,8 +4803,8 @@ fn skill_invocation(text: &str) -> Option<String> {
         .replace("&gt;", ">")
         .replace("&amp;", "&");
     let args = rest
-        .rsplit_once("\nArguments: ")
-        .map(|(_, a)| a.split("\n</skill id=").next().unwrap_or("").trim())
+        .split_once(&format!("</skill id=\"{id}\">"))
+        .and_then(|(_, after)| after.trim().strip_prefix("Arguments: "))
         .unwrap_or("");
     Some(format!("/{name} {args}").trim_end().to_string())
 }
@@ -5160,6 +5160,19 @@ mod tests {
             app.on_engine_event(Some(event));
         }
         app.events = Some(events);
+    }
+
+    #[test]
+    fn a_skill_message_shows_as_the_command_typed() {
+        for (args, shown) in [
+            ("", "/s&t"),
+            ("\n\nArguments: never push", "/s&t never push"),
+        ] {
+            let text = format!(
+                "<skill id=\"a1\" name=\"s&amp;t\">\nbody\n\nArguments: x\n</skill id=\"a1\">{args}"
+            );
+            assert_eq!(super::skill_invocation(&text).as_deref(), Some(shown));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

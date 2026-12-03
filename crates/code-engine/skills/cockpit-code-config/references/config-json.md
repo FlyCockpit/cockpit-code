@@ -85,6 +85,37 @@ file. It is appended to both reviewer prompts. Project guidance at
 in DATA and changes need renewed trust. Headless ignores untrusted project text.
 Agent edits always require approval, including yolo.
 
+A review sees the action, the agent's open goals and its latest message. A
+subagent's review also sees what you recently typed to the root agent (the last 8
+messages, 1000 characters each, 4000 in all). Pastes, skill bodies and embedded
+files are left out, so their text cannot speak for you.
+
+Every review also gets the session's approval ledger: what you allowed or ruled out
+in your messages, as whole paragraphs, word for word, with the message's time. After
+you send a message the safety model reads what you typed in it, and only that, and
+names the paragraphs that allow or rule something out; the engine takes their text
+from your message. Agents, files and tool output cannot add entries, and answers to
+agents' questions and feedback on a denied call are not read. An entry is evidence for the reviewer, which still
+judges each action and never extends it to a broader one. A permission for one time
+is not kept, and reviews see it marked as for one time only. A permission in a paragraph
+over 800 characters or a message over 48 KiB is not kept; the newest 60 permissions and every restriction are.
+While there are any, or a permission that was not kept (for one time, or too long),
+every read outside the session directory is reviewed anew.
+A new message's reading runs beside your turn. Reviews wait for it within their own
+deadline, and a review that a new message or a revocation overtakes runs again. With
+`maxConcurrentContexts` on the safety model or its provider, and in `manual` and
+`yolo` mode, messages are read when a review first needs them; when no review waits
+for a reading any more it stops, and the next review's reading goes on where it
+stopped. A message that twice gets no further before the waiting reviews run out of
+time is kept as one that could not be read (see below); stopping a turn never counts. A message that cannot
+be read (two failed tries) ends the permissions given before it, since it may have
+withdrawn them, and is kept whole as something that may rule things out; it allows
+nothing, and reviews see it marked so. When what
+you ruled out outgrows a review (96 KiB), reviews fail; no front end can end entries
+yet, so start a new session then. The
+ledger is journaled with the session: resume, fork and compaction keep it, and a fork
+never revives a permission you revoked.
+
 Tool definitions live in `CONFIG/tools.json`, keyed by canonical tool:
 `{"read":{"name":"inspect_file","description":"Read a file.","parameters":{"path":{"description":"File path"}}},"shell":{"enabled":false}}`.
 Provider and model `tools` maps override individual global fields (model wins).

@@ -22,8 +22,11 @@ mod http_client;
 pub(crate) use http_client::http_client;
 pub mod hidden_fork;
 mod idle;
+pub use approval_ledger::{ApprovalEntry, LedgerChange};
 pub use guidance::ReviewerGuidanceRequest;
+pub use user_words::embedded;
 mod agents;
+mod approval_ledger;
 mod decisions;
 mod descriptions;
 pub use decisions::{DecisionRecord, DecisionReview};
@@ -92,6 +95,7 @@ pub mod tools;
 mod tree;
 pub mod usage;
 mod user_terminal;
+mod user_words;
 mod variations;
 pub mod wire_schema;
 use code_config::{ConfigStore, PermissionMode};
@@ -160,6 +164,8 @@ pub(crate) struct Control {
     lsp: Arc<tools::lsp::Manager>,
     last_root_request: Mutex<Option<(model::Model, model::PreparedRequest)>>,
     title_work: Mutex<TitleWork>,
+    /// Who reads the user's messages for the approval ledger, and who waits.
+    reading_words: Mutex<permissions::WordsReader>,
     scheduler: Arc<scheduler::Scheduler>,
     health_cancel: CancellationToken,
     fork_busy: Mutex<std::collections::BTreeSet<String>>,
@@ -475,7 +481,16 @@ impl Control {
         }
         result
     }
-    fn commit(&self, agent: &str, mut event: HistoryEvent) -> Result<EventEnvelope, EngineError> {
+    fn commit(&self, agent: &str, event: HistoryEvent) -> Result<EventEnvelope, EngineError> {
+        self.commit_typed(agent, event, None)
+    }
+    /// Commits an event that delivers `words` the user typed.
+    fn commit_typed(
+        &self,
+        agent: &str,
+        mut event: HistoryEvent,
+        words: Option<String>,
+    ) -> Result<EventEnvelope, EngineError> {
         if let HistoryEvent::SystemReminder { text } = &mut event {
             // Source-bearing notices stay byte-faithful; rewrite pure harness prose only.
             let source = [
@@ -495,7 +510,11 @@ impl Control {
         if let HistoryEvent::User { text, .. } = &mut event {
             text.push_str(&self.context_tag(agent, text));
         }
-        let result = self.journal.lock().unwrap().append(agent, event);
+        let result = self
+            .journal
+            .lock()
+            .unwrap()
+            .append_typed(agent, event, words);
         match result {
             Ok(envelope) => {
                 if let HistoryEvent::Usage { usage } = &envelope.event {
@@ -878,6 +897,7 @@ impl Session {
             lsp: Arc::new(tools::lsp::Manager::new(config.clone(), lsp_servers)),
             last_root_request: Mutex::default(),
             title_work: Mutex::default(),
+            reading_words: Mutex::default(),
             scheduler: Arc::new(scheduler::Scheduler::reporting(agent_status(weak.clone()))),
             health_cancel: CancellationToken::new(),
             fork_busy: Mutex::default(),
@@ -2863,13 +2883,19 @@ async fn run(
     // A local command the user ran reads before their next prompt.
     state.drain_local_commands()?;
     if let Some((prompt, attachments)) = prompt {
-        state.control.commit(
-            &state.agent_id,
-            HistoryEvent::User {
-                text: prompt,
-                attachments,
-            },
-        )?;
+        // A child's prompt is its parent's; the engine frames its own as notices.
+        if state.agent_id == "root" {
+            state.control.user_message("root", prompt, attachments)?;
+            state.control.user_spoke();
+        } else {
+            state.control.commit(
+                &state.agent_id,
+                HistoryEvent::User {
+                    text: prompt,
+                    attachments,
+                },
+            )?;
+        }
     } else {
         state.drain_mailbox()?;
     }

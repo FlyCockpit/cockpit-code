@@ -20,6 +20,13 @@ impl Session {
                 .get(agent_id)
                 .is_some_and(|a| matches!(a.status.as_str(), "done" | "failed"));
             if finished {
+                let closing = || self.control.title_work.lock().unwrap().closing;
+                if closing() {
+                    return Err(EngineError::bad("session is shutting down"));
+                }
+                // A closing session records nothing; recording may start a reading,
+                // which takes the lock itself.
+                self.control.user_prompted(agent_id, &text)?;
                 let mut work = self.control.title_work.lock().unwrap();
                 if work.closing {
                     return Err(EngineError::bad("session is shutting down"));

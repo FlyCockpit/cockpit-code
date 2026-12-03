@@ -385,8 +385,31 @@ impl Control {
             ))
         })
     }
+    /// Delivers a message the user sent `agent`, with what they typed in it.
+    pub(crate) fn user_message(
+        &self,
+        agent: &str,
+        text: String,
+        attachments: Vec<Attachment>,
+    ) -> Result<(), EngineError> {
+        let words = crate::user_words::typed(&text);
+        self.commit_typed(agent, HistoryEvent::User { text, attachments }, words)?;
+        Ok(())
+    }
+    /// Records what the user typed to `agent` where no user message delivers it.
+    pub(crate) fn user_prompted(
+        self: &Arc<Self>,
+        agent: &str,
+        text: &str,
+    ) -> Result<(), EngineError> {
+        if let Some(words) = crate::user_words::typed(text) {
+            self.commit_typed(agent, HistoryEvent::UserSpoke, Some(words))?;
+            self.user_spoke();
+        }
+        Ok(())
+    }
     /// `false`: root's next-turn messages wait, because a compaction goes first.
-    fn deliver_queue(&self, agent: &str, next_turn: bool) -> Result<bool, EngineError> {
+    fn deliver_queue(self: &Arc<Self>, agent: &str, next_turn: bool) -> Result<bool, EngineError> {
         let mut queue = self.queue.lock().unwrap();
         if agent == "root" && next_turn && queue.compaction.is_some() {
             return Ok(false);
@@ -409,13 +432,7 @@ impl Control {
                 self.changed.notify_waiters();
             }
             // User input is canonical at delivery, never while it is held/editable.
-            self.commit(
-                agent,
-                HistoryEvent::User {
-                    text: m.text.clone(),
-                    attachments: m.attachments.clone(),
-                },
-            )?;
+            self.user_message(agent, m.text.clone(), m.attachments.clone())?;
             self.emit(EngineEvent::QueuedMessageDelivered { message: m.clone() });
             queue.entries.remove(index);
             changed = true;
@@ -423,6 +440,7 @@ impl Control {
         drop(queue);
         if changed {
             self.queue_changed();
+            self.user_spoke();
         }
         Ok(true)
     }

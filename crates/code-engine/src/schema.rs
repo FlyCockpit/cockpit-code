@@ -145,6 +145,12 @@ pub enum HistoryEvent {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<Attachment>,
     },
+    /// A change of the session's approval ledger; never sent to an agent.
+    ApprovalLedger {
+        change: crate::approval_ledger::LedgerChange,
+    },
+    /// The user spoke where no user message delivers it; see the envelope.
+    UserSpoke,
     Assistant {
         text: String,
         reasoning: Vec<ReasoningBlock>,
@@ -557,6 +563,9 @@ pub struct EventEnvelope {
     pub attempt_id: Option<String>,
     pub sequence: u64,
     pub ts: String,
+    /// What the user typed, where this event delivers it (see `user_words`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<String>,
     #[serde(flatten)]
     pub event: HistoryEvent,
 }
@@ -731,7 +740,9 @@ pub fn reduce(history: &mut Vec<HistoryEvent>, event: &HistoryEvent) {
         | HistoryEvent::MediaDescribed { .. }
         | HistoryEvent::AssetReleased { .. }
         | HistoryEvent::SettingChange { .. }
-        | HistoryEvent::SettingNoticed { .. } => {}
+        | HistoryEvent::SettingNoticed { .. }
+        | HistoryEvent::UserSpoke
+        | HistoryEvent::ApprovalLedger { .. } => {}
         HistoryEvent::ThinkingUpdate {
             assistant,
             call_id,

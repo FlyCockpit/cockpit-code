@@ -966,7 +966,7 @@ impl Engine {
         let contract = draft.map(|d| d.apply(&base));
         match self
             .session
-            .resolve_roadblock(roadblock, resolution, text, contract)
+            .resolve_roadblock(roadblock, resolution, text, draft.is_none(), contract)
             .map_err(err)?
         {
             Some(rx) => {
@@ -1577,6 +1577,7 @@ pub(crate) mod test_support {
                     attempt_id: None,
                     sequence,
                     ts: "2026-01-01T00:00:00Z".into(),
+                    words: None,
                     event,
                 };
                 serde_json::to_writer(&mut file, &envelope).unwrap();

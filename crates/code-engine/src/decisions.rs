@@ -373,8 +373,10 @@ impl Session {
                 if steering.trim().is_empty() {
                     return Err(EngineError::bad("change requires steering text"));
                 }
+                // Framed as a paste: an agent worded the decision, the user only the steering.
+                let frame = uuid::Uuid::new_v4().simple();
                 let text = format!(
-                    "User changed decision {}. Question: {}. Prior choice: {}. Steering: {steering}",
+                    "Steering: {steering}\n<paste id=\"{frame}\">User changed decision {}. Question: {}. Prior choice: {}.</paste id=\"{frame}\">",
                     record.id, record.question, record.choice
                 );
                 if record.deciding_agent == "root" {

@@ -1,5 +1,7 @@
 //! Session-only policy and no-history model safety gate, lifted from Cockpit with DB/redaction removed.
 pub mod classify;
+mod ledger;
+pub(crate) use ledger::WordsReader;
 mod proven_reads;
 #[cfg(test)]
 mod review_tests;
@@ -92,7 +94,8 @@ pub(crate) struct SessionGate {
     prechecks: Mutex<HashMap<CallKey, (String, Review)>>,
     final_checks: Mutex<BTreeSet<CallKey>>,
     /// Directories outside the session root where a read was judged safe.
-    safe_reads: Mutex<BTreeSet<proven_reads::Directory>>,
+    /// They end when the approval ledger changes.
+    safe_reads: Mutex<(u64, BTreeSet<proven_reads::Directory>)>,
 }
 impl SessionGate {
     /// Some means a proven artifact read. An artifact write always fails before mode/grants.
@@ -759,6 +762,27 @@ struct SafetyVerdict {
     reason: String,
     hint: String,
 }
+/// The safety model `id`, set up for short answers.
+fn safety_model(store: &ConfigStore, id: Option<&str>) -> Result<Model> {
+    let unavailable = || anyhow::anyhow!("safety model unavailable");
+    let id = id.ok_or_else(unavailable)?;
+    validate_model(store, id)?;
+    let (provider, model) = id.split_once('/').ok_or_else(unavailable)?;
+    let (provider_config, config) = store.model(id).ok_or_else(unavailable)?;
+    let mut config = config.clone();
+    config.reasoning.default = None;
+    config.reasoning.efforts.clear();
+    config.thinking = Some(ThinkingMode::None);
+    config.max_output_tokens = Some(2048);
+    Model::new(
+        provider.into(),
+        model.into(),
+        provider_config.clone(),
+        config,
+        None,
+    )
+    .map_err(|_| unavailable())
+}
 /// How long a stopped review may take to end by itself.
 const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
 /// A review that reached its deadline.
@@ -785,6 +809,15 @@ async fn bounded<T>(
     let _ = tokio::time::timeout(CANCEL_GRACE, &mut work).await;
     Err(why)
 }
+/// Every text in `value`, as `shown` shows it.
+fn shown_contract(value: &mut serde_json::Value, shown: &dyn Fn(&str) -> String) {
+    match value {
+        serde_json::Value::String(text) => *text = shown(text),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(|v| shown_contract(v, shown)),
+        serde_json::Value::Object(map) => map.values_mut().for_each(|v| shown_contract(v, shown)),
+        _ => {}
+    }
+}
 /// The review of one prepared operation.
 type Review = std::result::Result<SafetyVerdict, ReviewFailure>;
 /// Why a review gave no verdict, in the words the agent or user sees.
@@ -801,6 +834,8 @@ enum Decided {
     /// The user wants the call decided again.
     Again,
 }
+/// The state of the approval ledger a review saw.
+type Stamp = (u64, u64);
 /// Call ids come from providers and may repeat across agents.
 type CallKey = (String, String, String);
 fn call_key(op: &PreparedOperation) -> CallKey {
@@ -841,16 +876,93 @@ impl SessionGate {
         let root = std::fs::canonicalize(&root).unwrap_or(root);
         proven_reads::file(op, &root)
             || proven_reads::shell(op, &root)
-            || proven_reads::directory(op)
-                .is_some_and(|dir| self.safe_reads.lock().unwrap().contains(&dir))
+            || proven_reads::directory(op).is_some_and(|dir| self.safe_directory(&dir))
+    }
+    /// The cache of outside reads pauses while any entry of the approval ledger is
+    /// live: none is reused, each is reviewed anew. A verdict may rest on what the
+    /// user's words say about one agent, file or occasion, while the cache is shared
+    /// by all agents and covers whole directories.
+    fn safe_directory(&self, dir: &proven_reads::Directory) -> bool {
+        let version = {
+            let j = self.control.journal.lock().unwrap();
+            if j.unread_words().is_some() || j.approvals_speak() {
+                return false;
+            }
+            j.approval_stamp().0
+        };
+        let reads = self.safe_reads.lock().unwrap();
+        reads.0 == version && reads.1.contains(dir)
+    }
+    /// What a review of `op` is kept under: it answers for the same operation and
+    /// the same words of the user.
+    fn review_key(op: &PreparedOperation, stamp: Stamp) -> String {
+        format!("{stamp:?}:{}", operation_key(op))
+    }
+    fn stamp(&self) -> Stamp {
+        self.control.journal.lock().unwrap().approval_stamp()
+    }
+    /// What a review of `op` sees of the session, and the state of the ledger it
+    /// answers for. It waits until the user's messages are read: one of them may
+    /// allow this operation, or withdraw what would.
+    async fn seen_by_review(
+        &self,
+        op: &PreparedOperation,
+        id: Option<&str>,
+        cancel: &CancellationToken,
+        deadline: tokio::time::Instant,
+    ) -> Result<(serde_json::Value, Stamp)> {
+        let store = self.config.lock().unwrap().clone();
+        let id = id.ok_or_else(|| anyhow::anyhow!("safety model unavailable"))?;
+        validate_model(&store, id)?;
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => bail!("cancelled"),
+                read = tokio::time::timeout_at(deadline, self.control.read_ledger(deadline)) => {
+                    read.map_err(|_| TimedOut)??
+                }
+            }
+            let j = self.control.journal.lock().unwrap();
+            // One more may have arrived.
+            if j.unread_words().is_none() {
+                return Ok((self.review_context(op, &j)?, j.approval_stamp()));
+            }
+        }
+    }
+    fn review_context(
+        &self,
+        op: &PreparedOperation,
+        j: &crate::sessions::Journal,
+    ) -> Result<serde_json::Value> {
+        let history = j.histories.get(&op.agent_id);
+        let latest = history.and_then(|h| {
+            h.iter().rev().find_map(|e| {
+                if let HistoryEvent::User { text, .. } | HistoryEvent::Message { text, .. } = e {
+                    Some(text)
+                } else {
+                    None
+                }
+            })
+        });
+        // A goal's contract may hold what the user typed, or copy it anywhere.
+        let contract = j.contracts.get(&op.agent_id).map(|c| {
+            let mut contract = c.open_context();
+            shown_contract(&mut contract, &|t| j.scrubbed(&j.unvoided(&op.agent_id, t)));
+            contract
+        });
+        let mut context = json!({"action":op,"contract":contract,"latestMessage":latest.map(|text| j.scrubbed(&j.unvoided(&op.agent_id, text))),"approvalLedger":j.approval_context()?,"scratch":self.control.spaces.scratch(),"tempDirs":self.control.spaces.temp(),"ownDirs":self.control.spaces.own(),"countsAsInside":op.in_space()});
+        // A subagent's own history has only its parent's words.
+        if op.agent_id != "root" {
+            context["recentUserMessages"] = j.recent_words();
+        }
+        Ok(context)
     }
     /// Keeps the review of `op` for its authorization.
-    fn remember(&self, op: &PreparedOperation, review: Review) {
+    fn remember(&self, op: &PreparedOperation, stamp: Stamp, review: Review) {
         let mut prechecks = self.prechecks.lock().unwrap();
         if prechecks.len() >= 256 {
             prechecks.clear();
         }
-        prechecks.insert(call_key(op), (operation_key(op), review));
+        prechecks.insert(call_key(op), (Self::review_key(op, stamp), review));
     }
     /// Waits until the safety model is known, the user decides otherwise or,
     /// unattended, the review is late. Attended, the discovery does not count
@@ -899,12 +1011,12 @@ impl SessionGate {
             .and_then(|()| validate_model(&snapshot, id))
             .map_err(|e| unavailable(&e.message))
     }
-    /// The review of `op`, and when its time is up.
+    /// The review of `op`, what it saw of the ledger, and when its time is up.
     async fn sidecar(
         &self,
         op: &PreparedOperation,
         cancel: &CancellationToken,
-    ) -> (Review, tokio::time::Instant) {
+    ) -> (Review, Stamp, tokio::time::Instant) {
         let safety = || crate::exclusive::safety(&self.control.journal.lock().unwrap().settings);
         let mut id = safety();
         let started = std::time::Instant::now();
@@ -945,19 +1057,29 @@ impl SessionGate {
                 && (chosen == id || self.control.mode() == PermissionMode::Manual)
             {
                 review(&id, "finished", None, Some(failure.reason.clone()));
-                return (Err(failure), deadline);
+                return (Err(failure), self.stamp(), deadline);
             }
             id = chosen;
         }
         review(&id, "queued", None, None);
         let running = std::sync::Once::new();
         let on_start = || running.call_once(|| review(&id, "started", None, None));
-        let safety_only = self.final_checks.lock().unwrap().contains(&call_key(op));
-        // Everything else a review waits for counts: project guidance, the
-        // model's slot and every request.
-        let result = self
-            .sidecar_request(op, cancel, id.as_deref(), safety_only, deadline, &on_start)
-            .await;
+        // Everything else a review waits for counts: the user's messages, project
+        // guidance, the model's slot and every request.
+        let (result, stamp) = loop {
+            let seen = self.seen_by_review(op, id.as_deref(), cancel, deadline);
+            let (context, stamp) = match Box::pin(seen).await {
+                Ok(seen) => seen,
+                Err(e) => break (Err(e), self.stamp()),
+            };
+            let request =
+                self.sidecar_request(op, context, cancel, id.as_deref(), deadline, &on_start);
+            let result = Box::pin(request).await;
+            // Judged without what the user said or withdrew meanwhile.
+            if result.is_err() || stamp == self.stamp() {
+                break (result, stamp);
+            }
+        };
         let timed_out = matches!(&result, Err(e) if e.is::<TimedOut>());
         let late = format!("safety review timed out after {}s", limit.as_secs());
         let (verdict, reason) = match &result {
@@ -970,20 +1092,20 @@ impl SessionGate {
             && let Some(dir) = proven_reads::directory(op)
         {
             let mut reads = self.safe_reads.lock().unwrap();
-            if reads.len() >= 256 {
-                reads.clear();
+            if reads.0 != stamp.0 || reads.1.len() >= 256 {
+                *reads = (stamp.0, BTreeSet::new());
             }
-            reads.insert(dir);
+            reads.1.insert(dir);
         }
-        let review = result.map_err(|_| ReviewFailure {
-            reason: if timed_out {
-                late
-            } else {
-                "safety model unavailable".into()
+        let review = result.map_err(|e| ReviewFailure {
+            reason: match e {
+                _ if timed_out => late,
+                e if e.is::<crate::approval_ledger::LedgerFull>() => e.to_string(),
+                _ => "safety model unavailable".into(),
             },
             unavailable: None,
         });
-        (review, deadline)
+        (review, stamp, deadline)
     }
     fn review_timeout(&self) -> std::time::Duration {
         let config = self.config.lock().unwrap();
@@ -992,49 +1114,15 @@ impl SessionGate {
     async fn sidecar_request(
         &self,
         op: &PreparedOperation,
+        context: serde_json::Value,
         cancel: &CancellationToken,
         id: Option<&str>,
-        safety_only: bool,
         deadline: tokio::time::Instant,
         started: &(dyn Fn() + Sync),
     ) -> Result<SafetyVerdict> {
         let snapshot = self.config.lock().unwrap().clone();
-        let id = id.ok_or_else(|| anyhow::anyhow!("safety model unavailable"))?;
-        validate_model(&snapshot, id)?;
-        let (provider, model) = id
-            .split_once('/')
-            .ok_or_else(|| anyhow::anyhow!("safety model unavailable"))?;
-        let (provider_config, config) = snapshot
-            .model(id)
-            .ok_or_else(|| anyhow::anyhow!("safety model unavailable"))?;
-        let mut config = config.clone();
-        config.reasoning.default = None;
-        config.reasoning.efforts.clear();
-        config.thinking = Some(ThinkingMode::None);
-        config.max_output_tokens = Some(2048);
-        let model = Model::new(
-            provider.into(),
-            model.into(),
-            provider_config.clone(),
-            config,
-            None,
-        )
-        .map_err(|_| anyhow::anyhow!("safety model unavailable"))?;
-        let context = {
-            let j = self.control.journal.lock().unwrap();
-            let history = j.histories.get(&op.agent_id);
-            let latest = history.and_then(|h| {
-                h.iter().rev().find_map(|e| {
-                    if let HistoryEvent::User { text, .. } | HistoryEvent::Message { text, .. } = e
-                    {
-                        Some(text)
-                    } else {
-                        None
-                    }
-                })
-            });
-            json!({"action":op,"contract":j.contracts.get(&op.agent_id).map(crate::goal::GoalContract::open_context),"latestMessage":latest,"scratch":self.control.spaces.scratch(),"tempDirs":self.control.spaces.temp(),"ownDirs":self.control.spaces.own(),"countsAsInside":op.in_space()})
-        };
+        let model = safety_model(&snapshot, id)?;
+        let safety_only = self.final_checks.lock().unwrap().contains(&call_key(op));
         let writes = matches!(op.call.name.as_str(), "write" | "edit");
         let system = snapshot
             .config()
@@ -1045,7 +1133,9 @@ impl SessionGate {
                 TOOL_CALL_PROMPT
             });
         let system = format!(
-            "{system}\n\nThe improve verdict may include an optional focuses array of short strings, one perspective per variation. Return the same verdict/reason/hint fields plus focuses when useful.\n\nA bracketed placeholder such as [content written to <path> (N bytes, sha256 …); read the file to see it] only stands in an agent's history for text that an earlier successful call wrote. An action that adds one with a real size and full hash to a file that does not already hold it is unsafe, and the hint is to read that file first. Text that only describes the form is not a placeholder."
+            "{system}\n\nThe improve verdict may include an optional focuses array of short strings, one perspective per variation. Return the same verdict/reason/hint fields plus focuses when useful.\n\nA bracketed placeholder such as [content written to <path> (N bytes, sha256 …); read the file to see it] only stands in an agent's history for text that an earlier successful call wrote. An action that adds one with a real size and full hash to a file that does not already hold it is unsafe, and the hint is to read that file first. Text that only describes the form is not a placeholder.\n\n{}\n\n{}",
+            crate::user_words::PROMPT,
+            crate::approval_ledger::PROMPT
         );
         // At the deadline a trust request for this guidance stays with the user.
         let guidance = self.control.project_reviewer_guidance(&op.cwd, cancel);
@@ -1351,13 +1441,13 @@ impl SessionGate {
         {
             return Ok(None);
         }
-        let (review, deadline) = self.sidecar(op, cancel).await;
+        let (review, stamp, deadline) = self.sidecar(op, cancel).await;
         let verdict = match review {
             Ok(verdict) => verdict,
             Err(_) if cancel.is_cancelled() => bail!("cancelled"),
             // The authorization reports the failure; it is not retried.
             Err(failure) => {
-                self.remember(op, Err(failure));
+                self.remember(op, stamp, Err(failure));
                 return Ok(None);
             }
         };
@@ -1393,11 +1483,11 @@ impl SessionGate {
                 });
             // The original was judged safe; only a substitute needs a check.
             if call.name == op.call.name && call.arguments == op.call.arguments {
-                self.remember(op, Ok(verdict));
+                self.remember(op, stamp, Ok(verdict));
             }
             return Ok(Some((call, note)));
         }
-        self.remember(op, Ok(verdict));
+        self.remember(op, stamp, Ok(verdict));
         Ok(None)
     }
     fn commit_owned(&self, action: Box<dyn FnOnce() -> Result<()> + Send + '_>) -> Result<()> {
@@ -1469,7 +1559,7 @@ impl SessionGate {
             .lock()
             .unwrap()
             .remove(&key)
-            .filter(|(reviewed, _)| reviewed == &operation_key(op))
+            .filter(|(reviewed, _)| reviewed == &Self::review_key(op, self.stamp()))
             .map(|(_, review)| review);
         let verdict = match cached {
             Some(review) => review,

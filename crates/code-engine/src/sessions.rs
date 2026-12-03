@@ -553,6 +553,9 @@ pub(crate) struct Journal {
     pub scope_owner_records: BTreeMap<String, String>,
     /// User resolutions already queued once; rebuilt from durable owner events.
     pub scope_resolution_notices: BTreeSet<String>,
+    /// What the user typed, oldest first.
+    user_words: Vec<crate::user_words::UserWords>,
+    ledger: crate::approval_ledger::Ledger,
     pub model_turns: BTreeMap<String, u64>,
     pub model_reminders: BTreeMap<(String, String), u64>,
     pub dir: PathBuf,
@@ -621,6 +624,105 @@ impl Journal {
             .flatten()
             .filter_map(|(key, known)| Some((key.clone(), changed(&self.settings, key, known)?)))
             .collect()
+    }
+    /// The recent messages to root, as reviews see them.
+    pub(crate) fn recent_words(&self) -> Value {
+        crate::user_words::recent(&self.user_words, |words| {
+            self.ledger
+                .redact(&words.text, words.sequence, &words.agent)
+        })
+    }
+    /// Text from `agent`'s history or contract, as reviews see it: what the user
+    /// typed in it without what ended since, and marked where it allows nothing.
+    pub(crate) fn unvoided(&self, agent: &str, text: &str) -> String {
+        let typed = crate::user_words::typed(text).unwrap_or_default();
+        // The engine adds a tag to the text it delivers.
+        let words = self.user_words.iter().rev().find(|w| {
+            let tag = typed.strip_prefix(&w.text).map(str::trim_start);
+            w.agent == agent && tag.is_some_and(|t| t.is_empty() || t.starts_with("<ctxPercentage"))
+        });
+        let Some(words) = words else {
+            return self.unvoided_inside(agent, text);
+        };
+        let shown = self.ledger.redact(&words.text, words.sequence, agent);
+        if shown == words.text {
+            text.into()
+        } else {
+            shown
+        }
+    }
+    /// Words the engine delivers inside other text, such as a notice with a goal or
+    /// a roadblock note: shown as typed, as the ledger has them, if anything ended
+    /// or allows nothing.
+    fn unvoided_inside(&self, agent: &str, text: &str) -> String {
+        // The engine adds a tag to the text it delivers.
+        let delivered = text
+            .rsplit_once("\n<ctxPercentage")
+            .map_or(text, |(t, _)| t);
+        let inner = crate::injection::body(delivered).unwrap_or(delivered);
+        let typed = crate::user_words::typed(inner).unwrap_or_default();
+        // Each message of the user's in it, the longest first.
+        let mut inside: Vec<_> = self
+            .user_words
+            .iter()
+            .filter(|w| w.agent == agent && !w.text.trim().is_empty() && typed.contains(&w.text))
+            .collect();
+        inside.sort_by_key(|w| std::cmp::Reverse(w.text.len()));
+        let mut shown = typed.clone();
+        for w in inside {
+            let redacted = self.ledger.redact(&w.text, w.sequence, agent);
+            if redacted != w.text {
+                shown = shown.replace(&w.text, &redacted);
+            }
+        }
+        if shown == typed { text.into() } else { shown }
+    }
+    /// `text`, written by an agent or the engine, without the words of
+    /// permissions that ended, wherever they were copied.
+    pub(crate) fn scrubbed(&self, text: &str) -> String {
+        self.ledger.scrub(text)
+    }
+    /// The approval ledger as reviews see it, with what a review kept for its
+    /// operation depends on: the changes of the ledger and the messages the user sent.
+    pub(crate) fn approval_context(
+        &self,
+    ) -> std::result::Result<Value, crate::approval_ledger::LedgerFull> {
+        self.ledger.context()
+    }
+    pub(crate) fn approval_stamp(&self) -> (u64, u64) {
+        (self.ledger.changes(), self.user_words.len() as u64)
+    }
+    pub(crate) fn approvals(&self) -> Vec<crate::ApprovalEntry> {
+        self.ledger.all()
+    }
+    pub(crate) fn approvals_speak(&self) -> bool {
+        self.ledger.speaks()
+    }
+    /// The oldest message not read for the ledger yet.
+    pub(crate) fn unread_words(&self) -> Option<&crate::user_words::UserWords> {
+        self.ledger.next()
+    }
+    #[cfg(test)]
+    pub(crate) fn user_words(&self) -> &[crate::user_words::UserWords] {
+        &self.user_words
+    }
+    /// Keeps what the user typed, if `envelope` delivers any, and what it changes in
+    /// the approval ledger.
+    fn heard(&mut self, envelope: &EventEnvelope) {
+        if let Some(text) = &envelope.words {
+            let words = crate::user_words::UserWords {
+                message: envelope.id.clone(),
+                sequence: envelope.sequence,
+                agent: envelope.agent_id.clone(),
+                time: envelope.ts.clone(),
+                text: text.clone(),
+            };
+            self.ledger.said(&words);
+            self.user_words.push(words);
+        }
+        if let HistoryEvent::ApprovalLedger { change } = &envelope.event {
+            self.ledger.apply(change, envelope.sequence);
+        }
     }
     /// The recorded parent chain above `id`, nearest first (excluding `id`).
     pub(crate) fn ancestors<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a str> {
@@ -728,6 +830,8 @@ impl Journal {
             scope_requests: BTreeMap::new(),
             scope_owner_records: BTreeMap::new(),
             scope_resolution_notices: BTreeSet::new(),
+            user_words: Vec::new(),
+            ledger: Default::default(),
             model_turns: BTreeMap::new(),
             model_reminders: BTreeMap::new(),
         })
@@ -881,6 +985,8 @@ impl Journal {
                 scope_requests: BTreeMap::new(),
                 scope_owner_records: BTreeMap::new(),
                 scope_resolution_notices: BTreeSet::new(),
+                user_words: Vec::new(),
+                ledger: Default::default(),
                 model_turns: BTreeMap::new(),
                 model_reminders: BTreeMap::new(),
             };
@@ -912,6 +1018,7 @@ impl Journal {
                     if let Some(record) = crate::decisions::automatic(&envelope) {
                         journal.decisions.entry(record.id.clone()).or_insert(record);
                     }
+                    journal.heard(&envelope);
                     journal.metadata(&id, &envelope.event);
                     journal.note_use(&id, &envelope, None);
                     journal
@@ -1063,6 +1170,33 @@ impl Journal {
                 break;
             }
         }
+        // What the user revoked stays revoked, whichever point the fork starts at.
+        let mut revoked: Vec<EventEnvelope> = snapshot
+            .contexts
+            .get("root")
+            .into_iter()
+            .flat_map(|contexts| contexts.values().flatten())
+            .filter(|e| {
+                let HistoryEvent::ApprovalLedger { change } = &e.event else {
+                    return false;
+                };
+                matches!(change, crate::LedgerChange::Revoked { .. })
+            })
+            .cloned()
+            .collect();
+        let last_root = snapshot.contexts.get("root").and_then(|contexts| {
+            contexts
+                .iter()
+                .filter(|(n, events)| {
+                    if point.agent_id == "root" {
+                        **n <= point.context
+                    } else {
+                        **n == 1 || events.first().is_none_or(|e| e.ts <= boundary)
+                    }
+                })
+                .map(|(n, _)| *n)
+                .next_back()
+        });
         for agent in retained {
             valid_id(&agent)?;
             let path = dir.join("agents").join(&agent);
@@ -1090,6 +1224,13 @@ impl Journal {
                         }
                         serde_json::to_writer(&mut file, envelope).map_err(bad)?;
                         file.write_all(b"\n").map_err(bad)?;
+                        revoked.retain(|e| e.id != envelope.id);
+                    }
+                    if agent == "root" && Some(*n) == last_root {
+                        for envelope in &revoked {
+                            serde_json::to_writer(&mut file, envelope).map_err(bad)?;
+                            file.write_all(b"\n").map_err(bad)?;
+                        }
                     }
                     file.sync_all().map_err(bad)?;
                 }
@@ -1191,7 +1332,16 @@ impl Journal {
         let _guard = Guard::acquire(&self.dir)?;
         self.verify()
     }
-    pub fn append(&mut self, agent: &str, mut event: HistoryEvent) -> Result<EventEnvelope> {
+    pub fn append(&mut self, agent: &str, event: HistoryEvent) -> Result<EventEnvelope> {
+        self.append_typed(agent, event, None)
+    }
+    /// [`Self::append`] for an event that delivers `words` the user typed.
+    pub fn append_typed(
+        &mut self,
+        agent: &str,
+        mut event: HistoryEvent,
+        words: Option<String>,
+    ) -> Result<EventEnvelope> {
         self.ensure_persisted()?;
         let _guard = Guard::acquire(&self.dir)?;
         self.verify()?;
@@ -1216,6 +1366,7 @@ impl Journal {
             attempt_id,
             sequence: self.sequence,
             ts: now(),
+            words,
             event,
         };
         let context = *self
@@ -1231,6 +1382,7 @@ impl Journal {
         let mut bytes = serde_json::to_vec(&envelope).map_err(bad)?;
         bytes.push(b'\n');
         append_context(&mut file, &bytes).map_err(bad)?;
+        self.heard(&envelope);
         self.metadata(agent, &envelope.event);
         self.note_use(agent, &envelope, boot_time());
         self.agent_activity
@@ -1728,6 +1880,7 @@ impl Journal {
                 attempt_id: self.attempt_id.clone(),
                 sequence: self.sequence,
                 ts: now(),
+                words: None,
                 event: HistoryEvent::SettingChange { key, value, before },
             };
             serde_json::to_writer(&mut bytes, &envelope).map_err(bad)?;
@@ -1849,6 +2002,7 @@ impl Journal {
                 attempt_id: None,
                 sequence: self.sequence,
                 ts: now(),
+                words: None,
                 event,
             };
             serde_json::to_writer(&mut temp, &envelope).map_err(bad)?;
