@@ -55,6 +55,9 @@ monty = "1.6"
 monty-types = "1.6"
 webpki-root-certs = "1.0.12"
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [features]
 intel-c = ["dep:tree-sitter-c"]
 intel-cpp = ["dep:tree-sitter-cpp"]

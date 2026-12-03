@@ -33,8 +33,8 @@ impl Reviewed {
         find(&messages).expect("no review context")
     }
     async fn read_all(&self) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        let read = self.session.control.read_ledger(deadline);
+        let clock = Arc::new(Clock::new(Duration::from_secs(30), Duration::from_secs(30)));
+        let read = self.session.control.read_ledger(&clock);
         tokio::time::timeout(Duration::from_secs(30), read)
             .await
             .expect("reading hung")
@@ -776,6 +776,156 @@ async fn manual_mode_and_limited_models_read_messages_when_a_review_needs_them()
 }
 
 #[tokio::test]
+async fn a_reading_that_waits_for_a_busy_slot_keeps_the_reviews_time() {
+    let s = Reviewed::new(Setup {
+        safety: "main/safe",
+        main_limit: Some(1),
+        timeout_secs: 1,
+        ..Default::default()
+    });
+    s.answers(&[1], &[]);
+    s.says("root", "You may touch x");
+    let (scheduler, cancel) = (&s.session.control.scheduler, CancellationToken::new());
+    let target = crate::scheduler::Target::model(&agents_model(&s));
+    let _slot = scheduler.register("busy".into(), "busy".into(), target, None);
+    let stream = scheduler.enter("busy", &cancel).await.unwrap();
+    let child = s.agent("child", "a");
+    let call = run(&child, "shell", json!({"command":"touch x"}));
+    let streaming = async {
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(s.count("extracts"), 0);
+        drop(stream);
+    };
+    let (out, ()) = tokio::join!(call, streaming);
+    assert!(!out.is_error, "{}", out.output);
+    assert_eq!((s.count("extracts"), s.reviews()), (1, 1));
+    let ledger = s.session.approval_ledger();
+    assert_eq!(ledger.len(), 1);
+    assert!(ledger[0].unread.is_none() && !ledger[0].restriction);
+    s.session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_review_out_of_time_for_slots_stops_a_reading_as_late() {
+    let s = Reviewed::new(Setup {
+        safety: "main/safe",
+        main_limit: Some(1),
+        ..Default::default()
+    });
+    s.says("root", "You may touch x");
+    let control = &s.session.control;
+    let (scheduler, cancel) = (&control.scheduler, CancellationToken::new());
+    let target = crate::scheduler::Target::model(&agents_model(&s));
+    let _slot = scheduler.register("busy".into(), "busy".into(), target, None);
+    let _stream = scheduler.enter("busy", &cancel).await.unwrap();
+    // A review with little time left for slots, and plenty of its own.
+    let clock = Arc::new(Clock::new(Duration::from_secs(30), Duration::from_secs(1)));
+    tokio::select! {
+        why = clock.expired() => assert!(matches!(why, TimedOut::Slot(1)), "{why}"),
+        _ = control.read_ledger(&clock) => panic!("read while the slot was busy"),
+    }
+    let stalls = || {
+        let reader = control.reading_words.lock().unwrap();
+        reader.progress.as_ref().map_or(0, |p| p.stalls)
+    };
+    until("the stopped reading counts as late", || stalls() == 1).await;
+    assert_eq!(s.count("extracts"), 0);
+    s.session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_review_polled_late_still_joins_the_readings_wait_for_a_slot() {
+    use futures_util::FutureExt;
+    let s = Reviewed::new(Setup {
+        safety: "main/safe",
+        main_limit: Some(1),
+        ..Default::default()
+    });
+    s.says("root", "hello");
+    let control = &s.session.control;
+    let (scheduler, cancel) = (&control.scheduler, CancellationToken::new());
+    let target = crate::scheduler::Target::model(&agents_model(&s));
+    let _slot = scheduler.register("busy".into(), "busy".into(), target, None);
+    let _stream = scheduler.enter("busy", &cancel).await.unwrap();
+    let gate = SessionGate::new(control.clone(), s.session.config.clone());
+    let op = PreparedOperation::metadata(
+        ToolCall {
+            id: "call".into(),
+            name: "shell".into(),
+            arguments: json!({"command":"touch x"}),
+            complete: true,
+        },
+        s.root.clone(),
+        None,
+    );
+    let reading = || control.reading_words.lock().unwrap().reading.is_some();
+    for _ in 0..15 {
+        until("the last reading stopped", || !reading()).await;
+        let clock = Arc::new(Clock::new(
+            Duration::from_millis(300),
+            Duration::from_secs(60),
+        ));
+        let review = gate.seen_by_review(&op, Some(&s.safety), &cancel, &clock);
+        tokio::pin!(review);
+        // Polled once, it starts the reading, which begins to wait for the slot in
+        // time; the review is polled again only after its own time is up.
+        assert!((&mut review).now_or_never().is_none());
+        let waits = || control.reading_words.lock().unwrap().slot_wait.is_some();
+        until("the reading waits for the slot", waits).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let seen = tokio::time::timeout(Duration::from_millis(300), &mut review).await;
+        assert!(seen.is_err(), "the review did not wait with the reading");
+    }
+    s.session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_slot_wait_that_ended_before_the_review_was_polled_still_counts() {
+    use futures_util::FutureExt;
+    let s = Reviewed::new(Setup {
+        safety: "main/safe",
+        main_limit: Some(1),
+        ..Default::default()
+    });
+    std::fs::write(s.temp.path().join("slow"), "").unwrap();
+    s.says("root", "hello");
+    let control = &s.session.control;
+    let (scheduler, cancel) = (&control.scheduler, CancellationToken::new());
+    let target = crate::scheduler::Target::model(&agents_model(&s));
+    let _slot = scheduler.register("busy".into(), "busy".into(), target, None);
+    let stream = scheduler.enter("busy", &cancel).await.unwrap();
+    let gate = SessionGate::new(control.clone(), s.session.config.clone());
+    let op = PreparedOperation::metadata(
+        ToolCall {
+            id: "call".into(),
+            name: "shell".into(),
+            arguments: json!({"command":"touch x"}),
+            complete: true,
+        },
+        s.root.clone(),
+        None,
+    );
+    let clock = Arc::new(Clock::new(
+        Duration::from_millis(500),
+        Duration::from_secs(60),
+    ));
+    let review = gate.seen_by_review(&op, Some(&s.safety), &cancel, &clock);
+    tokio::pin!(review);
+    assert!((&mut review).now_or_never().is_none());
+    let waits = || control.reading_words.lock().unwrap().slot_wait.is_some();
+    until("the reading waits for the slot", waits).await;
+    // The reading waits 1.2 s for the slot, and then reads on; the review is not
+    // polled meanwhile.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    drop(stream);
+    until("the reading has the slot", || !waits()).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let seen = tokio::time::timeout(Duration::from_millis(100), &mut review).await;
+    assert!(seen.is_err(), "the wait was not the review's");
+    s.session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn resume_and_forks_keep_the_ledger_and_every_revocation() {
     let s = Reviewed::new(Setup::default());
     s.answers(&[1], &[]);
@@ -1167,8 +1317,8 @@ async fn without_a_safety_model_a_message_waits_unread() {
     assert!(control.read_words(&words, &cancel).await.is_err());
     // Nothing was tried: the reading stops instead of ending what was allowed.
     assert!(cancel.is_cancelled());
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    let read = tokio::time::timeout(Duration::from_secs(5), control.read_ledger(deadline));
+    let clock = Arc::new(Clock::new(Duration::from_secs(5), Duration::from_secs(5)));
+    let read = tokio::time::timeout(Duration::from_secs(5), control.read_ledger(&clock));
     assert!(read.await.expect("reading hung").is_err());
     let ledger = s.session.approval_ledger();
     assert_eq!(ledger.len(), 1);

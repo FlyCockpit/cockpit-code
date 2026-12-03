@@ -1,4 +1,5 @@
 //! Reading the user's messages into the approval ledger, with the safety model.
+use super::Clock;
 use crate::{
     ApprovalEntry, Control, LedgerChange, Session,
     approval_ledger::{Reading, SYSTEM},
@@ -25,6 +26,22 @@ pub(crate) struct WordsReader {
     late: bool,
     /// What a stopped reading had read of a message.
     pub(super) progress: Option<Progress>,
+    /// Since when the reading waits for a model slot; so do the reviews waiting for it.
+    pub(super) slot_wait: Option<tokio::time::Instant>,
+    /// The clocks of the reviews waiting for it: its waits for a slot are theirs.
+    followers: Vec<Arc<Clock>>,
+}
+impl WordsReader {
+    /// The reading's wait for a slot began at `since`, or ended.
+    fn slot_wait(&mut self, since: Option<tokio::time::Instant>) {
+        self.slot_wait = since;
+        for clock in &self.followers {
+            match since {
+                Some(since) => clock.begin(since),
+                None => clock.end(),
+            }
+        }
+    }
 }
 /// How far a message is read, for the reading that takes it up again.
 pub(super) struct Progress {
@@ -65,28 +82,43 @@ impl WordsReader {
 /// A review that waits for the user's messages. When the last one gives up, a
 /// reading that only they needed stops, for it may hold the model's only slot; its
 /// message stays unread for the next review.
+/// The reading's waits for a model slot are the review's from now on, whenever the
+/// review is polled.
 struct Waiting<'a> {
     reader: &'a Mutex<WordsReader>,
     /// When the review gives up waiting.
-    deadline: tokio::time::Instant,
+    clock: &'a Arc<Clock>,
 }
 impl<'a> Waiting<'a> {
-    fn new(reader: &'a Mutex<WordsReader>, deadline: tokio::time::Instant) -> Self {
-        reader.lock().unwrap().waiting += 1;
-        Self { reader, deadline }
+    fn new(reader: &'a Mutex<WordsReader>, clock: &'a Arc<Clock>) -> Self {
+        let mut words = reader.lock().unwrap();
+        words.waiting += 1;
+        if words.slot_wait.is_some() {
+            clock.begin(tokio::time::Instant::now());
+        }
+        words.followers.push(clock.clone());
+        drop(words);
+        Self { reader, clock }
     }
 }
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
         let mut reader = self.reader.lock().unwrap();
         reader.waiting -= 1;
+        // Late while it still waits with the reading: it may have run out of time
+        // for slots.
+        let late = self.clock.is_over();
+        reader.followers.retain(|c| !Arc::ptr_eq(c, self.clock));
+        if reader.slot_wait.is_some() {
+            self.clock.end();
+        }
         // Only the review that stops it says why.
         if reader.waiting == 0
             && !reader.eager
             && let Some(reading) = reader.reading.as_ref().filter(|r| !r.is_cancelled())
         {
             reading.cancel();
-            reader.late = tokio::time::Instant::now() >= self.deadline;
+            reader.late = late;
         }
     }
 }
@@ -193,7 +225,7 @@ impl Control {
     /// Reads one message with the safety model. Each call is retried once, within
     /// one review deadline.
     pub(super) async fn read_words(
-        &self,
+        self: &Arc<Self>,
         words: &UserWords,
         cancel: &CancellationToken,
     ) -> Result<Vec<ApprovalEntry>, EngineError> {
@@ -237,11 +269,18 @@ impl Control {
             request.agent_id = "root".into();
             request.kind = "safety".into();
             let stop = cancel.child_token();
-            let limit = store.config().permissions.review_timeout_secs;
+            let control = self.clone();
+            let clock = Clock::for_review(store.config()).telling(move |since| {
+                control.reading_words.lock().unwrap().slot_wait(since);
+                control.changed.notify_waiters();
+            });
             let reading = async {
                 let mut result = Err(EngineError::cancelled());
                 for _ in 0..2 {
-                    result = match self.review_request(&model, &request, &|| {}, &stop).await {
+                    result = match self
+                        .review_request(&model, &request, &clock, &|| {}, &stop)
+                        .await
+                    {
                         Ok(done) if done.status.executable() && done.tool_calls.is_empty() => {
                             message.answer(&done.text).map_err(EngineError::bad)
                         }
@@ -254,8 +293,7 @@ impl Control {
                 }
                 result
             };
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(limit);
-            let read = super::bounded(reading, cancel, &stop, deadline).await;
+            let read = super::bounded(reading, cancel, &stop, &clock).await;
             let mut reader = self.reading_words.lock().unwrap();
             // Out of time while other reviews still wait: stopped as if the last
             // one gave up, so overlapping reviews change nothing.
@@ -275,12 +313,12 @@ impl Control {
         Ok(message.finish())
     }
     /// Waits until every message the user sent is read, for a review that gives
-    /// up at `deadline`.
+    /// up when `clock` runs out.
     pub(crate) async fn read_ledger(
         self: &Arc<Self>,
-        deadline: tokio::time::Instant,
+        clock: &Arc<Clock>,
     ) -> Result<(), EngineError> {
-        let _waiting = Waiting::new(&self.reading_words, deadline);
+        let _waiting = Waiting::new(&self.reading_words, clock);
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);

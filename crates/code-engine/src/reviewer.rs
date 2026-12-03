@@ -93,6 +93,7 @@ pub(crate) async fn check(
     context: Value,
     agent: &str,
     safety_only: bool,
+    clock: &crate::permissions::Clock,
     started: &(dyn Fn() + Sync),
     cancel: &CancellationToken,
 ) -> Result<Value, EngineError> {
@@ -206,7 +207,7 @@ pub(crate) async fn check(
         let mut rounds = 0;
         loop {
             let completion = control
-                .review_request(model, &request, started, cancel)
+                .review_request(model, &request, clock, started, cancel)
                 .await?;
             if !completion.status.executable() {
                 return Err(EngineError::bad("reviewer completion unavailable"));

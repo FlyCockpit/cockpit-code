@@ -1,5 +1,6 @@
 //! Session-only policy and no-history model safety gate, lifted from Cockpit with DB/redaction removed.
 pub mod classify;
+mod clock;
 mod ledger;
 pub(crate) use ledger::WordsReader;
 mod proven_reads;
@@ -785,25 +786,22 @@ fn safety_model(store: &ConfigStore, id: Option<&str>) -> Result<Model> {
 }
 /// How long a stopped review may take to end by itself.
 const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
-/// A review that reached its deadline.
-#[derive(Debug, thiserror::Error)]
-#[error("safety review timed out")]
-struct TimedOut;
-/// Runs `work`, which obeys `stop`, until `deadline` or an interrupt. A
+pub(crate) use clock::{Clock, TimedOut};
+/// Runs `work`, which obeys `stop`, until `clock` runs out or an interrupt. A
 /// stopped call gets a moment to record its usage, then dropping it kills
 /// whatever is left of it.
 async fn bounded<T>(
     work: impl Future<Output = T>,
     cancel: &CancellationToken,
     stop: &CancellationToken,
-    deadline: tokio::time::Instant,
+    clock: &Clock,
 ) -> Result<T> {
     tokio::pin!(work);
     let why = tokio::select! {
         biased;
         done = &mut work => return Ok(done),
         _ = cancel.cancelled() => anyhow::anyhow!("cancelled"),
-        _ = tokio::time::sleep_until(deadline) => TimedOut.into(),
+        why = clock.expired() => why.into(),
     };
     stop.cancel();
     let _ = tokio::time::timeout(CANCEL_GRACE, &mut work).await;
@@ -910,17 +908,18 @@ impl SessionGate {
         op: &PreparedOperation,
         id: Option<&str>,
         cancel: &CancellationToken,
-        deadline: tokio::time::Instant,
+        clock: &Arc<Clock>,
     ) -> Result<(serde_json::Value, Stamp)> {
         let store = self.config.lock().unwrap().clone();
         let id = id.ok_or_else(|| anyhow::anyhow!("safety model unavailable"))?;
         validate_model(&store, id)?;
         loop {
+            // The reading first: what it read when the time ran out counts.
             tokio::select! {
+                biased;
                 _ = cancel.cancelled() => bail!("cancelled"),
-                read = tokio::time::timeout_at(deadline, self.control.read_ledger(deadline)) => {
-                    read.map_err(|_| TimedOut)??
-                }
+                read = self.control.read_ledger(clock) => read?,
+                why = clock.expired() => return Err(why.into()),
             }
             let j = self.control.journal.lock().unwrap();
             // One more may have arrived.
@@ -1036,7 +1035,7 @@ impl SessionGate {
         &self,
         op: &PreparedOperation,
         cancel: &CancellationToken,
-    ) -> (Review, Stamp, tokio::time::Instant) {
+    ) -> (Review, Stamp, Arc<Clock>) {
         let safety = || crate::exclusive::safety(&self.control.journal.lock().unwrap().settings);
         let mut id = safety();
         let started = std::time::Instant::now();
@@ -1057,8 +1056,7 @@ impl SessionGate {
                     },
                 );
             };
-        let limit = self.review_timeout();
-        let mut deadline = tokio::time::Instant::now() + limit;
+        let clock = self.review_clock();
         while let Some(missing) = id.clone() {
             let snapshot = self.config.lock().unwrap().clone();
             if validate_model(&snapshot, &missing).is_ok() {
@@ -1067,9 +1065,11 @@ impl SessionGate {
             if crate::discovery::pending_model(&snapshot, &missing) {
                 review(&id, "discovering", None, None);
             }
-            let found = self.find_safety_model(&missing, deadline, cancel).await;
+            let found = self
+                .find_safety_model(&missing, clock.deadline(), cancel)
+                .await;
             if !self.control.unattended() {
-                deadline = tokio::time::Instant::now() + limit;
+                clock.restart();
             }
             let chosen = safety();
             // In manual mode no model decides, whichever was chosen.
@@ -1077,34 +1077,39 @@ impl SessionGate {
                 && (chosen == id || self.control.mode() == PermissionMode::Manual)
             {
                 review(&id, "finished", None, Some(failure.reason.clone()));
-                return (Err(failure), self.stamp(), deadline);
+                return (Err(failure), self.stamp(), clock);
             }
             id = chosen;
         }
         review(&id, "queued", None, None);
         let running = std::sync::Once::new();
         let on_start = || running.call_once(|| review(&id, "started", None, None));
-        // Everything else a review waits for counts: the user's messages, project
-        // guidance, the model's slot and every request.
+        // Everything else a review waits for counts, the user's messages, project
+        // guidance and every request, but not the waits for a model slot (another
+        // call may be streaming): they have a bound of their own.
         let (result, stamp) = loop {
-            let seen = self.seen_by_review(op, id.as_deref(), cancel, deadline);
+            let seen = self.seen_by_review(op, id.as_deref(), cancel, &clock);
             let (context, stamp) = match Box::pin(seen).await {
                 Ok(seen) => seen,
                 Err(e) => break (Err(e), self.stamp()),
             };
             let request =
-                self.sidecar_request(op, context, cancel, id.as_deref(), deadline, &on_start);
+                self.sidecar_request(op, context, cancel, id.as_deref(), &clock, &on_start);
             let result = Box::pin(request).await;
             // Judged without what the user said or withdrew meanwhile.
             if result.is_err() || stamp == self.stamp() {
                 break (result, stamp);
             }
         };
-        let timed_out = matches!(&result, Err(e) if e.is::<TimedOut>());
-        let late = format!("safety review timed out after {}s", limit.as_secs());
+        let late = result
+            .as_ref()
+            .err()
+            .and_then(|e| e.downcast_ref::<TimedOut>())
+            .map(TimedOut::to_string);
+        let timed_out = late.is_some();
         let (verdict, reason) = match &result {
             Ok(v) => (Some(v.verdict.name().into()), v.reason.clone()),
-            Err(_) if timed_out => (Some("timeout".into()), late.clone()),
+            Err(_) if timed_out => (Some("timeout".into()), late.clone().unwrap_or_default()),
             Err(e) => (None, e.to_string()),
         };
         review(&id, "finished", verdict, Some(reason));
@@ -1119,17 +1124,20 @@ impl SessionGate {
         }
         let review = result.map_err(|e| ReviewFailure {
             reason: match e {
-                _ if timed_out => late,
+                _ if timed_out => late.unwrap_or_default(),
                 e if e.is::<crate::approval_ledger::LedgerFull>() => e.to_string(),
                 _ => "safety model unavailable".into(),
             },
             unavailable: None,
         });
-        (review, stamp, deadline)
+        (review, stamp, clock)
     }
     fn review_timeout(&self) -> std::time::Duration {
         let config = self.config.lock().unwrap();
         std::time::Duration::from_secs(config.config().permissions.review_timeout_secs)
+    }
+    fn review_clock(&self) -> Arc<Clock> {
+        Arc::new(Clock::for_review(self.config.lock().unwrap().config()))
     }
     async fn sidecar_request(
         &self,
@@ -1137,7 +1145,7 @@ impl SessionGate {
         context: serde_json::Value,
         cancel: &CancellationToken,
         id: Option<&str>,
-        deadline: tokio::time::Instant,
+        clock: &Clock,
         started: &(dyn Fn() + Sync),
     ) -> Result<SafetyVerdict> {
         let snapshot = self.config.lock().unwrap().clone();
@@ -1159,9 +1167,10 @@ impl SessionGate {
         );
         // At the deadline a trust request for this guidance stays with the user.
         let guidance = self.control.project_reviewer_guidance(&op.cwd, cancel);
-        let project = tokio::time::timeout_at(deadline, guidance)
-            .await
-            .map_err(|_| TimedOut)??;
+        let project = tokio::select! {
+            project = guidance => project?,
+            why = clock.expired() => return Err(why.into()),
+        };
         let mut system = system;
         if let Some(global) = snapshot.config().reviewer_guidance() {
             system.push_str(&format!("\n\nGlobal reviewer guidance:\n{global}"));
@@ -1181,10 +1190,11 @@ impl SessionGate {
             context,
             &op.agent_id,
             safety_only,
+            clock,
             started,
             &stop,
         );
-        let verdict = bounded(check, cancel, &stop, deadline).await??;
+        let verdict = bounded(check, cancel, &stop, clock).await??;
         let verdict: SafetyVerdict = serde_json::from_value(verdict)
             .map_err(|_| anyhow::anyhow!("reviewer returned invalid verdict"))?;
         let approval_id = uuid::Uuid::new_v4().to_string();
@@ -1420,7 +1430,7 @@ impl SessionGate {
                 .get(&op.agent_id)
                 .map(|r| r.config.self_evaluate_writes)
                 .unwrap_or(1);
-            let deadline = tokio::time::Instant::now() + self.review_timeout();
+            let clock = Clock::new(self.review_timeout(), std::time::Duration::ZERO);
             let stop = cancel.child_token();
             // Boxed: the future is large, and tool calls run deep in the stack.
             let selection = Box::pin(crate::variations::select(
@@ -1433,7 +1443,7 @@ impl SessionGate {
                 "self_eval",
                 &stop,
             ));
-            let selected = bounded(selection, cancel, &stop, deadline).await;
+            let selected = bounded(selection, cancel, &stop, &clock).await;
             if cancel.is_cancelled() {
                 bail!("cancelled");
             }
@@ -1461,7 +1471,7 @@ impl SessionGate {
         {
             return Ok(None);
         }
-        let (review, stamp, deadline) = self.sidecar(op, cancel).await;
+        let (review, stamp, clock) = self.sidecar(op, cancel).await;
         let verdict = match review {
             Ok(verdict) => verdict,
             Err(_) if cancel.is_cancelled() => bail!("cancelled"),
@@ -1484,7 +1494,7 @@ impl SessionGate {
                 "improve",
                 &stop,
             ));
-            let selected = bounded(selection, cancel, &stop, deadline).await;
+            let selected = bounded(selection, cancel, &stop, &clock).await;
             if cancel.is_cancelled() {
                 bail!("cancelled");
             }

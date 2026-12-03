@@ -11,6 +11,7 @@ Every key is optional. Unknown keys are ignored, except inside `tools` and `help
     "autoModel": "anthropic/claude-haiku-5-5",
     "autoVariations": 3,
     "reviewTimeoutSecs": 60,
+    "reviewSlotWaitSecs": 600,
     "prompts": { "toolCall": "safety-tool-call.md", "writeEdit": "safety-write-edit.md" }
   },
   "subagents": { "maxDepth": null, "maxConcurrentChildren": 4, "maxTotalAgents": null },
@@ -32,7 +33,8 @@ Every key is optional. Unknown keys are ignored, except inside `tools` and `help
 | `permissions.mode` | `manual` | `manual` \| `auto` \| `unattended` \| `yolo`. |
 | `permissions.autoModel` | none | Safety sidecar for `auto`/`unattended`; must take and produce text. Ctrl+D in the TUI's `/model safety` writes it here. A command provider's model that is not in its model list yet is discovered in the background ("Discovering safety model…"); only gated calls wait for it. If discovery fails or does not list it, `auto` offers Retry, another safety model for this session, or manual approvals, and `unattended` refuses the call with the reason. The session never switches its safety model or mode by itself. |
 | `permissions.autoVariations` | `3` | Candidates generated when the sidecar answers "improve". |
-| `permissions.reviewTimeoutSecs` | `60` | 1–3600. Deadline of one safety review, including waits for project guidance trust, a model slot and (only in `unattended`) the discovery of the safety model, and of the "improve" selection after it. A `selfEvaluateWrites` selection has the same deadline of its own. On timeout `auto` asks you and `unattended` refuses the call with "safety review timed out after 60s"; a timed-out selection keeps the original. |
+| `permissions.reviewTimeoutSecs` | `60` | 1–3600. Deadline of one safety review, including waits for project guidance trust, the reading of your messages for the approval ledger and (only in `unattended`) the discovery of the safety model, and of the "improve" selection after it. Time a review's requests and the reading of your messages spend waiting for a model slot (another call streaming on a provider at its `maxConcurrentContexts`) does not count; see `reviewSlotWaitSecs`. The "improve" selection's own waits for its model do count (on timeout it keeps the reviewed original). A `selfEvaluateWrites` selection has the same deadline of its own. On timeout `auto` asks you and `unattended` refuses the call with "safety review timed out after 60s"; a timed-out selection keeps the original. |
+| `permissions.reviewSlotWaitSecs` | `600` | 1–3600. How long one safety review may wait in total for model slots, on top of `reviewTimeoutSecs`; each request that reads your messages for the approval ledger may wait as long. A review only ever waits for calls already streaming and for safety reviews queued before it (reviews go before every other call), so this matters for providers with few slots, such as a command provider with `maxConcurrentContexts: 1`. When it runs out, `auto` asks you and `unattended` refuses the call with "safety review timed out: no model slot came free within 600s". |
 | (not configurable) | | In `auto`/`unattended`, `read`, `grep` and `glob` inside the session root and shell lists of simple read-only commands (`cd DIR; head f`, `git log \| head`) there need no review unless a path looks like a credential. Other reads are reviewed; one judged safe covers that tool in that directory for the session, never hidden or credential files. |
 | `permissions.prompts.toolCall`, `permissions.prompts.writeEdit` | built-in | Markdown files replacing the safety prompts; relative to `CONFIG`. |
 | `permissions.reviewerGuidance` | none | Text, or a Markdown file relative to `CONFIG`, appended to both safety prompts (see below). |
@@ -106,7 +108,8 @@ message the agent got (`user`, its `parent`, another agent, or the `harness`): o
 your own messages speak for you. Where an agent copies the words of a permission that
 ended, a review sees them as ended, unless you said them again to that agent or to root.
 A new message's reading runs beside your turn. Reviews wait for it within their own
-deadline, and a review that a new message or a revocation overtakes runs again. With
+deadline (its waits for a model slot count against `reviewSlotWaitSecs`
+instead), and a review that a new message or a revocation overtakes runs again. With
 `maxConcurrentContexts` on the safety model or its provider, and in `manual` and
 `yolo` mode, messages are read when a review first needs them; when no review waits
 for a reading any more it stops, and the next review's reading goes on where it

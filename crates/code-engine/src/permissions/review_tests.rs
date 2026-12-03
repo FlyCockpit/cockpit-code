@@ -24,6 +24,8 @@ pub(super) struct Setup<'a> {
     pub(super) main_limit: Option<usize>,
     pub(super) safety_limit: Option<usize>,
     pub(super) timeout_secs: u64,
+    /// `permissions.reviewSlotWaitSecs`.
+    pub(super) slot_wait_secs: u64,
     /// `selfEvaluateWrites` of the agents' model.
     pub(super) candidates: usize,
     /// The safety provider's discover command (`$1` is the fixture directory)
@@ -40,6 +42,7 @@ impl Default for Setup<'_> {
             main_limit: None,
             safety_limit: None,
             timeout_secs: 60,
+            slot_wait_secs: 600,
             candidates: 1,
             discover: None,
         }
@@ -74,7 +77,7 @@ impl Reviewed {
         let main = format!("main-{suffix}/m");
         let settings = json!({"defaultModel":main, "skillsDirs":[],
             "permissions":{"mode":setup.mode, "autoModel":safety,
-                "reviewTimeoutSecs":setup.timeout_secs}});
+                "reviewTimeoutSecs":setup.timeout_secs, "reviewSlotWaitSecs":setup.slot_wait_secs}});
         std::fs::write(config.join("config.json"), settings.to_string()).unwrap();
         // A message read for the approval ledger: the input is kept in `read-N`, the
         // answer is in `answer`.
@@ -948,7 +951,7 @@ async fn an_interrupt_ends_a_review_at_once() {
 }
 
 #[tokio::test]
-async fn waiting_for_a_model_slot_counts_against_the_deadline() {
+async fn waiting_for_a_busy_model_slot_keeps_the_reviews_time() {
     let s = Reviewed::new(Setup {
         safety: "main/safe",
         main_limit: Some(1),
@@ -958,19 +961,51 @@ async fn waiting_for_a_model_slot_counts_against_the_deadline() {
     let (scheduler, cancel) = (&s.session.control.scheduler, CancellationToken::new());
     let target = crate::scheduler::Target::model(&agents_model(&s));
     let _slot = scheduler.register("busy".into(), "busy".into(), target, None);
+    let stream = scheduler.enter("busy", &cancel).await.unwrap();
+    let child = s.agent("child", "a");
+    let call = run(&child, "shell", json!({"command":"touch x"}));
+    let streaming = async {
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(s.reviews(), 0);
+        drop(stream);
+    };
+    let (out, ()) = tokio::join!(call, streaming);
+    assert!(!out.is_error, "{}", out.output);
+    assert!(s.root.join("a/x").exists());
+    assert_eq!(s.reviews(), 1);
+    s.session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_review_waits_for_a_model_slot_only_so_long() {
+    let s = Reviewed::new(Setup {
+        safety: "main/safe",
+        main_limit: Some(1),
+        timeout_secs: 30,
+        slot_wait_secs: 1,
+        ..Default::default()
+    });
+    let (scheduler, cancel) = (&s.session.control.scheduler, CancellationToken::new());
+    let target = crate::scheduler::Target::model(&agents_model(&s));
+    let _slot = scheduler.register("busy".into(), "busy".into(), target, None);
     let _stream = scheduler.enter("busy", &cancel).await.unwrap();
+    let started = std::time::Instant::now();
     let out = run(
         &s.agent("child", "a"),
         "shell",
         json!({"command":"touch x"}),
     )
     .await;
+    assert!(out.is_error);
     assert!(
-        out.output.contains("safety review timed out after 1s"),
+        out.output
+            .contains("safety review timed out: no model slot came free within 1s"),
         "{}",
         out.output
     );
+    assert!(started.elapsed() < Duration::from_secs(10));
     assert_eq!(s.reviews(), 0);
+    assert!(!s.root.join("a/x").exists());
     s.session.shutdown().await.unwrap();
 }
 

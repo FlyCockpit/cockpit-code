@@ -140,8 +140,10 @@ pub struct Permissions {
     pub mode: PermissionMode,
     pub auto_model: Option<String>,
     pub auto_variations: usize,
-    /// How long one safety review may take, waits included.
+    /// How long one safety review may take, waits included, except for a model slot.
     pub review_timeout_secs: u64,
+    /// How long one safety review may wait for model slots, on top of its own time.
+    pub review_slot_wait_secs: u64,
     pub prompts: PermissionPrompts,
 }
 impl Default for Permissions {
@@ -153,6 +155,7 @@ impl Default for Permissions {
             auto_model: None,
             auto_variations: three(),
             review_timeout_secs: 60,
+            review_slot_wait_secs: 600,
             prompts: PermissionPrompts::default(),
         }
     }
@@ -422,6 +425,15 @@ impl Config {
             prompts.resolved_tool_call.as_deref()
         }
     }
+    /// How long one safety review may take, and how long on top of that it may
+    /// wait for model slots.
+    pub fn review_times(&self) -> (std::time::Duration, std::time::Duration) {
+        let secs = std::time::Duration::from_secs;
+        (
+            secs(self.permissions.review_timeout_secs),
+            secs(self.permissions.review_slot_wait_secs),
+        )
+    }
     /// The global reviewer guidance text, inline or read from its file at load.
     pub fn reviewer_guidance(&self) -> Option<&str> {
         self.permissions.resolved_reviewer_guidance.as_deref()
@@ -439,6 +451,11 @@ impl Config {
         if !(1..=3600).contains(&self.permissions.review_timeout_secs) {
             return Err(ConfigError::Invalid(
                 "permissions.reviewTimeoutSecs must be 1–3600".into(),
+            ));
+        }
+        if !(1..=3600).contains(&self.permissions.review_slot_wait_secs) {
+            return Err(ConfigError::Invalid(
+                "permissions.reviewSlotWaitSecs must be 1–3600".into(),
             ));
         }
         validate_web(&self.web)?;
@@ -1825,6 +1842,14 @@ mod tests {
         assert_eq!(Config::default().permissions.review_timeout_secs, 60);
         for (secs, ok) in [(0, false), (1, true), (3600, true), (3601, false)] {
             assert_eq!(config(secs).validate().is_ok(), ok, "{secs}");
+        }
+        let slot = |secs: u64| -> Config {
+            serde_json::from_value(serde_json::json!({"permissions":{"reviewSlotWaitSecs":secs}}))
+                .unwrap()
+        };
+        assert_eq!(Config::default().permissions.review_slot_wait_secs, 600);
+        for (secs, ok) in [(0, false), (1, true), (3600, true), (3601, false)] {
+            assert_eq!(slot(secs).validate().is_ok(), ok, "{secs}");
         }
     }
 

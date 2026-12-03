@@ -217,19 +217,23 @@ impl Control {
         self.check_owner()?;
         self.auxiliary_unscheduled(model, request, cancel).await
     }
-    /// One request of a safety review; `started` runs once it has its slot.
+    /// One request of a safety review; `started` runs once it has its slot. The
+    /// wait for the slot does not count against the review's own time on `clock`.
     async fn review_request(
         &self,
         model: &model::Model,
         request: &model::PreparedRequest,
+        clock: &permissions::Clock,
         started: &(dyn Fn() + Sync),
         cancel: &CancellationToken,
     ) -> Result<model::Completion, EngineError> {
         let (owner, display) = Self::auxiliary_owner(request);
+        let waiting = clock.slot_wait();
         let _slot = self
             .scheduler
             .review(&owner, &display, model, cancel)
             .await?;
+        drop(waiting);
         started();
         self.auxiliary_unscheduled(model, request, cancel).await
     }
