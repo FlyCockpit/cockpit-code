@@ -37,12 +37,16 @@ fn state(status: &str) -> &str {
     }
 }
 fn report(j: &Journal, id: &str) -> String {
-    j.jobs
-        .values()
-        .filter(|job| job.agent_id.as_deref() == Some(id))
-        .max_by_key(|job| &job.started)
-        .and_then(|job| job.report.clone())
+    j.latest_report(id)
+        .map(str::to_owned)
         .or_else(|| j.agent_reports.get(id).cloned())
+        .or_else(|| {
+            j.jobs
+                .values()
+                .filter(|job| job.agent_id.as_deref() == Some(id))
+                .max_by_key(|job| &job.started)
+                .and_then(|job| job.report.clone())
+        })
         .or_else(|| {
             j.histories.get(id)?.iter().rev().find_map(|e| match e {
                 HistoryEvent::Assistant {

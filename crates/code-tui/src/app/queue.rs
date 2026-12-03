@@ -78,6 +78,7 @@ impl App {
         {
             item.text = text.clone();
             let class = item.class;
+            let effect = self.engine.queue_retry_effect(&agent, class);
             if let Err(e) = self.engine.requeue(item, at) {
                 self.composer.set_wire(&text);
                 self.composer.edited();
@@ -86,15 +87,14 @@ impl App {
             }
             self.queue_changed();
             self.queue_scroll = at.saturating_sub(QUEUE_ROWS - 1);
-            let effect = self.engine.queue_effect(&agent, class);
             return self.hint(format!("{} · {effect}", class.label()));
         }
         let class = self.engine.queue_class(&agent, self.catalog.queue_default);
+        let effect = self.engine.queue_retry_effect(&agent, class);
         match self.engine.queue_message(&agent, text.clone(), class) {
             Ok(QueueOutcome::Held(_)) => {
                 // The box follows its newest message.
                 self.queue_scroll = usize::MAX;
-                let effect = self.engine.queue_effect(&agent, class);
                 self.hint(format!(
                     "queued · {} · {effect} · enter again escalates",
                     class.label()
@@ -127,9 +127,9 @@ impl App {
 
     fn set_class(&mut self, id: u64, class: QueueClass) {
         let agent = self.queue_agent();
+        let effect = self.engine.queue_retry_effect(&agent, class);
         match self.engine.reclassify(id, class) {
             Ok(()) => {
-                let effect = self.engine.queue_effect(&agent, class);
                 self.hint(format!("{} · {effect}", class.label()));
             }
             Err(e) => self.hint(e),
@@ -163,6 +163,16 @@ impl App {
     fn edit_queued(&mut self, id: u64) {
         if !self.composer.is_empty() {
             return self.hint("send or clear the draft before editing a queued message");
+        }
+        if self.engine.agents().iter().any(|agent| {
+            agent.status == "killed"
+                && self
+                    .engine
+                    .queued(&agent.id)
+                    .iter()
+                    .any(|item| item.id == id)
+        }) {
+            return self.hint("this recipient was stopped · delete the queued message or ask its parent for a new task");
         }
         if let Some((item, at)) = self.engine.unqueue(id) {
             self.composer.set_wire(&item.text);
@@ -404,5 +414,303 @@ impl App {
             rows,
             self.queue_scroll,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::test_support::{self, TestDir};
+    use std::time::Duration;
+
+    async fn scripted(script: &str, capacity: usize) -> (TestDir, App) {
+        let (dir, mut engine, _) = test_support::engine_with(Some(script));
+        engine.close().await;
+        let config = dir.0.join("config/config.json");
+        let mut settings: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        settings["subagents"] = serde_json::json!({"maxConcurrentChildren":capacity});
+        std::fs::write(config, settings.to_string()).unwrap();
+        let (engine, rx) = test_support::at(
+            code_config::Directories {
+                config: dir.0.join("config"),
+                data: dir.0.join("data"),
+                cache: dir.0.join("cache"),
+            },
+            dir.0.clone(),
+        );
+        (dir, App::new(engine, rx, None))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn explicit_queue_actions_hint_a_fresh_attempt_after_permanent_refusal() {
+        // Mutant: enqueue/requeue/reclassify snapshots the refusal it is about to clear.
+        let (_dir, mut app) = scripted(r#"cat > /dev/null
+reason=end_turn
+if grep -q NESTED-CHILD "$1"; then
+ echo '{"type":"text","delta":"child done"}'
+elif grep -q PARENT-TASK "$1" && ! grep -q tool_result "$1"; then
+ reason=tool_use
+ echo '{"type":"tool_call","id":"x","name":"task","arguments":{"agent":"explore","title":"child","prompt":"NESTED-CHILD"}}'
+elif grep -q ROOT-START "$1" && ! grep -q tool_result "$1"; then
+ reason=tool_use
+ echo '{"type":"tool_call","id":"c","name":"task","arguments":{"agent":"explore","title":"parent","prompt":"PARENT-TASK","maxDescendants":1}}'
+else echo '{"type":"text","delta":"done"}'; fi
+ echo '{"type":"done","stopReason":"'"$reason"'"}'"#, 4).await;
+        app.engine.rename("fresh retry hints").unwrap();
+        app.send("ROOT-START".into());
+        let child = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                while app.next_engine_event() {}
+                if !app.running
+                    && let Some(a) = app
+                        .engine
+                        .agents()
+                        .into_iter()
+                        .find(|a| a.task == "NESTED-CHILD" && a.status == "done")
+                {
+                    break a.id;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        app.view = Some(child.clone());
+        app.enqueue("initial refusal".into());
+        for action in ["enqueue", "requeue", "reclassify"] {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    while app.next_engine_event() {}
+                    if app
+                        .engine
+                        .queue_effect(&child, QueueClass::NextTurn)
+                        .starts_with("not sent:")
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            match action {
+                "enqueue" => app.enqueue("fresh mail".into()),
+                "requeue" => {
+                    let id = app.engine.queued(&child)[0].id;
+                    app.edit_queued(id);
+                    app.enqueue("edited mail".into());
+                }
+                _ => {
+                    let id = app.engine.queued(&child)[0].id;
+                    app.set_class(id, QueueClass::Steer);
+                }
+            }
+            let hint = &app.hint.as_ref().unwrap().0;
+            assert!(
+                hint.contains("starts its next turn") && !hint.contains("not sent:"),
+                "{action}: {hint}"
+            );
+        }
+        app.engine.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_to_a_finished_subagent_starts_its_next_turn() {
+        // Mutants: TUI's queue strands finished-child input or promises an interrupt.
+        let (_dir, mut app) = scripted(
+            r#"cat > /dev/null
+if grep -q 'never push again' "$1"; then
+  read -r release < mail-release
+  echo '{"type":"text","delta":"KID-RESUMED"}'; echo '{"type":"done","stopReason":"end_turn"}'
+elif grep -q ROOT-START "$1" && ! grep -q tool_result "$1"; then
+  echo '{"type":"tool_call","id":"t","name":"task","arguments":{"agent":"explore","title":"look","prompt":"look"}}'
+  echo '{"type":"done","stopReason":"tool_use"}'
+else echo '{"type":"text","delta":"done"}'; echo '{"type":"done","stopReason":"end_turn"}'; fi"#, 4,
+        ).await;
+        app.send("ROOT-START".into());
+        let child = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                while app.next_engine_event() {}
+                if let Some(a) = app.engine.agents().into_iter().find(|a| a.status == "done") {
+                    break a.id;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the subagent never finished");
+        for class in [
+            QueueClass::NextTurn,
+            QueueClass::Steer,
+            QueueClass::Interrupt,
+        ] {
+            assert_eq!(
+                app.engine.queue_effect(&child, class),
+                "starts its next turn"
+            );
+        }
+        // Force delivery before enqueue returns, so a post-enqueue hint snapshot
+        // deterministically sees running instead of the recipient's original done.
+        std::process::Command::new("mkfifo")
+            .arg(_dir.0.join("mail-release"))
+            .status()
+            .unwrap()
+            .success()
+            .then_some(())
+            .unwrap();
+        app.engine.after_enqueue = Some(|session, agent| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while !session.queued_messages(agent).is_empty() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "mail was not delivered"
+                );
+                std::thread::yield_now();
+            }
+        });
+        app.view = Some(child.clone());
+        app.enqueue("never push again".into());
+        assert_eq!(
+            app.engine.queue_effect(&child, QueueClass::NextTurn),
+            "sent when it finishes"
+        );
+        let hint = &app.hint.as_ref().unwrap().0;
+        assert!(hint.contains("starts its next turn"), "{hint}");
+        std::fs::write(_dir.0.join("mail-release"), "release\n").unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                while app.next_engine_event() {}
+                if let Some(i) = app.tree.index(&child) {
+                    let tr = &app.tree.agents[i].transcript;
+                    if (0..tr.len()).any(|n| {
+                        matches!(&tr.entry(n).unwrap().kind(),
+                        Kind::Assistant(text) if text == "KID-RESUMED")
+                    }) {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the finished subagent never took the message");
+        assert!(app.engine.queued(&child).is_empty());
+        app.engine.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stopped_recipient_cannot_edit_mail_back_into_the_queue() {
+        // Mutant: edit removes stopped-child mail and promises that enter puts it back.
+        let (dir, mut app) = scripted(r#"cat > /dev/null
+reason=end_turn
+if ! grep -q ROOT-START "$1" && grep -q BLOCKED-CHILD "$1"; then touch child-started; exec sleep 60
+elif ! grep -q tool_result "$1"; then
+ reason=tool_use
+ echo '{"type":"tool_call","id":"a","name":"task","arguments":{"agent":"explore","title":"child","prompt":"BLOCKED-CHILD","background":true}}'
+elif [ ! -f stop-issued ]; then
+ while [ ! -f stop-release ]; do sleep 0.01; done
+ touch stop-issued
+ target=$(cat stop-target)
+ reason=tool_use
+ echo '{"type":"tool_call","id":"s","name":"agents","arguments":{"action":"stop","id":"'"$target"'","reason":"user requested stop"}}'
+else echo '{"type":"text","delta":"done"}'; fi
+ echo '{"type":"done","stopReason":"'"$reason"'"}'"#, 4).await;
+        app.engine.rename("stopped queue edit").unwrap();
+        app.send("ROOT-START".into());
+        let child = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                while app.next_engine_event() {}
+                if let Some(a) = app
+                    .engine
+                    .agents()
+                    .into_iter()
+                    .find(|a| a.task == "BLOCKED-CHILD" && dir.0.join("child-started").exists())
+                {
+                    break a.id;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        app.view = Some(child.clone());
+        app.engine
+            .queue_message(&child, "retained mail".into(), QueueClass::NextTurn)
+            .unwrap();
+        // Let the root's scripted stop target the actual full ID without parsing model JSON.
+        std::fs::write(dir.0.join("stop-target"), &child).unwrap();
+        std::fs::write(dir.0.join("stop-release"), "release\n").unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                while app.next_engine_event() {}
+                if app
+                    .engine
+                    .agents()
+                    .iter()
+                    .any(|a| a.id == child && a.status == "killed")
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let id = app.engine.queued(&child)[0].id;
+        app.edit_queued(id);
+        assert_eq!(app.engine.queued(&child).len(), 1);
+        assert!(app.composer.is_empty());
+        assert!(app.queue_edit.is_none());
+        let hint = &app.hint.as_ref().unwrap().0;
+        assert!(
+            hint.contains("stopped") && !hint.contains("enter puts it back"),
+            "{hint}"
+        );
+        app.engine.close().await;
+    }
+
+    #[tokio::test]
+    async fn refused_finished_child_mail_shows_the_error_in_its_view() {
+        // Mutant: emit an unscoped Error, invisible in the child's open transcript.
+        let (_dir, mut app) = scripted(r#"cat > /dev/null
+if ! grep -q ROOT-START "$1" && grep -q BLOCKER "$1"; then exec sleep 60
+elif grep -q ROOT-START "$1" && ! grep -q tool_result "$1"; then
+ echo '{"type":"tool_call","id":"a","name":"task","arguments":{"agent":"explore","title":"first","prompt":"FIRST"}}'
+ echo '{"type":"done","stopReason":"tool_use"}'
+elif grep -q ROOT-START "$1" && ! grep -q BLOCKER "$1"; then
+ echo '{"type":"tool_call","id":"b","name":"task","arguments":{"agent":"explore","title":"blocker","prompt":"BLOCKER","background":true}}'
+ echo '{"type":"done","stopReason":"tool_use"}'
+else echo '{"type":"text","delta":"done"}'; echo '{"type":"done","stopReason":"end_turn"}'; fi"#, 1).await;
+        app.send("ROOT-START".into());
+        let child = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                while app.next_engine_event() {}
+                let agents = app.engine.agents();
+                if !app.running
+                    && agents.iter().any(|a| a.status == "running")
+                    && let Some(a) = agents.iter().find(|a| a.status == "done")
+                {
+                    break a.id.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the blocker never started");
+        app.view = Some(child.clone());
+        app.enqueue("held mail".into());
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                while app.next_engine_event() {}
+                let i = app.tree.index(&child).unwrap();
+                let tr = &app.tree.agents[i].transcript;
+                if (0..tr.len()).any(|n| matches!(&tr.entry(n).unwrap().kind(),
+                    Kind::Notice(_, text) if text.contains("maxConcurrentChildren") && text.contains("still queued"))) { break; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("continuation error was not shown in the child's view");
+        assert_eq!(app.engine.queued(&child).len(), 1);
+        app.engine.close().await;
     }
 }

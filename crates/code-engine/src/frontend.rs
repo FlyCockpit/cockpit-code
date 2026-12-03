@@ -3,66 +3,36 @@
 use crate::{Session, schema::*};
 
 impl Session {
-    /// Steer a running subagent from the user. The text is queued in the
-    /// child's mailbox like a parent `message` and reaches it as a reminder at
-    /// its next turn boundary. The sender is recorded as `user`.
+    /// Queue the user's mail for a child, starting its next turn if finished.
     pub fn steer(&self, agent_id: &str, text: impl Into<String>) -> Result<(), EngineError> {
         let agent_id = self.resolve_agent_id(agent_id)?;
-        let agent_id = agent_id.as_str();
-        let text = text.into();
         {
-            let finished = self
-                .control
-                .journal
-                .lock()
-                .unwrap()
+            let j = self.control.journal.lock().unwrap();
+            let target = j
                 .agents
-                .get(agent_id)
-                .is_some_and(|a| matches!(a.status.as_str(), "done" | "failed"));
-            if finished {
-                let closing = || self.control.title_work.lock().unwrap().closing;
-                if closing() {
-                    return Err(EngineError::bad("session is shutting down"));
-                }
-                // A closing session records nothing; recording may start a reading,
-                // which takes the lock itself.
-                self.control.user_prompted(agent_id, &text)?;
-                let mut work = self.control.title_work.lock().unwrap();
-                if work.closing {
-                    return Err(EngineError::bad("session is shutting down"));
-                }
-                let cancel = work.cancel.child_token();
-                let id = agent_id.to_owned();
-                let state = self.state.clone();
-                let control = self.control.clone();
-                self.resume_discussion(agent_id);
-                work.tasks.retain(|task| !task.is_finished());
-                work.tasks.push(tokio::spawn(async move {
-                    let result = async {
-                        let state = tokio::select! { _ = cancel.cancelled() => return Err(EngineError::cancelled()), state = state.lock() => state };
-                        crate::tree::resume_discussion_child(&state, &id, text, &cancel).await
-                    }.await;
-                    if let Err(error) = result { control.emit(EngineEvent::Error { error }); }
-                }));
-                return Ok(());
+                .get(&agent_id)
+                .ok_or_else(|| EngineError::bad("agent not found"))?;
+            if target.parent_id.is_none() {
+                return Err(EngineError::bad(
+                    "only a subagent can be steered; send to root instead",
+                ));
+            }
+            if target.status == "killed" {
+                return Err(EngineError::bad(format!(
+                    "{agent_id} was stopped and cannot take messages; ask its parent to start a new task"
+                )));
+            }
+            if !matches!(
+                target.status.as_str(),
+                "running" | "waiting" | "compacting" | "done" | "failed"
+            ) && !target.status.starts_with("queued")
+            {
+                return Err(EngineError::bad(
+                    "only a running or finished subagent can be steered",
+                ));
             }
         }
-        let alive = {
-            let j = self.control.journal.lock().unwrap();
-            let agent = j
-                .agents
-                .get(agent_id)
-                .ok_or_else(|| EngineError::bad("agent not found"))?;
-            agent.parent_id.is_some()
-                && (matches!(agent.status.as_str(), "running" | "waiting" | "compacting")
-                    || agent.status.starts_with("queued"))
-        };
-        if !alive {
-            return Err(EngineError::bad(
-                "only a running subagent can be steered; send to root instead",
-            ));
-        }
-        self.queue_message(agent_id, text, code_config::QueueClass::Steer)
+        self.queue_message(&agent_id, text, code_config::QueueClass::Steer)
             .map(|_| ())
     }
 

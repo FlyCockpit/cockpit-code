@@ -4,7 +4,7 @@
 //! `AcpSession::event` translates engine events; this module owns what they
 //! change and the `tool_call_update`s that follow from it.
 
-use crate::mapping::{self, clip, text_content};
+use crate::mapping::{self, clip, text_block, text_content};
 use crate::rpc::Out;
 use code_engine::schema::{ApprovalRequest, EngineEvent};
 use serde_json::{Value, json};
@@ -326,12 +326,13 @@ impl View {
             }
             EngineEvent::Error { error } if agent.is_some() => {
                 let (id, crumb) = agent.unwrap();
-                if let Some(task) = task_of(self, id) {
-                    self.note(
-                        out,
+                let line = format!("{crumb} error: {}", clip(&error.message, 200));
+                if let Some(task) = task_of(self, id).filter(|task| self.has_call(task)) {
+                    self.note(out, sid, &task, line);
+                } else {
+                    out.update(
                         sid,
-                        &task,
-                        format!("{crumb} error: {}", clip(&error.message, 200)),
+                        json!({"sessionUpdate":"agent_message_chunk", "content":text_block(&line)}),
                     );
                 }
             }
@@ -351,6 +352,95 @@ fn show(out: &Out, sid: &str, call_id: &str, call: &CallView) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn loaded_child_refusal_falls_back_to_a_session_message() {
+        // Mutant: View::child silently drops errors without a historical task card.
+        use code_config::{ConfigStore, Directories};
+        use code_engine::Session;
+        let root = std::env::temp_dir().join(format!(
+            "code-acp-loaded-error-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let config = root.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("config.json"), r#"{"skillsDirs":[]}"#).unwrap();
+        let store = ConfigStore::load(Directories {
+            config,
+            data: root.join("data"),
+            cache: root.join("cache"),
+        })
+        .unwrap();
+        let old = Session::create(store.clone(), root.clone(), Default::default()).unwrap();
+        old.rename("historical child").unwrap();
+        let id = old.id();
+        old.shutdown().await.unwrap();
+        drop(old);
+        let child = code_engine::sessions::AgentRecord {
+            agent_id: "historical".into(),
+            parent_id: Some("root".into()),
+            agent: "build".into(),
+            model: None,
+            status: "done".into(),
+            created_at: code_engine::sessions::now(),
+            stable_prompt: String::new(),
+        };
+        let child_dir = store
+            .directories()
+            .data
+            .join("sessions")
+            .join(&id)
+            .join("agents/historical");
+        std::fs::create_dir_all(child_dir.join("contexts")).unwrap();
+        std::fs::write(
+            child_dir.join("agent.json"),
+            serde_json::to_vec(&child).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(child_dir.join("contexts/0001.jsonl"), "").unwrap();
+        let session = Session::resume(store.clone(), &id, Default::default()).unwrap();
+        let mut events = session.subscribe();
+        let (tx, mut frames) = tokio::sync::mpsc::unbounded_channel();
+        let out = Out::new(tx);
+        let mut view = View::default();
+        session
+            .steer("historical", "change the old decision")
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                let refusal = matches!(&event, EngineEvent::AgentEvent { event, .. }
+                    if matches!(event.as_ref(), EngineEvent::Error { .. }));
+                view.child(&out, &id, None, event);
+                if refusal {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let mut visible = false;
+        while let Ok(frame) = frames.try_recv() {
+            let frame: Value = serde_json::from_str(&frame).unwrap();
+            let update = &frame["params"]["update"];
+            if update["sessionUpdate"] == "agent_message_chunk" {
+                visible |= update["content"]["text"].as_str().is_some_and(|text| {
+                    text.contains("Could not start historical's next turn")
+                        && text.contains("still queued")
+                });
+            }
+        }
+        assert!(
+            visible,
+            "a refusal for a loaded child must reach the client"
+        );
+        assert_eq!(session.queued_messages("historical").len(), 1);
+        session.shutdown().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn early_review_and_approval_wait_for_their_tool_start() {

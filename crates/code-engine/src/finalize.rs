@@ -78,10 +78,23 @@ impl Control {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            let pending = self.runtime.children_pending(agent);
+            // Detached mail is owned by the user at runtime, but belongs to this
+            // subtree for finalize only. Ordinary parent waits retain ownership rules.
+            let children = {
+                let j = self.journal.lock().unwrap();
+                j.agents
+                    .values()
+                    .filter(|child| child.parent_id.as_deref() == Some(agent))
+                    .map(|child| child.agent_id.clone())
+                    .collect::<Vec<_>>()
+            };
+            let pending = self.runtime.children_pending(agent)
+                || children.iter().any(|id| !self.runtime.result_published(id));
             if !pending {
                 break;
             }
+            #[cfg(test)]
+            self.mail_pause(agent, "finalize-wait").await;
             tokio::select! {
                 _ = &mut changed => {},
                 _ = cancel.cancelled() => return Err(EngineError::cancelled()),
@@ -90,7 +103,7 @@ impl Control {
         self.scheduler.wake(agent);
         self.commit(agent, HistoryEvent::AgentFinalTurn)?;
         self.commit(agent, HistoryEvent::SystemReminder { text: format!(
-            "Your subtree is finalizing. All children have reported. This is your one final turn, with tools disabled. Write your final report to your parent now: completed work, child results, evidence, remaining work and blockers. Do not call tools.\n{}",
+            "Your subtree is finalizing. All child runs have finished. This is your one final turn, with tools disabled. Write your final report to your parent now: completed work, child results, evidence, remaining work and blockers. Do not call tools.\n{}",
             crate::progress::facts(self, agent),
         ) })?;
         Ok(())

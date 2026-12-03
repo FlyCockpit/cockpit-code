@@ -620,18 +620,56 @@ async fn a_root_permission_reaches_every_review_with_the_rule_for_root_alone() {
 
 #[tokio::test]
 async fn steering_a_finished_child_is_read_too() {
-    let s = Reviewed::new(Setup::default());
-    s.agent("child", "a");
-    {
-        let mut j = s.session.control.journal.lock().unwrap();
-        let mut agent = j.agents["child"].clone();
-        agent.status = "done".into();
-        j.update_agent(agent).unwrap();
-    }
+    // Mutant: finished steer records editable words before delivery or records twice.
+    let s = Reviewed::new(Setup {
+        main: r#"echo '{"type":"text","delta":"done"}'; echo '{"type":"done","stopReason":"end_turn"}'"#,
+        ..Default::default()
+    });
+    let state = s.session.state.lock().await;
+    let call = ToolCall {
+        id: "a".into(),
+        name: "task".into(),
+        complete: true,
+        arguments: json!({"agent":"explore","title":"child","prompt":"look"}),
+    };
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let result = crate::tree::execute(
+        &state,
+        &call,
+        &CancellationToken::new(),
+        Arc::new(CommitBarrier::default()),
+        &tx,
+        None,
+    )
+    .await
+    .unwrap();
+    let result: serde_json::Value = serde_json::from_str(&result).unwrap();
+    let child = result["agentId"].as_str().unwrap();
     s.answers(&[], &[1]);
-    s.session.steer("child", "never push again").unwrap();
+    s.session.steer(child, "never push again").unwrap();
+    assert!(s.session.approval_ledger().is_empty());
+    assert!(
+        s.session
+            .control
+            .journal
+            .lock()
+            .unwrap()
+            .user_words()
+            .is_empty()
+    );
+    drop(state);
+    until("queued message was not delivered", || {
+        s.session.queued_messages(child).is_empty()
+    })
+    .await;
     s.read_all().await;
-    assert_eq!(s.session.approval_ledger()[0].quote, "never push again");
+    let ledger = s.session.approval_ledger();
+    assert_eq!(ledger.len(), 1);
+    assert_eq!(ledger[0].quote, "never push again");
+    assert_eq!(
+        s.session.control.journal.lock().unwrap().user_words().len(),
+        1
+    );
     s.session.shutdown().await.unwrap();
 }
 

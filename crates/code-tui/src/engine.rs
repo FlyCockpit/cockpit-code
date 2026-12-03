@@ -168,6 +168,8 @@ pub struct Engine {
     model_selection: Option<std_mpsc::Receiver<Result<String, String>>>,
     /// Opting a switched-to session into private terminals failed.
     pub terminal_issue: Option<String>,
+    #[cfg(test)]
+    pub(crate) after_enqueue: Option<fn(&Session, &str)>,
 }
 
 impl Engine {
@@ -276,6 +278,8 @@ impl Engine {
                 retired: vec![],
                 deferred_model,
                 kept_model: None,
+                #[cfg(test)]
+                after_enqueue: None,
                 model_selection: None,
                 terminal_issue: terminal_issue
                     .map(|e| format!("private terminals unavailable: {}", e.message)),
@@ -1340,13 +1344,33 @@ impl Engine {
     }
     // ---- queued messages ---------------------------------------
 
-    pub fn queue_effect(&self, agent: &str, class: QueueClass) -> &'static str {
-        match class {
-            QueueClass::NextTurn if agent == "root" => "sent when the turn ends",
-            QueueClass::NextTurn => "sent with its next task",
-            QueueClass::Steer => "sent at the next boundary",
-            QueueClass::Interrupt => "stops the agent and sends now",
+    pub fn queue_effect(&self, agent: &str, class: QueueClass) -> String {
+        self.queue_effect_for(agent, class, false)
+    }
+    pub fn queue_retry_effect(&self, agent: &str, class: QueueClass) -> String {
+        self.queue_effect_for(agent, class, true)
+    }
+    fn queue_effect_for(&self, agent: &str, class: QueueClass, retry: bool) -> String {
+        let agents = self.session.agents();
+        let child = agents
+            .iter()
+            .find(|a| a.agent_id == agent && a.parent_id.is_some());
+        let status = child.map(|a| a.status.as_str());
+        let status = if matches!(status, Some("done" | "failed"))
+            && self.session.contract(agent).roadblock().is_some()
+        {
+            Some("roadblocked")
+        } else {
+            status
+        };
+        if !retry
+            && status != Some("killed")
+            && let Some(reason) = self.session.mail_refusal(agent)
+        {
+            let reason: String = reason.chars().take(100).collect();
+            return format!("not sent: {reason}; edit, delete or ask its parent");
         }
+        queue_effect(agent, status, class).into()
     }
     /// What root's `jobs wait` waits for, and how many seconds it may take.
     pub fn job_wait(&self) -> Option<(String, u64)> {
@@ -1367,6 +1391,10 @@ impl Engine {
             .session
             .queue_message(agent, text, class.config())
             .map_err(err)?;
+        #[cfg(test)]
+        if let Some(after) = self.after_enqueue.take() {
+            after(&self.session, agent);
+        }
         Ok(QueueOutcome::Held(id))
     }
     /// Editing removes the old entry; submitting creates a new ID at the tail.
@@ -1515,6 +1543,21 @@ fn lock_info(directories: &Directories, id: &str) -> Option<LockInfo> {
     })
 }
 
+fn queue_effect(agent: &str, status: Option<&str>, class: QueueClass) -> &'static str {
+    match status {
+        Some("done" | "failed") => return "starts its next turn",
+        Some("roadblocked") => return "sent when its parent continues it",
+        Some("killed") => return "not sent: it was stopped",
+        _ => {}
+    }
+    match class {
+        QueueClass::NextTurn if agent == "root" => "sent when the turn ends",
+        QueueClass::NextTurn => "sent when it finishes",
+        QueueClass::Steer => "sent at the next boundary",
+        QueueClass::Interrupt => "stops the agent and sends now",
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
@@ -1545,6 +1588,7 @@ pub(crate) mod test_support {
             kept_model: None,
             model_selection: None,
             terminal_issue: None,
+            after_enqueue: None,
         };
         engine.discovery_updated();
         (engine, rx)
@@ -1665,6 +1709,92 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queue_hints_describe_each_child_state() {
+        // Mutant: generic class hints promise delivery for a stopped or blocked child.
+        for class in [
+            QueueClass::NextTurn,
+            QueueClass::Steer,
+            QueueClass::Interrupt,
+        ] {
+            for status in ["done", "failed"] {
+                assert_eq!(
+                    queue_effect("child", Some(status), class),
+                    "starts its next turn"
+                );
+            }
+            assert_eq!(
+                queue_effect("child", Some("roadblocked"), class),
+                "sent when its parent continues it"
+            );
+            assert_eq!(
+                queue_effect("child", Some("killed"), class),
+                "not sent: it was stopped"
+            );
+        }
+        for status in ["running", "waiting", "compacting", "queued:context"] {
+            assert_eq!(
+                queue_effect("child", Some(status), QueueClass::NextTurn),
+                "sent when it finishes"
+            );
+        }
+        assert_eq!(
+            queue_effect("root", None, QueueClass::NextTurn),
+            "sent when the turn ends"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn permanent_mail_refusal_changes_the_queue_hint() {
+        // Mutant: the persistent queue hint ignores the engine's permanent refusal.
+        let (_dir, mut engine, _) = test_support::engine_with(Some(
+            r#"cat > /dev/null
+reason=end_turn
+if grep -q NESTED-CHILD "$1"; then
+ echo '{"type":"text","delta":"child done"}'
+elif grep -q PARENT-TASK "$1" && ! grep -q tool_result "$1"; then
+ reason=tool_use
+ echo '{"type":"tool_call","id":"x","name":"task","arguments":{"agent":"explore","title":"child","prompt":"NESTED-CHILD"}}'
+elif grep -q ROOT-START "$1" && ! grep -q tool_result "$1"; then
+ reason=tool_use
+ echo '{"type":"tool_call","id":"c","name":"task","arguments":{"agent":"explore","title":"parent","prompt":"PARENT-TASK","maxDescendants":1}}'
+else echo '{"type":"text","delta":"done"}'; fi
+ echo '{"type":"done","stopReason":"'"$reason"'"}'"#,
+        ));
+        engine.session.rename("refusal hints").unwrap();
+        let mut turn = engine.session.send("ROOT-START");
+        while turn.recv().await.is_some() {}
+        let id = engine
+            .agents()
+            .into_iter()
+            .find(|a| a.task == "NESTED-CHILD")
+            .unwrap()
+            .id;
+        engine
+            .queue_message(&id, "refused mail".into(), QueueClass::NextTurn)
+            .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            engine.session.wait_until_idle(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        for class in [
+            QueueClass::NextTurn,
+            QueueClass::Steer,
+            QueueClass::Interrupt,
+        ] {
+            let hint = engine.queue_effect(&id, class);
+            assert!(
+                hint.starts_with("not sent: ") && hint.contains("maxDescendants"),
+                "{hint}"
+            );
+            assert!(hint.contains("edit, delete or ask its parent"), "{hint}");
+        }
+        engine.close().await;
+    }
 
     #[tokio::test]
     async fn replay_leaves_finished_contexts_on_disk_and_reads_stable_pages() {

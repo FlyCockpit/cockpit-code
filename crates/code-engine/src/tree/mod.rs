@@ -12,6 +12,14 @@ pub(crate) struct Runtime {
     pub jobs: Mutex<HashMap<String, Arc<JobHandle>>>,
 }
 impl Runtime {
+    pub(crate) fn result_published(&self, id: &str) -> bool {
+        self.agents
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_none_or(|run| run.result.lock().unwrap().is_some())
+    }
+
     pub(crate) fn children_pending(&self, parent: &str) -> bool {
         self.agents
             .lock()
@@ -33,25 +41,57 @@ impl Runtime {
                 .any(|j| !j.completed.load(Ordering::Acquire))
     }
     pub(crate) fn cancel_all(&self) {
-        for job in self.jobs.lock().unwrap().values() {
+        // Revocation can wait for a commit that needs the journal/runtime. Never
+        // retain runtime locks while waiting for barriers or cancelling workers.
+        let jobs = self
+            .jobs
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        let children = self
+            .agents
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for job in jobs {
             job.barrier.revoke();
             job.cancel.cancel();
         }
-        for child in self.agents.lock().unwrap().values() {
+        for child in children {
             child.barrier.revoke();
             child.cancel.cancel();
         }
     }
 }
 struct AgentReservation<'a> {
-    control: &'a Control,
+    control: &'a Arc<Control>,
     id: String,
     armed: bool,
+    restore_status: Option<String>,
+    run: Option<Arc<AgentRun>>,
 }
 impl Drop for AgentReservation<'_> {
     fn drop(&mut self) {
         if self.armed {
-            let _ = self.control.agent_status(&self.id, "failed");
+            let status = self.restore_status.as_deref().unwrap_or("failed");
+            if let Some(run) = &self.run {
+                let _ = self
+                    .control
+                    .finish_agent_status(&self.id, status, &run.cancel);
+            } else {
+                let _ = self.control.agent_status(&self.id, status);
+            }
+            if let Some(run) = &self.run {
+                *run.result.lock().unwrap() =
+                    Some(Err(EngineError::bad("child preparation failed")));
+                run.done.notify_waiters();
+                self.control.changed.notify_waiters();
+            }
+            self.control.resume_for_mail(None);
         }
     }
 }
@@ -67,12 +107,34 @@ pub(crate) struct AgentRun {
     task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 impl AgentRun {
+    fn new(parent: String, cancel: &CancellationToken) -> Arc<Self> {
+        Arc::new(Self {
+            parent,
+            cancel: cancel.child_token(),
+            barrier: Arc::default(),
+            result: Mutex::new(None),
+            detached_for_question: AtomicBool::new(false),
+            done: tokio::sync::Notify::new(),
+            task: tokio::sync::Mutex::new(None),
+        })
+    }
     pub(crate) async fn join(&self) -> Result<(), EngineError> {
-        if let Some(task) = self.task.lock().await.take() {
-            task.await
-                .map_err(|e| EngineError::bad(format!("child runner failed: {e}")))?;
+        // Admission can publish a handle before spawning its task. Wait for either
+        // task installation or failed preparation, while still observing task panics.
+        loop {
+            let notified = self.done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(task) = self.task.lock().await.take() {
+                return task
+                    .await
+                    .map_err(|e| EngineError::bad(format!("child runner failed: {e}")));
+            }
+            if self.result.lock().unwrap().is_some() {
+                return Ok(());
+            }
+            notified.await;
         }
-        Ok(())
     }
     async fn wait(&self, cancel: &CancellationToken) -> Result<Value, EngineError> {
         loop {
@@ -682,11 +744,12 @@ async fn jobs(
         _ => Err(EngineError::bad("unknown jobs action")),
     }
 }
-/// A user's discussion input may resume a finished asker at any tree depth.
-pub(crate) async fn resume_discussion_child(
+/// Queued user mail may resume a finished child at any tree depth.
+pub(crate) const MAIL_OWNER: &str = "user";
+
+pub(crate) async fn resume_mail_child(
     state: &State,
     id: &str,
-    prompt: String,
     cancel: &CancellationToken,
 ) -> Result<(), EngineError> {
     let (parent, call_id) = {
@@ -695,7 +758,10 @@ pub(crate) async fn resume_discussion_child(
             .agents
             .get(id)
             .and_then(|a| a.parent_id.clone())
-            .ok_or_else(|| EngineError::bad("discussion child has no parent"))?;
+            .ok_or_else(|| EngineError::bad("mail recipient has no parent"))?;
+        if !j.agents.contains_key(&parent) {
+            return Err(EngineError::bad("mail recipient's parent is missing"));
+        }
         let call_id = j
             .histories
             .get(id)
@@ -715,7 +781,7 @@ pub(crate) async fn resume_discussion_child(
         .map(|n| n.saturating_sub(1));
     continue_child(
         &parent_state,
-        &json!({"continue":id,"prompt":prompt,"background":true}),
+        &json!({"continue":id,"prompt":"Read queued user messages.","background":true}),
         &call_id,
         cancel,
         remaining,
@@ -736,6 +802,59 @@ mod foreground_tests;
 #[cfg(test)]
 mod continue_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unpublished_child_cannot_reserve_mail_continuation() {
+        // Mutant: ignoring result publication admits mail before the old runner finishes.
+        let (temp, store) = crate::test_support::store(json!({}));
+        let session = Session::create(store, temp.path().into(), Default::default()).unwrap();
+        session
+            .control
+            .journal
+            .lock()
+            .unwrap()
+            .register(AgentRecord {
+                agent_id: "child".into(),
+                parent_id: Some("root".into()),
+                agent: "build".into(),
+                model: None,
+                status: "done".into(),
+                created_at: sessions::now(),
+                stable_prompt: String::new(),
+            })
+            .unwrap();
+        session.control.runtime.agents.lock().unwrap().insert(
+            "child".into(),
+            Arc::new(AgentRun {
+                parent: "root".into(),
+                cancel: CancellationToken::new(),
+                barrier: Arc::default(),
+                result: Mutex::new(None),
+                detached_for_question: AtomicBool::new(false),
+                done: tokio::sync::Notify::new(),
+                task: tokio::sync::Mutex::new(None),
+            }),
+        );
+        session
+            .queue_message("child", "unpublished", code_config::QueueClass::NextTurn)
+            .unwrap();
+        assert!(
+            !session
+                .control
+                .queue
+                .lock()
+                .unwrap()
+                .continuation_pending("child")
+        );
+        session
+            .control
+            .runtime
+            .agents
+            .lock()
+            .unwrap()
+            .remove("child");
+        session.shutdown().await.unwrap();
+    }
 
     #[test]
     fn task_continue_treats_absent_and_null_alike_and_rejects_other_values() {

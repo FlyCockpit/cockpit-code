@@ -1,9 +1,12 @@
 //! Root mailbox delivery, independent of the frontend's turn receiver.
 use crate::{Action, Control, Session, schema::EngineError};
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
 use tokio::time::{Duration, sleep};
 
 impl Control {
+    pub(crate) fn set_mail_taken(&self, taken: bool) {
+        self.root_mail_taken.store(taken, Ordering::Release);
+    }
     pub(crate) fn root_mail_pending(&self) -> bool {
         self.journal
             .lock()
@@ -11,7 +14,7 @@ impl Control {
             .mailbox
             .get("root")
             .is_some_and(|mail| mail.iter().any(|text| wants_turn(text)))
-            || self.mail_taken()
+            || self.root_mail_taken.load(Ordering::Acquire)
             || self.scope_service_needed("root")
     }
 }
@@ -84,6 +87,7 @@ impl Session {
                 cancelled || (inactive && self.control.journal.lock().unwrap().root_mail_suspended);
             if cancelled
                 || (inactive
+                    && !self.control.mail_pending()
                     && !self.control.runtime.has_unfinished()
                     && !self.has_pending_mail()
                     && !waiting)

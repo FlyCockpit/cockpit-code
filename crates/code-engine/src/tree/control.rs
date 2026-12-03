@@ -11,7 +11,7 @@ impl Control {
         if reason.trim().is_empty() {
             return Err(EngineError::bad("stop reason must not be empty"));
         }
-        let (target, parent, ids) = {
+        let (target, parent, ids, runs) = {
             let j = self.journal.lock().unwrap();
             let target = j.resolve_agent_id(target)?;
             if !crate::agents::descendant(&j, caller, &target) {
@@ -35,17 +35,24 @@ impl Control {
                 .filter(|id| *id == &target || crate::agents::descendant(&j, &target, id))
                 .cloned()
                 .collect::<Vec<_>>();
-            (target, parent, ids)
-        };
-        let runs = {
-            let runtime = self.runtime.agents.lock().unwrap();
-            ids.iter()
-                .filter_map(|id| runtime.get(id).cloned())
-                .collect::<Vec<_>>()
+            let runs = {
+                let runtime = self.runtime.agents.lock().unwrap();
+                ids.iter()
+                    .filter(|id| {
+                        !matches!(j.agents[*id].status.as_str(), "done" | "failed" | "killed")
+                    })
+                    .filter_map(|id| runtime.get(id).cloned())
+                    .collect::<Vec<_>>()
+            };
+            // Serialize stop intent with admission and the runner's terminal write.
+            // Revoke barriers only after releasing journal/runtime locks.
+            for run in &runs {
+                run.cancel.cancel();
+            }
+            (target, parent, ids, runs)
         };
         for run in &runs {
             run.barrier.revoke();
-            run.cancel.cancel();
         }
         for run in runs {
             run.join().await?;
@@ -87,38 +94,53 @@ impl Control {
         }
     }
     pub(crate) fn agent_status(&self, id: &str, status: &str) -> Result<(), EngineError> {
-        self.agent_status_question(id, status, None)
+        self.set_agent_status(id, status, None, None).map(|_| ())
     }
-    fn agent_status_question(
+    pub(crate) fn finish_agent_status(
+        &self,
+        id: &str,
+        status: &str,
+        cancel: &CancellationToken,
+    ) -> Result<String, EngineError> {
+        self.set_agent_status(id, status, None, Some(cancel))
+    }
+    fn set_agent_status(
         &self,
         id: &str,
         status: &str,
         question_id: Option<&str>,
-    ) -> Result<(), EngineError> {
-        let agent = {
+        cancel: Option<&CancellationToken>,
+    ) -> Result<String, EngineError> {
+        let (status, envelope) = {
             let mut j = self.journal.lock().unwrap();
+            let status = if cancel.is_some_and(CancellationToken::is_cancelled) {
+                "killed"
+            } else {
+                status
+            };
             let mut agent = j
                 .agents
                 .get(id)
                 .cloned()
                 .ok_or_else(|| EngineError::bad("agent not found"))?;
             if agent.status == status && question_id.is_none() {
-                return Ok(());
+                return Ok(status.into());
             }
             agent.status = status.into();
             j.update_agent(agent.clone())?;
-            agent
+            let envelope = j.append(id, HistoryEvent::AgentState { agent })?;
+            (status.to_owned(), envelope)
         };
-        self.commit(id, HistoryEvent::AgentState { agent })?;
+        self.emit(EngineEvent::Committed { envelope });
         self.emit(EngineEvent::AgentStatus {
             agent_id: id.into(),
-            status: status.into(),
+            status: status.clone(),
             breadcrumb: self.breadcrumb(id),
             question_id: question_id.map(str::to_owned),
         });
-        self.scope_owner_ended(id, status)?;
+        self.scope_owner_ended(id, &status)?;
         self.changed.notify_waiters();
-        Ok(())
+        Ok(status)
     }
     pub(crate) async fn wait_question(
         &self,
@@ -127,7 +149,7 @@ impl Control {
         cancel: &CancellationToken,
     ) -> Result<String, EngineError> {
         self.scheduler.park(asker);
-        self.agent_status_question(asker, "waiting", Some(id))?;
+        self.set_agent_status(asker, "waiting", Some(id), None)?;
         self.goal_clock
             .lock()
             .unwrap()

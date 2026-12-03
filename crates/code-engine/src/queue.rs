@@ -1,8 +1,9 @@
 //! Session-local frontend queue. Delivery is committed before an entry leaves the queue.
 use crate::{Control, Session, State, schema::*};
 use code_config::QueueClass;
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 use tokio::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -36,17 +37,353 @@ struct Entry {
     message: QueuedMessage,
     since: Instant,
 }
+// Session owns state access; Control only schedules this launch capability.
+type MailContinuation = Arc<
+    dyn Fn(String, CancellationToken) -> BoxFuture<'static, Result<(), EngineError>> + Send + Sync,
+>;
+/// A held compaction and an active model switch are mutually exclusive.
+#[derive(Default)]
+enum Compaction {
+    #[default]
+    Idle,
+    Held(QueuedCompaction),
+    Running(Option<String>),
+}
 #[derive(Default)]
 pub(crate) struct Queue {
+    resume: Option<MailContinuation>,
+    pending: BTreeSet<String>,
+    retry: BTreeSet<String>,
+    explicit_retry: BTreeSet<String>,
+    // Permanent refusals wait for enqueue/reclassify; finishes retry capacity only.
+    refused: std::collections::BTreeMap<String, String>,
+    #[cfg(test)]
+    pub(crate) fail_delivery: Option<usize>,
+    #[cfg(test)]
+    pub(crate) before_mail_commit: Option<(
+        usize,
+        tokio::sync::oneshot::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
+    #[cfg(test)]
+    finish_pauses: std::collections::HashMap<(String, &'static str), Arc<FinishPause>>,
     next: u64,
     entries: Vec<Entry>,
-    compaction: Option<QueuedCompaction>,
-    /// The model to switch to after the compaction that runs now.
-    switch: Option<String>,
-    /// A compaction took root mail that no turn has answered yet.
-    mail_taken: bool,
+    compaction: Compaction,
+}
+impl Queue {
+    fn push(
+        &mut self,
+        agent: &str,
+        text: String,
+        attachments: Vec<Attachment>,
+        class: QueueClass,
+    ) -> u64 {
+        self.next += 1;
+        let id = self.next;
+        self.entries.push(Entry {
+            message: QueuedMessage {
+                id,
+                agent: agent.into(),
+                text,
+                attachments,
+                class,
+            },
+            since: Instant::now(),
+        });
+        id
+    }
+    fn messages(&self, agent: &str) -> Vec<QueuedMessage> {
+        self.entries
+            .iter()
+            .filter(|e| e.message.agent == agent)
+            .map(|e| e.message.clone())
+            .collect()
+    }
+    fn reclassify(
+        &mut self,
+        id: u64,
+        class: QueueClass,
+        check: impl FnOnce(&str) -> Result<(), EngineError>,
+    ) -> Result<String, EngineError> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.message.id == id)
+            .ok_or_else(|| EngineError::bad("that message was already sent"))?;
+        check(&entry.message.agent)?;
+        // A promotion starts its wait when it first becomes steering.
+        if entry.message.class == QueueClass::NextTurn && class != QueueClass::NextTurn {
+            entry.since = Instant::now();
+        }
+        entry.message.class = class;
+        Ok(entry.message.agent.clone())
+    }
+    fn remove(&mut self, id: u64) -> Option<(QueuedMessage, usize)> {
+        let index = self.entries.iter().position(|e| e.message.id == id)?;
+        Some((self.entries.remove(index).message, index))
+    }
+    fn hold_compaction(
+        &mut self,
+        focus: Option<String>,
+        model: Option<String>,
+    ) -> Result<(), EngineError> {
+        match &mut self.compaction {
+            Compaction::Idle => {
+                self.compaction = Compaction::Held(QueuedCompaction { focus, model })
+            }
+            Compaction::Held(held) => {
+                held.focus = focus.or(held.focus.take());
+                held.model = model.or(held.model.take());
+            }
+            Compaction::Running(_) => {
+                return Err(EngineError::bad("a compaction is already running"));
+            }
+        }
+        Ok(())
+    }
+    fn pending_compaction(&self) -> Option<QueuedCompaction> {
+        match &self.compaction {
+            Compaction::Held(held) => Some(held.clone()),
+            _ => None,
+        }
+    }
+    fn switching_model(&self) -> Option<String> {
+        match &self.compaction {
+            Compaction::Running(model) => model.clone(),
+            _ => None,
+        }
+    }
+    fn switched_model(&mut self) {
+        if matches!(self.compaction, Compaction::Running(_)) {
+            self.compaction = Compaction::Idle;
+        }
+    }
+    fn bind(&mut self, resume: MailContinuation) {
+        assert!(
+            self.resume.is_none(),
+            "mail runner is bound once at session creation"
+        );
+        self.resume = Some(resume);
+    }
+    fn request_continuation(&mut self, id: &str) {
+        self.refused.remove(id);
+        if self.pending.contains(id) {
+            self.explicit_retry.insert(id.into());
+        }
+    }
+    /// Reserve each eligible recipient once; remember kicks during a pending attempt.
+    fn reserve_continuations(
+        &mut self,
+        only: Option<&str>,
+        ready: impl Fn(&str) -> bool,
+    ) -> Option<(MailContinuation, Vec<String>)> {
+        let resume = self.resume.clone()?;
+        let recipients: BTreeSet<_> = self
+            .entries
+            .iter()
+            .map(|e| e.message.agent.clone())
+            .filter(|id| {
+                only.is_none_or(|only| only == id) && !self.refused.contains_key(id) && ready(id)
+            })
+            .collect();
+        let mut reserved = Vec::new();
+        for id in recipients {
+            if self.pending.insert(id.clone()) {
+                reserved.push(id);
+            } else {
+                // A capacity-releasing finish must survive a racing refusal.
+                self.retry.insert(id);
+            }
+        }
+        Some((resume, reserved))
+    }
+    #[cfg(test)]
+    pub(crate) fn continuation_pending(&self, id: &str) -> bool {
+        self.pending.contains(id)
+    }
+    fn finish_continuation(&mut self, id: &str, refusal: Option<String>) -> bool {
+        self.pending.remove(id);
+        let explicit = self.explicit_retry.remove(id);
+        let retry = self.retry.remove(id);
+        let permanent = refusal.is_some();
+        if let Some(reason) = refusal.filter(|_| !explicit) {
+            self.refused.insert(id.into(), reason);
+        }
+        explicit || (!permanent && retry)
+    }
+    fn refusal(&self, id: &str) -> Option<String> {
+        self.refused.get(id).cloned()
+    }
+    fn refuse_delivery(&mut self, id: &str, error: &EngineError) {
+        // Automatic kicks cannot retry a failed delivery; explicit retries survive.
+        self.retry.remove(id);
+        if !self.explicit_retry.contains(id) {
+            self.refused.insert(id.into(), error.to_string());
+        }
+    }
+    pub(crate) fn admit_parent_continuation(&mut self, id: &str) {
+        self.request_continuation(id);
+    }
+    pub(crate) fn mail_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+    pub(crate) fn has_mail(&self, agent: &str, next_turn: bool) -> bool {
+        self.entries.iter().any(|e| {
+            e.message.agent == agent && (next_turn || e.message.class != QueueClass::NextTurn)
+        })
+    }
+    fn has_interrupt(&self, agent: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.message.agent == agent && e.message.class == QueueClass::Interrupt)
+    }
+    fn steering_since(&self, agent: &str) -> Option<Instant> {
+        self.entries
+            .iter()
+            .filter(|e| e.message.agent == agent && e.message.class == QueueClass::Steer)
+            .map(|e| e.since)
+            .min()
+    }
+    /// Commit each selected message before removing it; a failed commit leaves it held.
+    /// A zero-delivery startup refusal is latched before explicit actions can race it.
+    fn deliver(
+        &mut self,
+        agent: &str,
+        next_turn: bool,
+        mail_start: bool,
+        prepare: impl FnOnce() -> Result<(), EngineError>,
+        mut commit: impl FnMut(&QueuedMessage) -> Result<(), EngineError>,
+    ) -> (usize, usize, Result<bool, EngineError>) {
+        let total = self
+            .entries
+            .iter()
+            .filter(|e| {
+                e.message.agent == agent && (next_turn || e.message.class != QueueClass::NextTurn)
+            })
+            .count();
+        let mut delivered = 0;
+        let mut index = 0;
+        let result = (|| {
+            prepare()?;
+            while index < self.entries.len() {
+                let m = &self.entries[index].message;
+                if m.agent != agent || (!next_turn && m.class == QueueClass::NextTurn) {
+                    index += 1;
+                    continue;
+                }
+                #[cfg(test)]
+                if let Some(left) = &mut self.fail_delivery {
+                    if *left == 0 {
+                        self.fail_delivery = None;
+                        return Err(EngineError::bad("injected mail commit failure"));
+                    }
+                    *left -= 1;
+                }
+                #[cfg(test)]
+                if let Some((left, _, _)) = &mut self.before_mail_commit {
+                    if *left == 0 {
+                        let (_, entered, release) = self.before_mail_commit.take().unwrap();
+                        entered.send(()).unwrap();
+                        release.recv_timeout(Duration::from_secs(30)).unwrap();
+                    } else {
+                        *left -= 1;
+                    }
+                }
+                commit(m)?;
+                self.entries.remove(index);
+                delivered += 1;
+            }
+            Ok(delivered > 0)
+        })();
+        if mail_start
+            && delivered == 0
+            && let Err(error) = &result
+        {
+            self.refuse_delivery(agent, error);
+        }
+        (total, delivered, result)
+    }
+    /// Report a dropped compaction in the same critical section as its removal.
+    fn drop_compaction(&mut self, dropped: impl FnOnce(QueuedCompaction)) -> bool {
+        match std::mem::take(&mut self.compaction) {
+            Compaction::Held(held) => {
+                dropped(held);
+                true
+            }
+            other => {
+                self.compaction = other;
+                false
+            }
+        }
+    }
+    fn start_compaction(&mut self) -> Option<QueuedCompaction> {
+        match std::mem::take(&mut self.compaction) {
+            Compaction::Held(held) => {
+                self.compaction = Compaction::Running(held.model.clone());
+                Some(held)
+            }
+            other => {
+                self.compaction = other;
+                None
+            }
+        }
+    }
+    fn has_compaction(&self) -> bool {
+        matches!(self.compaction, Compaction::Held(_))
+    }
+    fn choose_model(
+        &mut self,
+        switch: bool,
+        commit: impl FnOnce() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        if switch && self.switching_model().is_none() {
+            return Ok(());
+        }
+        commit()?;
+        match &mut self.compaction {
+            Compaction::Held(held) => held.model = None,
+            Compaction::Running(model) => *model = None,
+            Compaction::Idle => {}
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    fn pause_finish(&mut self, id: &str, phase: &'static str) -> Arc<FinishPause> {
+        let pause = Arc::new(FinishPause::default());
+        self.finish_pauses.insert((id.into(), phase), pause.clone());
+        pause
+    }
+    #[cfg(test)]
+    fn take_finish_pause(&mut self, id: &str, phase: &'static str) -> Option<Arc<FinishPause>> {
+        self.finish_pauses.remove(&(id.into(), phase))
+    }
 }
 impl Session {
+    pub(crate) fn configure_mail(&self) {
+        let state = Arc::downgrade(&self.state);
+        self.control
+            .queue
+            .lock()
+            .unwrap()
+            .bind(Arc::new(move |id, cancel| {
+                let state = state.clone();
+                Box::pin(async move {
+                    let state = state
+                        .upgrade()
+                        .ok_or_else(|| EngineError::bad("session is gone"))?;
+                    let state = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(EngineError::cancelled()),
+                        state = state.lock() => state,
+                    };
+                    #[cfg(test)]
+                    state.control.mail_pause(&id, "admit").await;
+                    crate::tree::resume_mail_child(&state, &id, &cancel).await
+                })
+            }));
+    }
+
     pub fn queue_message(
         &self,
         agent: &str,
@@ -68,40 +405,37 @@ impl Session {
         if self.coordinator.lock().unwrap().closing {
             return Err(EngineError::bad("session is closing"));
         }
-        if !self
-            .control
-            .journal
-            .lock()
-            .unwrap()
-            .agents
-            .contains_key(agent)
-        {
-            return Err(EngineError::bad("agent not found"));
-        }
         if agent == "root" && class == QueueClass::Interrupt {
             self.control.pause_goal("user")?;
+        }
+        {
+            let j = self.control.journal.lock().unwrap();
+            let target = j
+                .agents
+                .get(agent)
+                .ok_or_else(|| EngineError::bad("agent not found"))?;
+            refuse_stopped(agent, &target.status)?;
         }
         let (text, attachments) = self.import_attachment_tags(text.into(), attachments)?;
         // The user wrote to the agent: what they allowed it for one time ends now,
         // not only when the message is delivered.
         self.control.user_prompted(agent, "")?;
         let mut queue = self.control.queue.lock().unwrap();
-        queue.next += 1;
-        let id = queue.next;
-        queue.entries.push(Entry {
-            message: QueuedMessage {
-                id,
-                agent: agent.into(),
-                text,
-                attachments,
-                class,
-            },
-            since: Instant::now(),
-        });
+        {
+            let j = self.control.journal.lock().unwrap();
+            let target = j
+                .agents
+                .get(agent)
+                .ok_or_else(|| EngineError::bad("agent not found"))?;
+            refuse_stopped(agent, &target.status)?;
+        }
+        let id = queue.push(agent, text, attachments, class);
+        queue.request_continuation(agent);
         drop(queue);
         if class != QueueClass::NextTurn {
             self.resume_discussion(agent);
         }
+        self.control.resume_for_mail(Some(agent));
         self.control.queue_changed();
         self.wake_queue_turn();
         Ok(id)
@@ -130,34 +464,29 @@ impl Session {
             .find(|(_, script)| script.as_ref().is_none_or(|run| !run.is_background()));
         current.map(|(wait, _)| JobWait::clone(wait))
     }
+    /// A permanent mail-start refusal, cleared by explicit retry or parent continuation.
+    pub fn mail_refusal(&self, agent: &str) -> Option<String> {
+        let agent = self
+            .resolve_agent_id(agent)
+            .unwrap_or_else(|_| agent.into());
+        self.control.queue.lock().unwrap().refusal(&agent)
+    }
     pub fn queued_messages(&self, agent: &str) -> Vec<QueuedMessage> {
         let agent = self
             .resolve_agent_id(agent)
             .unwrap_or_else(|_| agent.into());
-        self.control
-            .queue
-            .lock()
-            .unwrap()
-            .entries
-            .iter()
-            .filter(|e| e.message.agent == agent)
-            .map(|e| e.message.clone())
-            .collect()
+        self.control.queue.lock().unwrap().messages(&agent)
     }
     pub fn reclassify(&self, id: u64, class: QueueClass) -> Result<(), EngineError> {
         self.control.check_owner()?;
         let mut queue = self.control.queue.lock().unwrap();
-        let entry = queue
-            .entries
-            .iter_mut()
-            .find(|e| e.message.id == id)
-            .ok_or_else(|| EngineError::bad("that message was already sent"))?;
-        // A promotion starts its wait when it first becomes steering.
-        if entry.message.class == QueueClass::NextTurn && class != QueueClass::NextTurn {
-            entry.since = Instant::now();
-        }
-        entry.message.class = class;
-        let agent = entry.message.agent.clone();
+        let agent = queue.reclassify(id, class, |agent| {
+            if let Some(target) = self.control.journal.lock().unwrap().agents.get(agent) {
+                refuse_stopped(agent, &target.status)?;
+            }
+            Ok(())
+        })?;
+        queue.request_continuation(&agent);
         drop(queue);
         if agent == "root" && class == QueueClass::Interrupt {
             self.control.pause_goal("user")?;
@@ -165,6 +494,7 @@ impl Session {
         if class != QueueClass::NextTurn {
             self.resume_discussion(&agent);
         }
+        self.control.resume_for_mail(Some(&agent));
         self.control.queue_changed();
         self.wake_queue_turn();
         Ok(())
@@ -172,13 +502,12 @@ impl Session {
     pub fn unqueue(&self, id: u64) -> Result<Option<(QueuedMessage, usize)>, EngineError> {
         self.control.check_owner()?;
         let mut queue = self.control.queue.lock().unwrap();
-        let Some(index) = queue.entries.iter().position(|e| e.message.id == id) else {
-            return Ok(None);
-        };
-        let entry = queue.entries.remove(index);
+        let removed = queue.remove(id);
         drop(queue);
-        self.control.queue_changed();
-        Ok(Some((entry.message, index)))
+        if removed.is_some() {
+            self.control.queue_changed();
+        }
+        Ok(removed)
     }
     /// Compacts root, now if it is idle (`true`), else when its turn ends. A second call
     /// while one is queued replaces what it names.
@@ -201,19 +530,19 @@ impl Session {
                 return Err(EngineError::bad("a compaction is already running"));
             }
             let mut queue = self.control.queue.lock().unwrap();
-            let held = queue.compaction.get_or_insert_default();
-            held.focus = focus.or(held.focus.take());
-            held.model = model.or(held.model.take());
+            queue.hold_compaction(focus, model)?;
         }
         self.control.changed.notify_waiters();
         self.wake_queue_turn();
         // Under the queue's lock, so that it cannot be reported after its start.
         let queue = self.control.queue.lock().unwrap();
-        if let Some(compaction) = queue.compaction.clone() {
+        let compaction = queue.pending_compaction();
+        let started = compaction.is_none();
+        if let Some(compaction) = compaction {
             self.control
                 .emit(EngineEvent::CompactionQueued { compaction });
         }
-        Ok(queue.compaction.is_none())
+        Ok(started)
     }
     /// Drops the queued compaction; `false` without one.
     pub fn drop_compaction(&self) -> bool {
@@ -226,10 +555,11 @@ impl Session {
     }
     /// Ends a compaction's turn: applies the model switch that came with it.
     pub(crate) async fn finish_compaction(&self, done: bool, cancel: &CancellationToken) {
-        let Some(model) = self.control.queue.lock().unwrap().switch.clone() else {
-            return;
-        };
-        if done && !cancel.is_cancelled() {
+        let model = self.control.queue.lock().unwrap().switching_model();
+        if let Some(model) = model
+            && done
+            && !cancel.is_cancelled()
+        {
             let ready = tokio::select! {
                 ready = self.await_model(&model) => ready,
                 _ = cancel.cancelled() => Ok(()),
@@ -245,19 +575,95 @@ impl Session {
                 self.control.emit(EngineEvent::Error { error });
             }
         }
-        self.control.queue.lock().unwrap().switch = None;
+        self.control.queue.lock().unwrap().switched_model();
     }
 }
 impl Control {
+    /// Queue -> journal, then queue -> runtime. The runner publishes its result before this
+    /// check; enqueue and the final kick therefore cannot both miss the mail.
+    /// Scan all recipients so a freed child slot retries capacity refusals too.
+    pub(crate) fn resume_for_mail(self: &Arc<Self>, only: Option<&str>) {
+        let mut work = self.title_work.lock().unwrap();
+        if work.closing || work.cancel.is_cancelled() {
+            return;
+        }
+        let mut queue = self.queue.lock().unwrap();
+        let candidates = {
+            let j = self.journal.lock().unwrap();
+            j.agents
+                .values()
+                .filter(|agent| {
+                    agent.parent_id.is_some() && matches!(agent.status.as_str(), "done" | "failed")
+                })
+                .map(|agent| agent.agent_id.clone())
+                .collect::<BTreeSet<_>>()
+        };
+        let reserved = queue.reserve_continuations(only, |id| {
+            candidates.contains(id) && self.runtime.result_published(id)
+        });
+        let Some((resume, ready)) = reserved else {
+            return;
+        };
+        work.tasks.retain(|task| !task.is_finished());
+        for id in ready {
+            let resume = resume.clone();
+            let control = self.clone();
+            let cancel = work.cancel.child_token();
+            work.tasks.push(tokio::spawn(async move {
+                let result = resume(id.clone(), cancel.clone()).await;
+                #[cfg(test)]
+                control.mail_pause(&id, "attempted").await;
+                let refusal = result
+                    .as_ref()
+                    .err()
+                    .filter(|e| !e.retryable)
+                    .map(ToString::to_string);
+                let retry = control
+                    .queue
+                    .lock()
+                    .unwrap()
+                    .finish_continuation(&id, refusal);
+                control.queue_changed();
+                let succeeded = result.is_ok();
+                if let Err(error) = result
+                    && !retry
+                    && !cancel.is_cancelled()
+                {
+                    control.emit_for(&id, EngineEvent::Error { error: EngineError::bad(format!(
+                        "Could not start {id}'s next turn: {error}; the message is still queued"
+                    )) });
+                }
+                if succeeded || retry {
+                    // Also covers a very short run finishing before pending clears.
+                    control.resume_for_mail(Some(&id));
+                }
+            }));
+        }
+    }
+    pub(crate) fn refuse_mail(&self, id: &str, error: &EngineError) {
+        self.emit_for(
+            id,
+            EngineEvent::Error {
+                error: EngineError::bad(format!(
+                    "Could not start {id}'s next turn: {error}; the message is still queued"
+                )),
+            },
+        );
+        self.queue_changed();
+    }
+    pub(crate) fn mail_pending(&self) -> bool {
+        self.queue.lock().unwrap().mail_pending()
+    }
     pub(crate) fn compaction_queued(&self) -> bool {
-        self.queue.lock().unwrap().compaction.is_some()
+        self.queue.lock().unwrap().has_compaction()
     }
     pub(crate) fn drop_compaction(&self) -> bool {
         let mut queue = self.queue.lock().unwrap();
-        let Some(compaction) = queue.compaction.take() else {
+        if !queue
+            .drop_compaction(|compaction| self.emit(EngineEvent::CompactionDropped { compaction }))
+        {
             return false;
-        };
-        self.emit(EngineEvent::CompactionDropped { compaction });
+        }
         drop(queue);
         self.changed.notify_waiters();
         true
@@ -265,8 +671,7 @@ impl Control {
     /// Takes the queued compaction for the turn that starts now.
     fn start_compaction(&self) -> Option<QueuedCompaction> {
         let mut queue = self.queue.lock().unwrap();
-        let compaction = queue.compaction.take()?;
-        queue.switch = compaction.model.clone();
+        let compaction = queue.start_compaction()?;
         self.emit(EngineEvent::CompactionStarted {
             compaction: compaction.clone(),
         });
@@ -289,13 +694,6 @@ impl Control {
             || self.has_queued("root", true)
             || (goal && self.goal_state().is_some_and(|g| g.executing()))
     }
-    /// Root mail is in the history, but root has not answered it: it stays pending.
-    pub(crate) fn mail_taken(&self) -> bool {
-        self.queue.lock().unwrap().mail_taken
-    }
-    pub(crate) fn set_mail_taken(&self, taken: bool) {
-        self.queue.lock().unwrap().mail_taken = taken;
-    }
     /// Runs `commit` for a selected model; it replaces the switch a compaction would make.
     /// As that `switch` itself, only while nothing has replaced it.
     pub(crate) fn choose_model(
@@ -303,25 +701,14 @@ impl Control {
         switch: bool,
         commit: impl FnOnce() -> Result<(), EngineError>,
     ) -> Result<(), EngineError> {
-        let mut queue = self.queue.lock().unwrap();
-        if switch && queue.switch.is_none() {
-            return Ok(());
-        }
-        commit()?;
-        queue.switch = None;
-        if let Some(compaction) = &mut queue.compaction {
-            compaction.model = None;
-        }
-        Ok(())
+        self.queue.lock().unwrap().choose_model(switch, commit)
     }
     fn queue_changed(&self) {
         self.emit(EngineEvent::QueueChanged);
         self.changed.notify_waiters();
     }
     pub(crate) fn has_queued(&self, agent: &str, next_turn: bool) -> bool {
-        self.queue.lock().unwrap().entries.iter().any(|e| {
-            e.message.agent == agent && (next_turn || e.message.class != QueueClass::NextTurn)
-        })
+        self.queue.lock().unwrap().has_mail(agent, next_turn)
     }
     /// Waits for `agent`'s context slot. A message for it stops it yielding to its
     /// descendants for the rest of its run.
@@ -347,12 +734,7 @@ impl Control {
         }
     }
     pub(crate) fn has_interrupt(&self, agent: &str) -> bool {
-        self.queue
-            .lock()
-            .unwrap()
-            .entries
-            .iter()
-            .any(|e| e.message.agent == agent && e.message.class == QueueClass::Interrupt)
+        self.queue.lock().unwrap().has_interrupt(agent)
     }
     /// When, and why, a foreground run of `agent` moves to the background; `task` for a `task` call.
     pub(crate) fn background_deadline(
@@ -368,15 +750,7 @@ impl Control {
         if self.has_interrupt(agent) {
             return Some((Instant::now(), "interrupt"));
         }
-        let since = self
-            .queue
-            .lock()
-            .unwrap()
-            .entries
-            .iter()
-            .filter(|e| e.message.agent == agent && e.message.class == QueueClass::Steer)
-            .map(|e| e.since)
-            .min();
+        let since = self.queue.lock().unwrap().steering_since(agent);
         // Root has nothing of its own to finish while it waits for children.
         if task && agent == "root" && since.is_some() {
             return Some((Instant::now(), INTERRUPTED));
@@ -460,45 +834,108 @@ impl Control {
         }
         Ok(())
     }
-    /// `false`: root's next-turn messages wait, because a compaction goes first.
-    fn deliver_queue(self: &Arc<Self>, agent: &str, next_turn: bool) -> Result<bool, EngineError> {
+    /// Normal boundaries return readiness (root compaction goes first); mail startup
+    /// returns whether input was delivered, checking cancellation at each journal append.
+    fn deliver_queue(
+        self: &Arc<Self>,
+        agent: &str,
+        next_turn: bool,
+        cancel: Option<&CancellationToken>,
+        prepare: impl FnOnce() -> Result<(), EngineError>,
+    ) -> Result<bool, EngineError> {
         let mut queue = self.queue.lock().unwrap();
-        if agent == "root" && next_turn && queue.compaction.is_some() {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
             return Ok(false);
         }
-        let mut changed = false;
-        let mut index = 0;
-        while index < queue.entries.len() {
-            let m = &queue.entries[index].message;
-            if m.agent != agent || (!next_turn && m.class == QueueClass::NextTurn) {
-                index += 1;
-                continue;
-            }
-            if self.discussing(agent) {
-                self.commit(
-                    agent,
-                    HistoryEvent::DiscussionResumed {
-                        asker: agent.into(),
-                    },
-                )?;
-                self.changed.notify_waiters();
-            }
-            // User input is canonical at delivery, never while it is held/editable.
-            self.user_message(agent, m.text.clone(), m.attachments.clone())?;
-            self.emit(EngineEvent::QueuedMessageDelivered { message: m.clone() });
-            queue.entries.remove(index);
-            changed = true;
+        if agent == "root" && next_turn && queue.has_compaction() {
+            return Ok(false);
         }
+        let (total, delivered, result) =
+            queue.deliver(agent, next_turn, cancel.is_some(), prepare, |m| {
+                if self.discussing(agent) {
+                    self.commit(
+                        agent,
+                        HistoryEvent::DiscussionResumed {
+                            asker: agent.into(),
+                        },
+                    )?;
+                    self.changed.notify_waiters();
+                }
+                // User input is canonical at delivery, never while it is held/editable.
+                self.commit_typed_guarded(
+                    agent,
+                    HistoryEvent::User {
+                        text: m.text.clone(),
+                        attachments: m.attachments.clone(),
+                    },
+                    // As user_message: a message without typed words still counts as sent.
+                    Some(crate::user_words::typed(&m.text).unwrap_or_default()),
+                    cancel,
+                )?;
+                self.emit(EngineEvent::QueuedMessageDelivered { message: m.clone() });
+                Ok(())
+            });
+        let partial = cancel.is_some() && delivered > 0 && result.is_err();
         drop(queue);
-        if changed {
+        if delivered > 0 {
             self.queue_changed();
             self.user_spoke();
         }
-        Ok(true)
+        if partial {
+            self.emit_for(agent, EngineEvent::Error {
+                error: EngineError::bad(format!(
+                    "{agent}: {delivered} of {total} messages delivered: {}; the rest stay queued",
+                    result.unwrap_err()
+                )),
+            });
+            return Ok(true);
+        }
+        result.map(|changed| changed || cancel.is_none())
     }
 }
+fn refuse_stopped(agent: &str, status: &str) -> Result<(), EngineError> {
+    if status == "killed" {
+        return Err(EngineError::bad(format!(
+            "{agent} was stopped and cannot take messages; ask its parent to start a new task"
+        )));
+    }
+    Ok(())
+}
 impl State {
+    pub(crate) fn deliver_mail(&self, cancel: &CancellationToken) -> Result<bool, EngineError> {
+        self.control
+            .deliver_queue(&self.agent_id, true, Some(cancel), || {
+                self.pair_interrupted_calls()
+            })
+    }
     pub(crate) fn deliver_queue(&self, next_turn: bool) -> Result<bool, EngineError> {
-        self.control.deliver_queue(&self.agent_id, next_turn)
+        self.control
+            .deliver_queue(&self.agent_id, next_turn, None, || Ok(()))
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct FinishPause {
+    pub(crate) entered: tokio::sync::Notify,
+    pub(crate) release: tokio::sync::Notify,
+}
+#[cfg(test)]
+impl Control {
+    pub(crate) fn pause_mail_finish(&self, id: &str) -> Arc<FinishPause> {
+        self.pause_mail(id, "finish")
+    }
+    pub(crate) async fn mail_finish_pause(&self, id: &str) {
+        self.mail_pause(id, "finish").await;
+    }
+    pub(crate) fn pause_mail(&self, id: &str, phase: &'static str) -> Arc<FinishPause> {
+        self.queue.lock().unwrap().pause_finish(id, phase)
+    }
+    pub(crate) async fn mail_pause(&self, id: &str, phase: &'static str) {
+        let pause = self.queue.lock().unwrap().take_finish_pause(id, phase);
+        if let Some(pause) = pause {
+            pause.entered.notify_one();
+            pause.release.notified().await;
+        }
     }
 }

@@ -584,6 +584,7 @@ pub(crate) struct Journal {
     pub last_actions: BTreeMap<String, String>,
     pub last_tools: BTreeMap<String, String>,
     pub agent_reports: BTreeMap<String, String>,
+    latest_reports: BTreeMap<String, (u64, String)>,
     pub partial_reports: BTreeMap<String, String>,
     pub finalizing: BTreeSet<String>,
     pub growth_pending: BTreeMap<String, Vec<crate::reporting::GrowthNotice>>,
@@ -746,9 +747,30 @@ impl Journal {
     pub(crate) fn user_words(&self) -> &[crate::user_words::UserWords] {
         &self.user_words
     }
-    /// Keeps what the user typed, if `envelope` delivers any, and what it changes in
-    /// the approval ledger.
+    /// Latest task-job or agent report by durable event order (also rebuilt on replay).
+    pub(crate) fn latest_report(&self, id: &str) -> Option<&str> {
+        self.latest_reports
+            .get(id)
+            .map(|(_, report)| report.as_str())
+    }
+    /// Project report order and user words from newly committed or replayed events.
     fn heard(&mut self, envelope: &EventEnvelope) {
+        let report = match &envelope.event {
+            HistoryEvent::AgentReport { report, .. } => Some((envelope.agent_id.as_str(), report)),
+            HistoryEvent::JobUpdate { job } if job.kind == "task" => {
+                job.agent_id.as_deref().zip(job.report.as_ref())
+            }
+            _ => None,
+        };
+        if let Some((agent, report)) = report
+            && self
+                .latest_reports
+                .get(agent)
+                .is_none_or(|(sequence, _)| *sequence < envelope.sequence)
+        {
+            self.latest_reports
+                .insert(agent.into(), (envelope.sequence, report.clone()));
+        }
         if envelope.words.is_some() {
             // A fork keeps the session id of what it copied.
             let own = envelope.session_id == self.header.id;
@@ -849,6 +871,7 @@ impl Journal {
             last_actions: BTreeMap::new(),
             last_tools: BTreeMap::new(),
             agent_reports: BTreeMap::new(),
+            latest_reports: BTreeMap::new(),
             partial_reports: BTreeMap::new(),
             finalizing: BTreeSet::new(),
             growth_pending: BTreeMap::new(),
@@ -1005,6 +1028,7 @@ impl Journal {
                 last_actions: BTreeMap::new(),
                 last_tools: BTreeMap::new(),
                 agent_reports: BTreeMap::new(),
+                latest_reports: BTreeMap::new(),
                 partial_reports: BTreeMap::new(),
                 finalizing: BTreeSet::new(),
                 growth_pending: BTreeMap::new(),

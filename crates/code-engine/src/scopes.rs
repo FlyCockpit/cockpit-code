@@ -239,7 +239,7 @@ pub(crate) fn task_scope(
                     && !ancestor(j, parent, other)
                     && scope.paths.iter().any(|p| overlaps(p, path))
                 {
-                    return Err(EngineError::bad(format!(
+                    return Err(EngineError::unavailable(format!(
                         "scope {} overlaps active owner {other}; scope cannot be re-acquired",
                         path.display()
                     )));
@@ -250,7 +250,7 @@ pub(crate) fn task_scope(
                     && scope.exclusive
                     && scope.paths.iter().any(|p| overlaps(p, path))
                 {
-                    return Err(EngineError::bad(format!(
+                    return Err(EngineError::unavailable(format!(
                         "scope {} overlaps active sibling {other}",
                         path.display()
                     )));

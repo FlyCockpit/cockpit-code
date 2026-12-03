@@ -4,6 +4,8 @@ use super::*;
 use code_config::QueueClass;
 use std::{io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
 
+mod mail;
+
 const LIMIT: Duration = Duration::from_secs(30);
 const ADAPTER: &str = r#"cat > /dev/null
 for a in ROOT-START KID-A KID-B KID-C; do grep -q $a "$1" && break; done
@@ -967,11 +969,11 @@ async fn a_parent_cannot_speak_to_its_child_as_the_user() {
     .unwrap();
     let from_user = |child: &str| {
         let j = scene.session.control.journal.lock().unwrap();
-        let history = j.histories[child].iter();
-        let texts = history.filter_map(|event| match event {
-            HistoryEvent::Message { from, text, .. } if from == "user" => Some(text.clone()),
-            _ => None,
-        });
+        let texts = j
+            .user_words()
+            .iter()
+            .filter(|w| w.agent == child)
+            .map(|w| w.text.clone());
         texts.collect::<Vec<_>>()
     };
     let mut turn = scene.session.send("ROOT-START");

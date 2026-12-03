@@ -225,6 +225,8 @@ pub(super) async fn start_child(
         control: &state.control,
         id: id.clone(),
         armed: true,
+        restore_status: None,
+        run: None,
     };
     state.control.emit(EngineEvent::AgentStarted {
         agent: agent.clone(),
@@ -278,7 +280,8 @@ pub(super) async fn start_child(
             store,
             idle_seconds: None,
             context_decision: None,
-            steering: false,
+            input: ChildInput::Task,
+            run: None,
         },
         cancel,
     )
@@ -366,7 +369,7 @@ fn check_capacity(j: &Journal, parent: &str, snapshot: &ConfigStore) -> Result<(
     }
     let (children, total) = live_agents(j, parent);
     if children >= snapshot.config().subagents.max_concurrent_children {
-        return Err(EngineError::bad(
+        return Err(EngineError::unavailable(
             "maxConcurrentChildren reached; wait for an existing child",
         ));
     }
@@ -376,7 +379,7 @@ fn check_capacity(j: &Journal, parent: &str, snapshot: &ConfigStore) -> Result<(
         .max_total_agents
         .is_some_and(|n| total >= n)
     {
-        return Err(EngineError::bad("maxTotalAgents reached"));
+        return Err(EngineError::unavailable("maxTotalAgents reached"));
     }
     Ok(())
 }
@@ -386,8 +389,8 @@ pub(super) async fn continue_child(
     task_call_id: &str,
     cancel: &CancellationToken,
     remaining_depth: Option<usize>,
-    // The prompt is the user's, not the parent's. Never from tool arguments.
-    from_user: bool,
+    // Mail has no prompt of its own. Never selected by tool arguments.
+    from_mail: bool,
 ) -> Result<String, EngineError> {
     for key in ["agent", "model", "reasoningEffort", "cwd"] {
         if !args[key].is_null() {
@@ -408,51 +411,79 @@ pub(super) async fn continue_child(
         .map_err(|e| EngineError::bad(e.to_string()))?;
     let mut contract = state.control.contract(id);
     let before_resolution = contract.clone();
-    contract.apply_task(args)?;
-    for r in contract
-        .roadblocks
-        .iter_mut()
-        .filter(|r| r.resolution.is_none())
-    {
-        let note = args["override"].as_str().unwrap_or(&prompt);
-        if note.trim().is_empty() {
-            return Err(EngineError::bad("roadblock pivot/override requires a note"));
-        }
-        r.resolution = Some(
-            if args["override"].is_string() {
-                "override"
-            } else {
-                "pivot"
-            }
-            .into(),
-        );
-        r.note = Some(note.into());
-        r.updated = sessions::now();
-        if args["override"].is_string()
-            && let Some(id) = &r.criterion_id
+    if !from_mail {
+        contract.apply_task(args)?;
+        for r in contract
+            .roadblocks
+            .iter_mut()
+            .filter(|r| r.resolution.is_none())
         {
-            for c in contract
-                .acceptance
-                .iter_mut()
-                .chain(&mut contract.findings)
-                .chain(&mut contract.rejection)
-                .filter(|c| &c.id == id)
-            {
-                c.override_note = Some(note.into());
-                c.status = if c.status == "hit" {
-                    "withdrawn"
+            let note = args["override"].as_str().unwrap_or(&prompt);
+            if note.trim().is_empty() {
+                return Err(EngineError::bad("roadblock pivot/override requires a note"));
+            }
+            r.resolution = Some(
+                if args["override"].is_string() {
+                    "override"
                 } else {
-                    "met"
+                    "pivot"
                 }
-                .into();
-                c.evidence = note.into();
-                c.verification = "self-reported".into();
-                c.updated = sessions::now();
+                .into(),
+            );
+            r.note = Some(note.into());
+            r.updated = sessions::now();
+            if args["override"].is_string()
+                && let Some(id) = &r.criterion_id
+            {
+                for c in contract
+                    .acceptance
+                    .iter_mut()
+                    .chain(&mut contract.findings)
+                    .chain(&mut contract.rejection)
+                    .filter(|c| &c.id == id)
+                {
+                    c.override_note = Some(note.into());
+                    c.status = if c.status == "hit" {
+                        "withdrawn"
+                    } else {
+                        "met"
+                    }
+                    .into();
+                    c.evidence = note.into();
+                    c.verification = "self-reported".into();
+                    c.updated = sessions::now();
+                }
             }
         }
     }
     contract.validate()?;
-    let (agent, execution, checkpoint, idle) = {
+    let run = AgentRun::new(
+        if from_mail {
+            super::MAIL_OWNER.into()
+        } else {
+            state.agent_id.clone()
+        },
+        cancel,
+    );
+    let mut reservation = AgentReservation {
+        control: &state.control,
+        id: id.into(),
+        armed: false,
+        restore_status: None,
+        run: Some(run.clone()),
+    };
+    let (agent, execution, checkpoint, idle, previous_status) = {
+        // Serialize all continuation flips with mail readiness and edits/unqueues.
+        // This keeps the runtime snapshot current until the journal status check.
+        let mut mail = state.control.queue.lock().unwrap();
+        if cancel.is_cancelled() {
+            return Err(EngineError::cancelled());
+        }
+        if from_mail && !mail.has_mail(id, true) {
+            return Ok(String::new());
+        }
+        // Check runtime before journal, while queue still serializes mail admission.
+        let result_published = state.control.runtime.result_published(id);
         let mut j = state.control.journal.lock().unwrap();
         let mut agent = j
             .agents
@@ -464,23 +495,33 @@ pub(super) async fn continue_child(
                 "only the creating parent may continue a child",
             ));
         }
-        if !matches!(agent.status.as_str(), "done" | "failed" | "roadblocked") {
+        if from_mail
+            && (matches!(agent.status.as_str(), "running" | "waiting" | "compacting")
+                || agent.status.starts_with("queued"))
+        {
+            return Ok(String::new());
+        }
+        if !(matches!(agent.status.as_str(), "done" | "failed")
+            || (!from_mail && agent.status == "roadblocked"))
+        {
             return Err(EngineError::bad(
                 "only done, failed or roadblocked children can continue; use message to steer a running child; killed children cannot continue",
             ));
         }
+        if from_mail && j.contracts.get(id).is_some_and(|c| c.roadblock().is_some()) {
+            return Err(EngineError::bad(
+                "child has an unresolved roadblock; its parent must continue it",
+            ));
+        }
+        if from_mail && j.finalizing.contains(id) {
+            return Err(EngineError::bad(
+                "this child is finalizing; continuations are disabled",
+            ));
+        }
         check_capacity(&j, &state.agent_id, &state.store)?;
         // Status can become terminal just before the runner publishes its result.
-        if state
-            .control
-            .runtime
-            .agents
-            .lock()
-            .unwrap()
-            .get(id)
-            .is_some_and(|a| a.result.lock().unwrap().is_none())
-        {
-            return Err(EngineError::bad(
+        if !result_published {
+            return Err(EngineError::unavailable(
                 "child is still finishing; retry at the next boundary",
             ));
         }
@@ -500,7 +541,9 @@ pub(super) async fn continue_child(
             ));
         }
         execution.remaining_depth = remaining_depth;
-        execution.task = prompt.clone();
+        if !from_mail {
+            execution.task = prompt.clone();
+        }
         execution.background = args["background"] == true;
         let idle = j
             .agent_updated
@@ -514,7 +557,21 @@ pub(super) async fn continue_child(
             })
             .unwrap_or(0.0);
         let scope = crate::scopes::task_scope(&j, &state.agent_id, id, &execution.cwd, args)?;
-        agent.status = "running".into();
+        if from_mail && agent.model.is_none() {
+            return Err(EngineError::bad("child model missing"));
+        }
+        let previous_status = std::mem::replace(&mut agent.status, "running".into());
+        reservation.restore_status = from_mail.then(|| previous_status.clone());
+        reservation.armed = true;
+        // Stop/finalize readers acquire journal before runtime. Publish the new
+        // handle while journal hides the flip; cleanup also covers journal errors.
+        state
+            .control
+            .runtime
+            .agents
+            .lock()
+            .unwrap()
+            .insert(id.into(), run.clone());
         j.update_agent(agent.clone())?;
         let envelope = j.append(
             id,
@@ -527,26 +584,34 @@ pub(super) async fn continue_child(
         state.control.emit(EngineEvent::Committed { envelope });
         let envelope = j.append(id, HistoryEvent::AgentScope { scope })?;
         state.control.emit(EngineEvent::Committed { envelope });
-        (agent, execution, j.requests.get(id).cloned(), idle)
+        if !from_mail {
+            mail.admit_parent_continuation(id);
+        }
+        (
+            agent,
+            execution,
+            j.requests.get(id).cloned(),
+            idle,
+            previous_status,
+        )
     };
-    let mut reservation = AgentReservation {
-        control: &state.control,
-        id: id.into(),
-        armed: true,
-    };
+    #[cfg(test)]
+    state.control.mail_pause(id, "admitted").await;
     state.control.emit(EngineEvent::AgentStarted {
         agent: agent.clone(),
         execution: execution.clone(),
         breadcrumb: state.control.breadcrumb(id),
         task_call_id: Some(task_call_id.into()),
     });
-    state.control.save_contract(id, contract.clone())?;
-    state.control.record_contract_resolutions(
-        &state.agent_id,
-        id,
-        &before_resolution,
-        &contract,
-    )?;
+    if !from_mail {
+        state.control.save_contract(id, contract.clone())?;
+        state.control.record_contract_resolutions(
+            &state.agent_id,
+            id,
+            &before_resolution,
+            &contract,
+        )?;
+    }
     if let Some(paths) = args.get("subscribe") {
         let paths: Vec<PathBuf> =
             serde_json::from_value(paths.clone()).map_err(|e| EngineError::bad(e.to_string()))?;
@@ -602,9 +667,14 @@ pub(super) async fn continue_child(
             execution,
             checkpoint,
             store,
+            run: Some(run),
             idle_seconds: Some(idle),
             context_decision: Some((if fresh { "fresh" } else { "resume" }.into(), reason)),
-            steering: from_user,
+            input: if from_mail {
+                ChildInput::Mail(previous_status)
+            } else {
+                ChildInput::Task
+            },
         },
         cancel,
     )
@@ -675,9 +745,14 @@ fn seed_cold_context(
     }
     Ok(())
 }
+enum ChildInput {
+    Task,
+    Mail(String),
+}
 struct ChildLaunch {
+    run: Option<Arc<AgentRun>>,
     context_decision: Option<(String, String)>,
-    steering: bool,
+    input: ChildInput,
     prompt: String,
     agent: AgentRecord,
     execution: AgentExecution,
@@ -691,7 +766,8 @@ async fn launch_child(
     cancel: &CancellationToken,
 ) -> Result<String, EngineError> {
     let ChildLaunch {
-        steering,
+        run: reserved_run,
+        input,
         prompt,
         agent,
         execution,
@@ -706,6 +782,11 @@ async fn launch_child(
         control: &state.control,
         id: id.clone(),
         armed: true,
+        run: reserved_run.clone(),
+        restore_status: match &input {
+            ChildInput::Mail(status) => Some(status.clone()),
+            ChildInput::Task => None,
+        },
     };
     let model_id = agent
         .model
@@ -714,18 +795,22 @@ async fn launch_child(
     let cwd = execution.cwd.clone();
     let remaining = execution.remaining_depth;
     let background = execution.background;
-    state.tools.launched_child(&id);
-    let token = cancel.child_token();
-    let barrier = Arc::new(CommitBarrier::default());
-    let child = Arc::new(AgentRun {
-        parent: state.agent_id.clone(),
-        cancel: token.clone(),
-        barrier: barrier.clone(),
-        result: Mutex::new(None),
-        detached_for_question: AtomicBool::new(false),
-        done: tokio::sync::Notify::new(),
-        task: tokio::sync::Mutex::new(None),
+    let mail = matches!(input, ChildInput::Mail(_));
+    if !mail {
+        state.tools.launched_child(&id);
+    }
+    let child = reserved_run.unwrap_or_else(|| {
+        AgentRun::new(
+            if mail {
+                super::MAIL_OWNER.into()
+            } else {
+                state.agent_id.clone()
+            },
+            cancel,
+        )
     });
+    let token = child.cancel.clone();
+    let barrier = child.barrier.clone();
     let control = state.control.clone();
     let fresh = context_decision
         .as_ref()
@@ -784,7 +869,7 @@ async fn launch_child(
     };
     // Finish fallible setup before publishing a job or an unfinished runtime child.
     let target = scheduler::Target::model(&child_state.model()?);
-    let job = if background {
+    let job = if background && !mail {
         Some(state.control.start_job(
             &state.agent_id,
             "task",
@@ -797,14 +882,18 @@ async fn launch_child(
         None
     };
     let finished = CancellationToken::new();
-    state.tools.launched_run(finished.clone());
+    if !mail {
+        state.tools.launched_run(finished.clone());
+    }
+    // New children are registered here; continuations already published this handle.
     state
         .control
         .runtime
         .agents
         .lock()
         .unwrap()
-        .insert(id.clone(), child.clone());
+        .entry(id.clone())
+        .or_insert_with(|| child.clone());
     let job_id = job.as_ref().map(|j| j.id.clone());
     child_state.job_id = job_id.clone();
     let turn = Uuid::new_v4().to_string();
@@ -821,7 +910,6 @@ async fn launch_child(
         .scheduler
         .register(id.clone(), id.clone(), target, Some(&state.agent_id));
     let task = tokio::spawn(async move {
-        let _slot = slot;
         let (tx, mut rx) = mpsc::unbounded_channel();
         let relay_control = control.clone();
         let relay_id = run_id.clone();
@@ -830,24 +918,48 @@ async fn launch_child(
                 relay_control.emit_for(&relay_id, event);
             }
         });
-        let input = if steering {
-            let _ = control.commit(
-                &run_id,
-                HistoryEvent::Message {
-                    from: "user".into(),
-                    to: run_id.clone(),
-                    text: prompt.clone(),
-                },
-            );
-            control.emit(EngineEvent::AgentMessage {
-                from: "user".into(),
-                to: run_id.clone(),
-                text: prompt,
-                breadcrumb: control.breadcrumb(&run_id),
-            });
-            None
+        #[cfg(test)]
+        if mail {
+            control.mail_pause(&run_id, "started").await;
+        }
+        let delivery = if mail {
+            child_state.deliver_mail(&token)
         } else {
-            Some((prompt, vec![]))
+            Ok(true)
+        };
+        if let ChildInput::Mail(previous_status) = &input
+            && !matches!(delivery, Ok(true))
+            && !token.is_cancelled()
+        {
+            // Empty input and failed delivery preserve the previous report. A
+            // delivery failure is permanent until an explicit user action.
+            if let Err(error) = &delivery {
+                #[cfg(test)]
+                control.mail_pause(&run_id, "delivery-failed").await;
+                control.refuse_mail(&run_id, error);
+            }
+            #[cfg(test)]
+            control.mail_pause(&run_id, "terminal").await;
+            let status = control
+                .finish_agent_status(&run_id, previous_status, &token)
+                .unwrap_or_else(|_| previous_status.clone());
+            if status != "killed" {
+                control.journal.lock().unwrap().activities.remove(&run_id);
+                drop(tx);
+                let _ = relay.await;
+                drop(slot);
+                *run_handle.result.lock().unwrap() =
+                    Some(Ok(json!({"agentId":run_id,"status":status})));
+                finished.cancel();
+                control.resume_for_mail(None);
+                run_handle.done.notify_waiters();
+                control.changed.notify_waiters();
+                return;
+            }
+        }
+        let input = match input {
+            ChildInput::Task => Some((prompt, vec![])),
+            ChildInput::Mail(_) => None,
         };
         let contract = control.contract(&run_id);
         if contract.criteria().next().is_some() || contract.roadblock().is_some() {
@@ -861,7 +973,11 @@ async fn launch_child(
                 },
             );
         }
-        let mut result = run(&mut child_state, input, &tx, &token, barrier.clone()).await;
+        let mut result = match delivery {
+            Ok(_) if token.is_cancelled() => Err(EngineError::cancelled()),
+            Ok(_) => run(&mut child_state, input, &tx, &token, barrier.clone()).await,
+            Err(error) => Err(error),
+        };
         if result.is_ok()
             && !control.is_finalizing(&run_id)
             && control.contract(&run_id).review
@@ -967,6 +1083,11 @@ async fn launch_child(
         } else {
             "failed"
         };
+        #[cfg(test)]
+        control.mail_pause(&run_id, "terminal").await;
+        let status = control
+            .finish_agent_status(&run_id, status, &token)
+            .unwrap_or_else(|_| status.into());
         let mut report = match &result {
             Err(e) => format!("Error: {e}"),
             Ok(_) => final_text,
@@ -999,19 +1120,21 @@ async fn launch_child(
         if control.is_finalizing(&run_id) {
             let _ = control.commit(&run_id, HistoryEvent::AgentFinalized);
         }
-        let _ = control.agent_status(&run_id, status);
         control.journal.lock().unwrap().activities.remove(&run_id);
         control.emit(EngineEvent::AgentFinished {
             agent_id: run_id.clone(),
-            status: status.into(),
+            status: status.clone(),
             report: report.clone(),
             transcript: transcript.clone(),
             breadcrumb: control.breadcrumb(&run_id),
         });
         if let Some(job) = job {
             let _ = job.append(report.as_bytes());
-            let _ = control.finish_job(&job.id, status, report.clone(), Some(transcript.clone()));
+            let _ = control.finish_job(&job.id, &status, report.clone(), Some(transcript.clone()));
         }
+        #[cfg(test)]
+        control.mail_finish_pause(&run_id).await;
+        drop(slot);
         let detached = {
             let mut result = run_handle.result.lock().unwrap();
             *result = Some(Ok(
@@ -1021,6 +1144,9 @@ async fn launch_child(
             finished.cancel();
             run_handle.detached_for_question.load(Ordering::Acquire)
         };
+        #[cfg(test)]
+        control.mail_pause(&run_id, "published").await;
+        control.resume_for_mail(None);
         if detached {
             let _ = control.message(
                 &run_id,
@@ -1032,7 +1158,11 @@ async fn launch_child(
         control.changed.notify_waiters();
     });
     *child.task.lock().await = Some(task);
+    child.done.notify_waiters();
     reservation.armed = false;
+    if mail {
+        return Ok(String::new());
+    }
     if let Some(job_id) = job_id {
         return Ok(
             json!({"agentId":id,"jobId":job_id,"status":"running","idleSeconds":idle_seconds,"context":context_decision.as_ref().map(|c| &c.0),"contextReason":context_decision.as_ref().map(|c| &c.1)})
@@ -1093,7 +1223,8 @@ mod tests {
                 let result = launch_child(
                     &*session.state.lock().await,
                     ChildLaunch {
-                        steering: false,
+                        input: ChildInput::Task,
+                        run: None,
                         prompt: "task".into(),
                         agent,
                         execution,

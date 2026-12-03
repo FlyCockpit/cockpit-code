@@ -174,6 +174,8 @@ pub(crate) struct Control {
     chat_io: Mutex<()>,
     exclusive_policy: Arc<Mutex<Option<Exclusive>>>,
     queue: Mutex<queue::Queue>,
+    /// Root mailbox content already in history that still needs an answering turn.
+    root_mail_taken: AtomicBool,
     mail_since: Mutex<HashMap<String, tokio::time::Instant>>,
     /// Root's waits, with the foreground script they run in, if any.
     job_waits: Mutex<queue::JobWaits>,
@@ -494,8 +496,17 @@ impl Control {
     fn commit_typed(
         &self,
         agent: &str,
+        event: HistoryEvent,
+        words: Option<String>,
+    ) -> Result<EventEnvelope, EngineError> {
+        self.commit_typed_guarded(agent, event, words, None)
+    }
+    fn commit_typed_guarded(
+        &self,
+        agent: &str,
         mut event: HistoryEvent,
         words: Option<String>,
+        cancel: Option<&CancellationToken>,
     ) -> Result<EventEnvelope, EngineError> {
         if let HistoryEvent::SystemReminder { text } = &mut event {
             // Source-bearing notices stay byte-faithful; rewrite pure harness prose only.
@@ -516,11 +527,14 @@ impl Control {
         if let HistoryEvent::User { text, .. } = &mut event {
             text.push_str(&self.context_tag(agent, text));
         }
-        let result = self
-            .journal
-            .lock()
-            .unwrap()
-            .append_typed(agent, event, words);
+        let result = {
+            let mut journal = self.journal.lock().unwrap();
+            // Mail startup and stop serialize each User append on this lock.
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(EngineError::cancelled());
+            }
+            journal.append_typed(agent, event, words)
+        };
         self.committed(agent, result)
     }
     /// What follows an event's append to the journal, with no journal lock held.
@@ -917,6 +931,7 @@ impl Session {
             fork_busy: Mutex::default(),
             chat_io: Mutex::default(),
             queue: Mutex::default(),
+            root_mail_taken: AtomicBool::new(false),
             mail_since: Mutex::default(),
             job_waits: Mutex::default(),
             foreground: Mutex::default(),
@@ -994,6 +1009,7 @@ impl Session {
             config,
             gate,
         };
+        session.configure_mail();
         session.watch_mail_turns();
         session.refresh_discovery();
         if let Some(id) = &safety {
@@ -1411,6 +1427,7 @@ impl Session {
         if !self.control.terminals.user.lock().unwrap().is_empty()
             || !work.jobs.is_empty()
             || !work.children.is_empty()
+            || self.control.mail_pending()
             || self.control.runtime.has_unfinished()
             || self.control.mcp.has_connections()
             || self.control.lsp.has_connections()
@@ -1684,6 +1701,7 @@ async fn shutdown_tree(
         notified.await;
     }
     control.finish_owned("root").await;
+    control.finish_owned(tree::MAIL_OWNER).await;
     control.abort_user_terminals().await;
     let terminal_workers = std::mem::take(&mut control.terminals.work.lock().unwrap().tasks);
     for worker in terminal_workers {
@@ -1700,6 +1718,7 @@ async fn shutdown_tree(
     }
     // Discussion continuations may have registered a child while cancellation began.
     control.finish_owned("root").await;
+    control.finish_owned(tree::MAIL_OWNER).await;
     control.mcp.shutdown().await;
     control.lsp.shutdown().await;
     control.script_values.lock().unwrap().clear();
