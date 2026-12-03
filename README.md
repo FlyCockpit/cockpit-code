@@ -225,7 +225,7 @@ Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for
 
 ## Security
 
-Report vulnerabilities through [GitHub private vulnerability reporting](https://github.com/FlyCockpit/cockpit-code/security/advisories/new), not in public issues. See [SECURITY.md](SECURITY.md) for scope and supported versions.
+Report vulnerabilities privately through [GitHub private vulnerability reporting](https://github.com/FlyCockpit/cockpit-code/security/advisories/new) or by email to [security@flycockpit.app](mailto:security@flycockpit.app), not in public issues. See [SECURITY.md](SECURITY.md) for scope and supported versions.
 
 Cockpit Code does not sandbox the agent: the permission modes decide when to ask you, but tools run with your user's privileges, so run it inside a container or VM of your own when you need isolation.
 

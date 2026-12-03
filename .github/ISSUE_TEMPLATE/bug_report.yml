@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting a bug. Do not report security problems here; use private vulnerability reporting (see SECURITY.md).
+        Thanks for reporting a bug. Do not report security problems here; use GitHub private vulnerability reporting or email security@flycockpit.app (see SECURITY.md).
         Never paste API keys, tokens, secrets or private session content into an issue.
   - type: textarea
     id: summary
