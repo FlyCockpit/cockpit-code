@@ -53,59 +53,159 @@ pub fn wrap_lines_with_joins(
     let mut out = Vec::with_capacity(lines.len());
     for line in lines {
         let style = line.style;
-        let mut remaining = line.spans;
+        let avail = width.saturating_sub(pw).max(1);
+        // ASCII measures the same as a string and per glyph.
+        let ascii = line.spans.iter().all(|s| s.content.is_ascii());
+        if ascii && line.spans.iter().map(|s| s.content.width()).sum::<usize>() <= avail {
+            let mut spans = prefix.to_vec();
+            spans.extend(line.spans);
+            out.push((Line::from(spans).style(style), false));
+            continue;
+        }
+        // Measure the line once and walk it: re-slicing the remaining spans
+        // for every row made a long paragraph quadratic.
+        let flat = Flat::new(&line.spans);
+        if flat.fits(0, avail) {
+            let mut spans = prefix.to_vec();
+            spans.extend(line.spans);
+            out.push((Line::from(spans).style(style), false));
+            continue;
+        }
+        let mut start = Some(0);
         let mut first = true;
         let mut space_before = false;
-        loop {
+        while let Some(at) = start {
             let (pre, w) = if first {
                 (prefix, pw)
             } else {
                 (cont_prefix, cw)
             };
-            let avail = width.saturating_sub(w).max(1);
-            let (head, tail) = slice_spans_at_width(remaining, avail);
-            let next_space = head
-                .iter()
-                .rev()
-                .flat_map(|s| s.content.chars().rev())
-                .next()
-                .is_some_and(char::is_whitespace)
-                || tail
-                    .as_ref()
-                    .and_then(|t| t.iter().flat_map(|s| s.content.chars()).next())
-                    .is_some_and(char::is_whitespace);
+            let (row, space_after, next) = flat.row(at, width.saturating_sub(w).max(1), first);
             let mut spans = pre.to_vec();
-            spans.extend(head);
+            spans.extend(row);
             out.push((Line::from(spans).style(style), space_before));
             first = false;
-            space_before = next_space;
-            match tail {
-                Some(t) => remaining = trim_leading_space(t),
-                None => break,
-            }
+            space_before = space_after;
+            start = next;
         }
     }
     out
 }
 
-fn trim_leading_space(mut spans: Vec<Span<'static>>) -> Vec<Span<'static>> {
-    if let Some(first) = spans.first_mut() {
-        let trimmed = first.content.trim_start_matches(' ');
-        if trimmed.len() != first.content.len() && !trimmed.is_empty() {
-            first.content = trimmed.to_string().into();
-        }
-    }
-    spans
+type Glyph = (String, Vec<(char, Style)>);
+
+/// A line measured once: its glyphs, where each starts among the scalars,
+/// suffix widths, and which spaces a continuation row would trim.
+struct Flat {
+    glyphs: Vec<Glyph>,
+    /// The first scalar of each glyph, plus the scalar count at the end.
+    starts: Vec<usize>,
+    /// A non-space scalar follows (or is) this one in its style run.
+    run_has_text: Vec<bool>,
+    /// The summed glyph widths from each glyph to the end.
+    suffix: Vec<usize>,
 }
 
-pub fn slice_spans_at_width(
-    spans: Vec<Span<'static>>,
-    max_width: usize,
-) -> (Vec<Span<'static>>, Option<Vec<Span<'static>>>) {
-    let total: usize = spans.iter().map(|span| span.content.width()).sum();
-    if total <= max_width || max_width == 0 {
-        return (spans, None);
+impl Flat {
+    fn new(spans: &[Span<'static>]) -> Self {
+        let glyphs = flatten(spans);
+        let mut starts = Vec::with_capacity(glyphs.len() + 1);
+        let mut scalars = Vec::new();
+        for (_, styled) in &glyphs {
+            starts.push(scalars.len());
+            scalars.extend_from_slice(styled);
+        }
+        starts.push(scalars.len());
+        let mut run_has_text = vec![false; scalars.len()];
+        for i in (0..scalars.len()).rev() {
+            let (ch, style) = scalars[i];
+            run_has_text[i] = ch != ' '
+                || scalars
+                    .get(i + 1)
+                    .is_some_and(|&(_, next)| next == style && run_has_text[i + 1]);
+        }
+        let mut suffix = vec![0; glyphs.len() + 1];
+        for i in (0..glyphs.len()).rev() {
+            suffix[i] = suffix[i + 1] + glyphs[i].0.width();
+        }
+        Flat {
+            glyphs,
+            starts,
+            run_has_text,
+            suffix,
+        }
     }
+
+    /// Whether the glyphs from `start` on fit in `max_width` columns.
+    /// Widths are summed per glyph, as the terminal lays them out.
+    fn fits(&self, start: usize, max_width: usize) -> bool {
+        self.suffix[start] <= max_width
+    }
+
+    /// The row starting at glyph `start` (a continuation takes the whole rest
+    /// when it fits), whether whitespace ends it or starts the rest, and the
+    /// glyph the next row starts at.
+    fn row(
+        &self,
+        start: usize,
+        max_width: usize,
+        first: bool,
+    ) -> (Vec<Span<'static>>, bool, Option<usize>) {
+        let end = if !first && self.fits(start, max_width) {
+            self.glyphs.len()
+        } else {
+            self.split_point(start, max_width)
+        };
+        let (head, tail) = (&self.glyphs[start..end], &self.glyphs[end..]);
+        let space_after = head
+            .last()
+            .and_then(|(g, _)| g.chars().next_back())
+            .is_some_and(char::is_whitespace)
+            || tail
+                .first()
+                .and_then(|(g, _)| g.chars().next())
+                .is_some_and(char::is_whitespace);
+        let next = (!tail.is_empty()).then(|| self.trim_start(end));
+        (group_into_spans(head), space_after, next)
+    }
+
+    /// Where a row of at most `max_width` columns starting at glyph `start`
+    /// ends: after its last whitespace, else at a hard cut.
+    fn split_point(&self, start: usize, max_width: usize) -> usize {
+        let mut used = 0usize;
+        let mut whitespace_split = None;
+        for (index, (grapheme, _)) in self.glyphs.iter().enumerate().skip(start) {
+            let width = grapheme.width();
+            if index > start && used + width > max_width {
+                return whitespace_split.unwrap_or(index);
+            }
+            used += width;
+            if used > max_width {
+                return whitespace_split.unwrap_or(index + 1);
+            }
+            if grapheme.chars().all(char::is_whitespace) {
+                whitespace_split = Some(index + 1);
+            }
+        }
+        whitespace_split.unwrap_or(self.glyphs.len())
+    }
+
+    /// The glyph a continuation row starts at: past the leading spaces of
+    /// its first style run, unless that run is nothing but spaces.
+    fn trim_start(&self, end: usize) -> usize {
+        if !self.run_has_text[self.starts[end]] {
+            return end;
+        }
+        let mut at = end;
+        while self.glyphs[at].0 == " " {
+            at += 1;
+        }
+        at
+    }
+}
+
+/// The visible glyphs of `spans`, each with its styled scalars.
+fn flatten(spans: &[Span<'static>]) -> Vec<Glyph> {
     let text = spans
         .iter()
         .map(|span| span.content.as_ref())
@@ -115,7 +215,7 @@ pub fn slice_spans_at_width(
         .flat_map(|span| span.content.chars().map(move |ch| (ch, span.style)))
         .collect::<Vec<_>>();
     let mut scalar_offset = 0usize;
-    let flat = graphemes(&text)
+    graphemes(&text)
         .into_iter()
         .map(|grapheme| {
             let end = scalar_offset + grapheme.chars().count();
@@ -123,32 +223,10 @@ pub fn slice_spans_at_width(
             scalar_offset = end;
             (grapheme, styled)
         })
-        .collect::<Vec<_>>();
-    let mut used = 0usize;
-    let mut hard_split = flat.len();
-    let mut whitespace_split = None;
-    for (index, (grapheme, _)) in flat.iter().enumerate() {
-        let width = grapheme.width();
-        if index > 0 && used + width > max_width {
-            hard_split = index;
-            break;
-        }
-        used += width;
-        if used > max_width {
-            hard_split = index + 1;
-            break;
-        }
-        if grapheme.chars().all(char::is_whitespace) {
-            whitespace_split = Some(index + 1);
-        }
-    }
-    let split_at = whitespace_split.unwrap_or(hard_split);
-    let head = group_into_spans(&flat[..split_at]);
-    let tail = group_into_spans(&flat[split_at..]);
-    (head, (!tail.is_empty()).then_some(tail))
+        .collect()
 }
 
-fn group_into_spans(graphemes: &[(String, Vec<(char, Style)>)]) -> Vec<Span<'static>> {
+fn group_into_spans(graphemes: &[Glyph]) -> Vec<Span<'static>> {
     let mut out = Vec::new();
     let mut current_style = None;
     let mut current_text = String::new();
@@ -262,5 +340,121 @@ pub fn fmt_bytes(n: u64) -> String {
         n if n >= 1 << 20 => format!("{:.1} MB", n as f64 / (1 << 20) as f64),
         n if n >= 1024 => format!("{:.1} kB", n as f64 / 1024.0),
         n => format!("{n} B"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::style::Color;
+
+    fn text(line: &Line<'_>) -> String {
+        line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn rows_break_after_spaces_and_drop_them_on_continuations() {
+        let red = Style::default().fg(Color::Red);
+        let line = Line::from(vec![
+            Span::raw("alpha beta "),
+            Span::styled("gamma delta", red),
+        ]);
+        let rows = wrap_lines_with_joins(vec![line], 12, &[Span::raw("> ")], &[Span::raw("  ")]);
+        let texts: Vec<_> = rows.iter().map(|(l, _)| text(l)).collect();
+        assert_eq!(texts, ["> alpha ", "  beta ", "  gamma ", "  delta"]);
+        assert_eq!(
+            rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+            [false, true, true, true]
+        );
+        assert_eq!(rows[2].0.spans[1].style, red);
+    }
+
+    #[test]
+    fn a_word_wider_than_the_row_is_cut_without_a_join() {
+        let rows = wrap_lines_with_joins(vec![Line::from("abcdefghij")], 4, &[], &[]);
+        let texts: Vec<_> = rows.iter().map(|(l, _)| text(l)).collect();
+        assert_eq!(texts, ["abcd", "efgh", "ij"]);
+        assert!(rows.iter().all(|r| !r.1));
+    }
+
+    fn rows(spans: Vec<Span<'static>>, width: usize) -> Vec<String> {
+        wrap_lines(vec![Line::from(spans)], width, &[], &[])
+            .iter()
+            .map(text)
+            .collect()
+    }
+
+    #[test]
+    fn rows_are_measured_per_glyph_as_the_terminal_lays_them_out() {
+        // A lam-alef pair measures one column as a string but takes two cells.
+        assert_eq!(rows(vec![Span::raw("xxلالا")], 2), ["xx", "لا", "لا"]);
+        assert_eq!(rows(vec![Span::raw("لالا")], 2), ["لا", "لا"]);
+        assert_eq!(rows(vec![Span::raw("لا")], 2), ["لا"]);
+    }
+
+    #[test]
+    fn continuation_spaces_are_trimmed_per_style_run_of_scalars() {
+        let red = Style::default().fg(Color::Red);
+        // The run is "  b" although "b" and its red accent form one glyph.
+        let spans = vec![Span::raw("a  b"), Span::styled("\u{0301}", red)];
+        assert_eq!(rows(spans, 2), ["a ", "b\u{0301}"]);
+        // A run of only spaces is kept.
+        let spans = vec![Span::raw("ab "), Span::styled("  ", red), Span::raw("cd")];
+        assert_eq!(rows(spans, 2), ["ab", "  ", " ", "cd"]);
+        // A space carrying an accent is a visible glyph and stays.
+        assert_eq!(
+            rows(vec![Span::raw("abc \u{0301}de")], 3),
+            ["abc", " \u{0301}de"]
+        );
+    }
+
+    #[test]
+    fn a_line_of_spaces_wraps_in_linear_time() {
+        let started = std::time::Instant::now();
+        let rows = rows(vec![Span::raw(" ".repeat(150_000))], 1);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(rows.len(), 150_000);
+        assert!(rows.iter().all(|r| r == " "));
+    }
+
+    #[test]
+    fn accented_spaces_wrap_in_linear_time() {
+        let line = "a \u{0301}".repeat(50_000) + "z";
+        let started = std::time::Instant::now();
+        let rows = rows(vec![Span::raw(line)], 1);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(rows.last().map(String::as_str), Some("z"));
+    }
+
+    #[test]
+    fn a_long_paragraph_wraps_in_linear_time() {
+        // 1,600 soft lines joined into one paragraph (about 150 KB): this took
+        // tens of seconds when every row re-sliced the rest of the paragraph.
+        let body = (0..1600)
+            .map(|i| {
+                format!(
+                    "root context line {i:04} | archival scrollback material xxxxxxxxxxxxxxxxxxxx"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let started = std::time::Instant::now();
+        let rows = wrap_lines(vec![Line::from(body.clone())], 80, &[], &[]);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(rows.iter().all(|l| l.width() <= 80));
+        let joined: String = rows.iter().map(|l| text(l)).collect();
+        assert_eq!(joined.replace(' ', ""), body.replace(' ', ""));
     }
 }

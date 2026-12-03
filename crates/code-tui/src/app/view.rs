@@ -145,13 +145,12 @@ impl App {
         } else {
             "message · / for commands · shift+enter newline"
         };
-        // Attachment chips the active model can't take show in yellow.
+        // Attachment chips the active model can't take (and no helper model
+        // reads) show in yellow.
         let inputs = self.active_info().map(|m| m.input.clone());
-        self.composer.warn_attachments(|k| {
-            inputs
-                .as_ref()
-                .is_some_and(|i| !crate::attach::supported(k, i))
-        });
+        let catalog = &self.catalog;
+        self.composer
+            .warn_attachments(|k| inputs.as_ref().is_some_and(|i| !catalog.takes(k, i)));
         // The composer keeps its rightmost column for the scrollbar.
         let crate::textbuf::BufLayout {
             rows: all_rows,

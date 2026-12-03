@@ -1218,7 +1218,10 @@ impl App {
         if std::mem::take(&mut self.models_notice) != ModelsNotice::None {
             self.transcript.notice(
                 Level::Info,
-                format!("{} models available · /model", self.catalog.models.len()),
+                match self.catalog.models.len() {
+                    1 => "1 model available · /model".to_string(),
+                    n => format!("{n} models available · /model"),
+                },
             );
         }
         for p in self.catalog.providers.iter().filter(|p| p.enabled) {
@@ -2600,7 +2603,10 @@ impl App {
     fn exclusive_command(&mut self, arg: &str) {
         if arg == "off" {
             return match self.engine.set_exclusive(None) {
-                Ok(()) => self.hint("exclusive off: /model and subagent models are free again"),
+                Ok(()) => {
+                    self.catalog = self.engine.catalog();
+                    self.hint("exclusive off: /model and subagent models are free again")
+                }
                 Err(e) => self.transcript.notice(Level::Error, e),
             };
         }
@@ -2701,6 +2707,7 @@ impl App {
         })) {
             Ok(()) => {
                 self.ctx.1 = self.catalog.get(&model).and_then(|m| m.context_window);
+                self.catalog = self.engine.catalog();
                 let mut text = format!("exclusive: every model use goes to {label}");
                 if no_safety {
                     text.push_str(" · no safety model: manual and yolo only");
@@ -3179,6 +3186,12 @@ impl App {
         self.mention_top = None;
         if key.code == KeyCode::F(12) {
             return self.toggle_mouse();
+        }
+        // The mode stays reachable while an approval waits: switching to unattended refuses it.
+        if key.code == KeyCode::BackTab
+            && matches!(self.overlay, Overlay::Dialog(_, DialogPurpose::Approval(_)))
+        {
+            return self.cycle_mode();
         }
         // Overlays take every other key.
         match &mut self.overlay {
@@ -3717,7 +3730,7 @@ impl App {
         self.composer.attach(kind, &path.to_string_lossy());
         self.composer.edited();
         if let Some(m) = self.active_info()
-            && !crate::attach::supported(kind, &m.input)
+            && !self.catalog.takes(kind, &m.input)
         {
             let label = m.label.clone();
             self.hint(format!(
@@ -3752,7 +3765,7 @@ impl App {
         };
         let bad: Vec<String> = blocks
             .iter()
-            .filter(|(k, _)| !crate::attach::supported(k, &m.input))
+            .filter(|(k, _)| !self.catalog.takes(k, &m.input))
             .map(|(k, p)| {
                 format!(
                     "{k} {}",
@@ -5005,7 +5018,7 @@ const HELP: &str = "**Keys**
 | ↑ / ↓ | history at the top / bottom logical line; Up first restores Esc-cleared text, then earlier session user messages; Down returns to the draft |
 | esc | dismiss popups/selections first; clear and save input; on an empty box drop a queued `/compact`, else stop the running turn (Up restores cleared text) |
 | ctrl+c | cancel the turn; when idle clear the composer, then twice to quit |
-| shift+tab | cycle permission mode (manual → auto → unattended → yolo) |
+| shift+tab | cycle permission mode (manual → auto → unattended → yolo), also while an approval waits |
 | ctrl+e | cycle effort |
 | ctrl+r | show or hide reasoning |
 | ctrl+f (cmd+f where the terminal reports Super through the kitty keyboard protocol) | find in the transcript and loaded pages: enter older match, shift+enter newer; ↑ / ↓ always step; after enter, k / j step too (any other key edits the query again); tab keeps the position, esc restores the view; earlier contexts on disk load as you go |
@@ -5032,7 +5045,7 @@ const HELP: &str = "**Keys**
 - **Expand**: click a header to expand or collapse it; a `task` row or strip row opens that agent; the sticky header walks back through your prompts.
 - **Your messages**: click one for fork here · copy; right-click any message for its actions.
 - **Copy**: under replies copy text · copy rich · copy markdown; tables copy md · copy html; code blocks copy code; write/edit rows copy diff.
-- **Chips**: a large paste becomes a chip (`[paste #1 · 120 lines · 4.1k chars]`); click it in the composer to view, edit in $EDITOR, expand or remove it, or in a sent message to view it. Attachment chips (`[image #1 · shot.png]`) open in the system viewer; a yellow one is an input the active model can't take, and sending waits until you switch models or remove it.
+- **Chips**: a large paste becomes a chip (`[paste #1 · 120 lines · 4.1k chars]`); click it in the composer to view, edit in $EDITOR, expand or remove it, or in a sent message to view it. Attachment chips (`[image #1 · shot.png]`) open in the system viewer; a yellow one is an input the active model can't take and no `helperModels` entry reads, and sending waits until you switch models or remove it.
 - **Status line**: segments open their pickers, the title renames the session, the quota badge opens /usage, and the git segment (`git main +staged ~modified ?untracked`) opens /diff.
 - **Links**: URLs are terminal hyperlinks (OSC 8) and open on click; a link whose text differs shows its URL dimmed after it.
 - **Scrollbars** page on a track click and drag by the thumb.
@@ -5173,7 +5186,7 @@ mod tests {
         let shown = notices(&app);
         assert!(shown.iter().all(|n| !n.starts_with("error")), "{shown:?}");
         assert!(
-            shown.contains(&"1 models available · /model".to_string()),
+            shown.contains(&"1 model available · /model".to_string()),
             "{shown:?}"
         );
     }
@@ -5726,6 +5739,21 @@ mod tests {
         app.dialog_chosen(purpose, "manual", None);
         assert_eq!(app.engine.mode(), Mode::Manual);
         assert_eq!(app.prompts.len(), 1, "only the engine ends it");
+    }
+
+    #[tokio::test]
+    async fn shift_tab_changes_the_mode_while_an_approval_waits() {
+        let (_dir, mut app) = app();
+        app.engine.set_mode(Mode::Yolo).unwrap();
+        app.prompts.push_back(Prompt::Approval(approval("child")));
+        app.next_prompt();
+        app.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(app.engine.mode(), Mode::Manual);
+        // The dialog stays until the engine decides the approval.
+        assert!(matches!(
+            app.overlay,
+            Overlay::Dialog(_, DialogPurpose::Approval(_))
+        ));
     }
 
     #[tokio::test]

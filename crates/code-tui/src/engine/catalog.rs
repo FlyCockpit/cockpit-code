@@ -111,11 +111,19 @@ pub struct Catalog {
     /// Provider/MCP files skipped because they failed to parse or resolve.
     /// Discovery failures are on `providers` instead.
     pub errors: Vec<String>,
+    /// Attachment kinds (`image`, `pdf`, …, `file`) a `helperModels` entry
+    /// reads for models that cannot.
+    pub helper_kinds: Vec<&'static str>,
 }
 
 impl Catalog {
     pub fn get(&self, id: &str) -> Option<&ModelInfo> {
         self.models.iter().find(|m| m.id == id)
+    }
+    /// Whether a message with an attachment of `kind` can go to a model with
+    /// input types `inputs`: it takes the kind, or a helper model reads it.
+    pub fn takes(&self, kind: &str, inputs: &[String]) -> bool {
+        crate::attach::supported(kind, inputs) || self.helper_kinds.contains(&kind)
     }
     pub fn provider(&self, id: &str) -> Option<&ProviderView> {
         self.providers.iter().find(|p| p.id == id)
@@ -373,6 +381,20 @@ pub(super) fn build(snap: &ConfigStore, exclusive: Option<&str>, config_dir: &Pa
             errors.push(e.clone());
         }
     }
+    let helper_kinds = snap
+        .config()
+        .helpers()
+        .into_iter()
+        // Under /exclusive only the exclusive model may read for others.
+        .filter(|(_, id)| exclusive.is_none_or(|ex| ex == *id))
+        .map(|(kind, id)| (code_config::HelperModels::key(kind.as_ref()), id))
+        .filter(|(key, id)| match models.iter().find(|m| m.id == *id) {
+            Some(m) => m.provider_enabled && m.input.iter().any(|i| i == key),
+            // Still discovering, or a typo: the engine waits for it and names any problem.
+            None => true,
+        })
+        .map(|(key, _)| key)
+        .collect();
     Catalog {
         models,
         providers,
@@ -386,5 +408,40 @@ pub(super) fn build(snap: &ConfigStore, exclusive: Option<&str>, config_dir: &Pa
         config_dir: config_dir.to_path_buf(),
         config_var,
         errors,
+        helper_kinds,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_helper_model_lets_its_attachments_through_unless_another_model_is_exclusive() {
+        let (dir, engine, _) = crate::engine::test_support::engine();
+        drop(engine);
+        let dirs = Directories {
+            config: dir.0.join("config"),
+            data: dir.0.join("data"),
+            cache: dir.0.join("cache"),
+        };
+        let config = r#"{"helperModels":{"image":"p/eyes","pdf":"p/blind","audio":"q/later"}}"#;
+        std::fs::write(dirs.config.join("config.json"), config).unwrap();
+        std::fs::create_dir_all(dirs.config.join("providers")).unwrap();
+        let provider = r#"{"type":"command","command":{"argv":["false"]},"models":{
+            "eyes":{"capabilities":{"input":["text","image"]}},"blind":{}}}"#;
+        std::fs::write(dirs.config.join("providers/p.json"), provider).unwrap();
+        let store = ConfigStore::load(dirs.clone()).unwrap();
+        let catalog = build(&store, None, &dirs.config);
+        assert!(catalog.takes("image", &[]));
+        assert!(catalog.takes("text", &[]));
+        // A known helper that can't read the kind does not count.
+        assert!(!catalog.takes("pdf", &[]));
+        assert!(catalog.takes("pdf", &["pdf".to_string()]));
+        // One not discovered yet does: the engine waits for it.
+        assert!(catalog.takes("audio", &[]));
+        assert!(!catalog.takes("video", &[]));
+        assert!(!build(&store, Some("p/other"), &dirs.config).takes("image", &[]));
+        assert!(build(&store, Some("p/eyes"), &dirs.config).takes("image", &[]));
     }
 }
