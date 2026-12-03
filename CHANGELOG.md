@@ -4,20 +4,20 @@ All notable changes to Cockpit Code are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 1.0.0 - Unreleased
+## 1.0.0 - 2026-12-04
 
 ### Added
 
 - First public release of Cockpit Code, licensed under MIT.
 - One in-process agent engine with three front ends: a full-screen terminal UI, headless runs (`cockpit-code -p`, with `--json` and `--goal`) and an Agent Client Protocol (v1) stdio server for editors (`cockpit-code acp`).
 - Native `anthropic`, `openai-chat` and `openai-responses` providers, plus command providers that wrap any executable over a JSONL protocol (`cockpit-code.provider/1`), unlimited in concurrency unless `maxConcurrentContexts` says otherwise (the earlier default for command providers was 1), with background model discovery, cost tracking and usage readers (`cockpit-code.usage/1`).
-- Subagents in tree or flat layouts that run in parallel while you keep chatting, and autonomous `/goal` runs with spending, time and token limits and an optional review panel.
+- Subagents in tree or flat layouts that run in parallel while you keep chatting (a message to a subagent that has finished starts its next turn), and autonomous `/goal` runs with spending, time and token limits and an optional review panel.
 - Permission modes `manual`, `auto`, `unattended` and `yolo`, with a configurable safety model for the automatic modes: reviews run concurrently with a deadline (`permissions.reviewTimeoutSecs`; waiting for a busy model slot counts separately, up to `permissions.reviewSlotWaitSecs`), and provably harmless reads need none. The mode can change at any time, `unattended` included. Safety reviews see a session approval ledger of what you allowed or ruled out in your own messages; a permission you give for one time can be used by one action, once, until your next message.
 - A private scratch directory per session, deleted when it closes, where the agent may write without approval (reviewed as usual if it lies inside the session directory); writes to `/tmp` and the system temporary directory follow the rules for the session directory.
 - Requests keep their image bytes small: older images are replaced by a short description made in the background, and a request the provider rejects as too large (HTTP 413 included) is trimmed or compacted and sent again in the same turn.
 - Attached and viewed files are saved with the session. The agent releases one with a note once it has what it needs (`release_asset`) and can bring it back (`open_asset`); what it keeps longer leaves after `assets.keepTurns` user turns (default 3, also per model).
 - `helperModels` in `config.json`: a model per input type (image, audio, video, PDF, other files) that reads it for models that cannot.
-- MCP servers over stdio, HTTP and SSE; LSP navigation and diagnostics through locally installed language servers; persistent sessions with resume, fork, compact, prune and paged history; PTY and automatic background jobs in bash, sh or another supported installed shell; user terminals.
+- MCP servers over stdio, HTTP and SSE; LSP navigation and diagnostics through locally installed language servers; persistent sessions with resume, fork, compact, prune and paged history; a `shell` tool with PTY and automatic background jobs in bash, sh or another installed shell (zsh, fish, dash, ksh) per call; user terminals in the TUI, where the agent can also propose one command for you to run and read its exit status and whether you say it worked.
 - ACP clients can send a session system prompt (`systemPrompt`, `append` or `override` mode) on `session/new`. It is stored with the session, so load, resume and forks keep it.
 - A sandboxed Python `script` tool, web search and fetch, skills from `~/.agents/skills`, and file attachments.
 - Release binaries for Linux (static musl builds for x86_64 and aarch64) and macOS (Apple silicon, Intel) on GitHub Releases, with `cockpit-code.rb`, `SHA256SUMS`, third-party license notices and signed GitHub build provenance attestations for every asset (`gh attestation verify <file> --repo FlyCockpit/cockpit-code`).
