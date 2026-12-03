@@ -258,7 +258,13 @@ impl Session {
                 return Err(EngineError::bad("question already answered"));
             }
             let (asker, id) = (q.asker.clone(), q.id.clone());
-            j.append(&asker, HistoryEvent::QuestionDiscussed { id })?
+            // The user's answer: it ends what they allowed the asker for one time, in
+            // the same append.
+            j.append_typed(
+                &asker,
+                HistoryEvent::QuestionDiscussed { id },
+                Some(String::new()),
+            )?
         };
         self.control.emit(EngineEvent::Committed { envelope });
         self.control.changed.notify_waiters();
@@ -450,6 +456,8 @@ impl Session {
         }
         work.tasks.retain(|task| !task.is_finished());
         let mut record = self.control.load_chat(id)?;
+        // The user wrote about the agent's work: what they allowed it for one time ends.
+        self.control.user_prompted(&record.chat.asker, "")?;
         let side = record.chat.question_id.is_empty();
         if record.chat.closed
             || (!side
@@ -812,13 +820,16 @@ async fn converse(
                 }
                 crate::questions::validate(question, &answers)?;
                 let (asker, id) = (question.asker.clone(), question.id.clone());
-                j.append(
+                // The user's answer: it ends what they allowed the asker for one time,
+                // in the same append; none of its words count as the user's.
+                j.append_typed(
                     &asker,
                     HistoryEvent::QuestionForkAnswered {
                         id,
                         answers,
                         summary,
                     },
+                    Some(String::new()),
                 )?
             };
             control.emit(EngineEvent::Committed { envelope });

@@ -555,6 +555,8 @@ pub(crate) struct Journal {
     pub scope_resolution_notices: BTreeSet<String>,
     /// What the user typed, oldest first.
     user_words: Vec<crate::user_words::UserWords>,
+    /// Every message the user sent, with words or without.
+    deliveries: crate::user_words::Deliveries,
     ledger: crate::approval_ledger::Ledger,
     pub model_turns: BTreeMap<String, u64>,
     pub model_reminders: BTreeMap<(String, String), u64>,
@@ -689,12 +691,44 @@ impl Journal {
         if shown == typed { text.into() } else { shown }
     }
     /// The approval ledger as reviews of `agent` see it.
+    /// `once`: the review may be shown what `agent` may use for one time.
     pub(crate) fn approval_context(
         &self,
         agent: &str,
+        once: bool,
     ) -> std::result::Result<Value, crate::approval_ledger::LedgerFull> {
-        self.ledger.context(agent)
+        let usable = if once {
+            self.usable_once(agent)
+        } else {
+            vec![]
+        };
+        self.ledger.context(agent, &usable)
     }
+    /// The one-time permissions an action of `agent` may use, as reviews are shown
+    /// them: only until the user writes to it again, and only from a message delivered
+    /// in this session, never one a fork copied.
+    pub(crate) fn usable_once(&self, agent: &str) -> Vec<&crate::ApprovalEntry> {
+        let usable = self.ledger.once_for(agent).filter(|e| {
+            self.deliveries.own(&e.message) && !self.deliveries.since(agent, e.sequence)
+        });
+        usable
+            .take(crate::approval_ledger::ONE_TIME_SHOWN)
+            .collect()
+    }
+    /// The user acted on `agent`'s work but it could not be recorded: what they allowed
+    /// it for one time ends all the same, as far as this session goes.
+    pub(crate) fn user_acted_unrecorded(&mut self, agent: &str) {
+        self.deliveries.expire(agent, self.sequence);
+    }
+    /// The ids of the live standing permissions.
+    pub(crate) fn standing_permissions(&self) -> Vec<String> {
+        let entries = self.ledger.all().into_iter();
+        let mut standing =
+            entries.filter(|e| !e.restriction && e.dropped.is_none() && e.ended.is_none());
+        standing.by_ref().map(|e| e.id).collect()
+    }
+    /// The changes of the ledger and the messages the user typed. A one-time
+    /// permission is checked against every message and answer when it is used.
     pub(crate) fn approval_stamp(&self) -> (u64, u64) {
         (self.ledger.changes(), self.user_words.len() as u64)
     }
@@ -715,7 +749,13 @@ impl Journal {
     /// Keeps what the user typed, if `envelope` delivers any, and what it changes in
     /// the approval ledger.
     fn heard(&mut self, envelope: &EventEnvelope) {
-        if let Some(text) = &envelope.words {
+        if envelope.words.is_some() {
+            // A fork keeps the session id of what it copied.
+            let own = envelope.session_id == self.header.id;
+            let e = envelope;
+            self.deliveries.heard(&e.agent_id, &e.id, e.sequence, own);
+        }
+        if let Some(text) = envelope.words.as_ref().filter(|t| !t.trim().is_empty()) {
             let words = crate::user_words::UserWords {
                 message: envelope.id.clone(),
                 sequence: envelope.sequence,
@@ -837,6 +877,7 @@ impl Journal {
             scope_owner_records: BTreeMap::new(),
             scope_resolution_notices: BTreeSet::new(),
             user_words: Vec::new(),
+            deliveries: Default::default(),
             ledger: Default::default(),
             model_turns: BTreeMap::new(),
             model_reminders: BTreeMap::new(),
@@ -992,6 +1033,7 @@ impl Journal {
                 scope_owner_records: BTreeMap::new(),
                 scope_resolution_notices: BTreeSet::new(),
                 user_words: Vec::new(),
+                deliveries: Default::default(),
                 ledger: Default::default(),
                 model_turns: BTreeMap::new(),
                 model_reminders: BTreeMap::new(),

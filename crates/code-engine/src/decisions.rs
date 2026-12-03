@@ -363,6 +363,8 @@ impl Session {
         if !record.is_open() {
             return Err(EngineError::bad("decision already closed"));
         }
+        // The user answered: what they allowed the agent for one time ends first.
+        self.control.user_prompted(&record.deciding_agent, "")?;
         let mut fork = None;
         match review {
             DecisionReview::Keep => {

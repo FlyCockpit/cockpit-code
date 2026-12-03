@@ -37,7 +37,9 @@ fn unchanged(s: &Reviewed, mode: &str) {
     let config = s.session.configuration();
     assert_eq!(json!(config.config().permissions.mode), json!(mode));
 }
-async fn asked(events: &mut tokio::sync::mpsc::UnboundedReceiver<EngineEvent>) -> ApprovalRequest {
+pub(super) async fn asked(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<EngineEvent>,
+) -> ApprovalRequest {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             match events.recv().await.expect("the session ended") {

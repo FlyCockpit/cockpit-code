@@ -72,6 +72,10 @@ impl Session {
         let id = self.resolve_job_id(id)?;
         let id = id.as_str();
         let owner = self.control.job_record(id)?.owner;
-        self.control.kill_job(&owner, id).await
+        // The user acted on the agent's work: what they allowed it for one time ends;
+        // the job is killed all the same.
+        let ended = self.control.user_acted(&owner, false);
+        let killed = self.control.kill_job(&owner, id).await;
+        ended.and(killed)
     }
 }

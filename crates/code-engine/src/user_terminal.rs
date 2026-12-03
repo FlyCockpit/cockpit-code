@@ -427,6 +427,7 @@ impl Session {
             .control
             .user_terminal(id)
             .ok_or_else(|| EngineError::bad("user terminal not found"))?;
+        self.control.user_answered_terminal(id, false)?;
         let mut state = terminal.state.lock().unwrap();
         if state.result.is_some() || terminal.cancel.is_cancelled() {
             return Err(EngineError::bad("terminal closed"));
@@ -449,6 +450,7 @@ impl Session {
             return Err(EngineError::bad("terminal note exceeds 8 KiB"));
         }
         let note = note.map(|s| plain_output(&ControlFilter::default().push(s.as_bytes())));
+        self.control.user_answered_terminal(id, true)?;
         self.control
             .close_user_terminal(id, Some((note, verdict)))
             .await

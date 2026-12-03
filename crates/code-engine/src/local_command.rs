@@ -40,6 +40,9 @@ impl Session {
         self.control.check_owner()?;
         let agent = self.resolve_agent_id(agent)?;
         let agent = agent.as_str();
+        // The user did something themselves: what they allowed the agent for one time
+        // ends (it may be what they just did).
+        self.control.user_prompted(agent, "")?;
         if !self
             .control
             .journal

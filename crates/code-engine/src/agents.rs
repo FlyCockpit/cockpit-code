@@ -368,6 +368,13 @@ impl Session {
         ask(&self.control, &snapshot, "root", id, question, cancel).await
     }
     pub async fn stop_agent(&self, id: &str, reason: &str) -> Result<Value, EngineError> {
-        self.control.stop_subtree("root", id, reason).await
+        // The user stopped it, and its reason goes on to its parent: what they allowed
+        // them for one time ends; it is stopped all the same.
+        let ended = match self.resolve_agent_id(id) {
+            Ok(agent) => self.control.user_acted(&agent, true),
+            Err(_) => Ok(()),
+        };
+        let stopped = self.control.stop_subtree("root", id, reason).await;
+        ended.and(stopped)
     }
 }

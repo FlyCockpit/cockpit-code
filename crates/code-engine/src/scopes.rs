@@ -498,6 +498,15 @@ impl Session {
         id: &str,
         decision: ScopeDecision,
     ) -> Result<ScopeRequest, EngineError> {
+        // The user answered: what they allowed either agent for one time ends first.
+        let agents = {
+            let j = self.control.journal.lock().unwrap();
+            let request = j.scope_requests.get(id);
+            request.map(|r| [r.requester.clone(), r.owner.clone()])
+        };
+        for agent in agents.into_iter().flatten() {
+            self.control.user_prompted(&agent, "")?;
+        }
         resolve(
             self.control.clone(),
             self.gate.clone(),

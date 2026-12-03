@@ -4,12 +4,12 @@ use crate::sessions::{ForkPoint, Journal};
 
 impl Reviewed {
     /// The passages reading each message names from now on.
-    fn answers(&self, permissions: &[usize], restrictions: &[usize]) {
+    pub(super) fn answers(&self, permissions: &[usize], restrictions: &[usize]) {
         let standing = |n: &usize| json!({"passage":n,"oneTime":false});
         let permissions: Vec<_> = permissions.iter().map(standing).collect();
         self.answers_with(json!({"permissions":permissions,"restrictions":restrictions}));
     }
-    fn answers_with(&self, answer: serde_json::Value) {
+    pub(super) fn answers_with(&self, answer: serde_json::Value) {
         let answer = answer.to_string();
         let line = json!({"type":"text","delta":answer}).to_string();
         std::fs::write(self.temp.path().join("answer"), line + "\n").unwrap();
@@ -32,7 +32,7 @@ impl Reviewed {
         }
         find(&messages).expect("no review context")
     }
-    async fn read_all(&self) {
+    pub(super) async fn read_all(&self) {
         let clock = Arc::new(Clock::new(Duration::from_secs(30), Duration::from_secs(30)));
         let read = self.session.control.read_ledger(&clock);
         tokio::time::timeout(Duration::from_secs(30), read)
@@ -989,7 +989,7 @@ async fn resume_and_forks_keep_the_ledger_and_every_revocation() {
         .unwrap();
     assert!(unread.approvals()[0].ended.is_some());
     // Even if it cannot be read at all, the review knows the grant ended.
-    let shown = unread.approval_context("root").unwrap();
+    let shown = unread.approval_context("root", true).unwrap();
     assert_eq!(shown["endedPermissions"], json!(["You may touch x"]));
     let mut unread = Journal::fork(&store, &id, Some(at(line - 1))).unwrap();
     let words = unread.unread_words().unwrap().clone();
@@ -998,7 +998,7 @@ async fn resume_and_forks_keep_the_ledger_and_every_revocation() {
     unread
         .append("root", HistoryEvent::ApprovalLedger { change })
         .unwrap();
-    let shown = unread.approval_context("root").unwrap();
+    let shown = unread.approval_context("root", true).unwrap();
     assert_eq!(shown["endedPermissions"], json!(["You may touch x"]));
     // It allows nothing, and says so where it is shown.
     let recent = unread.recent_words().to_string();
@@ -1023,7 +1023,7 @@ async fn resume_and_forks_keep_the_ledger_and_every_revocation() {
     unread
         .append("root", HistoryEvent::ApprovalLedger { change })
         .unwrap();
-    let shown = unread.approval_context("root").unwrap();
+    let shown = unread.approval_context("root", true).unwrap();
     assert_eq!(shown["endedPermissions"], json!([]));
     assert_eq!(shown["userPermissions"].as_array().unwrap().len(), 1);
 }

@@ -23,7 +23,7 @@ use code_config::{ConfigStore, PermissionMode, ThinkingMode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -93,7 +93,9 @@ pub(crate) struct SessionGate {
     approval_queue: tokio::sync::Mutex<()>,
     libraries: Mutex<crate::reviewer::Libraries>,
     prechecks: Mutex<HashMap<CallKey, (String, Review)>>,
-    final_checks: Mutex<BTreeSet<CallKey>>,
+    /// Calls whose substitute gets a final check, with the one-time permissions the
+    /// review that improved them rests on: the call that runs uses them.
+    final_checks: Mutex<BTreeMap<CallKey, Vec<String>>>,
     /// Directories outside the session root where a read was judged safe.
     /// They end when the approval ledger changes.
     safe_reads: Mutex<(Stamp, BTreeSet<proven_reads::Directory>)>,
@@ -762,6 +764,9 @@ struct SafetyVerdict {
     verdict: Verdict,
     reason: String,
     hint: String,
+    /// The one-time permissions the verdict rests on.
+    #[serde(default, rename = "oneTime")]
+    one_time: Option<Vec<String>>,
 }
 /// The safety model `id`, set up for short answers.
 fn safety_model(store: &ConfigStore, id: Option<&str>) -> Result<Model> {
@@ -835,12 +840,14 @@ enum Decided {
 /// The state of the approval ledger a review saw.
 type Stamp = (u64, u64);
 /// Call ids come from providers and may repeat across agents.
-type CallKey = (String, String, String);
+/// A call of an agent, or of a private chat beside it.
+type CallKey = (String, String, String, bool);
 fn call_key(op: &PreparedOperation) -> CallKey {
     (
         op.agent_id.clone(),
         op.call.id.clone(),
         op.call.name.clone(),
+        op.in_chat,
     )
 }
 /// Identifies everything an operation executes. Only the arguments as first
@@ -968,7 +975,7 @@ impl SessionGate {
             shown_contract(&mut contract, &|t| j.shown_copy(agent, t));
             contract
         });
-        let mut context = json!({"action":op,"contract":contract,"latestMessage":latest,"latestMessageFrom":from,"approvalLedger":j.approval_context(agent)?,"scratch":self.control.spaces.scratch(),"tempDirs":self.control.spaces.temp(),"ownDirs":self.control.spaces.own(),"countsAsInside":op.in_space()});
+        let mut context = json!({"action":op,"contract":contract,"latestMessage":latest,"latestMessageFrom":from,"approvalLedger":j.approval_context(agent, !op.in_chat)?,"scratch":self.control.spaces.scratch(),"tempDirs":self.control.spaces.temp(),"ownDirs":self.control.spaces.own(),"countsAsInside":op.in_space()});
         // A subagent's own history has only its parent's words.
         if op.agent_id != "root" {
             context["recentUserMessages"] = j.recent_words();
@@ -1113,7 +1120,8 @@ impl SessionGate {
             Err(e) => (None, e.to_string()),
         };
         review(&id, "finished", verdict, Some(reason));
-        if matches!(&result, Ok(v) if matches!(v.verdict, Verdict::Safe))
+        // Not a verdict that rests on what the user allowed for one time.
+        if matches!(&result, Ok(v) if matches!(v.verdict, Verdict::Safe) && v.one_time.as_ref().is_none_or(Vec::is_empty))
             && let Some(dir) = proven_reads::directory(op)
         {
             let mut reads = self.safe_reads.lock().unwrap();
@@ -1150,7 +1158,15 @@ impl SessionGate {
     ) -> Result<SafetyVerdict> {
         let snapshot = self.config.lock().unwrap().clone();
         let model = safety_model(&snapshot, id)?;
-        let safety_only = self.final_checks.lock().unwrap().contains(&call_key(op));
+        let safety_only = self
+            .final_checks
+            .lock()
+            .unwrap()
+            .contains_key(&call_key(op));
+        // While the user allowed anything for one time, a verdict says what it rests on.
+        let once = context["approvalLedger"]["oneTimePermissions"]
+            .as_array()
+            .is_some_and(|once| !once.is_empty());
         let writes = matches!(op.call.name.as_str(), "write" | "edit");
         let system = snapshot
             .config()
@@ -1196,7 +1212,12 @@ impl SessionGate {
         );
         let verdict = bounded(check, cancel, &stop, clock).await??;
         let verdict: SafetyVerdict = serde_json::from_value(verdict)
-            .map_err(|_| anyhow::anyhow!("reviewer returned invalid verdict"))?;
+            .ok()
+            .filter(|v: &SafetyVerdict| {
+                // Only a verdict that allows must say what it rests on.
+                !once || v.one_time.is_some() || matches!(v.verdict, Verdict::Unsafe)
+            })
+            .ok_or_else(|| anyhow::anyhow!("reviewer returned invalid verdict"))?;
         let approval_id = uuid::Uuid::new_v4().to_string();
         self.control.commit(
             &op.agent_id,
@@ -1284,6 +1305,7 @@ impl SessionGate {
                 decision: tx,
                 every_mode: force_once,
                 safety: unavailable.clone(),
+                agent: op.agent_id.clone(),
             },
         );
         // A later switch finds it in `approvals`; an earlier one shows here.
@@ -1482,7 +1504,8 @@ impl SessionGate {
             }
         };
         if matches!(verdict.verdict, Verdict::Improve) {
-            self.final_checks.lock().unwrap().insert(call_key(op));
+            let once = verdict.one_time.clone().unwrap_or_default();
+            self.final_checks.lock().unwrap().insert(call_key(op), once);
             let stop = cancel.child_token();
             let selection = Box::pin(crate::variations::select(
                 &self.control,
@@ -1542,13 +1565,56 @@ impl SessionGate {
         while let Decided::Again = self.decide(op, cancel).await? {}
         Ok(())
     }
+    /// Allows `op`, whose review approved it, after it used the one-time permissions
+    /// its reviews rest on; refuses it, or asks, if it cannot.
+    async fn use_once(
+        &self,
+        op: &PreparedOperation,
+        verdict: &SafetyVerdict,
+        stamp: Stamp,
+        mode: PermissionMode,
+        cancel: &CancellationToken,
+    ) -> Result<Decided> {
+        let mut ids = verdict.one_time.clone().unwrap_or_default();
+        if let Some(improved) = self.final_checks.lock().unwrap().get(&call_key(op)) {
+            ids.extend(
+                improved
+                    .iter()
+                    .filter(|id| !ids.contains(id))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            );
+        }
+        if ids.is_empty() {
+            return Ok(Decided::Allowed);
+        }
+        let reason = match self.control.use_once(&ids, op, stamp) {
+            Ok(()) => return Ok(Decided::Allowed),
+            Err(ledger::OnceRefused::Stale) => return Ok(Decided::Again),
+            Err(ledger::OnceRefused::Refused(reason)) => reason,
+        };
+        self.control.commit(
+            &op.agent_id,
+            HistoryEvent::Approval {
+                id: uuid::Uuid::new_v4().to_string(),
+                granted: false,
+                reason: reason.clone(),
+                verdict: None,
+                hint: None,
+            },
+        )?;
+        if mode == PermissionMode::Unattended {
+            bail!("permission denied: {reason}");
+        }
+        self.ask(op, reason, None, None, cancel).await
+    }
     async fn decide(&self, op: &PreparedOperation, cancel: &CancellationToken) -> Result<Decided> {
         let override_mode = self.control.journal.lock().unwrap().settings.mode;
         let mode =
             override_mode.unwrap_or_else(|| self.config.lock().unwrap().config().permissions.mode);
         crate::exclusive::check_mode(&self.control.journal.lock().unwrap().settings, mode)?;
         let key = call_key(op);
-        let final_check = self.final_checks.lock().unwrap().contains(&key);
+        let final_check = self.final_checks.lock().unwrap().contains_key(&key);
         let gated = final_check
             || op.call.name == "shell"
             || (op.call.name == "jobs" && op.call.arguments["action"] == "input")
@@ -1584,16 +1650,21 @@ impl SessionGate {
         if !final_check && self.proven_read(op) {
             return Ok(Decided::Allowed);
         }
+        // A kept review saw the ledger as it is now.
+        let now = self.stamp();
         let cached = self
             .prechecks
             .lock()
             .unwrap()
             .remove(&key)
-            .filter(|(reviewed, _)| reviewed == &Self::review_key(op, self.stamp()))
+            .filter(|(reviewed, _)| reviewed == &Self::review_key(op, now))
             .map(|(_, review)| review);
-        let verdict = match cached {
-            Some(review) => review,
-            None => self.sidecar(op, cancel).await.0,
+        let (verdict, stamp) = match cached {
+            Some(review) => (review, now),
+            None => {
+                let (review, stamp, _) = self.sidecar(op, cancel).await;
+                (review, stamp)
+            }
         };
         if cancel.is_cancelled() {
             bail!("cancelled");
@@ -1604,7 +1675,7 @@ impl SessionGate {
         }
         let decided = match verdict {
             Ok(verdict) if matches!(verdict.verdict, Verdict::Safe | Verdict::Improve) => {
-                Ok(Decided::Allowed)
+                self.use_once(op, &verdict, stamp, mode, cancel).await
             }
             Ok(verdict) if mode == PermissionMode::Unattended => {
                 Err(anyhow::anyhow!("permission denied: {}", verdict.reason))

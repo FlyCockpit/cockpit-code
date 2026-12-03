@@ -77,6 +77,10 @@ pub struct PreparedOperation {
     /// [`Self::named`] as it was when the call was made.
     #[serde(skip)]
     name: Option<PathBuf>,
+    /// Made in a private chat beside the agent (a side chat or a question's fork):
+    /// it never uses what the user allowed the agent for one time.
+    #[serde(skip)]
+    pub(crate) in_chat: bool,
 }
 impl PreparedOperation {
     pub(crate) fn expected_digest(&self) -> Option<String> {
@@ -142,6 +146,7 @@ impl PreparedOperation {
             unreviewed: None,
             replaced: None,
             name: None,
+            in_chat: false,
         }
     }
     /// The read a write or edit of existing text needs first. Like the write,

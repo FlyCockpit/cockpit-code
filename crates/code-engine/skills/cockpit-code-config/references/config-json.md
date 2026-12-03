@@ -98,7 +98,22 @@ names the paragraphs that allow or rule something out; the engine takes their te
 from your message. Agents, files and tool output cannot add entries, and answers to
 agents' questions and feedback on a denied call are not read. An entry is evidence for the reviewer, which still
 judges each action and never extends it to a broader one. A permission for one time
-is not kept, and reviews see it marked as for one time only. A permission in a paragraph
+is not kept as a standing one, and reviews see it marked as for one time only. When the
+reader is sure you gave it for one time ("you may push once"), and it is a whole short
+paragraph, one action of the agent you said it to may use it: a review that approves an
+action because of it names it, the engine records the use at once (journaled, also
+across resume), and later reviews see it as used. It ends unused at your next message,
+prompt answer, question answer (also choosing to discuss it), proposal, scope or goal answer or goal edit to that agent (a prompt the
+engine sends root after you act, such as a goal's draft or, outside a
+goal, a resolved roadblock, counts too, so a one-time permission in a `/goal` objective
+ends with its draft), and a fork never inherits it. Two calls at once cannot both use it; a use the engine cannot record refuses the
+call (`unattended`) or asks you (`auto`). An action allowed in another way (a session
+grant, or a review that finds it safe without it) does not use it up; reviews are told
+it covers no repeat of an action already done another way. A message you queue for the
+agent ends it at once, before it is delivered; so does a decision review, a closed
+or shared terminal, a compaction focus, stopping it or its job, a local command or a
+private chat about its work. Actions in a side chat or a question's
+fork never use it. A permission in a paragraph
 over 800 characters or a message over 48 KiB is not kept; the newest 60 permissions and every restriction are.
 While there are any, or a permission that was not kept (for one time, or too long),
 every read outside the session directory is reviewed anew, and each new message of

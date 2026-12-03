@@ -82,6 +82,9 @@ impl Session {
             self.control.pause_goal("user")?;
         }
         let (text, attachments) = self.import_attachment_tags(text.into(), attachments)?;
+        // The user wrote to the agent: what they allowed it for one time ends now,
+        // not only when the message is delivered.
+        self.control.user_prompted(agent, "")?;
         let mut queue = self.control.queue.lock().unwrap();
         queue.next += 1;
         let id = queue.next;
@@ -185,6 +188,10 @@ impl Session {
         model: Option<String>,
     ) -> Result<bool, EngineError> {
         self.control.check_owner()?;
+        // A focus is the user's word on root's work: what they allowed it for one time ends.
+        if focus.is_some() {
+            self.control.user_prompted("root", "")?;
+        }
         {
             let coordinator = self.coordinator.lock().unwrap();
             if coordinator.closing {
@@ -392,9 +399,51 @@ impl Control {
         text: String,
         attachments: Vec<Attachment>,
     ) -> Result<(), EngineError> {
-        let words = crate::user_words::typed(&text);
-        self.commit_typed(agent, HistoryEvent::User { text, attachments }, words)?;
+        // A message without typed words still counts as one the user sent; so does
+        // a root prompt the engine words after the user acted (a goal's draft).
+        let words = crate::user_words::typed(&text).unwrap_or_default();
+        self.commit_typed(agent, HistoryEvent::User { text, attachments }, Some(words))?;
         Ok(())
+    }
+    /// The user acted on `agent`'s work, and, with `onward`, on that of its ancestors
+    /// (an answer or a report may go on to them): what they allowed for one time ends.
+    pub(crate) fn user_acted(
+        self: &Arc<Self>,
+        agent: &str,
+        onward: bool,
+    ) -> Result<(), EngineError> {
+        let mut agents = vec![agent.to_owned()];
+        if onward {
+            let j = self.journal.lock().unwrap();
+            agents.extend(j.ancestors(agent).map(str::to_owned));
+        }
+        // Each of them, whatever becomes of the others; one that cannot be recorded
+        // ends all the same in this session.
+        let mut result = Ok(());
+        for agent in agents {
+            if let Err(error) = self.user_prompted(&agent, "") {
+                self.journal.lock().unwrap().user_acted_unrecorded(&agent);
+                result = result.and(Err(error));
+            }
+        }
+        result
+    }
+    /// What the user shared from or answered in the terminal `id` goes to its agent:
+    /// what they allowed it for one time ends; with `onward` also its ancestors', as a
+    /// closed terminal's answer goes on to them once the agent finished.
+    pub(crate) fn user_answered_terminal(
+        self: &Arc<Self>,
+        id: &str,
+        onward: bool,
+    ) -> Result<(), EngineError> {
+        let agent = self
+            .terminals
+            .infos
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|i| i.agent_id.clone());
+        agent.map_or(Ok(()), |agent| self.user_acted(&agent, onward))
     }
     /// Records what the user typed to `agent` where no user message delivers it.
     pub(crate) fn user_prompted(
@@ -402,8 +451,11 @@ impl Control {
         agent: &str,
         text: &str,
     ) -> Result<(), EngineError> {
-        if let Some(words) = crate::user_words::typed(text) {
-            self.commit_typed(agent, HistoryEvent::UserSpoke, Some(words))?;
+        // Also without typed words, the user sent the agent something.
+        let words = crate::user_words::typed(text).unwrap_or_default();
+        let spoke = !words.is_empty();
+        self.commit_typed(agent, HistoryEvent::UserSpoke, Some(words))?;
+        if spoke {
             self.user_spoke();
         }
         Ok(())

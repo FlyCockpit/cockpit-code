@@ -388,6 +388,8 @@ impl Session {
                 "wait for drafting TurnEnd before approving",
             ));
         }
+        // The user answered: what they allowed root for one time ends first.
+        self.control.user_prompted("root", "")?;
         let mut run = self
             .goal_status()
             .ok_or_else(|| EngineError::bad("no goal draft"))?;
@@ -438,6 +440,8 @@ impl Session {
                 "wait for the current TurnEnd before resuming",
             ));
         }
+        // The user acted: what they allowed root for one time ends first.
+        self.control.user_prompted("root", "")?;
         let mut run = self
             .goal_status()
             .ok_or_else(|| EngineError::bad("no goal"))?;
@@ -472,6 +476,8 @@ impl Session {
                 "pause the goal before editing its contract",
             ));
         }
+        // The user changed the task: what they allowed root for one time ends first.
+        self.control.user_prompted("root", "")?;
         if (contract.acceptance.is_empty() && contract.findings.is_empty())
             || contract.objective.trim().is_empty()
         {
@@ -515,6 +521,8 @@ impl Session {
     }
     pub fn goal_clear(&self) -> Result<(), EngineError> {
         self.cancel_active();
+        // The user acted: what they allowed root for one time ends.
+        self.control.user_prompted("root", "")?;
         if let Some(mut run) = self.goal_status() {
             run.transition("cleared", None);
             self.control.save_goal(run)?;
@@ -551,6 +559,8 @@ impl Session {
                 "front end resolves only user-owned proposals",
             ));
         }
+        // The user answered: what they allowed the agent for one time ends first.
+        self.control.user_prompted(agent_id, "")?;
         self.control
             .resolve_proposal(agent_id, proposal_id, resolution, text)
     }
@@ -572,6 +582,9 @@ impl Session {
             c.own("user");
             c.validate()?;
         }
+        // The user answered: what they allowed root for one time ends before the
+        // answer is delivered; a note they typed is theirs once the answer is taken.
+        self.control.user_prompted("root", "")?;
         self.control
             .resolve_roadblock("root", roadblock_id, resolution, text.clone(), contract)?;
         if let Some(text) = text.as_deref().filter(|_| typed) {

@@ -168,6 +168,7 @@ impl ReadOnly {
         let mut op = PreparedOperation::metadata(call.clone(), self.resolver.cwd.clone(), None);
         op.agent_id = web.agent_id.clone();
         op.breadcrumb = web.breadcrumb.clone();
+        op.in_chat = true;
         let config = web.config.lock().unwrap().config().web.clone();
         web.slot
             .released_while(

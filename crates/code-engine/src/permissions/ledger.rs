@@ -10,6 +10,12 @@ use code_config::PermissionMode;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
+/// Why an action may not use the one-time permissions its review named.
+pub(crate) enum OnceRefused {
+    /// The ledger or the user's messages changed since the review: review again.
+    Stale,
+    Refused(String),
+}
 /// The reading of the user's messages for the approval ledger.
 #[derive(Default)]
 pub(crate) struct WordsReader {
@@ -311,6 +317,56 @@ impl Control {
             read.map_err(|e| EngineError::bad(e.to_string()))??;
         }
         Ok(message.finish())
+    }
+    /// Lets one action of `op` use the one-time permissions `ids`, which its review
+    /// named when the ledger was at `stamp`: all of them or none, once.
+    pub(super) fn use_once(
+        &self,
+        ids: &[String],
+        op: &super::PreparedOperation,
+        stamp: (u64, u64),
+    ) -> Result<(), OnceRefused> {
+        let mut journal = self.journal.lock().unwrap();
+        // The review did not see what changed since.
+        if journal.approval_stamp() != stamp || journal.unread_words().is_some() {
+            return Err(OnceRefused::Stale);
+        }
+        // A private chat beside the agent uses none of it.
+        let usable: Vec<&str> = journal
+            .usable_once(&op.agent_id)
+            .iter()
+            .filter(|_| !op.in_chat)
+            .map(|e| e.id.as_str())
+            .collect();
+        // A standing permission is no one-time one to use up.
+        let standing = journal.standing_permissions();
+        let mut named: Vec<&String> = ids.iter().filter(|id| !standing.contains(id)).collect();
+        named.sort();
+        named.dedup();
+        if !named.iter().all(|id| usable.contains(&id.as_str())) {
+            return Err(OnceRefused::Refused(
+                "a one-time permission its review rests on is used, expired or not this agent's"
+                    .into(),
+            ));
+        }
+        if named.is_empty() {
+            return Ok(());
+        }
+        let change = LedgerChange::Used {
+            ids: named.into_iter().cloned().collect(),
+            agent: op.agent_id.clone(),
+            tool: op.call.name.clone(),
+        };
+        let appended = journal.append("root", HistoryEvent::ApprovalLedger { change });
+        drop(journal);
+        let committed = self.committed(
+            "root",
+            appended.map_err(|e| EngineError::bad(e.to_string())),
+        );
+        self.changed.notify_waiters();
+        committed.map(|_| ()).map_err(|e| {
+            OnceRefused::Refused(format!("its use could not be recorded: {}", e.message))
+        })
     }
     /// Waits until every message the user sent is read, for a review that gives
     /// up when `clock` runs out.

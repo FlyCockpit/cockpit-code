@@ -10,6 +10,7 @@ use crate::{
 use std::time::Duration;
 
 mod ledger;
+mod once;
 
 pub(super) struct Setup<'a> {
     pub(super) mode: &'a str,
@@ -443,6 +444,7 @@ async fn an_improved_call_is_checked_again_only_when_it_changed() {
             verdict: Verdict::Improve,
             reason: "safe".into(),
             hint: String::new(),
+            one_time: None,
         })
     };
     let reviewed = op("touch x");
@@ -450,7 +452,7 @@ async fn an_improved_call_is_checked_again_only_when_it_changed() {
         gate.final_checks
             .lock()
             .unwrap()
-            .insert(call_key(&reviewed));
+            .insert(call_key(&reviewed), vec![]);
         gate.remember(&reviewed, gate.stamp(), improve());
     };
     mark();

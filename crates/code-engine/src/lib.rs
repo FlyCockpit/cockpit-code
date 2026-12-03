@@ -195,6 +195,8 @@ pub(crate) struct PendingApproval {
     pub every_mode: bool,
     /// The unavailable safety model that left the call to the user.
     pub safety: Option<String>,
+    /// The agent whose call it is.
+    pub agent: String,
 }
 #[derive(Default)]
 struct TitleWork {
@@ -519,6 +521,14 @@ impl Control {
             .lock()
             .unwrap()
             .append_typed(agent, event, words);
+        self.committed(agent, result)
+    }
+    /// What follows an event's append to the journal, with no journal lock held.
+    fn committed(
+        &self,
+        agent: &str,
+        result: Result<EventEnvelope, EngineError>,
+    ) -> Result<EventEnvelope, EngineError> {
         match result {
             Ok(envelope) => {
                 if let HistoryEvent::Usage { usage } = &envelope.event {
@@ -1250,12 +1260,24 @@ impl Session {
         id: &str,
         decision: ApprovalDecision,
     ) -> Result<(), EngineError> {
-        self.control
+        let agent = self
+            .control
+            .approvals
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|p| p.agent.clone());
+        let agent = agent.ok_or_else(|| EngineError::bad("approval is not pending"))?;
+        // The user answered: what they allowed the agent for one time ends first.
+        self.control.user_prompted(&agent, "")?;
+        let pending = self
+            .control
             .approvals
             .lock()
             .unwrap()
             .remove(id)
-            .ok_or_else(|| EngineError::bad("approval is not pending"))?
+            .ok_or_else(|| EngineError::bad("approval is not pending"))?;
+        pending
             .decision
             .send(decision)
             .map_err(|_| EngineError::bad("approval caller ended"))
@@ -1287,6 +1309,16 @@ impl Session {
         call_id: &str,
         answers: Vec<QuestionAnswer>,
     ) -> Result<(), EngineError> {
+        let asker = {
+            let j = self.control.journal.lock().unwrap();
+            let mut questions = j.questions.values();
+            let q = questions.find(|q| q.id == call_id || q.call_id.as_deref() == Some(call_id));
+            q.map(|q| q.asker.clone())
+        };
+        // The user answers the agent: what they allowed it for one time ends first.
+        if let Some(asker) = asker {
+            self.control.user_prompted(&asker, "")?;
+        }
         self.control.answer_set(call_id, answers)?;
         Ok(())
     }
@@ -1296,6 +1328,23 @@ impl Session {
         self.control.changed.notify_waiters();
     }
     pub fn escalate(&self, id: &str, note: Option<String>) -> Result<(), EngineError> {
+        // The user acted on the asker's question: what they allowed it for one time
+        // ends first, and so does what they allowed the agent the note goes to.
+        let agents = {
+            let j = self.control.journal.lock().unwrap();
+            let q = j.questions.get(id);
+            let recipient = q.and_then(|q| q.recipient.as_ref());
+            let parent = recipient
+                .and_then(|r| j.agents.get(r))
+                .and_then(|a| a.parent_id.clone());
+            q.map(|q| q.asker.clone())
+                .into_iter()
+                .chain(parent)
+                .collect::<Vec<_>>()
+        };
+        for agent in agents {
+            self.control.user_prompted(&agent, "")?;
+        }
         self.control.escalate_question(id, note)
     }
     pub fn question_answer(&self, id: &str) -> Option<String> {
@@ -1394,6 +1443,10 @@ impl Session {
                 .as_ref()
                 .is_some_and(|t| t.idle_compaction)
         {
+            // Held until root is idle: what the user allowed root for one time ends now.
+            if let Err(error) = self.control.user_prompted("root", "") {
+                return refused(error);
+            }
             let (tx, rx) = mpsc::unbounded_channel();
             let session = self.clone();
             tokio::spawn(async move {
@@ -1421,6 +1474,12 @@ impl Session {
         self.launch(Action::Send(prompt, attachments))
     }
     pub fn compact(&self, focus: Option<String>) -> mpsc::UnboundedReceiver<EngineEvent> {
+        // A focus is the user's word on root's work: what they allowed it for one time ends.
+        if focus.is_some()
+            && let Err(error) = self.control.user_prompted("root", "")
+        {
+            return refused(error);
+        }
         self.launch(Action::Compact(focus))
     }
     fn launch(&self, action: Action) -> mpsc::UnboundedReceiver<EngineEvent> {
@@ -2871,6 +2930,15 @@ impl State {
         }
         Ok(())
     }
+}
+/// A turn that cannot start, and why.
+fn refused(error: EngineError) -> mpsc::UnboundedReceiver<EngineEvent> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let _ = tx.send(EngineEvent::Error { error });
+    let _ = tx.send(EngineEvent::TurnEnd {
+        stop_reason: "error".into(),
+    });
+    rx
 }
 async fn run(
     state: &mut State,
@@ -4766,6 +4834,7 @@ mod tests {
                 decision,
                 every_mode: false,
                 safety: None,
+                agent: "root".into(),
             };
             let approvals = || session.control.approvals.lock().unwrap();
             approvals().insert("a".into(), pending);
@@ -4822,6 +4891,7 @@ mod tests {
                 decision,
                 every_mode: false,
                 safety: None,
+                agent: "root".into(),
             },
         );
         // The snapshot cannot replace a directory; the journal append succeeds.
