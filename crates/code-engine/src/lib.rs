@@ -4525,7 +4525,7 @@ mod tests {
             "arguments":{"path":"f.txt","content":text}});
         let done = r#"{"type":"done","stopReason":"tool_use"}"#;
         std::fs::write(cwd.join("write"), format!("{write}\n{done}\n")).unwrap();
-        let script = r#"cat > /dev/null; n=title; grep -q rename_session "$1" || { n=$(ls "$0" | wc -l); cp "$1" "$0/$n"; }; if [ "$n" = 0 ]; then cat "$0/../write"; else printf '%s\n' '{"type":"text","delta":"ok"}' '{"type":"done","stopReason":"end_turn"}'; fi"#;
+        let script = r#"cat > /dev/null; n=title; grep -q rename_session "$1" || { n=$(($(ls "$0" | wc -l))); cp "$1" "$0/$n"; }; if [ "$n" = 0 ]; then cat "$0/../write"; else printf '%s\n' '{"type":"text","delta":"ok"}' '{"type":"done","stopReason":"end_turn"}'; fi"#;
         let requests = cwd.join("requests");
         std::fs::create_dir(&requests).unwrap();
         std::fs::write(

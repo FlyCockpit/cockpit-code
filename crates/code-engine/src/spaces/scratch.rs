@@ -197,9 +197,12 @@ mod tests {
         let outside = temp.path().join("outside");
         fs::create_dir(&outside).unwrap();
         fs::write(outside.join("kept"), "").unwrap();
+        // Built aside and moved in whole: the sweep that `new` started may run at any time.
+        let staging = temp.path().join("staging");
+        fs::create_dir(&staging).unwrap();
+        symlink(&outside, staging.join("link")).unwrap();
         let stale = live.base.join("stale");
-        fs::create_dir(&stale).unwrap();
-        symlink(&outside, stale.join("link")).unwrap();
+        fs::rename(&staging, &stale).unwrap();
         symlink(&outside, live.base.join("linked")).unwrap();
         // A sweep that a new session started may be deleting it already.
         for _ in 0..100 {

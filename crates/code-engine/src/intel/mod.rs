@@ -534,10 +534,10 @@ mod tests {
         use ignore_files::tests::{blocking_tree, in_time};
         let temp = blocking_tree();
         in_time("the index", move || {
+            // Sessions index their canonical cwd (macOS reaches /tmp as /private/tmp).
+            let root = temp.path().canonicalize().unwrap();
             let mut index = Index::default();
-            index
-                .refresh(temp.path(), &CancellationToken::new())
-                .unwrap();
+            index.refresh(&root, &CancellationToken::new()).unwrap();
             assert_eq!(index.files.keys().collect::<Vec<_>>(), ["a.rs"]);
             assert!(index.warnings[0].contains("directory was skipped"));
         });

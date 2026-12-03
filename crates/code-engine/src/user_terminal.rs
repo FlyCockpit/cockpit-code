@@ -1390,13 +1390,37 @@ printf '%s\n' '{"type":"done","stopReason":"end_turn"}'"#;
             while reader.read(&mut buf).await.is_ok_and(|n| n > 0) {}
         });
         for part in input.split('~') {
-            pty.write(part.as_bytes()).await.unwrap();
+            // A shell that already exited takes no more input (EIO on macOS); the
+            // status says whether it exited when it should have.
+            if pty.write(part.as_bytes()).await.is_err() {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
         let exit = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
         drain.abort();
         let exit = exit.ok().and_then(|status| status.unwrap().code());
         (exit, serde_json::to_value(status.read(true)).unwrap())
+    }
+
+    /// Bash before 4.4 has no PS0, so which command ran stays unknown.
+    fn without_ps0(shell: &str) -> bool {
+        let path = ["/bin", "/usr/bin"].map(|dir| Path::new(dir).join(shell));
+        let Some(path) = path.into_iter().find(|path| path.exists()) else {
+            return false;
+        };
+        if shell != "bash" {
+            return false;
+        }
+        let version = std::process::Command::new(path)
+            .args(["-c", "echo $((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1]))"])
+            .env_remove("BASH_ENV")
+            .env_remove("ENV")
+            .output()
+            .unwrap();
+        assert!(version.status.success(), "{version:?}");
+        let version = String::from_utf8_lossy(&version.stdout);
+        version.trim().parse::<u32>().unwrap() < 404
     }
 
     #[tokio::test]
@@ -1430,7 +1454,7 @@ printf '%s\n' '{"type":"done","stopReason":"end_turn"}'"#;
                 ("exit 9\r", Some(9)),
                 // The command finds nothing of the hook in its environment.
                 (
-                    "env | grep -e COCKPIT_ -e ^PROMPT_COMMAND -e ^PS1\r",
+                    "env | grep -e COCKPIT_TERMINAL -e ^PROMPT_COMMAND -e ^PS1\r",
                     Some(1),
                 ),
                 ("if true; then\r~false; fi\r", Some(1)),
@@ -1449,7 +1473,7 @@ printf '%s\n' '{"type":"done","stopReason":"end_turn"}'"#;
                 let (got, commands) = run_in(shell, old, true, home.path(), "true", input).await;
                 assert_eq!(got, status, "{shell} {old}: {input:?}");
                 let ran = status.filter(|status| *status != 9);
-                let ran = ran.map(|s| match old {
+                let ran = ran.map(|s| match old || without_ps0(shell) {
                     true => json!({ "status": s }),
                     false => json!({"status":s,"ranProposed":input.starts_with("true")}),
                 });
@@ -1473,7 +1497,7 @@ printf '%s\n' '{"type":"done","stopReason":"end_turn"}'"#;
             }
             // Shell syntax in the proposal stays data.
             let proposed = r#"(: '] * $(exit 2)' "q\" " \[ `: x` ; exit 7)"#;
-            let hidden = "env | grep -e COCKPIT_ -e ^PROMPT_COMMAND -e ^PS1";
+            let hidden = "env | grep -e COCKPIT_TERMINAL -e ^PROMPT_COMMAND -e ^PS1";
             let input = [
                 proposed,
                 "", // an empty line runs nothing
@@ -1515,14 +1539,22 @@ printf '%s\n' '{"type":"done","stopReason":"end_turn"}'"#;
                 (1, 0),
                 (6, 0),
             ];
-            let expected = expected.map(|(s, p)| json!({"status":s,"ranProposed":p == 1}));
+            // Without PS0 only the statuses are known.
+            let known = !without_ps0(shell);
+            let command = |s: i32, p: bool| match known {
+                true => json!({"status":s,"ranProposed":p}),
+                false => json!({ "status": s }),
+            };
+            let expected = expected.map(|(s, p)| command(s, p == 1));
             assert_eq!(reported, json!(expected), "{shell}");
             // A line that a command put in the history is not one that ran.
             let input = "history -s true; print -s true; false\r~true\r~exit 4\r";
             let (_, reported) = run_in(shell, false, false, home.path(), "true", input).await;
-            let expected = [(1, false), (0, true)];
-            let expected = expected.map(|(s, p)| json!({"status":s,"ranProposed":p}));
+            let expected = [(1, false), (0, true)].map(|(s, p)| command(s, p));
             assert_eq!(reported, json!(expected), "{shell}");
+            if !known {
+                continue;
+            }
             // Neither another case nor another line break is the same command.
             let input = "shopt -s nocasematch\r~if true; then FALSE; fi\r~if true\r~then false; fi\r~\
                 if true; then false; fi\r~exit 4\r";

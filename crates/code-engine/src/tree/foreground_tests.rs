@@ -131,11 +131,24 @@ impl Scene {
             &format!("{agent} call {n}"),
             || self.seen(),
             || {
+                // Non-blocking, the open fails until the agent reads; then it
+                // blocks, as a long reply may not fit in the pipe (small on macOS).
                 std::fs::OpenOptions::new()
                     .write(true)
                     .custom_flags(libc::O_NONBLOCK)
                     .open(dir.join("reply"))
                     .ok()
+                    .inspect(|file| {
+                        use std::os::fd::AsRawFd;
+                        let fd = file.as_raw_fd();
+                        // SAFETY: fcntl on a descriptor this File owns.
+                        let cleared = unsafe {
+                            let flags = libc::fcntl(fd, libc::F_GETFL);
+                            flags >= 0
+                                && libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) == 0
+                        };
+                        assert!(cleared, "{}", std::io::Error::last_os_error());
+                    })
             },
         )
         .await;
