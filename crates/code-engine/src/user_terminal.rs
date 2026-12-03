@@ -1372,8 +1372,7 @@ printf '%s\n' '{"type":"done","stopReason":"end_turn"}'"#;
         proposed: &str,
         input: &str,
     ) -> (Option<i32>, Value) {
-        let path = ["/bin", "/usr/bin"].map(|dir| Path::new(dir).join(shell));
-        let path = path.into_iter().find(|path| path.exists()).unwrap();
+        let path = system_shell(shell).unwrap();
         let mut command = login_shell(path.as_os_str(), shell, proposed, once);
         let status = commands::StatusFile::create(home, &mut command).unwrap();
         command.env("HOME", home).kill_on_drop(true);
@@ -1404,13 +1403,15 @@ printf '%s\n' '{"type":"done","stopReason":"end_turn"}'"#;
         (exit, serde_json::to_value(status.read(true)).unwrap())
     }
 
-    /// Bash before 4.4 has no PS0, so which command ran stays unknown.
-    fn without_ps0(shell: &str) -> bool {
+    /// The shell of this name in /bin or /usr/bin.
+    fn system_shell(shell: &str) -> Option<std::path::PathBuf> {
         let path = ["/bin", "/usr/bin"].map(|dir| Path::new(dir).join(shell));
-        let Some(path) = path.into_iter().find(|path| path.exists()) else {
-            return false;
-        };
-        if shell != "bash" {
+        path.into_iter().find(|path| path.exists())
+    }
+
+    /// Bash before 4.4 (macOS's) has no PS0, so which command ran stays unknown.
+    fn without_ps0(path: &Path) -> bool {
+        if path.file_name() != Some("bash".as_ref()) {
             return false;
         }
         let version = std::process::Command::new(path)
@@ -1474,9 +1475,11 @@ printf '%s\n' '{"type":"done","stopReason":"end_turn"}'"#;
                 let (got, commands) = run_in(shell, old, true, home.path(), "true", input).await;
                 assert_eq!(got, status, "{shell} {old}: {input:?}");
                 let ran = status.filter(|status| *status != 9);
-                let ran = ran.map(|s| match old || without_ps0(shell) {
-                    true => json!({ "status": s }),
-                    false => json!({"status":s,"ranProposed":input.starts_with("true")}),
+                let ran = ran.map(|s| {
+                    match old || system_shell(shell).is_some_and(|path| without_ps0(&path)) {
+                        true => json!({ "status": s }),
+                        false => json!({"status":s,"ranProposed":input.starts_with("true")}),
+                    }
                 });
                 assert_eq!(commands, json!(ran.as_slice()), "{shell} {old}: {input:?}");
             }
@@ -1541,7 +1544,7 @@ printf '%s\n' '{"type":"done","stopReason":"end_turn"}'"#;
                 (6, 0),
             ];
             // Without PS0 only the statuses are known.
-            let known = !without_ps0(shell);
+            let known = !system_shell(shell).is_some_and(|path| without_ps0(&path));
             let command = |s: i32, p: bool| match known {
                 true => json!({"status":s,"ranProposed":p}),
                 false => json!({ "status": s }),
@@ -1573,9 +1576,9 @@ printf '%s\n' '{"type":"done","stopReason":"end_turn"}'"#;
 
     #[tokio::test]
     async fn results_carry_the_commands_status_and_the_users_verdict() {
-        if supported_shell().is_err() {
+        let Ok((shell, _)) = supported_shell() else {
             return;
-        }
+        };
         let (temp, store) = store();
         let session = session(&store, &temp);
         assert_eq!(turn(&session).await, None);
@@ -1612,7 +1615,12 @@ printf '%s\n' '{"type":"done","stopReason":"end_turn"}'"#;
         let arguments = json!({"command":"(exit 3)","mode":"command"});
         let result = result_of(&session, arguments, "\r", true).await;
         assert_eq!(result["ended"], "shell_exited");
-        assert_eq!(result["commands"], json!([{"status":3,"ranProposed":true}]));
+        // As the account's shell knows it: a bash before 4.4 (macOS's) cannot tell.
+        let command = match without_ps0(Path::new(&shell)) {
+            false => json!({"status":3,"ranProposed":true}),
+            true => json!({ "status": 3 }),
+        };
+        assert_eq!(result["commands"], json!([command]));
         assert_eq!(result["shellStatus"], 3);
         assert_eq!(result["proposedSubmitted"], true);
         session.shutdown().await.unwrap();

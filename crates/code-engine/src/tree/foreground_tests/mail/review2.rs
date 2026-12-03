@@ -193,7 +193,17 @@ async fn mail_setup_failure_preserves_the_previous_terminal_status() {
 async fn scope_refused_mail_retries_when_the_conflicting_sibling_finishes() {
     // Mutant: an active scope conflict is permanent and misses the finish-triggered retry.
     let (scene, id) = finished().await;
-    std::fs::create_dir(scene.temp.path().join("src")).unwrap();
+    // Scopes hold resolved paths, as the session's cwd is (macOS's temp dir is a symlink).
+    let src = scene
+        .session
+        .control
+        .journal
+        .lock()
+        .unwrap()
+        .header
+        .cwd
+        .join("src");
+    std::fs::create_dir(&src).unwrap();
     scene
         .session
         .control
@@ -203,7 +213,7 @@ async fn scope_refused_mail_retries_when_the_conflicting_sibling_finishes() {
         .scopes
         .get_mut(&id)
         .unwrap()
-        .paths = vec![scene.temp.path().join("src")];
+        .paths = vec![src];
     scene
         .session
         .control

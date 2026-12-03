@@ -17,6 +17,7 @@ fn fixed(meta: &fs::Metadata) -> bool {
     meta.is_dir() && (meta.mode() & 0o022 == 0 || meta.mode() & 0o1000 != 0)
 }
 /// Whether no other user can put another directory in place of this one.
+/// `dir` must be resolved: a symlink in it (macOS's `/var`) counts as unsafe.
 pub(super) fn anchored(dir: &Path) -> bool {
     dir.parent()
         .is_some_and(|parent| chain(parent, false).unwrap_or(false))
@@ -117,7 +118,7 @@ mod tests {
 
     #[test]
     fn only_this_users_plain_files_and_safe_directories_are_writable() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = super::super::shared_temp();
         let base = temp.path().canonicalize().unwrap();
         fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
         let root = base.join("root");

@@ -111,6 +111,15 @@ fn resolve(path: &Path) -> PathBuf {
         .unwrap_or(path)
 }
 
+/// A temporary directory inside one that other users can write in, as `/tmp`.
+/// The default one may be below a private directory (macOS's per-user one is),
+/// where nothing could be replaced whatever the modes below it. `/tmp` must
+/// be root's and sticky (or this user's), as on Linux and macOS.
+#[cfg(test)]
+fn shared_temp() -> tempfile::TempDir {
+    tempfile::tempdir_in("/tmp").expect("these tests need a writable /tmp")
+}
+
 /// A directory a write may go to without being outside.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Space {

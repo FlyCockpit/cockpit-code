@@ -228,30 +228,36 @@ mod tests {
         let temp = private_temp();
         let outside = temp.path().join("outside");
         fs::create_dir(&outside).unwrap();
+        // Shared before any session exists, so no sweep ever finds it safe.
+        let stale = base(temp.path()).join("stale");
+        fs::create_dir_all(&stale).unwrap();
+        fs::set_permissions(stale.parent().unwrap(), fs::Permissions::from_mode(0o777)).unwrap();
         let scratch = Scratch::new(temp.path(), "session");
-        make_private(&scratch.base).unwrap();
-        symlink(&outside, scratch.path()).unwrap();
-        assert!(scratch.create().is_err());
-        fs::remove_file(scratch.path()).unwrap();
-        fs::set_permissions(&scratch.base, fs::Permissions::from_mode(0o777)).unwrap();
-        fs::create_dir(scratch.base.join("stale")).unwrap();
         sweep(&scratch.base);
-        assert!(scratch.base.join("stale").exists());
+        assert!(stale.exists());
+        assert!(scratch.create().is_err());
+        // Private now, so a sweep may delete what is in it.
+        fs::set_permissions(&scratch.base, fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&outside, scratch.path()).unwrap();
         assert!(scratch.create().is_err());
     }
 
     #[test]
     fn a_cache_others_can_replace_is_not_used_or_swept() {
-        let temp = private_temp();
+        let temp = super::super::shared_temp();
         let shared = temp.path().join("shared");
-        let scratch = Scratch::new(&shared.join("cache"), "session");
-        scratch.create().unwrap();
-        fs::create_dir(scratch.base.join("stale")).unwrap();
+        // Replaceable before any session exists, so no sweep ever finds it safe.
+        let cache = shared.join("cache");
+        let stale = base(&cache).join("stale");
+        fs::create_dir_all(&stale).unwrap();
+        fs::set_permissions(stale.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+        // Only `shared` is unsafe, whatever the umask.
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o755)).unwrap();
         fs::set_permissions(&shared, fs::Permissions::from_mode(0o775)).unwrap();
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let scratch = Scratch::new(&cache, "session");
         sweep(&scratch.base);
-        assert!(scratch.base.join("stale").exists());
-        scratch.state.lock().unwrap().held = None;
+        assert!(stale.exists());
         assert!(scratch.create().is_err());
     }
 }
