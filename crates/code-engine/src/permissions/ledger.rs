@@ -283,10 +283,16 @@ impl Control {
             let reading = async {
                 let mut result = Err(EngineError::cancelled());
                 for _ in 0..2 {
-                    result = match self
-                        .review_request(&model, &request, &clock, &|| {}, &stop)
-                        .await
-                    {
+                    // Ledger entries are stored under root, but this reader is
+                    // session work: acquiring its slot must not start a root turn
+                    // or yield any agent's reservation through a parent link.
+                    let completion = async {
+                        let waiting = clock.slot_wait();
+                        let _slot = self.scheduler.review_detached(&model, &stop).await?;
+                        drop(waiting);
+                        self.auxiliary_unscheduled(&model, &request, &stop).await
+                    };
+                    result = match completion.await {
                         Ok(done) if done.status.executable() && done.tool_calls.is_empty() => {
                             message.answer(&done.text).map_err(EngineError::bad)
                         }

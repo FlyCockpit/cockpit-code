@@ -59,6 +59,7 @@ struct Entry {
     target: Target,
     held: bool,
     blockers: BTreeSet<String>,
+    /// Empty for session work that reports no agent turn status.
     display: String,
     parent: Option<String>,
     parked: bool,
@@ -190,7 +191,9 @@ impl Scheduler {
         Self::new(Some(Arc::new(status)))
     }
     fn notify_status(&self, id: &str, status: &str) {
-        if let Some(callback) = &self.status {
+        if !id.is_empty()
+            && let Some(callback) = &self.status
+        {
             callback(id, status);
         }
     }
@@ -573,7 +576,7 @@ impl Scheduler {
         model: &Model,
         cancel: &CancellationToken,
     ) -> Result<Reservation, EngineError> {
-        self.short_kind(Kind::Short, owner, display, model, cancel)
+        self.short_kind(Kind::Short, Some(owner), display, model, cancel)
             .await
     }
     /// The slot for a safety review of one of `owner`'s calls.
@@ -584,8 +587,18 @@ impl Scheduler {
         model: &Model,
         cancel: &CancellationToken,
     ) -> Result<Reservation, EngineError> {
-        self.short_kind(Kind::Review, owner, display, model, cancel)
+        self.short_kind(Kind::Review, Some(owner), display, model, cancel)
             .await
+    }
+    /// Session work, such as reading the approval ledger, has no agent whose
+    /// reservation it yields or whose turn status it reports. It still observes
+    /// the provider limits and review priority.
+    pub async fn review_detached(
+        self: &Arc<Self>,
+        model: &Model,
+        cancel: &CancellationToken,
+    ) -> Result<Reservation, EngineError> {
+        self.short_kind(Kind::Review, None, "", model, cancel).await
     }
     /// A slot for a call nothing waits for, and the token that tells it to stop so that
     /// something else can have the slot.
@@ -611,7 +624,7 @@ impl Scheduler {
     async fn short_kind(
         self: &Arc<Self>,
         kind: Kind,
-        owner: &str,
+        owner: Option<&str>,
         display: &str,
         model: &Model,
         cancel: &CancellationToken,
@@ -621,7 +634,7 @@ impl Scheduler {
             format!("short-{}", uuid::Uuid::new_v4()),
             display.into(),
             Target::model(model),
-            Some(owner),
+            owner,
         );
         self.acquire_key(&reservation.id, cancel).await?;
         Ok(reservation)

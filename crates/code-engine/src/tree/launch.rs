@@ -906,9 +906,12 @@ async fn launch_child(
     let result_context = context_decision.clone();
     let run_handle = child.clone();
     let run_id = id.clone();
+    // User mail owns this run independently of the creating agent. In particular,
+    // it must not yield an ancestor's slot or report an ancestor as waiting.
+    let scheduler_parent = (!mail).then_some(state.agent_id.as_str());
     let slot = control
         .scheduler
-        .register(id.clone(), id.clone(), target, Some(&state.agent_id));
+        .register(id.clone(), id.clone(), target, scheduler_parent);
     let task = tokio::spawn(async move {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let relay_control = control.clone();

@@ -7,6 +7,7 @@ mod review3;
 mod review4;
 mod review5;
 mod review6;
+mod status;
 
 async fn end_turn(turn: &mut mpsc::UnboundedReceiver<EngineEvent>) {
     while let Some(event) = turn.recv().await {

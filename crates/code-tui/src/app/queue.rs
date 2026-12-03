@@ -713,4 +713,97 @@ else echo '{"type":"text","delta":"done"}'; echo '{"type":"done","stopReason":"e
         assert_eq!(app.engine.queued(&child).len(), 1);
         app.engine.close().await;
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn detached_mail_leaves_root_ready_and_escape_usable() {
+        // Mutant: the ledger reader's review reservation reports acquire as root running.
+        let script = r#"cat > /dev/null
+if grep -q 'never push again' "$1"; then
+ while [ ! -f ledger-mail-read ]; do sleep 0.01; done
+ echo '{"type":"text","delta":"KID-RESUMED"}'
+ echo '{"type":"done","stopReason":"end_turn"}'
+elif grep -q ROOT-START "$1" && ! grep -q tool_result "$1"; then
+ echo '{"type":"tool_call","id":"t","name":"task","arguments":{"agent":"explore","title":"look","prompt":"look"}}'
+ echo '{"type":"done","stopReason":"tool_use"}'
+else while [ ! -f ledger-initial-read ]; do sleep 0.01; done
+ echo '{"type":"text","delta":"done"}'; echo '{"type":"done","stopReason":"end_turn"}'; fi"#;
+        let (dir, mut engine, _) = test_support::engine_with(Some(script));
+        engine.close().await;
+        std::fs::write(
+            dir.0.join("config/config.json"),
+            r#"{"defaultModel":"p/m","permissions":{"mode":"unattended","autoModel":"safety/m"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+        dir.0.join("config/providers/safety.json"),
+        serde_json::json!({"type":"command", "command":{"argv":["sh","-c",r#"cat > /dev/null
+if grep -q typedMessage "$1"; then
+ if grep -q 'never push again' "$1"; then
+  touch ledger-mail-read
+  echo '{"type":"text","delta":"{\"permissions\":[],\"restrictions\":[1]}"}'
+ else touch ledger-initial-read
+  echo '{"type":"text","delta":"{\"permissions\":[],\"restrictions\":[]}"}'; fi
+else echo '{"type":"text","delta":"{\"verdict\":\"safe\",\"reason\":\"fine\",\"hint\":\"\"}"}'; fi
+echo '{"type":"done","stopReason":"end_turn"}'"#,"safety","{messagesFile}"],"output":"jsonl","cwd":dir.0},
+            "models":{"m":{"capabilities":{"input":["text"],"output":["text"],"tools":true}}}})
+        .to_string(),
+    )
+    .unwrap();
+        let (engine, rx) = test_support::at(
+            code_config::Directories {
+                config: dir.0.join("config"),
+                data: dir.0.join("data"),
+                cache: dir.0.join("cache"),
+            },
+            dir.0.clone(),
+        );
+        let mut app = App::new(engine, rx, None);
+        app.engine.rename("detached mail status").unwrap();
+        app.send("ROOT-START".into());
+        let child = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                while app.next_engine_event() {}
+                if !app.running
+                    && let Some(a) = app.engine.agents().into_iter().find(|a| a.status == "done")
+                {
+                    break a.id;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("initial foreground task never ended");
+        assert!(matches!(app.phase, Phase::Idle));
+        app.view = Some(child.clone());
+        app.enqueue("never push again".into());
+        tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            while app.next_engine_event() {}
+            if let Some(i) = app.tree.index(&child) {
+                let a = &app.tree.agents[i];
+                if a.view.status == "done" && (0..a.transcript.len()).any(|n| {
+                    matches!(a.transcript.entry(n).unwrap().kind(), Kind::Assistant(text) if text == "KID-RESUMED")
+                }) {
+                    break;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("mail continuation never finished");
+        assert!(dir.0.join("ledger-mail-read").exists());
+        assert!(app.engine.queued(&child).is_empty());
+        let running = app.running;
+        // Exercise the actual key path that formerly got stuck at Cancelling.
+        app.on_key(KeyEvent::from(KeyCode::Esc));
+        while app.next_engine_event() {}
+        assert!(!running, "mail created a phantom root turn");
+        assert!(!app.running);
+        assert!(matches!(app.phase, Phase::Idle));
+        assert!(!app.user_cancelled);
+        assert!(
+            app.view.is_none(),
+            "Esc should return from the child to root"
+        );
+        app.engine.close().await;
+    }
 }
