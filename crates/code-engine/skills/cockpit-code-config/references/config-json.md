@@ -55,7 +55,6 @@ Every key is optional. Unknown keys are ignored, except inside `tools` and `help
 | `web.apiKey` | none | Must be exactly one `${VAR}` reference such as `"${FIRECRAWL_API_KEY}"`; a literal key is a config error. Expanded when a web tool runs. |
 | `web.baseUrl` | provider default | Self-hosted Firecrawl, or a proxy. For TinyFish it replaces both hosts (`{baseUrl}/search`, `{baseUrl}/fetch`). |
 | `systemPrompt` | `CONFIG/system.md` if present | Markdown file replacing the built-in system prompt. |
-| `skillsDirs` | `["~/.agents/skills", "./.agents/skills"]` | Not read: skills always come from `~/.agents/skills` and `.agents/skills` in the working directory. |
 | `theme` | `auto` | TUI: `light`, `dark`, or `auto` (the terminal's background). |
 | `attention` | `bell` | TUI signal when a prompt waits or a turn ends: `bell` (the terminal bell and a title marker), `desktop` (also an OSC 9 / OSC 777 notification) or `off`. |
 | `mouse` | `true` | TUI mouse capture. |

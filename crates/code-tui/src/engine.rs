@@ -1638,17 +1638,13 @@ pub(crate) mod test_support {
             cache: path.join("cache"),
         };
         std::fs::create_dir_all(&directories.config).unwrap();
-        std::fs::write(
-            directories.config.join("config.json"),
-            r#"{"skillsDirs":[]}"#,
-        )
-        .unwrap();
+        std::fs::write(directories.config.join("config.json"), r#"{}"#).unwrap();
         if let Some(script) = model {
             let providers = directories.config.join("providers");
             std::fs::create_dir_all(&providers).unwrap();
             std::fs::write(
                 directories.config.join("config.json"),
-                r#"{"skillsDirs":[],"defaultModel":"p/m","permissions":{"mode":"yolo"}}"#,
+                r#"{"defaultModel":"p/m","permissions":{"mode":"yolo"}}"#,
             )
             .unwrap();
             std::fs::write(

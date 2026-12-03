@@ -117,6 +117,61 @@ impl UnknownTools {
         })
     }
 }
+/// What becomes of one call of a response.
+pub enum Checked {
+    /// A tool the model was not given: [`UnknownTools`] counts those.
+    Unknown,
+    /// The provider did not close it: its arguments may be cut short.
+    Unclosed,
+    /// Arguments the tool rejects, and why.
+    Invalid(String),
+    /// It would run.
+    Runs,
+}
+/// For each tool, the responses it was called with invalid arguments in, since the
+/// last response that ran a call or had none.
+#[derive(Default)]
+pub struct InvalidArguments(std::collections::BTreeMap<String, u32>);
+impl InvalidArguments {
+    const LIMIT: u32 = 3;
+    /// Why the turn ends with the response of these `calls`, if it does.
+    pub fn check(
+        &mut self,
+        calls: &[ToolCall],
+        checked: impl Fn(&ToolCall) -> Checked,
+    ) -> Option<String> {
+        let checked: Vec<_> = calls
+            .iter()
+            .map(|c| (c.name.as_str(), checked(c)))
+            .collect();
+        if calls.is_empty() || checked.iter().any(|(_, c)| matches!(c, Checked::Runs)) {
+            self.clear();
+            return None;
+        }
+        // Each tool counts once per response, with its last reason.
+        let mut rejected = std::collections::BTreeMap::new();
+        for (tool, c) in &checked {
+            if let Checked::Invalid(why) = c {
+                rejected.insert(*tool, why.as_str());
+            }
+        }
+        let mut ended = None;
+        for (tool, why) in rejected {
+            let count = self.0.entry(tool.into()).or_default();
+            *count += 1;
+            if *count >= Self::LIMIT && ended.is_none() {
+                ended = Some(format!(
+                    "turn ended: {count} responses that ran nothing called {tool} with invalid arguments (last: {why})"
+                ));
+            }
+        }
+        ended
+    }
+    /// A response without calls: the count starts again.
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
 pub(crate) fn validate(value: &Value, schema: &Value, path: &str) -> Result<(), String> {
     let kind = schema["type"].as_str().unwrap_or("");
     let valid = match kind {
@@ -175,6 +230,57 @@ pub(crate) fn validate(value: &Value, schema: &Value, path: &str) -> Result<(), 
 mod tests {
     use super::*;
 
+    #[test]
+    fn responses_that_call_one_tool_with_invalid_arguments_end_the_turn() {
+        let call = |name: &str, n: u64| ToolCall {
+            id: "c".into(),
+            name: name.into(),
+            arguments: serde_json::json!({ "n": n }),
+            complete: n != 7,
+        };
+        // A known tool takes n = 0 only; `bogus` is no tool; n = 7 is not closed (its
+        // arguments are no help either way).
+        let checked = |c: &ToolCall| match (c.name.as_str(), c.arguments["n"].as_u64()) {
+            ("bogus", _) => Checked::Unknown,
+            _ if !c.complete => Checked::Unclosed,
+            (_, Some(0)) => Checked::Runs,
+            (_, n) => Checked::Invalid(format!("bad n {n:?}")),
+        };
+        let ended = |tool: &str, n: u64| {
+            format!(
+                "turn ended: 3 responses that ran nothing called {tool} with invalid arguments (last: bad n Some({n}))"
+            )
+        };
+        let mut guard = InvalidArguments::default();
+        let mut check = |calls: &[ToolCall]| guard.check(calls, checked);
+        // Only a call that runs, or a response without calls, starts the count again.
+        for reset in [
+            vec![],
+            vec![call("write", 0)],
+            vec![call("read", 0), call("read", 9)],
+        ] {
+            assert_eq!(check(&[call("read", 1)]), None);
+            assert_eq!(check(&[call("read", 2), call("bogus", 2)]), None);
+            assert_eq!(check(&reset), None);
+        }
+        // Unknown tools and calls that were not closed change nothing.
+        assert_eq!(check(&[call("read", 1)]), None);
+        assert_eq!(check(&[call("bogus", 1)]), None);
+        assert_eq!(check(&[call("read", 2), call("write", 7)]), None);
+        assert_eq!(
+            check(&[call("bogus", 3), call("read", 3)]).as_deref(),
+            Some(ended("read", 3).as_str())
+        );
+        // Other tools between them do not hide one that keeps failing.
+        let mut guard = InvalidArguments::default();
+        let mut check = |calls: &[ToolCall]| guard.check(calls, checked);
+        assert_eq!(check(&[call("read", 1), call("write", 1)]), None);
+        assert_eq!(check(&[call("read", 2), call("shell", 2)]), None);
+        assert_eq!(
+            check(&[call("write", 3), call("read", 3)]).as_deref(),
+            Some(ended("read", 3).as_str())
+        );
+    }
     #[test]
     fn a_response_without_calls_or_with_a_known_one_starts_the_count_again() {
         let call = |name: &str| ToolCall {

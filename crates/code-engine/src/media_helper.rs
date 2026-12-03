@@ -217,7 +217,7 @@ printf '%s\n' '{"type":"text","delta":"done"}' '{"type":"done","stopReason":"end
         }
         std::fs::write(
             root.join("config/config.json"),
-            json!({"defaultModel":main,"skillsDirs":[],"helperModels":helpers,"permissions":{"mode":"yolo"}})
+            json!({"defaultModel":main,"helperModels":helpers,"permissions":{"mode":"yolo"}})
                 .to_string(),
         )
         .unwrap();

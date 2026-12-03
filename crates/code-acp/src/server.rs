@@ -747,7 +747,7 @@ mod tests {
             let config = root.join("config");
             if provider {
                 std::fs::create_dir_all(config.join("providers")).unwrap();
-                std::fs::write(config.join("config.json"), r#"{"skillsDirs":[]}"#).unwrap();
+                std::fs::write(config.join("config.json"), r#"{}"#).unwrap();
                 let log = root.join("requests.log");
                 std::fs::write(config.join("providers/p.json"), json!({
                     "type":"command", "command":{

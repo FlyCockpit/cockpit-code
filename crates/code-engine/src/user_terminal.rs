@@ -1245,8 +1245,7 @@ printf '%s\n' '{"type":"done","stopReason":"end_turn"}'"#;
         let mut state = session.state.lock().await;
         for by_child in [true, false] {
             let default = |mode: &str| {
-                let config = json!({"defaultModel":"p/m", "skillsDirs":[],
-                    "permissions":{"mode":mode}});
+                let config = json!({"defaultModel":"p/m", "permissions":{"mode":mode}});
                 std::fs::write(&file, config.to_string()).unwrap();
             };
             default("manual");

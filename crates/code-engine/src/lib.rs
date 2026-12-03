@@ -2974,6 +2974,7 @@ async fn run(
     let mut definitions = state.definitions();
     let mut guard = loop_guard::LoopGuard::new(&definitions);
     let mut unknown_tools = repair::UnknownTools::default();
+    let mut invalid_arguments = repair::InvalidArguments::default();
     // Native thinking configuration must stay fixed across one assistant tool-use turn.
     state.active_model = None;
     let mut turn_model = state.model()?;
@@ -3435,6 +3436,10 @@ async fn run(
                     text: notice.into(),
                 },
             )?;
+            // A response without calls starts the count again.
+            if !had_calls {
+                invalid_arguments.clear();
+            }
             continue;
         }
         if !completion.status.executable() && !completion.tool_calls.is_empty() {
@@ -3554,10 +3559,24 @@ async fn run(
             )?;
         }
         // A finalizing agent gets its final report turn instead.
+        let offered = &request.offered_tools;
         let stopped = unknown_tools
             .check(&calls, |call| {
-                let mut offered = request.offered_tools.iter();
-                offered.any(|tool| tool.name == call.name)
+                offered.iter().any(|tool| tool.name == call.name)
+            })
+            .or_else(|| {
+                invalid_arguments.check(&calls, |call| {
+                    let mut call = call.clone();
+                    match repair::repair(&mut call, offered) {
+                        _ if !offered.iter().any(|tool| tool.name == call.name) => {
+                            repair::Checked::Unknown
+                        }
+                        // Its arguments may be cut short.
+                        _ if !call.complete => repair::Checked::Unclosed,
+                        Ok(()) => repair::Checked::Runs,
+                        Err(why) => repair::Checked::Invalid(why),
+                    }
+                })
             })
             .filter(|_| !state.control.is_finalizing(&state.agent_id));
         if final_turn {
@@ -4392,8 +4411,6 @@ mod test_support {
         let temp = tempfile::tempdir().unwrap();
         let config_dir = temp.path().join("config");
         std::fs::create_dir_all(&config_dir).unwrap();
-        let mut config = config;
-        config["skillsDirs"] = serde_json::json!([]);
         std::fs::write(
             config_dir.join("config.json"),
             serde_json::to_vec(&config).unwrap(),
@@ -4490,7 +4507,7 @@ mod tests {
         std::fs::create_dir_all(config.join("providers")).unwrap();
         std::fs::write(
             config.join("config.json"),
-            serde_json::json!({"defaultModel":"p/m", "skillsDirs":[]}).to_string(),
+            serde_json::json!({"defaultModel":"p/m"}).to_string(),
         )
         .unwrap();
         // The first call answers in text; the second (after "think") only in
@@ -4546,8 +4563,7 @@ mod tests {
         std::fs::create_dir_all(config.join("providers")).unwrap();
         std::fs::write(
             config.join("config.json"),
-            serde_json::json!({"defaultModel":"p/m","skillsDirs":[],"permissions":{"mode":"yolo"}})
-                .to_string(),
+            serde_json::json!({"defaultModel":"p/m","permissions":{"mode":"yolo"}}).to_string(),
         )
         .unwrap();
         let text = "line\n".repeat(300);
@@ -4610,7 +4626,7 @@ mod tests {
         let store = |web: serde_json::Value| {
             std::fs::write(
                 config.join("config.json"),
-                serde_json::json!({"defaultModel":"p/m","skillsDirs":[],"web":web}).to_string(),
+                serde_json::json!({"defaultModel":"p/m","web":web}).to_string(),
             )
             .unwrap();
             code_config::ConfigStore::load(code_config::Directories {
@@ -4739,7 +4755,7 @@ mod tests {
         let session = Session::create(store, temp.path().to_owned(), Default::default()).unwrap();
         let mut state = session.state.lock().await;
         let default = |mode: &str| {
-            let config = serde_json::json!({"skillsDirs":[], "permissions":{"mode":mode}});
+            let config = serde_json::json!({"permissions":{"mode":mode}});
             std::fs::write(&file, config.to_string()).unwrap();
         };
         for by_child in [true, false] {
@@ -4918,7 +4934,7 @@ mod tests {
             // The tool text stays as frozen when the depth limit changes later.
             std::fs::write(
                 state.store.directories().config.join("config.json"),
-                r#"{"defaultModel":"p/m","skillsDirs":[],"subagents":{"maxDepth":0}}"#,
+                r#"{"defaultModel":"p/m","subagents":{"maxDepth":0}}"#,
             )
             .unwrap();
             assert!(state.config.lock().unwrap().reload_if_changed().unwrap());
@@ -4947,8 +4963,7 @@ mod tests {
     /// says before it answers.
     #[cfg(unix)]
     fn tool_session(discovers: bool) -> (tempfile::TempDir, Session) {
-        let (temp, store) =
-            crate::test_support::store(serde_json::json!({"defaultModel":"p/m", "skillsDirs":[]}));
+        let (temp, store) = crate::test_support::store(serde_json::json!({"defaultModel":"p/m"}));
         let root = temp.path().to_owned();
         std::fs::write(root.join("f.txt"), "text\n").unwrap();
         std::fs::write(root.join("trips"), "0").unwrap();

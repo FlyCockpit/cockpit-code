@@ -284,8 +284,7 @@ mod tests {
         let (temp, store) = store();
         let file = store.directories().config.join("config.json");
         let default = |mode: &str| {
-            let config = json!({"defaultModel":"p/m", "skillsDirs":[],
-                "permissions":{"mode":mode}});
+            let config = json!({"defaultModel":"p/m", "permissions":{"mode":mode}});
             std::fs::write(&file, config.to_string()).unwrap();
         };
         let session =

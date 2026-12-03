@@ -5300,7 +5300,7 @@ mod tests {
         app.on_key(ctrl_d);
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            r#"{"defaultModel": "copilot/m", "skillsDirs":[]}"#
+            "{\n  \"defaultModel\": \"copilot/m\"\n}"
         );
         assert_eq!(app.engine.active_model().as_deref(), Some("copilot/m"));
         assert!(matches!(app.overlay, Overlay::Picker(_)));

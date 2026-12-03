@@ -75,8 +75,7 @@ impl Reviewed {
         let (provider, model) = setup.safety.split_once('/').unwrap();
         let safety = format!("{provider}-{suffix}/{model}");
         let main = format!("main-{suffix}/m");
-        let settings = json!({"defaultModel":main, "skillsDirs":[],
-            "permissions":{"mode":setup.mode, "autoModel":safety,
+        let settings = json!({"defaultModel":main, "permissions":{"mode":setup.mode, "autoModel":safety,
                 "reviewTimeoutSecs":setup.timeout_secs, "reviewSlotWaitSecs":setup.slot_wait_secs}});
         std::fs::write(config.join("config.json"), settings.to_string()).unwrap();
         // A message read for the approval ledger: the input is kept in `read-N`, the

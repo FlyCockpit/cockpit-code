@@ -912,7 +912,7 @@ mod tests {
         std::fs::create_dir_all(config.join("providers")).unwrap();
         std::fs::write(
             config.join("config.json"),
-            json!({"defaultModel":format!("{name}/m"), "skillsDirs":[]}).to_string(),
+            json!({"defaultModel":format!("{name}/m")}).to_string(),
         )
         .unwrap();
         let script = r#"if grep -q boom "$1"; then printf '%s\n' '{"type":"error","message":"boom","retryable":false}'; exit 1; fi; if grep -q bogus "$1"; then printf '%s\n' '{"type":"tool_call","id":"c'$$'","name":"bogus","arguments":{}}' '{"type":"done","stopReason":"tool_use"}'; exit; fi; if grep -q slow "$1"; then sleep 1; fi; printf '%s\n' '{"type":"text","delta":"ok"}' '{"type":"done","stopReason":"end_turn"}'"#;

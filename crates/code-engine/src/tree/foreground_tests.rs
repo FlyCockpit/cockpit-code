@@ -655,6 +655,49 @@ async fn a_background_childs_job_wait_lets_its_parent_use_the_slot() {
 }
 
 #[tokio::test]
+async fn responses_that_call_a_tool_with_invalid_arguments_end_the_turn() {
+    let scene = Scene::new(json!({}));
+    let mut turn = scene.session.send("ROOT-START");
+    let mut n = 1;
+    // A valid call, and a reply cut short without calls, start the count again.
+    for step in [
+        "bad", "bad", "valid", "bad", "bad", "cut", "bad", "bad", "bad",
+    ] {
+        let mut call = scene.call("ROOT-START", n).await;
+        if step == "cut" {
+            writeln!(call.reply, "{}", json!({"type":"text","delta":"thinking"})).unwrap();
+            writeln!(call.reply, r#"{{"type":"done","stopReason":"max_tokens"}}"#).unwrap();
+        } else {
+            let path = if step == "valid" {
+                json!("missing")
+            } else {
+                json!(n)
+            };
+            call.tools(&[("r", "read", json!({ "path": path }))]);
+        }
+        n += 1;
+    }
+    let mut error = None;
+    while let Some(event) = turn.recv().await {
+        match event {
+            EngineEvent::Error { error: e } => error = Some(e.message),
+            EngineEvent::TurnEnd { .. } => break,
+            _ => {}
+        }
+    }
+    let ended = "turn ended: 3 responses that ran nothing called read with invalid arguments (last: arguments.path must be string)";
+    assert_eq!(error.as_deref(), Some(ended));
+    // The model hears why, and the session goes on.
+    let _turn = scene.session.send("go on");
+    let call = scene.call("ROOT-START", n).await;
+    let last = call.request.iter().rfind(|e| e["kind"] == "tool_result");
+    let last = last.unwrap()["output"].as_str().unwrap();
+    assert!(last.contains(ended), "{last}");
+    call.text("ok");
+    scene.session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn only_roots_wait_outside_unattended_mode_is_shorter_by_default() {
     let (temp, store) = crate::test_support::store(json!({}));
     let session = Session::create(store, temp.path().to_owned(), Default::default()).unwrap();

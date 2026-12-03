@@ -115,9 +115,6 @@ fn idle_timeout() -> u64 {
 fn startup_timeout() -> u64 {
     30
 }
-fn skills() -> Vec<String> {
-    vec!["~/.agents/skills".into(), "./.agents/skills".into()]
-}
 fn theme() -> String {
     "auto".into()
 }
@@ -230,7 +227,6 @@ pub struct Config {
     pub system_prompt: Option<PathBuf>,
     #[serde(skip)]
     pub resolved_system_prompt: Option<String>,
-    pub skills_dirs: Vec<String>,
     pub theme: String,
     /// TUI mouse capture default (F12 and `/mouse` toggle it at runtime).
     pub mouse: bool,
@@ -340,7 +336,6 @@ impl Default for Config {
             benchmarks: BTreeMap::new(),
             system_prompt: None,
             resolved_system_prompt: None,
-            skills_dirs: skills(),
             theme: theme(),
             mouse: true,
             attention: "bell".into(),

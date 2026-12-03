@@ -53,10 +53,10 @@ struct Args {
     /// Resume a saved session by id or unique id prefix.
     #[arg(long, value_name = "ID", conflicts_with_all=["continue_session","fork"])]
     resume: Option<String>,
-    /// Resume the most recent session for the working directory.
+    /// Resume the most recent session for the working directory (the TUI skips untitled sessions).
     #[arg(long = "continue", conflicts_with = "fork")]
     continue_session: bool,
-    /// Start a new session forked from a session id or prefix, optionally at ID@AGENT:CONTEXT:LINE.
+    /// Start a new session forked from a session id or prefix, optionally at ID@AGENT:CONTEXT:LINE (the TUI takes only ID@root:CONTEXT:LINE).
     #[arg(long, value_name = "ID")]
     fork: Option<String>,
     /// Take over a resumed session's lock even if another process holds it.
