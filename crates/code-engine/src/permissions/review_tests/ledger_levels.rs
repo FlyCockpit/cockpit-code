@@ -306,7 +306,9 @@ async fn elevation_waits_for_the_user_and_keeps_the_rule_at_the_chosen_level() {
             let stored = Store::new(&s.temp.path().join("data"), &s.root);
             let (project, global) = stored.paths();
             let path = if level == "project" { project } else { global };
-            assert!(path.starts_with(s.temp.path().join(if level == "project" {
+            // The store resolves its data directory (macOS: /var is /private/var).
+            let temp = s.temp.path().canonicalize().unwrap();
+            assert!(path.starts_with(temp.join(if level == "project" {
                 "data/approval-ledger/projects"
             } else {
                 "data/approval-ledger"

@@ -87,6 +87,24 @@ fn rules_are_kept_per_project_and_for_every_project() {
     assert_eq!(mode & 0o777, 0o700);
     assert!(file.is_file());
 }
+#[test]
+fn a_project_reached_through_a_link_keeps_its_rules() {
+    let d = dirs();
+    let links = d.project.parent().unwrap().join("links");
+    std::fs::create_dir_all(&links).unwrap();
+    std::os::unix::fs::symlink(&d.project, links.join("project")).unwrap();
+    std::os::unix::fs::symlink(&d.data, links.join("data")).unwrap();
+    let store = Store::new(&d.data, &d.project);
+    add(&store, Level::Project, "never push");
+    // The same project and data directory, named through links: the same files.
+    let linked = Store::new(&links.join("data"), &links.join("project/sub"));
+    assert_eq!(linked.root, d.project);
+    assert_eq!(linked.paths(), store.paths());
+    assert_eq!(
+        loaded(&linked).unwrap().project.entries[0].summary,
+        "never push"
+    );
+}
 fn walk(dir: &Path) -> Vec<PathBuf> {
     let mut all = vec![];
     for entry in std::fs::read_dir(dir).unwrap() {
