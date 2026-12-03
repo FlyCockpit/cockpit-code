@@ -24,6 +24,7 @@ mod catalog;
 mod convert;
 mod events;
 mod goal;
+mod ledger;
 mod terminal;
 mod text;
 mod tree;
@@ -42,16 +43,16 @@ pub use terminal::{TermCmd, TermInfo, TermMsg, TermRx, TermTx, Verdict};
 use text::strip_ctx;
 pub use text::strip_guidance;
 pub use tree::{AgentDone, DecisionView, Review, TreeRow, agent_filters};
-#[cfg(test)]
-pub use views::QOption;
 pub use views::{
     AgentView, ApprovalChoice, ApprovalView, ChangeView, EventRx, Exclusive, GuidanceSel,
-    GuidanceView, JobView, Launch, LocalRun, LockInfo, Mode, OpenError, PageData, PruneView,
-    QAnswer, QItem, QKind, QuestionView, QueueClass, QueueOutcome, Queued, Replay, ReplayItem,
-    ReviewWait, ScopeChoice, ScopeView, SkillView, SummaryAt, Target, Totals, UiEvent, Usage, age,
-    alive, answers_text, fmt_cost, status_text,
+    GuidanceView, JobView, Launch, LedgerRequestView, LedgerRuleView, LocalRun, LockInfo, Mode,
+    OpenError, PageData, PruneView, QAnswer, QItem, QKind, QuestionView, QueueClass, QueueOutcome,
+    Queued, Replay, ReplayItem, ReviewWait, ScopeChoice, ScopeView, SkillView, SummaryAt, Target,
+    Totals, UiEvent, Usage, age, alive, answers_text, fmt_cost, status_text,
 };
 use views::{ForkCandidate, McpView, ResumeContext, SessionRow};
+#[cfg(test)]
+pub use views::{LedgerLiftView, QOption};
 
 fn err(e: EngineError) -> String {
     e.message

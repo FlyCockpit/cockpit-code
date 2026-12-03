@@ -16,6 +16,7 @@ pub(super) enum PanelDialog {
     AgentAsk(String),
     AgentStop(String),
     AgentFinalize(String),
+    LedgerRevoke(String),
     DecisionChange(String),
     DecisionDiscuss(String),
     Subagents,
@@ -241,6 +242,12 @@ impl App {
         let mut overlay = std::mem::replace(&mut self.overlay, Overlay::None);
         match &mut overlay {
             Overlay::Agents(v) => self.fill_agents(v),
+            Overlay::Ledger(v) => v.set(
+                self.engine.approval_ledger(),
+                self.engine.approval_ledger_files(),
+                self.engine.approval_ledger_error(),
+                self.decision_labels(),
+            ),
             Overlay::Decisions(d) => d.set(self.engine.decisions(), self.decision_labels()),
             _ => {}
         }
@@ -452,6 +459,26 @@ impl App {
         v
     }
 
+    pub(super) fn open_ledger(&mut self) {
+        let v = crate::ledgerview::LedgerView::new(
+            self.engine.approval_ledger(),
+            self.engine.approval_ledger_files(),
+            self.engine.approval_ledger_error(),
+            self.decision_labels(),
+        );
+        self.overlay = Overlay::Ledger(Box::new(v));
+    }
+    pub(super) fn ledger_action(&mut self, action: crate::ledgerview::LedgerAction) {
+        match action {
+            crate::ledgerview::LedgerAction::None => {}
+            crate::ledgerview::LedgerAction::Close => self.overlay = Overlay::None,
+            crate::ledgerview::LedgerAction::Revoke(id) => {
+                let dialog = Dialog::new("Revoke this rule?", Body::Markdown("It stops counting from the next safety review. To bring it back, say it again.".into()), vec![DialogOption::new("revoke", "Revoke").key('r'), DialogOption::new("cancel", "Cancel").key('c')]).select("cancel");
+                self.panel_dialog(dialog, PanelDialog::LedgerRevoke(id));
+            }
+        }
+    }
+
     pub(super) fn open_decisions(&mut self) {
         let v = DecisionsView::new(self.engine.decisions(), self.decision_labels());
         self.overlay = Overlay::Decisions(Box::new(v));
@@ -593,6 +620,12 @@ impl App {
 
     pub(super) fn panel_dialog_chosen(&mut self, p: PanelDialog, id: &str, text: Option<String>) {
         match p {
+            PanelDialog::LedgerRevoke(rule) if id == "revoke" => {
+                match self.engine.revoke_rule(&rule) {
+                    Ok(()) => self.hint("revoked"),
+                    Err(e) => self.hint(e),
+                }
+            }
             PanelDialog::AgentAsk(agent) if id == "ask" => {
                 let q = text.unwrap_or_else(|| STATUS_QUESTION.into());
                 self.engine.ask_agent(&agent, &q, self.agent_done.0.clone());

@@ -368,6 +368,7 @@ impl App {
             Overlay::Diff(d) => d.render(frame, area, &mut self.hits),
             Overlay::Agents(v) => v.render(frame, area, &mut self.hits),
             Overlay::Decisions(v) => v.render(frame, area, &mut self.hits),
+            Overlay::Ledger(v) => v.render(frame, area, &mut self.hits),
         }
         self.paint_hover(frame);
     }
@@ -479,7 +480,7 @@ impl App {
                 Prompt::Approval(a) => a.agent.clone(),
                 Prompt::Question(q, _) => q.asker.clone(),
                 Prompt::Goal(g, _) => g.agent().to_string(),
-                Prompt::Guidance(..) | Prompt::Scope(..) => "root".into(),
+                Prompt::Guidance(..) | Prompt::Ledger(..) | Prompt::Scope(..) => "root".into(),
             })
             .collect()
     }

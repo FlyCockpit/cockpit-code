@@ -142,7 +142,7 @@ impl App {
             Overlay::Decisions(v) => v.wheel(delta),
             // Menus are short and never scroll; the wheel leaves the
             // highlighted item alone.
-            Overlay::Menu(_) | Overlay::None => {}
+            Overlay::Menu(_) | Overlay::Ledger(_) | Overlay::None => {}
         }
     }
 
@@ -194,7 +194,11 @@ impl App {
             Overlay::Criteria(v) => v.click(i),
             Overlay::Contract(ed, _) => ed.click(i),
             Overlay::Diff(d) => d.click(i),
-            Overlay::Pager(_) | Overlay::Cost(_) | Overlay::ForkChat(_) | Overlay::None => {}
+            Overlay::Pager(_)
+            | Overlay::Cost(_)
+            | Overlay::ForkChat(_)
+            | Overlay::Ledger(_)
+            | Overlay::None => {}
         }
     }
 
@@ -567,7 +571,7 @@ impl App {
                 Overlay::Diff(d) => d.set_offset(off),
                 Overlay::Agents(v) => v.set_scroll(id, off),
                 Overlay::Decisions(v) => v.set_scroll(id, off),
-                Overlay::Menu(_) | Overlay::ForkChat(_) | Overlay::None => {}
+                Overlay::Menu(_) | Overlay::ForkChat(_) | Overlay::Ledger(_) | Overlay::None => {}
             },
         }
     }

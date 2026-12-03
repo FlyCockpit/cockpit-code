@@ -434,6 +434,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         session.set_mode(mode_value(&mode))?;
     }
     eprintln!("Session: {}", session.id());
+    // Nobody is here to confirm a change of the approval ledger.
+    for request in session.pending_ledger_requests() {
+        decline_ledger_request(&session, &request)?;
+    }
+    if let Some(error) = session.approval_ledger_error() {
+        eprintln!("warning: {error}");
+    }
     let cancel_session = session.clone();
     let signal_session_id = session.id();
     let signal = tokio::spawn(async move {
@@ -556,6 +563,34 @@ fn settling_events(
         }
     });
     rx
+}
+/// Headless, a change of the approval ledger that needs the user is declined: a
+/// rule stays at the session level, a restriction it would lift holds.
+fn decline_ledger_request(
+    session: &Session,
+    request: &code_engine::LedgerRequest,
+) -> Result<(), Box<dyn std::error::Error>> {
+    eprintln!(
+        "warning: declined in headless mode: {} the {} rule \"{}\"",
+        match request.action {
+            code_engine::LedgerAction::Elevate => "keeping at the given level",
+            code_engine::LedgerAction::Lift => "lifting a broader restriction for",
+            code_engine::LedgerAction::Update => "changing",
+            code_engine::LedgerAction::Remove => "removing",
+        },
+        request.level.name(),
+        request.summary
+    );
+    // It may have closed meanwhile, as its rule ended: then nothing is left to decline.
+    if let Err(error) = session.resolve_ledger_request(&request.id, false)
+        && session
+            .pending_ledger_requests()
+            .iter()
+            .any(|r| r.id == request.id)
+    {
+        return Err(error.into());
+    }
+    Ok(())
 }
 async fn shutdown(session: &Session, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     let mut events = session.subscribe();
@@ -835,6 +870,8 @@ async fn consume(
                 );
                 session.resolve_reviewer_guidance(&request.id, false)?;
             }
+            EngineEvent::LedgerRequest { request } => decline_ledger_request(session, &request)?,
+            EngineEvent::LedgerChanged { error: Some(error) } => eprintln!("warning: {error}"),
             EngineEvent::SafetyReview { phase, model, .. } if !json && phase == "discovering" => {
                 eprintln!("Discovering safety model… ({model})")
             }

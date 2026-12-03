@@ -2,29 +2,27 @@
 use super::*;
 use crate::sessions::{ForkPoint, Journal};
 
-/// Keeps each review's messages and answers with the verdict in `verdict`, if the
+/// Keeps each review's messages and answers with the verdict in `review-verdict`, if the
 /// test wrote one, after `delay` if that file is there.
-const VERDICT: &str = r#"cat "$1" > "$2/messages"; if [ -f "$2/delay" ]; then sleep 1; fi; if [ -f "$2/verdict" ]; then cat "$2/verdict"; printf '%s\n' '{"type":"done","stopReason":"end_turn"}'; exit 0; fi"#;
+const VERDICT: &str = r#"cat "$1" > "$2/messages"; if [ -f "$2/delay" ]; then sleep 1; fi; if [ -f "$2/review-verdict" ]; then cat "$2/review-verdict"; printf '%s\n' '{"type":"done","stopReason":"end_turn"}'; exit 0; fi"#;
 
 impl Reviewed {
     /// Reviews answer safe, resting on the one-time permissions `once`, if any.
-    fn verdict(&self, once: Option<&[&str]>) {
+    fn review_verdict(&self, once: Option<&[&str]>) {
         let mut verdict = json!({"verdict":"safe","reason":"fine","hint":""});
         if let Some(ids) = once {
             verdict["oneTime"] = json!(ids);
         }
         let line = json!({"type":"text","delta":verdict.to_string()}).to_string();
-        std::fs::write(self.temp.path().join("verdict"), line + "\n").unwrap();
+        std::fs::write(self.temp.path().join("review-verdict"), line + "\n").unwrap();
     }
-    /// The user tells `agent` the passages of `text`, each for one time.
+    /// Each rule in `text` allows one action for `agent`.
     async fn allows_once(&self, agent: &str, text: &str) -> Vec<String> {
-        let passages = text.split("\n\n").count();
-        let marks: Vec<_> = (1..=passages)
-            .map(|n| json!({"passage":n,"oneTime":true}))
+        let changes: Vec<_> = text
+            .split("\n\n")
+            .map(|summary| json!({"op":"add","kind":"permission","summary":summary,"once":true}))
             .collect();
-        let answer = json!({"permissions":marks,"restrictions":[]}).to_string();
-        let line = json!({"type":"text","delta":answer}).to_string();
-        std::fs::write(self.temp.path().join("answer"), line + "\n").unwrap();
+        self.writes(json!({"changes":changes}));
         self.says(agent, text);
         self.read_all().await;
         std::fs::remove_file(self.temp.path().join("answer")).unwrap();
@@ -58,10 +56,17 @@ async fn a_one_time_permission_allows_one_action() {
     let child = s.agent("child", "a");
     let ids = s.allows_once("child", "You may touch x once.").await;
     assert_eq!(ids.len(), 1);
-    s.verdict(Some(&[&ids[0]]));
+    s.review_verdict(Some(&[&ids[0]]));
     let out = run(&child, "shell", json!({"command":"touch x"})).await;
     assert!(!out.is_error, "{}", out.output);
     assert!(s.root.join("a/x").exists());
+    assert_eq!(
+        s.seen()["latestMessage"],
+        format!(
+            "{} You may touch x once.",
+            crate::approval_ledger::marks::ONCE
+        )
+    );
     let used = s.session.approval_ledger();
     assert_eq!(used[0].used.as_deref(), Some("shell"));
     // The same permission, named again.
@@ -73,12 +78,19 @@ async fn a_one_time_permission_allows_one_action() {
         out.output
     );
     assert!(!s.root.join("a/y").exists());
+    assert_eq!(
+        s.seen()["latestMessage"],
+        format!(
+            "{} You may touch x once.",
+            crate::approval_ledger::marks::USED
+        )
+    );
     let seen = s.seen_ledger();
     assert_eq!(seen["oneTimePermissions"], json!([]));
     assert_eq!(seen["usedPermissions"][0]["usedBy"], "shell");
     // While one is listed, a verdict must say what it rests on.
     let ids = s.allows_once("child", "You may touch z once.").await;
-    s.verdict(None);
+    s.review_verdict(None);
     let out = run(&child, "shell", json!({"command":"touch z"})).await;
     assert!(out.is_error, "{}", out.output);
     assert!(!s.root.join("a/z").exists());
@@ -91,7 +103,7 @@ async fn a_one_time_permission_allows_one_action() {
             vec![],
         )
         .unwrap();
-    s.verdict(Some(&[&ids[0]]));
+    s.review_verdict(Some(&[&ids[0]]));
     let out = run(&child, "shell", json!({"command":"touch z"})).await;
     assert!(
         out.output.contains("is used, expired or not this agent's"),
@@ -101,7 +113,7 @@ async fn a_one_time_permission_allows_one_action() {
     assert!(!s.root.join("a/z").exists());
     // Another agent cannot use it, nor root what was said to a child.
     let ids = s.allows_once("child", "You may touch w once.").await;
-    s.verdict(Some(&[&ids[0]]));
+    s.review_verdict(Some(&[&ids[0]]));
     let other = s.agent("other", "a");
     let root = ToolBox::attached(s.root.clone(), s.gate.clone(), &s.session.control);
     for tools in [&other, &root] {
@@ -124,7 +136,7 @@ async fn two_calls_at_once_use_a_one_time_permission_once() {
     });
     let child = s.agent("child", "a");
     let ids = s.allows_once("child", "You may touch one file once.").await;
-    s.verdict(Some(&[&ids[0]]));
+    s.review_verdict(Some(&[&ids[0]]));
     std::fs::write(s.temp.path().join("delay"), "").unwrap();
     let (a, b) = tokio::join!(
         run(&child, "shell", json!({"command":"touch a"})),
@@ -158,7 +170,7 @@ async fn one_action_may_use_two_one_time_permissions() {
         .map(String::as_str)
         .chain([ids[0].as_str()])
         .collect();
-    s.verdict(Some(&named));
+    s.review_verdict(Some(&named));
     let out = run(&child, "shell", json!({"command":"touch a b"})).await;
     assert!(!out.is_error, "{}", out.output);
     let ledger = s.session.approval_ledger();
@@ -179,7 +191,7 @@ async fn an_answer_at_a_prompt_ends_what_was_allowed_for_one_time() {
     // A call the reviewer finds unsafe: the user answers the prompt.
     let unsafe_ = json!({"verdict":"unsafe","reason":"no","hint":""}).to_string();
     let line = json!({"type":"text","delta":unsafe_}).to_string();
-    std::fs::write(s.temp.path().join("verdict"), line + "\n").unwrap();
+    std::fs::write(s.temp.path().join("review-verdict"), line + "\n").unwrap();
     let answer = async {
         let request = super::discovery::asked(&mut events).await;
         s.session
@@ -193,7 +205,7 @@ async fn an_answer_at_a_prompt_ends_what_was_allowed_for_one_time() {
     };
     let (out, ()) = tokio::join!(run(&child, "shell", json!({"command":"touch y"})), answer);
     assert!(out.is_error);
-    s.verdict(Some(&[&ids[0]]));
+    s.review_verdict(Some(&[&ids[0]]));
     let answer = async {
         let request = super::discovery::asked(&mut events).await;
         assert!(
@@ -239,7 +251,7 @@ async fn a_resumed_or_forked_session_never_uses_it_again() {
         let store = s.session.config.lock().unwrap().clone();
         (store, j.header.id.clone(), line)
     };
-    s.verdict(Some(&[&ids[0]]));
+    s.review_verdict(Some(&[&ids[0]]));
     let out = run(&child, "shell", json!({"command":"touch x"})).await;
     assert!(!out.is_error, "{}", out.output);
     s.session.shutdown().await.unwrap();
@@ -368,23 +380,23 @@ async fn a_claim_takes_only_what_the_review_was_shown_for_this_agent() {
     let ledger = s.session.approval_ledger();
     let last = ledger.iter().filter(|e| e.once).nth(16).unwrap().id.clone();
     assert!(!ids.contains(&last));
-    s.verdict(Some(&[&last]));
+    s.review_verdict(Some(&[&last]));
     let out = run(&child, "shell", json!({"command":"touch f17"})).await;
     assert!(out.output.contains(refused), "{}", out.output);
     // An id that is no one-time permission at all.
-    s.verdict(Some(&["nope"]));
+    s.review_verdict(Some(&["nope"]));
     let out = run(&child, "shell", json!({"command":"touch g"})).await;
     assert!(out.output.contains(refused), "{}", out.output);
     // A standing permission's id uses nothing up.
-    s.answers(&[1], &[]);
+    s.permits("You may touch s.");
     s.says("child", "You may touch s.");
     s.read_all().await;
     let ledger = s.session.approval_ledger();
     let standing = ledger
         .iter()
-        .find(|e| e.quote == "You may touch s.")
+        .find(|e| e.summary == "You may touch s.")
         .unwrap();
-    s.verdict(Some(&[&standing.id]));
+    s.review_verdict(Some(&[&standing.id]));
     let out = run(&child, "shell", json!({"command":"touch s"})).await;
     assert!(!out.is_error, "{}", out.output);
     assert!(s.session.approval_ledger().iter().all(|e| e.used.is_none()));
@@ -402,7 +414,7 @@ async fn a_message_the_user_queues_ends_it_before_it_is_delivered() {
     s.session
         .queue_message("child", "wait, not yet", code_config::QueueClass::Steer)
         .unwrap();
-    s.verdict(Some(&[&ids[0]]));
+    s.review_verdict(Some(&[&ids[0]]));
     let out = run(&child, "shell", json!({"command":"touch x"})).await;
     assert!(
         out.output.contains("is used, expired or not this agent's"),

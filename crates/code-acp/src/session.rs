@@ -29,6 +29,7 @@ pub enum Action {
     Prune,
     Guidance,
     Decisions(String),
+    Ledger(String),
     Subagents(String),
     Goal(String),
 }
@@ -248,6 +249,16 @@ impl AcpSession {
             }
             return;
         }
+        if let Action::Ledger(command) = &action {
+            match crate::ledger::command(&self.session, command) {
+                Ok(value) => {
+                    self.message(&crate::ledger::text(&value));
+                    self.out.respond(&id, json!({"stopReason":"end_turn","_meta":{"cockpit-code":{"approvalLedger":value}}}));
+                }
+                Err(e) => self.out.fail(&id, RpcError::params(e.message)),
+            }
+            return;
+        }
         if let Action::Decisions(command) = &action {
             match self.decisions_command(command) {
                 Ok(value) => {
@@ -331,6 +342,7 @@ impl AcpSession {
             }
             Action::Compact(focus) => self.session.compact(focus),
             Action::Decisions(_) => unreachable!("local decisions command handled before queuing"),
+            Action::Ledger(_) => unreachable!("local ledger command handled before queuing"),
             Action::Subagents(_) => unreachable!("local subagents command handled before queuing"),
             Action::Guidance => {
                 self.message(&self.session.guidance_report());
@@ -850,6 +862,13 @@ impl AcpSession {
                 EngineEvent::ReviewerGuidanceTrustRequest { request },
             );
         }
+        for request in self.session.pending_ledger_requests() {
+            self.event(
+                &mut View::default(),
+                &self.session.cwd(),
+                EngineEvent::LedgerRequest { request },
+            );
+        }
         for event in self.session.goal_requests() {
             match event {
                 EngineEvent::GoalDraft { contract } => {
@@ -1227,6 +1246,22 @@ impl AcpSession {
                         }
                     });
                 }
+            }
+            EngineEvent::LedgerRequest { request } => {
+                let this = self.clone();
+                tokio::spawn(async move {
+                    let params = json!({"sessionId":this.acp_id,"toolCall":{"toolCallId":request.id,"title":crate::ledger::request_title(&request),"_meta":{"cockpit-code":{"ledgerRequest":request}},"status":"pending","content":[text_content(&crate::ledger::request_text(&request))]},"options":[{"optionId":"approve","name":"Approve","kind":"allow_once"},{"optionId":"decline","name":"Decline","kind":"reject_once"}]});
+                    let result = this.out.request("session/request_permission", params).await;
+                    let approve = result
+                        .as_ref()
+                        .is_ok_and(|r| r["outcome"]["optionId"] == "approve");
+                    if let Err(error) = this.session.resolve_ledger_request(&request.id, approve) {
+                        this.message(&format!("\n_Approval ledger: {}_\n", error.message));
+                    }
+                });
+            }
+            EngineEvent::LedgerChanged { error: Some(error) } => {
+                self.message(&format!("\n⚠ {error}\n"))
             }
             EngineEvent::ReviewerGuidanceTrustRequest { request } => {
                 let this = self.clone();

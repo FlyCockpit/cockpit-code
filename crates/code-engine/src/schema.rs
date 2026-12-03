@@ -837,6 +837,22 @@ pub enum EngineEvent {
     ReviewerGuidanceTrustRequest {
         request: crate::ReviewerGuidanceRequest,
     },
+    /// A change of the approval ledger asks for the user's confirmation; see
+    /// `Session::resolve_ledger_request`.
+    LedgerRequest {
+        request: crate::LedgerRequest,
+    },
+    /// The request `id` was answered or has nothing left to ask.
+    LedgerRequestClosed {
+        id: String,
+    },
+    /// The approval ledger changed; `Session::approval_ledger` has it. `error`: a
+    /// project or global ledger newly cannot be read, and reviews fail until it is
+    /// fixed or removed.
+    LedgerChanged {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     IdleCompacted,
     RootCompactionSuggested {
         used: u64,

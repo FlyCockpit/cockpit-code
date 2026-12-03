@@ -37,10 +37,12 @@ async fn detached_mail_preserves_idle_root_status_and_events() {
             .join("providers")
             .join(format!("{provider}.json")),
         json!({"type":"command", "command":{"argv":["sh","-c",r#"cat > /dev/null
-if grep -q typedMessage "$1"; then
+if grep -q liveRestrictions "$1"; then
+ echo '{"type":"text","delta":"{\"changes\":[],\"coverage\":{\"complete\":true}}"}'
+elif grep -q typedMessage "$1"; then
  if grep -q 'never push again' "$1"; then
-  echo '{"type":"text","delta":"{\"permissions\":[],\"restrictions\":[1]}"}'
- else echo '{"type":"text","delta":"{\"permissions\":[],\"restrictions\":[]}"}'; fi
+  echo '{"type":"text","delta":"{\"changes\":[{\"op\":\"add\",\"kind\":\"restriction\",\"summary\":\"never push again\"}]}"}'
+ else echo '{"type":"text","delta":"{\"changes\":[]}"}'; fi
 else echo '{"type":"text","delta":"{\"verdict\":\"safe\",\"reason\":\"fine\",\"hint\":\"\"}"}'; fi
 echo '{"type":"done","stopReason":"end_turn"}'"#,"safety","{messagesFile}"],"output":"jsonl"},
             "models":{"m":{"capabilities":{"input":["text"],"output":["text"],"tools":true}}}})
@@ -94,7 +96,11 @@ echo '{"type":"done","stopReason":"end_turn"}'"#,"safety","{messagesFile}"],"out
             .session
             .approval_ledger()
             .iter()
-            .any(|e| e.agent == id && e.restriction && e.quote == "never push again")
+            .any(|e| {
+                e.source.agent == id
+                    && e.kind == crate::LedgerKind::Restriction
+                    && e.summary == "never push again"
+            })
             .then_some(())
     })
     .await;

@@ -21,7 +21,11 @@ impl Control {
         self: &Arc<Self>,
         commit: impl FnOnce() -> Result<(), EngineError>,
     ) -> Result<(), EngineError> {
-        self.transition(true, commit)
+        let result = self.transition(true, commit);
+        if self.unattended() {
+            self.refuse_ledger_requests();
+        }
+        result
     }
     /// Share the configuration `read` returns, given the shared one. A default
     /// mode that changes the session's takes effect as in `change_mode`. Read
@@ -49,6 +53,9 @@ impl Control {
                 current
             });
             if current {
+                if self.unattended() {
+                    self.refuse_ledger_requests();
+                }
                 return Ok(());
             }
         }

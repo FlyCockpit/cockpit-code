@@ -1,8 +1,9 @@
-//! Reading the user's messages into the approval ledger, with the safety model.
+//! Writing the user's messages into the approval ledger, with the safety model:
+//! the writer proposes, the verifier checks, the engine applies.
 use super::Clock;
 use crate::{
-    ApprovalEntry, Control, LedgerChange, Session,
-    approval_ledger::{Reading, SYSTEM},
+    Control, LedgerChange,
+    approval_ledger::{self as ledger, LedgerEntry, Proposal, VERIFIER, WRITER, Writing},
     schema::{EngineError, HistoryEvent},
     user_words::UserWords,
 };
@@ -16,29 +17,29 @@ pub(crate) enum OnceRefused {
     Stale,
     Refused(String),
 }
-/// The reading of the user's messages for the approval ledger.
+/// The writing of the user's messages into the approval ledger.
 #[derive(Default)]
 pub(crate) struct WordsReader {
-    /// Ends this reading; `None` while nothing reads.
+    /// Ends this writing; `None` while nothing writes.
     pub(super) reading: Option<CancellationToken>,
     /// The reviews that wait for it.
     waiting: usize,
-    /// It started when the user spoke and holds up nobody: it reads on alone.
+    /// It started when the user spoke and holds up nobody: it writes on alone.
     eager: bool,
-    /// The user spoke while a stopped reading wound down: read on after it.
+    /// The user spoke while a stopped writing wound down: write on after it.
     restart: bool,
     /// It stopped because the last review waiting for it ran out of time, rather
     /// than because it was cancelled.
     late: bool,
-    /// What a stopped reading had read of a message.
+    /// How far a stopped writing got with a message.
     pub(super) progress: Option<Progress>,
-    /// Since when the reading waits for a model slot; so do the reviews waiting for it.
+    /// Since when the writing waits for a model slot; so do the reviews waiting for it.
     pub(super) slot_wait: Option<tokio::time::Instant>,
     /// The clocks of the reviews waiting for it: its waits for a slot are theirs.
     followers: Vec<Arc<Clock>>,
 }
 impl WordsReader {
-    /// The reading's wait for a slot began at `since`, or ended.
+    /// The writing's wait for a slot began at `since`, or ended.
     fn slot_wait(&mut self, since: Option<tokio::time::Instant>) {
         self.slot_wait = since;
         for clock in &self.followers {
@@ -48,47 +49,38 @@ impl WordsReader {
             }
         }
     }
-}
-/// How far a message is read, for the reading that takes it up again.
-pub(super) struct Progress {
-    message: String,
-    done: usize,
-    entries: Vec<ApprovalEntry>,
-    /// Readings stopped before they read any more of it.
-    pub(super) stalls: u32,
-}
-/// A message whose reading stopped this often without getting further, each time
-/// because the reviews waiting for it ran out of time, is kept unread: no review
-/// can wait for it.
-const STALLS: u32 = 2;
-impl Progress {
-    /// Keeps what `message` has read, whatever became of the call that read it: a
-    /// part may finish as its reading is stopped, or while it winds down. Whether
-    /// it got further.
-    fn keep(&mut self, message: &Reading) -> bool {
-        let (done, entries) = message.progress();
-        if done <= self.done {
-            return false;
-        }
-        (self.done, self.entries, self.stalls) = (done, entries, 0);
-        true
-    }
-}
-impl WordsReader {
     fn progress(&mut self, words: &UserWords) -> &mut Progress {
         let progress = self.progress.take().filter(|p| p.message == words.message);
         self.progress.insert(progress.unwrap_or(Progress {
             message: words.message.clone(),
-            done: 0,
-            entries: Vec::new(),
+            written: None,
             stalls: 0,
         }))
     }
 }
+/// How far a message got, for the writing that takes it up again.
+pub(super) struct Progress {
+    message: String,
+    /// What the writer proposed: only the verifier is left.
+    pub(super) written: Option<Vec<Proposal>>,
+    /// Writings stopped before they got any further.
+    pub(super) stalls: u32,
+}
+/// A message whose writing stopped this often without getting further, each time
+/// because the reviews waiting for it ran out of time, is settled as it stands: no
+/// review can wait for it.
+const STALLS: u32 = 2;
+/// A message written: kept whole, or checked by the verifier, or why not.
+pub(super) enum Outcome {
+    Kept(LedgerChange),
+    Checked(Writing, Result<ledger::Checked, String>),
+}
+/// Why a message settled without the verifier.
+const LATE: &str = "checking it took longer than a review could wait";
 /// A review that waits for the user's messages. When the last one gives up, a
-/// reading that only they needed stops, for it may hold the model's only slot; its
-/// message stays unread for the next review.
-/// The reading's waits for a model slot are the review's from now on, whenever the
+/// writing that only they needed stops, for it may hold the model's only slot; its
+/// message stays unwritten for the next review.
+/// The writing's waits for a model slot are the review's from now on, whenever the
 /// review is polled.
 struct Waiting<'a> {
     reader: &'a Mutex<WordsReader>,
@@ -111,7 +103,7 @@ impl Drop for Waiting<'_> {
     fn drop(&mut self) {
         let mut reader = self.reader.lock().unwrap();
         reader.waiting -= 1;
-        // Late while it still waits with the reading: it may have run out of time
+        // Late while it still waits with the writing: it may have run out of time
         // for slots.
         let late = self.clock.is_over();
         reader.followers.retain(|c| !Arc::ptr_eq(c, self.clock));
@@ -129,12 +121,7 @@ impl Drop for Waiting<'_> {
     }
 }
 impl Control {
-    fn ledger_change(&self, change: LedgerChange) -> Result<(), EngineError> {
-        self.commit("root", HistoryEvent::ApprovalLedger { change })?;
-        self.changed.notify_waiters();
-        Ok(())
-    }
-    /// A new message: reads it now where that cannot hold up anyone's model call,
+    /// A new message: writes it now where that cannot hold up anyone's model call,
     /// otherwise the first review that needs it does.
     pub(crate) fn user_spoke(self: &Arc<Self>) {
         let id = crate::exclusive::safety(&self.journal.lock().unwrap().settings);
@@ -143,8 +130,8 @@ impl Control {
             self.read_user_words(true);
         }
     }
-    /// Whether reading with `model` may go on while no review waits: it cannot
-    /// hold up a model call, and reviews will need what it reads.
+    /// Whether writing with `model` may go on while no review waits: it cannot
+    /// hold up a model call, and reviews will need what it writes.
     fn reads_alone(&self, model: &crate::model::Model) -> bool {
         let mode = self.journal.lock().unwrap().settings.mode;
         let mode = mode.unwrap_or(self.config.lock().unwrap().config().permissions.mode);
@@ -188,7 +175,7 @@ impl Control {
                         }
                     }
                 };
-                let read = control.read_words(&next, &cancel).await;
+                let written = control.write_words(&next, &cancel).await;
                 let stalled = {
                     let mut reader = control.reading_words.lock().unwrap();
                     reader.progress(&next).stalls >= STALLS
@@ -197,23 +184,22 @@ impl Control {
                     let work = control.title_work.lock().unwrap();
                     work.closing || work.cancel.is_cancelled()
                 };
-                let change = match read {
-                    _ if cancel.is_cancelled() && (!stalled || closing()) => continue,
-                    _ if cancel.is_cancelled() => LedgerChange::Unread {
-                        entry: ApprovalEntry::unread(
-                            &next,
-                            "reading it took longer than a review could wait".into(),
-                        ),
-                    },
-                    Ok(entries) => LedgerChange::Read {
-                        message: next.message.clone(),
-                        entries,
-                    },
-                    Err(e) => LedgerChange::Unread {
-                        entry: ApprovalEntry::unread(&next, e.message),
-                    },
+                // What the engine makes of it is settled against the rules as they
+                // are when it is recorded: nothing else changes them meanwhile.
+                let change = |control: &Control| match written {
+                    _ if cancel.is_cancelled() => control.given_up(&next),
+                    Ok(Outcome::Kept(change)) => change,
+                    Ok(Outcome::Checked(writing, checked)) => {
+                        control.settled(&writing, checked.as_ref().map_err(String::as_str))
+                    }
+                    Err(e) => control.unwritten(&next, e.message),
                 };
-                let done = control.ledger_change(change);
+                if cancel.is_cancelled() && (!stalled || closing()) {
+                    continue;
+                }
+                let done = control
+                    .ledger_store
+                    .one_at_a_time(|| control.ledger_change(change(&control)));
                 let mut reader = control.reading_words.lock().unwrap();
                 reader.progress = None;
                 if done.is_err() {
@@ -228,26 +214,77 @@ impl Control {
             }
         }));
     }
-    /// Reads one message with the safety model. Each call is retried once, within
-    /// one review deadline.
-    pub(super) async fn read_words(
+    /// The message as it starts on its way into the ledger, with what the writer
+    /// proposed for it before, if a stopped writing got that far.
+    fn writing(&self, words: &UserWords) -> Writing {
+        let live = self.live_rules();
+        let (_, session) = self.session_rules();
+        let kept = self
+            .reading_words
+            .lock()
+            .unwrap()
+            .progress(words)
+            .written
+            .clone();
+        Writing::new(words, &session, live).proposed(kept)
+    }
+    /// The live rules of every level, as they stand now.
+    fn live_rules(&self) -> Vec<LedgerEntry> {
+        self.refresh_ledger_levels();
+        self.session_rules().0
+    }
+    fn session_rules(&self) -> (Vec<LedgerEntry>, String) {
+        let journal = self.journal.lock().unwrap();
+        (journal.live_rules(), journal.header.id.clone())
+    }
+    /// The message could not be written: it is kept whole.
+    fn unwritten(&self, words: &UserWords, reason: String) -> LedgerChange {
+        Writing::unwritten(words, &self.session_rules().1, reason)
+    }
+    /// No review could wait for the message: what the writer proposed settles
+    /// unverified, or the message is kept whole.
+    fn given_up(&self, words: &UserWords) -> LedgerChange {
+        let writing = self.writing(words);
+        if self
+            .reading_words
+            .lock()
+            .unwrap()
+            .progress(words)
+            .written
+            .is_none()
+        {
+            return self.unwritten(
+                words,
+                "writing it took longer than a review could wait".into(),
+            );
+        }
+        self.settled(&writing, Err(LATE))
+    }
+    /// What the engine makes of the message, given what the verifier found:
+    /// project and global permissions the user's words removed end at once.
+    fn settled(&self, writing: &Writing, checked: Result<&ledger::Checked, &str>) -> LedgerChange {
+        writing.settle(checked, &self.live_rules(), |level, id| {
+            self.ledger_store.change(level, |entries| {
+                ledger::end_stored(entries, id, "removed at the user's word")
+            })
+        })
+    }
+    /// Writes one message with the safety model: the writer, then the verifier.
+    pub(super) async fn write_words(
         self: &Arc<Self>,
         words: &UserWords,
         cancel: &CancellationToken,
-    ) -> Result<Vec<ApprovalEntry>, EngineError> {
+    ) -> Result<Outcome, EngineError> {
         let store = self.config.lock().unwrap().clone();
-        let (id, session) = {
-            let j = self.journal.lock().unwrap();
-            (crate::exclusive::safety(&j.settings), j.header.id.clone())
-        };
+        let id = crate::exclusive::safety(&self.journal.lock().unwrap().settings);
         // Without a model nothing was tried: the message waits, and the reviews
         // that need it fail as without a model.
         let Ok(model) = super::safety_model(&store, id.as_deref()) else {
             cancel.cancel();
             return Err(EngineError::cancelled());
         };
-        // The model or the mode may have changed since the reading started: if it
-        // can now hold up a model call, it reads only while a review waits.
+        // The model or the mode may have changed since the writing started: if it
+        // can now hold up a model call, it writes only while a review waits.
         let alone = self.reads_alone(&model);
         {
             let mut reader = self.reading_words.lock().unwrap();
@@ -257,72 +294,112 @@ impl Control {
                 return Err(EngineError::cancelled());
             }
         }
-        // Taken up where a stopped reading left it.
-        let mut message = {
-            let mut reader = self.reading_words.lock().unwrap();
-            let progress = reader.progress(words);
-            Reading::resume(words, progress.done, progress.entries.clone())
-        };
-        let mut further = false;
-        while let Some(text) = message.request() {
-            let event = HistoryEvent::User {
-                text,
-                attachments: vec![],
-            };
-            let mut request =
-                model.prepare(SYSTEM, &[], &[event], &format!("{session}:approvals"))?;
-            request.session_id = session.clone();
-            request.agent_id = "root".into();
-            request.kind = "safety".into();
-            let stop = cancel.child_token();
-            let control = self.clone();
-            let clock = Clock::for_review(store.config()).telling(move |since| {
-                control.reading_words.lock().unwrap().slot_wait(since);
-                control.changed.notify_waiters();
-            });
-            let reading = async {
-                let mut result = Err(EngineError::cancelled());
-                for _ in 0..2 {
-                    // Ledger entries are stored under root, but this reader is
-                    // session work: acquiring its slot must not start a root turn
-                    // or yield any agent's reservation through a parent link.
-                    let completion = async {
-                        let waiting = clock.slot_wait();
-                        let _slot = self.scheduler.review_detached(&model, &stop).await?;
-                        drop(waiting);
-                        self.auxiliary_unscheduled(&model, &request, &stop).await
-                    };
-                    result = match completion.await {
-                        Ok(done) if done.status.executable() && done.tool_calls.is_empty() => {
-                            message.answer(&done.text).map_err(EngineError::bad)
-                        }
-                        Ok(_) => Err(EngineError::bad("the answer is incomplete")),
-                        Err(e) => Err(e),
-                    };
-                    if result.is_ok() || stop.is_cancelled() {
-                        break;
-                    }
-                }
-                result
-            };
-            let read = super::bounded(reading, cancel, &stop, &clock).await;
-            let mut reader = self.reading_words.lock().unwrap();
-            // Out of time while other reviews still wait: stopped as if the last
-            // one gave up, so overlapping reviews change nothing.
-            if matches!(&read, Err(e) if e.is::<super::TimedOut>()) && !reader.eager {
-                cancel.cancel();
-                reader.late = true;
-            }
-            let late = reader.late;
-            let progress = reader.progress(words);
-            further |= progress.keep(&message);
-            if cancel.is_cancelled() {
-                progress.stalls += u32::from(!further && late);
-                return Err(EngineError::cancelled());
-            }
-            read.map_err(|e| EngineError::bad(e.to_string()))??;
+        let mut writing = self.writing(words);
+        if let Some(kept_whole) = writing.too_long() {
+            return Ok(Outcome::Kept(kept_whole));
         }
-        Ok(message.finish())
+        let mut further = false;
+        if !writing.has_proposals() {
+            let take = |answer: &str| writing.propose(answer);
+            let written = self
+                .ledger_call(&model, WRITER, writing.writer(), 2, take, cancel)
+                .await;
+            if let Ok(proposals) = &written {
+                let mut reader = self.reading_words.lock().unwrap();
+                let progress = reader.progress(words);
+                (progress.written, progress.stalls) = (Some(proposals.clone()), 0);
+                further = true;
+            }
+            self.stalled(words, further, cancel)?;
+            writing = writing.proposed(Some(written?));
+        }
+        let take = |answer: &str| writing.verified(answer);
+        let checked = self
+            .ledger_call(&model, VERIFIER, writing.verifier(), 1, take, cancel)
+            .await;
+        self.stalled(words, further, cancel)?;
+        Ok(Outcome::Checked(writing, checked.map_err(|e| e.message)))
+    }
+    /// Counts a stop that got no further, if the writing was stopped.
+    fn stalled(
+        &self,
+        words: &UserWords,
+        further: bool,
+        cancel: &CancellationToken,
+    ) -> Result<(), EngineError> {
+        if !cancel.is_cancelled() {
+            return Ok(());
+        }
+        let mut reader = self.reading_words.lock().unwrap();
+        let late = reader.late;
+        reader.progress(words).stalls += u32::from(!further && late);
+        Err(EngineError::cancelled())
+    }
+    /// One call of the safety model for the ledger, within one review deadline,
+    /// tried up to `attempts` times until `take` accepts its answer.
+    async fn ledger_call<T>(
+        self: &Arc<Self>,
+        model: &crate::model::Model,
+        system: &str,
+        text: String,
+        attempts: usize,
+        mut take: impl FnMut(&str) -> Result<T, &'static str>,
+        cancel: &CancellationToken,
+    ) -> Result<T, EngineError> {
+        let store = self.config.lock().unwrap().clone();
+        let session = self.journal.lock().unwrap().header.id.clone();
+        let event = HistoryEvent::User {
+            text,
+            attachments: vec![],
+        };
+        let mut request = model.prepare(system, &[], &[event], &format!("{session}:approvals"))?;
+        request.session_id = session;
+        request.agent_id = "root".into();
+        request.kind = "safety".into();
+        let stop = cancel.child_token();
+        let control = self.clone();
+        let clock = Clock::for_review(store.config()).telling(move |since| {
+            control.reading_words.lock().unwrap().slot_wait(since);
+            control.changed.notify_waiters();
+        });
+        let calling = async {
+            let mut result = Err(EngineError::cancelled());
+            for _ in 0..attempts {
+                // Ledger entries are stored under root, but this writer is session
+                // work: acquiring its slot must not start a root turn or yield any
+                // agent's reservation through a parent link.
+                let completion = async {
+                    let waiting = clock.slot_wait();
+                    let _slot = self.scheduler.review_detached(model, &stop).await?;
+                    drop(waiting);
+                    self.auxiliary_unscheduled(model, &request, &stop).await
+                };
+                result = match completion.await {
+                    Ok(done) if done.status.executable() && done.tool_calls.is_empty() => {
+                        take(&done.text).map_err(EngineError::bad)
+                    }
+                    Ok(_) => Err(EngineError::bad("the answer is incomplete")),
+                    Err(e) => Err(e),
+                };
+                if result.is_ok() || stop.is_cancelled() {
+                    break;
+                }
+            }
+            result
+        };
+        let called = super::bounded(calling, cancel, &stop, &clock).await;
+        let mut reader = self.reading_words.lock().unwrap();
+        // Out of time while other reviews still wait: stopped as if the last one
+        // gave up, so overlapping reviews change nothing.
+        if matches!(&called, Err(e) if e.is::<super::TimedOut>()) && !reader.eager {
+            cancel.cancel();
+            reader.late = true;
+        }
+        drop(reader);
+        if cancel.is_cancelled() {
+            return Err(EngineError::cancelled());
+        }
+        called.map_err(|e| EngineError::bad(e.to_string()))?
     }
     /// Lets one action of `op` use the one-time permissions `ids`, which its review
     /// named when the ledger was at `stamp`: all of them or none, once.
@@ -374,7 +451,7 @@ impl Control {
             OnceRefused::Refused(format!("its use could not be recorded: {}", e.message))
         })
     }
-    /// Waits until every message the user sent is read, for a review that gives
+    /// Waits until every message the user sent is written, for a review that gives
     /// up when `clock` runs out.
     pub(crate) async fn read_ledger(
         self: &Arc<Self>,
@@ -397,58 +474,5 @@ impl Control {
             self.read_user_words(false);
             changed.await;
         }
-    }
-}
-impl Session {
-    /// What the user allowed and ruled out in this session, oldest first, with the
-    /// entries that ended.
-    pub fn approval_ledger(&self) -> Vec<ApprovalEntry> {
-        self.control.journal.lock().unwrap().approvals()
-    }
-    /// Ends a permission or restriction, from the next review on. The same words
-    /// said again later count again.
-    pub fn revoke_approval(&self, id: &str) -> Result<(), EngineError> {
-        self.control.check_owner()?;
-        let all = self.approval_ledger();
-        let Some(entry) = all.iter().find(|e| e.id == id && e.ended.is_none()) else {
-            return Err(EngineError::bad("no such approval, or it already ended"));
-        };
-        self.control.ledger_change(LedgerChange::Revoked {
-            id: id.into(),
-            restriction: entry.restriction,
-            quote: entry.quote.clone(),
-            agent: entry.agent.clone(),
-        })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn what_a_stopped_reading_read_is_kept() {
-        let text = format!("{}\n\nYou may push.", "filler ".repeat(8 * 1024));
-        let words = UserWords {
-            message: "m".into(),
-            sequence: 1,
-            agent: "root".into(),
-            time: "t".into(),
-            text,
-        };
-        let mut reader = WordsReader::default();
-        let progress = reader.progress(&words);
-        progress.stalls = 1;
-        let mut message = Reading::resume(&words, 0, vec![]);
-        assert!(!progress.keep(&message));
-        assert_eq!(progress.stalls, 1);
-        // The first part was answered, however the call that read it ended.
-        message
-            .answer(r#"{"permissions":[],"restrictions":[]}"#)
-            .unwrap();
-        assert!(message.request().is_some());
-        assert!(progress.keep(&message));
-        assert_eq!((progress.done, progress.stalls), (message.progress().0, 0));
-        assert!(!progress.keep(&message));
     }
 }

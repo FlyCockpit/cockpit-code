@@ -39,6 +39,7 @@ impl App {
         match p {
             Prompt::Approval(_) => "approval waiting",
             Prompt::Question(..) => "question waiting",
+            Prompt::Ledger(..) => "ledger confirmation waiting",
             Prompt::Guidance(..) => "trust prompt waiting",
             Prompt::Scope(..) => "scope request waiting",
             Prompt::Goal(g, _) => match g {

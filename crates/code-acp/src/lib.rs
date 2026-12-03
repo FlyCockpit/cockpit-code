@@ -11,6 +11,7 @@
 //! against the schema types on the way out.
 
 mod codec;
+mod ledger;
 mod mapping;
 mod replay;
 mod rpc;

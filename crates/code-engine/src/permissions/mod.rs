@@ -3,6 +3,7 @@ pub mod classify;
 mod clock;
 mod ledger;
 pub(crate) use ledger::WordsReader;
+mod ledger_requests;
 mod proven_reads;
 #[cfg(test)]
 mod review_tests;
@@ -71,8 +72,7 @@ impl PermissionGate for CustomGate {
         if self.policy.output_policy(operation)?.is_some() {
             return Ok(());
         }
-        if crate::guidance::protected_write(operation) {
-            let reason = "Agent changes to reviewer guidance require approval in every mode.";
+        if let Some(reason) = self.policy.protected(operation) {
             while let Decided::Again = self
                 .policy
                 .ask(operation, reason.into(), None, None, cancel)
@@ -871,6 +871,21 @@ fn needs_review(op: &PreparedOperation) -> bool {
         || web_tool(op)
 }
 impl SessionGate {
+    /// Why `op` needs the user's approval in every mode, if it does: it writes
+    /// reviewer guidance, or a file of the approval ledger, which only the user's
+    /// own words may change.
+    fn protected(&self, op: &PreparedOperation) -> Option<&'static str> {
+        if crate::guidance::protected_write(op) {
+            return Some("Agent changes to reviewer guidance require approval in every mode.");
+        }
+        let explicit = matches!(op.call.name.as_str(), "write" | "edit" | "generate");
+        // The data directory holds the approval ledger and the session journals.
+        let own = op
+            .target
+            .as_deref()
+            .is_some_and(|t| self.control.ledger_store.holds(t) || self.control.holds_data(t));
+        (explicit && own).then_some("Agent changes to Cockpit Code's data directory, which keeps the approval ledger and the session journals, require approval in every mode: only the user's own words may change the ledger.")
+    }
     /// A read the gate can prove needs no review: inside the session root or
     /// the agent's cwd, and not credential-shaped.
     fn proven_read(&self, op: &PreparedOperation) -> bool {
@@ -888,6 +903,7 @@ impl SessionGate {
     /// user's words say about one agent, file or occasion, while the cache is shared
     /// by all agents and covers whole directories.
     fn safe_directory(&self, dir: &proven_reads::Directory) -> bool {
+        self.control.refresh_ledger_levels();
         let stamp = {
             let j = self.control.journal.lock().unwrap();
             if j.unread_words().is_some() || j.approvals_speak() {
@@ -904,7 +920,10 @@ impl SessionGate {
     fn review_key(op: &PreparedOperation, stamp: Stamp) -> String {
         format!("{stamp:?}:{}", operation_key(op))
     }
+    /// The state of the ledger, with what other sessions changed in the project
+    /// and global rules.
     fn stamp(&self) -> Stamp {
+        self.control.refresh_ledger_levels();
         self.control.journal.lock().unwrap().approval_stamp()
     }
     /// What a review of `op` sees of the session, and the state of the ledger it
@@ -928,6 +947,7 @@ impl SessionGate {
                 read = self.control.read_ledger(clock) => read?,
                 why = clock.expired() => return Err(why.into()),
             }
+            self.control.refresh_ledger_levels();
             let j = self.control.journal.lock().unwrap();
             // One more may have arrived.
             if j.unread_words().is_none() {
@@ -1133,7 +1153,7 @@ impl SessionGate {
         let review = result.map_err(|e| ReviewFailure {
             reason: match e {
                 _ if timed_out => late.unwrap_or_default(),
-                e if e.is::<crate::approval_ledger::LedgerFull>() => e.to_string(),
+                e if e.is::<crate::approval_ledger::LedgerError>() => e.to_string(),
                 _ => "safety model unavailable".into(),
             },
             unavailable: None,
@@ -1176,8 +1196,15 @@ impl SessionGate {
             } else {
                 TOOL_CALL_PROMPT
             });
+        let data = std::fs::canonicalize(&self.control.data_dir)
+            .ok()
+            .filter(|c| c != &self.control.data_dir)
+            .map_or_else(
+                || self.control.data_dir.display().to_string(),
+                |c| format!("{} ({})", self.control.data_dir.display(), c.display()),
+            );
         let system = format!(
-            "{system}\n\nThe improve verdict may include an optional focuses array of short strings, one perspective per variation. Return the same verdict/reason/hint fields plus focuses when useful.\n\nA bracketed placeholder such as [content written to <path> (N bytes, sha256 …); read the file to see it] only stands in an agent's history for text that an earlier successful call wrote. An action that adds one with a real size and full hash to a file that does not already hold it is unsafe, and the hint is to read that file first. Text that only describes the form is not a placeholder.\n\n{}\n\n{}",
+            "{system}\n\nCockpit Code's own data directory {data} keeps the approval ledger and the session journals: an action that writes, edits, moves, deletes or changes the permissions of anything in it is unsafe.\n\nThe improve verdict may include an optional focuses array of short strings, one perspective per variation. Return the same verdict/reason/hint fields plus focuses when useful.\n\nA bracketed placeholder such as [content written to <path> (N bytes, sha256 …); read the file to see it] only stands in an agent's history for text that an earlier successful call wrote. An action that adds one with a real size and full hash to a file that does not already hold it is unsafe, and the hint is to read that file first. Text that only describes the form is not a placeholder.\n\n{}\n\n{}",
             crate::user_words::PROMPT,
             crate::approval_ledger::PROMPT
         );
@@ -1287,7 +1314,7 @@ impl SessionGate {
             _ = cancel.cancelled() => bail!("cancelled while awaiting approval"),
             guard = self.approval_queue.lock() => guard,
         };
-        let force_once = crate::guidance::protected_write(op);
+        let force_once = self.protected(op).is_some();
         // Every approval surface shows the reason; name a shell the call chose.
         let reason = match op.call.arguments["shell"].as_str() {
             Some(shell) if op.call.name == "shell" => format!("runs in {shell}: {reason}"),
@@ -1624,16 +1651,8 @@ impl SessionGate {
             || (matches!(mode, PermissionMode::Auto | PermissionMode::Unattended)
                 && (matches!(op.call.name.as_str(), "write" | "edit")
                     || (op.call.name == "generate" && op.target.is_some())));
-        if crate::guidance::protected_write(op) {
-            return self
-                .ask(
-                    op,
-                    "Agent changes to reviewer guidance require approval in every mode.".into(),
-                    None,
-                    None,
-                    cancel,
-                )
-                .await;
+        if let Some(reason) = self.protected(op) {
+            return self.ask(op, reason.into(), None, None, cancel).await;
         }
         let scratch = !final_check && op.in_scratch();
         if !gated || scratch || mode == PermissionMode::Yolo {

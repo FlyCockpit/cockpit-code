@@ -630,17 +630,28 @@ impl Journal {
     }
     /// The recent messages to root, as reviews see them.
     pub(crate) fn recent_words(&self) -> Value {
-        crate::user_words::recent(&self.user_words, |words| {
-            self.ledger
-                .redact(&words.text, words.sequence, &words.agent)
-        })
+        crate::user_words::recent(&self.user_words, |words| self.shown_words(words))
+    }
+    /// A message the user typed as reviews and the ledger's models see it: without
+    /// its words once a rule written from it ended, and marked where it allows
+    /// nothing by itself.
+    pub(crate) fn shown_words(&self, words: &crate::user_words::UserWords) -> String {
+        use crate::approval_ledger::{Shown, marks};
+        match self.ledger.shown(&words.message) {
+            Shown::Whole => words.text.clone(),
+            Shown::Withdrawn => marks::WITHDRAWN.into(),
+            Shown::Unread => format!("{} {}", marks::UNREAD, words.text),
+            Shown::Once { used: false } => format!("{} {}", marks::ONCE, words.text),
+            Shown::Once { used: true } => format!("{} {}", marks::USED, words.text),
+            Shown::Awaiting => format!("{} {}", marks::AWAITING, words.text),
+            Shown::KeptWhole => format!("{} {}", marks::KEPT_WHOLE, words.text),
+        }
     }
     /// The latest message `agent` got, as reviews of it see it, and whether the user
     /// typed it. `trusted`: only the user or the harness can have written it; another
     /// agent could, and then only the user's latest words to `agent` are theirs (a
     /// copy of those says nothing new). The user's message is shown as the ledger has
-    /// it, without what ended since and marked where it allows nothing, and without
-    /// anything else the text carries. Other text is [`Self::shown_copy`].
+    /// it, without anything else the text carries. Other text is [`Self::shown_copy`].
     pub(crate) fn shown_latest(&self, agent: &str, text: &str, trusted: bool) -> (String, bool) {
         let typed = crate::user_words::typed(text).unwrap_or_default();
         let mut said = self.user_words.iter().rev().filter(|w| w.agent == agent);
@@ -655,19 +666,53 @@ impl Journal {
             tag.is_some_and(|t| t.is_empty() || t.starts_with("<ctxPercentage"))
         });
         match words {
-            Some(words) => (self.ledger.redact(&words.text, words.sequence, agent), true),
+            Some(words) => (self.shown_words(words), true),
             None => (self.shown_copy(agent, text), false),
         }
     }
     /// Text an agent or the engine wrote, as reviews of `agent` see it: the user's
-    /// words inside it as the ledger has them, and without the words of every
-    /// permission that ended for `agent`, wherever they were copied.
+    /// words inside it as the ledger has them, wherever they were copied.
     pub(crate) fn shown_copy(&self, agent: &str, text: &str) -> String {
-        self.ledger.scrub(&self.unvoided_inside(agent, text), agent)
+        self.scrub(&self.unvoided_inside(agent, text), agent)
+    }
+    /// `text` with every message of the user's copied into it as the ledger has it,
+    /// unless the user said the same words again to `agent` (or to root, which
+    /// speaks for the whole session) and they count: an agent's or the engine's
+    /// text never carries withdrawn words on as standing.
+    fn scrub(&self, text: &str, agent: &str) -> String {
+        let counts = |typed: &str| {
+            self.user_words.iter().any(|w| {
+                w.text == typed
+                    && (w.agent == agent || w.agent == "root")
+                    && self.shown_words(w) == w.text
+            })
+        };
+        let mut changed: Vec<(&str, String)> = self
+            .user_words
+            .iter()
+            .filter(|w| !w.text.trim().is_empty() && !counts(&w.text))
+            .filter_map(|w| {
+                let shown = self.shown_words(w);
+                (shown != w.text).then_some((w.text.as_str(), shown))
+            })
+            .collect();
+        changed.sort_by_key(|(typed, _)| std::cmp::Reverse(typed.len()));
+        let mut out = text.to_owned();
+        for (typed, shown) in changed {
+            if !out.contains(typed) {
+                continue;
+            }
+            // Where it is marked already, once is enough.
+            if shown.contains(typed) {
+                out = out.replace(&shown, typed);
+            }
+            out = out.replace(typed, &shown);
+        }
+        out
     }
     /// Words the engine delivers inside other text, such as a notice with a goal or
-    /// a roadblock note: shown as typed, as the ledger has them, if anything ended
-    /// or allows nothing.
+    /// a roadblock note: shown as typed, as the ledger has them, if the ledger
+    /// changes how they show.
     fn unvoided_inside(&self, agent: &str, text: &str) -> String {
         // The engine adds a tag to the text it delivers.
         let delivered = text
@@ -684,7 +729,7 @@ impl Journal {
         inside.sort_by_key(|w| std::cmp::Reverse(w.text.len()));
         let mut shown = typed.clone();
         for w in inside {
-            let redacted = self.ledger.redact(&w.text, w.sequence, agent);
+            let redacted = self.shown_words(w);
             if redacted != w.text {
                 shown = shown.replace(&w.text, &redacted);
             }
@@ -697,7 +742,7 @@ impl Journal {
         &self,
         agent: &str,
         once: bool,
-    ) -> std::result::Result<Value, crate::approval_ledger::LedgerFull> {
+    ) -> std::result::Result<Value, crate::approval_ledger::LedgerError> {
         let usable = if once {
             self.usable_once(agent)
         } else {
@@ -708,9 +753,10 @@ impl Journal {
     /// The one-time permissions an action of `agent` may use, as reviews are shown
     /// them: only until the user writes to it again, and only from a message delivered
     /// in this session, never one a fork copied.
-    pub(crate) fn usable_once(&self, agent: &str) -> Vec<&crate::ApprovalEntry> {
+    pub(crate) fn usable_once(&self, agent: &str) -> Vec<&crate::LedgerEntry> {
         let usable = self.ledger.once_for(agent).filter(|e| {
-            self.deliveries.own(&e.message) && !self.deliveries.since(agent, e.sequence)
+            self.deliveries.own(&e.source.message)
+                && !self.deliveries.since(agent, e.source.sequence)
         });
         usable
             .take(crate::approval_ledger::ONE_TIME_SHOWN)
@@ -721,27 +767,80 @@ impl Journal {
     pub(crate) fn user_acted_unrecorded(&mut self, agent: &str) {
         self.deliveries.expire(agent, self.sequence);
     }
-    /// The ids of the live standing permissions.
+    /// The ids of the live standing permissions, at every level.
     pub(crate) fn standing_permissions(&self) -> Vec<String> {
-        let entries = self.ledger.all().into_iter();
-        let mut standing =
-            entries.filter(|e| !e.restriction && e.dropped.is_none() && e.ended.is_none());
-        standing.by_ref().map(|e| e.id).collect()
+        self.ledger.standing()
     }
     /// The changes of the ledger and the messages the user typed. A one-time
     /// permission is checked against every message and answer when it is used.
     pub(crate) fn approval_stamp(&self) -> (u64, u64) {
         (self.ledger.changes(), self.user_words.len() as u64)
     }
-    pub(crate) fn approvals(&self) -> Vec<crate::ApprovalEntry> {
+    /// The project and global rules, as just loaded. `None` if nothing changed;
+    /// else why a level newly cannot be read, if one newly cannot.
+    pub(crate) fn set_ledger_levels(
+        &mut self,
+        levels: crate::approval_ledger::Levels,
+    ) -> Option<Option<String>> {
+        self.ledger.set_levels(levels)
+    }
+    /// Hands `forget` the messages whose words stopped counting since the last
+    /// call, each with the session it was sent in.
+    pub(crate) fn forget_withdrawn(&mut self, forget: impl FnOnce(&[(String, String)])) {
+        self.ledger.forget_withdrawn(forget);
+    }
+    /// Hands `messages` out again next time: they could not be forgotten.
+    pub(crate) fn withdrawn_again(&mut self, messages: Vec<(String, String)>) {
+        self.ledger.withdrawn_again(messages);
+    }
+    /// Why the project or the global rules cannot be read, if one cannot.
+    pub(crate) fn ledger_error(&self) -> Option<String> {
+        self.ledger.error().map(str::to_owned)
+    }
+    /// The rules of every level, with those that ended.
+    pub(crate) fn approvals(&self) -> Vec<crate::LedgerEntry> {
         self.ledger.all()
+    }
+    /// The live rules of every level.
+    pub(crate) fn live_rules(&self) -> Vec<crate::LedgerEntry> {
+        self.ledger.live().cloned().collect()
+    }
+    /// Whether the words of the message `message` count for nothing.
+    pub(crate) fn withdrawn_message(&self, message: &str) -> bool {
+        self.ledger.shown(message) == crate::approval_ledger::Shown::Withdrawn
+    }
+    /// The live session rule `id`.
+    pub(crate) fn session_rule(&self, id: &str) -> Option<crate::LedgerEntry> {
+        self.ledger.session_rule(id).cloned()
+    }
+    /// The requests of the ledger the user has not answered.
+    pub(crate) fn ledger_requests(&self) -> Vec<crate::LedgerRequest> {
+        self.ledger.requests().cloned().collect()
+    }
+    pub(crate) fn ledger_request(&self, id: &str) -> Option<crate::LedgerRequest> {
+        self.ledger.request(id).cloned()
+    }
+    /// What the user typed in a message a rule links to, as the ledger shows it:
+    /// from this session's journal, or as a stored rule keeps it.
+    pub(crate) fn linked_words(&self, session: &str, message: &str) -> Option<String> {
+        // Withdrawn wherever that happened, as in the session it was sent in.
+        if self.ledger.stored_withdrawn(session, message) {
+            return None;
+        }
+        match self.words(message) {
+            Some(words) => Some(self.shown_words(words)),
+            None => self.ledger.stored_words(session, message),
+        }
     }
     pub(crate) fn approvals_speak(&self) -> bool {
         self.ledger.speaks()
     }
-    /// The oldest message not read for the ledger yet.
+    /// The oldest message not written into the ledger yet.
     pub(crate) fn unread_words(&self) -> Option<&crate::user_words::UserWords> {
         self.ledger.next()
+    }
+    fn words(&self, message: &str) -> Option<&crate::user_words::UserWords> {
+        self.user_words.iter().find(|w| w.message == message)
     }
     #[cfg(test)]
     pub(crate) fn user_words(&self) -> &[crate::user_words::UserWords] {
@@ -789,7 +888,8 @@ impl Journal {
             self.user_words.push(words);
         }
         if let HistoryEvent::ApprovalLedger { change } = &envelope.event {
-            self.ledger.apply(change, envelope.sequence);
+            let at = (envelope.sequence, envelope.session_id.as_str());
+            self.ledger.apply(change, at, &self.header.id);
         }
     }
     /// The recorded parent chain above `id`, nearest first (excluding `id`).
@@ -1252,7 +1352,10 @@ impl Journal {
                 let HistoryEvent::ApprovalLedger { change } = &e.event else {
                     return false;
                 };
-                matches!(change, crate::LedgerChange::Revoked { .. })
+                matches!(
+                    change,
+                    crate::LedgerChange::Revoked { .. } | crate::LedgerChange::Revoke { .. }
+                )
             })
             .cloned()
             .collect();

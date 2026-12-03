@@ -81,6 +81,8 @@ async fn blocking<T: Send + 'static>(
         .await
         .map_err(|e| EngineError::bad(e.to_string()))
 }
+/// The reviewer's tool for the user's messages the ledger links.
+const READ_USER_MESSAGE: &str = "read_user_message";
 /// Rounds of reads a review may make before it must answer.
 const MAX_READ_ROUNDS: usize = 3;
 #[allow(clippy::too_many_arguments)]
@@ -180,7 +182,14 @@ pub(crate) async fn check(
     )) });
     let overrides = control.config.lock().unwrap().tool_overrides(&model.id());
     let names = crate::tool_names::names(&overrides);
-    let definitions = crate::tool_names::apply(ReadOnly::definitions(), &overrides)?;
+    let mut definitions = crate::tool_names::apply(ReadOnly::definitions(), &overrides)?;
+    // The user's messages the ledger links, and only those.
+    let links = crate::approval_ledger::links(&context["approvalLedger"]);
+    definitions.push(crate::tool_definition::ToolDefinition {
+        name: READ_USER_MESSAGE.into(),
+        description: "Read what the user typed in a message an approvalLedger entry links to: its source session and message. Only for an entry that is unclear for this action.".into(),
+        schema: json!({"type":"object","properties":{"session":{"type":"string"},"message":{"type":"string"}},"required":["session","message"],"additionalProperties":false}),
+    });
     let reader = ReadOnly::new(cwd.to_owned())
         .with_outputs(control.outputs_dir())
         .with_aliases(names.names.clone())
@@ -247,7 +256,11 @@ pub(crate) async fn check(
                 native_reason: completion.stop_reason,
             }];
             for call in calls {
-                let result = reader.call(&call, cancel).await;
+                let result = if call.name == READ_USER_MESSAGE {
+                    Ok(control.linked_message(&call.arguments, &links))
+                } else {
+                    reader.call(&call, cancel).await
+                };
                 tail.push(HistoryEvent::ToolResult {
                     details: Default::default(),
                     id: call.id,

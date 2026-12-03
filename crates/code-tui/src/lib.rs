@@ -14,6 +14,7 @@ mod engine;
 mod forkchat;
 mod git;
 mod highlight;
+mod ledgerview;
 mod links;
 mod list;
 mod markdown;

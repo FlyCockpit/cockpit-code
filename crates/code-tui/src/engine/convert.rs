@@ -237,6 +237,54 @@ pub(super) fn error_kind(kind: &ErrorKind) -> &'static str {
     }
 }
 
+pub(super) fn ledger_rule(e: code_engine::LedgerEntry) -> super::views::LedgerRuleView {
+    let whole = e.verbatim_words();
+    let origin = match e.origin {
+        code_engine::LedgerOrigin::Writer => "writer",
+        code_engine::LedgerOrigin::Unread { .. } => "unread",
+        code_engine::LedgerOrigin::Coverage { .. } => "coverage",
+        code_engine::LedgerOrigin::Quoted => "quoted",
+    };
+    super::views::LedgerRuleView {
+        id: e.id,
+        level: e.level.name().into(),
+        kind: format!("{:?}", e.kind),
+        summary: e.summary,
+        once: e.once,
+        agent: e.source.agent,
+        source_time: e.source.time,
+        typed: e.source.typed,
+        created: e.created,
+        ended: e.ended,
+        used: e.used,
+        origin: origin.into(),
+        whole,
+        lifts: e.lifts,
+        awaiting: e.awaiting.is_some(),
+    }
+}
+pub(super) fn ledger_request(r: code_engine::LedgerRequest) -> super::views::LedgerRequestView {
+    super::views::LedgerRequestView {
+        id: r.id,
+        action: format!("{:?}", r.action),
+        level: r.level.name().into(),
+        kind: format!("{:?}", r.kind),
+        summary: r.summary,
+        old_summary: r.old_summary,
+        once: r.once,
+        typed: r.typed,
+        lifts: r.lifts.into_iter().map(lift_view).collect(),
+        stays: r.stays.into_iter().map(lift_view).collect(),
+    }
+}
+fn lift_view(l: code_engine::LiftedRestriction) -> super::views::LedgerLiftView {
+    super::views::LedgerLiftView {
+        level: l.level.name().into(),
+        summary: l.summary,
+        typed: l.typed,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

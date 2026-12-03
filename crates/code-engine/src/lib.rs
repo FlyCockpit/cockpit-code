@@ -22,7 +22,11 @@ mod http_client;
 pub(crate) use http_client::http_client;
 pub mod hidden_fork;
 mod idle;
-pub use approval_ledger::{ApprovalEntry, LedgerChange};
+pub use approval_ledger::{
+    Action as LedgerAction, Kind as LedgerKind, LedgerChange, LedgerEntry, LedgerRequest,
+    Level as LedgerLevel, Lifted as LiftedRestriction, Origin as LedgerOrigin,
+    Source as LedgerSource,
+};
 pub use guidance::ReviewerGuidanceRequest;
 pub use user_words::embedded;
 mod agents;
@@ -164,8 +168,10 @@ pub(crate) struct Control {
     lsp: Arc<tools::lsp::Manager>,
     last_root_request: Mutex<Option<(model::Model, model::PreparedRequest)>>,
     title_work: Mutex<TitleWork>,
-    /// Who reads the user's messages for the approval ledger, and who waits.
+    /// Who writes the user's messages into the approval ledger, and who waits.
     reading_words: Mutex<permissions::WordsReader>,
+    /// The project and global approval ledgers.
+    ledger_store: approval_ledger::Store,
     scheduler: Arc<scheduler::Scheduler>,
     health_cancel: CancellationToken,
     fork_busy: Mutex<std::collections::BTreeSet<String>>,
@@ -926,6 +932,7 @@ impl Session {
             last_root_request: Mutex::default(),
             title_work: Mutex::default(),
             reading_words: Mutex::default(),
+            ledger_store: approval_ledger::Store::new(&store.directories().data, &cwd),
             scheduler: Arc::new(scheduler::Scheduler::reporting(agent_status(weak.clone()))),
             health_cancel: CancellationToken::new(),
             fork_busy: Mutex::default(),
@@ -942,6 +949,11 @@ impl Session {
         });
         control.watch_reviewer_guidance(&cwd)?;
         control.restore_guidance_requests()?;
+        control.refresh_ledger_levels();
+        // Requests left open by an attended run: nobody can answer them now.
+        if control.unattended() {
+            control.refuse_ledger_requests();
+        }
         control.restore_interrupted()?;
         control.restore_scopes()?;
         control.start_subscription_watch()?;

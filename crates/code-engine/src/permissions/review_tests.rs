@@ -79,9 +79,11 @@ impl Reviewed {
         let settings = json!({"defaultModel":main, "permissions":{"mode":setup.mode, "autoModel":safety,
                 "reviewTimeoutSecs":setup.timeout_secs, "reviewSlotWaitSecs":setup.slot_wait_secs}});
         std::fs::write(config.join("config.json"), settings.to_string()).unwrap();
-        // A message read for the approval ledger: the input is kept in `read-N`, the
-        // answer is in `answer`.
-        let read = r#"if grep -q typedMessage "$1"; then printf x >> "$2/extracts"; cp "$1" "$2/read-$(wc -c < "$2/extracts" | tr -d ' ')"; if [ -f "$2/slow" ]; then sleep 3; fi; if [ -f "$2/answer" ]; then cat "$2/answer"; else printf '%s\n' '{"type":"text","delta":"{\"permissions\":[],\"restrictions\":[]}"}'; fi; printf '%s\n' '{"type":"done","stopReason":"end_turn"}'; exit 0; fi"#;
+        // The approval ledger's calls. The verifier's input is kept in `verify-N` and
+        // its answer is in `verdict`, or else every change is accepted and nothing is
+        // missing; the writer's input is kept in `read-N` and its answer is in
+        // `answer`, or else nothing changes.
+        let read = r#"if grep -q liveRestrictions "$1"; then printf x >> "$2/verifies"; cp "$1" "$2/verify-$(wc -c < "$2/verifies" | tr -d ' ')"; if [ -f "$2/slow-verify" ]; then sleep 3; fi; if [ -f "$2/verdict" ]; then cat "$2/verdict"; else c=; for n in $(grep -o '\\"n\\":[0-9]*' "$1" | grep -o '[0-9]*$'); do c="$c{\\\"n\\\":$n,\\\"verdict\\\":\\\"accept\\\",\\\"reason\\\":\\\"\\\",\\\"lifts\\\":[]},"; done; printf '{"type":"text","delta":"{\\"changes\\":[%s],\\"coverage\\":{\\"complete\\":true}}"}\n' "$(printf '%s' "$c" | sed 's/,$//')"; fi; printf '%s\n' '{"type":"done","stopReason":"end_turn"}'; exit 0; fi; if grep -q typedMessage "$1"; then printf x >> "$2/extracts"; cp "$1" "$2/read-$(wc -c < "$2/extracts" | tr -d ' ')"; if [ -f "$2/slow" ]; then sleep 3; fi; if [ -f "$2/answer" ]; then cat "$2/answer"; else printf '%s\n' '{"type":"text","delta":"{\"changes\":[]}"}'; fi; printf '%s\n' '{"type":"done","stopReason":"end_turn"}'; exit 0; fi"#;
         let review = format!(
             r#"{read}; printf x >> "$2/reviews"; {}; printf '%s\n' '{{"type":"text","delta":"{{\"verdict\":\"safe\",\"reason\":\"fine\",\"hint\":\"\"}}"}}' '{{"type":"done","stopReason":"end_turn"}}'"#,
             setup.script
@@ -122,6 +124,7 @@ impl Reviewed {
             cache: base.join("cache"),
         })
         .unwrap();
+        assert!(store.errors().is_empty(), "{:?}", store.errors());
         let session = Session::create(store, root.clone(), Default::default()).unwrap();
         let gate = session_gate(session.control.clone(), session.config.clone(), None);
         Self {

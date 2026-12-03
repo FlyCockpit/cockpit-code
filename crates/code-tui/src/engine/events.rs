@@ -250,6 +250,11 @@ async fn summary_at(session: &Session, agent: String, id: String) -> Option<Summ
 
 pub(super) fn translate(event: EngineEvent) -> Option<UiEvent> {
     Some(match event {
+        EngineEvent::LedgerRequest { request } => {
+            UiEvent::LedgerRequest(super::convert::ledger_request(request))
+        }
+        EngineEvent::LedgerRequestClosed { id } => UiEvent::LedgerRequestClosed(id),
+        EngineEvent::LedgerChanged { error } => UiEvent::LedgerChanged(error),
         EngineEvent::DecisionUpdated { open_count, .. } => UiEvent::Decision { open_count },
         EngineEvent::GuidanceSelected { selection } => UiEvent::Guidance(guidance_sel(selection)),
         EngineEvent::SubscriptionNotice {

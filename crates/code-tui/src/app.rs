@@ -90,6 +90,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("mcp", "MCP servers: enable, connection state, tools"),
     ("answer", "reply to pending questions and decisions"),
     (
+        "ledger",
+        "approval ledger: what you allowed or ruled out, per session, project and everywhere; revoke",
+    ),
+    (
         "guidance",
         "what contextual guidance was injected, per agent, and why",
     ),
@@ -218,6 +222,7 @@ enum DialogPurpose {
     GoalStatus,
     /// Trust project reviewer guidance: its request id.
     Guidance(String),
+    Ledger(String),
     GoalClear,
     /// `/resume`: rename or delete that session (its id).
     RenameSession(String),
@@ -264,6 +269,7 @@ enum Overlay {
     Agents(Box<crate::agentsview::AgentsView>),
     /// `/decisions`.
     Decisions(Box<crate::decisionsview::DecisionsView>),
+    Ledger(Box<crate::ledgerview::LedgerView>),
 }
 
 enum Prompt {
@@ -274,6 +280,7 @@ enum Prompt {
     Goal(GoalPrompt, bool),
     /// Project reviewer guidance to trust, and whether put off.
     Guidance(crate::engine::GuidanceView, bool),
+    Ledger(crate::engine::LedgerRequestView, bool),
     /// A scope request root owns, and whether put off.
     Scope(crate::engine::ScopeView, bool),
 }
@@ -615,6 +622,75 @@ impl App {
         // The engine's usage cache started with the process.
         app.usage = app.engine.provider_usage();
         app
+    }
+
+    fn ledger_dialog(&mut self, r: &crate::engine::LedgerRequestView) {
+        let title = match r.action.as_str() {
+            "Elevate" => format!("Keep this rule for every {} session?", r.level),
+            "Lift" => "Lift a standing restriction for this session?".into(),
+            "Update" => format!("Change this {} rule?", r.level),
+            _ => format!("Remove this {} restriction?", r.level),
+        };
+        let mut md = format!(
+            "**{} · {}**{}\n\n{}",
+            r.kind,
+            r.level,
+            if r.once { " · one time" } else { "" },
+            r.summary
+        );
+        if let Some(old) = &r.old_summary {
+            md.push_str(&format!("\n\nNow: {old}"));
+        }
+        for lift in &r.lifts {
+            md.push_str(&format!(
+                "\n\n**{} restriction:** {}",
+                lift.level, lift.summary
+            ));
+            if let Some(typed) = &lift.typed {
+                md.push_str(&format!(
+                    "\n\nYou wrote when you set it:\n{}",
+                    quote_ledger(typed)
+                ));
+            }
+        }
+        for stays in &r.stays {
+            md.push_str(&format!(
+                "\n\nThis rule does not lift the {} restriction **{}**: it stays in force in every session.",
+                stays.level, stays.summary
+            ));
+        }
+        md.push_str(&format!("\n\nYou wrote:\n{}", quote_ledger(&r.typed)));
+        let (yes, no) = match r.action.as_str() {
+            "Elevate" => (
+                if r.level == "project" {
+                    "kept for every session in this project; the session copy ends"
+                } else {
+                    "kept for every session everywhere; the session copy ends"
+                },
+                "it stays for this session only",
+            ),
+            "Lift" => (
+                "the permission applies for this session only; the restriction stays for other sessions",
+                "the restriction keeps holding and the permission ends",
+            ),
+            _ => ("changes the stored rule", "nothing changes"),
+        };
+        md.push_str(&format!("\n\nApprove: {yes}.\n\nDecline: {no}."));
+        let dialog = Dialog::new(
+            title,
+            Body::Markdown(md),
+            vec![
+                DialogOption::new("approve", "Approve")
+                    .key('a')
+                    .guarded()
+                    .describe(yes),
+                DialogOption::new("decline", "Decline")
+                    .key('d')
+                    .describe(no),
+            ],
+        )
+        .select("decline");
+        self.overlay = Overlay::Dialog(Box::new(dialog), DialogPurpose::Ledger(r.id.clone()));
     }
 
     /// Show the project's reviewer guidance and ask for trust.
@@ -1128,6 +1204,9 @@ impl App {
                 self.prompts.push_back(Prompt::Goal(p, false));
             }
         }
+        for r in self.engine.pending_ledger_requests() {
+            self.prompts.push_front(Prompt::Ledger(r, false));
+        }
         for g in self.engine.pending_guidance() {
             self.prompts.push_front(Prompt::Guidance(g, false));
         }
@@ -1557,6 +1636,7 @@ impl App {
                 Prompt::Question(_, true)
                     | Prompt::Goal(_, true)
                     | Prompt::Guidance(_, true)
+                    | Prompt::Ledger(_, true)
                     | Prompt::Scope(_, true)
             )
         }) else {
@@ -1566,6 +1646,10 @@ impl App {
         if let Prompt::Goal(g, _) = &self.prompts[i] {
             let g = g.clone();
             return self.goal_prompt_dialog(&g);
+        }
+        if let Prompt::Ledger(r, _) = &self.prompts[i] {
+            let r = r.clone();
+            return self.ledger_dialog(&r);
         }
         if let Prompt::Guidance(g, _) = &self.prompts[i] {
             let g = g.clone();
@@ -1660,7 +1744,7 @@ impl App {
                 let id = a.id.clone();
                 self.overlay = Overlay::Dialog(Box::new(dialog), DialogPurpose::Approval(id));
             }
-            Prompt::Goal(..) | Prompt::Guidance(..) | Prompt::Scope(..) => {}
+            Prompt::Goal(..) | Prompt::Guidance(..) | Prompt::Ledger(..) | Prompt::Scope(..) => {}
             Prompt::Question(q, _) => {
                 let first = q.clone();
                 // Several open questions: one dialog over all of them, grouped
@@ -1731,6 +1815,7 @@ impl App {
             Prompt::Question(q, _) => q.id != id,
             Prompt::Goal(g, _) => g.id() != id,
             Prompt::Guidance(g, _) => g.id != id,
+            Prompt::Ledger(r, _) => r.id != id,
             Prompt::Scope(v, _) => v.id != id,
         });
     }
@@ -2067,6 +2152,18 @@ impl App {
                 if r.saved > 0 {
                     self.ctx.0 = r.after;
                 }
+            }
+            UiEvent::LedgerRequest(r) => {
+                self.prompts.retain(|p| !matches!(p, Prompt::Ledger(x, _) if x.id == r.id));
+                self.prompts.push_front(Prompt::Ledger(r, false));
+            }
+            UiEvent::LedgerRequestClosed(id) => {
+                self.prompts.retain(|p| !matches!(p, Prompt::Ledger(r, _) if r.id == id));
+                if matches!(&self.overlay, Overlay::Dialog(_, DialogPurpose::Ledger(open)) if open == &id) { self.overlay = Overlay::None; }
+            }
+            UiEvent::LedgerChanged(error) => {
+                self.refresh_panels();
+                if let Some(error) = error { self.transcript.notice(Level::Error, error); }
             }
             UiEvent::GuidanceTrust(g) => {
                 self.prompts.retain(|p| !matches!(p, Prompt::Guidance(x, _) if x.id == g.id));
@@ -2471,9 +2568,11 @@ impl App {
         }
         // Root approvals die with its turn; questions and live children's approvals outlive it.
         self.prompts.retain(|p| match p {
-            Prompt::Question(..) | Prompt::Goal(..) | Prompt::Guidance(..) | Prompt::Scope(..) => {
-                true
-            }
+            Prompt::Question(..)
+            | Prompt::Goal(..)
+            | Prompt::Guidance(..)
+            | Prompt::Ledger(..)
+            | Prompt::Scope(..) => true,
             Prompt::Approval(a) => a.agent != "root",
         });
         self.drop_stale_dialog();
@@ -2780,6 +2879,7 @@ impl App {
                     | Overlay::Diff(_)
                     | Overlay::Agents(_)
                     | Overlay::Decisions(_)
+                    | Overlay::Ledger(_)
                     | Overlay::Menu(_) => {}
                     Overlay::None => {
                         self.composer.before_paste();
@@ -3219,6 +3319,10 @@ impl App {
             Overlay::Agents(v) => {
                 let action = v.handle_key(key);
                 return self.agents_action(action);
+            }
+            Overlay::Ledger(v) => {
+                let action = v.handle_key(key);
+                return self.ledger_action(action);
             }
             Overlay::Decisions(v) => {
                 let action = v.handle_key(key);
@@ -4017,6 +4121,7 @@ impl App {
             "criteria" => self.open_criteria(),
             "agents" => self.open_agents(None),
             "decisions" => self.open_decisions(),
+            "ledger" => self.open_ledger(),
             "subagents" => self.subagents_command(arg.trim()),
             "jobs" => self.open_jobs(None),
             "terminal" | "terminals" => self.term_toggle(),
@@ -4027,6 +4132,7 @@ impl App {
                     if let Prompt::Question(_, deferred)
                     | Prompt::Goal(_, deferred)
                     | Prompt::Guidance(_, deferred)
+                    | Prompt::Ledger(_, deferred)
                     | Prompt::Scope(_, deferred) = p
                     {
                         *deferred = false;
@@ -4259,6 +4365,16 @@ impl App {
                 self.approve(&id, ApprovalChoice::Deny("denied by the user".into()))
             }
             DialogPurpose::GoalDraft => self.goal_dialog_later("goal-draft"),
+            DialogPurpose::Ledger(id) => {
+                for p in &mut self.prompts {
+                    if let Prompt::Ledger(r, deferred) = p
+                        && r.id == id
+                    {
+                        *deferred = true;
+                    }
+                }
+                self.hint("put off · /answer reopens it; the request stays pending");
+            }
             DialogPurpose::Guidance(id) => {
                 for p in &mut self.prompts {
                     if let Prompt::Guidance(g, deferred) = p
@@ -4541,6 +4657,12 @@ impl App {
             DialogPurpose::Viewer => {}
             DialogPurpose::TerminalClose(tid) => {
                 self.term_close_chosen(&tid, id, text);
+            }
+            DialogPurpose::Ledger(rid) => {
+                self.remove_prompt(&rid);
+                if let Err(e) = self.engine.resolve_ledger_request(&rid, id == "approve") {
+                    self.hint(e);
+                }
             }
             DialogPurpose::Guidance(gid) => {
                 let library = self
@@ -5077,6 +5199,13 @@ In `/resume`, typing filters the sessions (title, model, age), tab switches betw
 
 Start flags: `--resume <id>` (a unique prefix is enough), `--continue`, `--fork <id>`, `--claim-lock`, `--mode <mode>`.";
 
+fn quote_ledger(text: &str) -> String {
+    text.lines()
+        .map(|line| format!("> {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Identity of a waiting prompt, to notice new ones.
 fn prompt_key(p: &Prompt) -> String {
     match p {
@@ -5084,6 +5213,7 @@ fn prompt_key(p: &Prompt) -> String {
         Prompt::Question(q, _) => format!("q:{}", q.id),
         Prompt::Goal(g, _) => format!("g:{}", g.id()),
         Prompt::Guidance(g, _) => format!("t:{}", g.id),
+        Prompt::Ledger(r, _) => format!("l:{}", r.id),
         Prompt::Scope(v, _) => format!("s:{}", v.id),
     }
 }
@@ -6570,6 +6700,125 @@ echo '{{"type":"done","stopReason":"end_turn"}}'"#,
     fn screen_text(term: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {
         let cells = term.backend().buffer().content();
         cells.iter().map(|cell| cell.symbol()).collect()
+    }
+
+    #[tokio::test]
+    async fn ledger_request_dialog_and_events() {
+        let (_dir, mut app) = app();
+        let request = crate::engine::LedgerRequestView {
+            id: "test-ledger".into(),
+            action: "Lift".into(),
+            level: "session".into(),
+            kind: "Permission".into(),
+            summary: "Run the tests".into(),
+            old_summary: None,
+            once: false,
+            typed: "You may run tests today".into(),
+            lifts: vec![crate::engine::LedgerLiftView {
+                level: "global".into(),
+                summary: "Do not run tests".into(),
+                typed: Some("Never run tests".into()),
+            }],
+            stays: vec![],
+        };
+        app.on_engine(Some(UiEvent::LedgerRequest(request.clone())));
+        app.next_prompt();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 35)).unwrap();
+        term.draw(|frame| app.draw(frame)).unwrap();
+        let dump = screen_rows(&term).join("\n");
+        for text in [
+            "Lift a standing restriction",
+            "Do not run tests",
+            "Never run tests",
+            "You may run tests today",
+            "Approve",
+            "Decline",
+        ] {
+            assert!(dump.contains(text), "{text}: {dump}");
+        }
+        app.dialog_outcome(Outcome::Cancelled);
+        assert!(
+            app.prompts
+                .iter()
+                .any(|p| matches!(p, Prompt::Ledger(_, true)))
+        );
+        app.command("answer", "");
+        app.next_prompt();
+        assert!(matches!(
+            app.overlay,
+            Overlay::Dialog(_, DialogPurpose::Ledger(_))
+        ));
+        app.on_engine(Some(UiEvent::LedgerRequestClosed(request.id.clone())));
+        assert!(!app.prompts.iter().any(|p| matches!(p, Prompt::Ledger(..))));
+        assert!(!matches!(
+            app.overlay,
+            Overlay::Dialog(_, DialogPurpose::Ledger(_))
+        ));
+        app.on_engine(Some(UiEvent::LedgerChanged(Some("bad ledger file".into()))));
+        // Shown as the engine words it: it says what to do where that applies.
+        assert!(notices(&app).iter().any(|n| n == "error: bad ledger file"));
+        for choice in ["approve", "decline"] {
+            app.prompts
+                .push_front(Prompt::Ledger(request.clone(), false));
+            app.dialog_chosen(DialogPurpose::Ledger(request.id.clone()), choice, None);
+            assert!(!app.prompts.iter().any(|p| matches!(p, Prompt::Ledger(..))));
+            assert!(app.hint.is_some()); // The real session rejects the unknown request.
+        }
+    }
+
+    #[tokio::test]
+    async fn ledger_revoke_requires_confirmation() {
+        let (dir, _, _) = test_support::engine();
+        let project = dir.0.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let dirs = code_config::Directories {
+            config: dir.0.join("config"),
+            data: dir.0.join("data"),
+            cache: dir.0.join("cache"),
+        };
+        let (engine, rx) = test_support::at(dirs, project);
+        let (_, global) = engine.approval_ledger_files().unwrap();
+        std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+        let stored = serde_json::json!({
+            "version":1, "level":"global", "entries":[{
+                "id":"stored-rule", "level":"global", "kind":"restriction", "summary":"Never push",
+                "source":{"session":"s", "message":"m", "sequence":1, "agent":"root", "time":"today"},
+                "created":"today"
+            }]
+        })
+        .to_string();
+        std::fs::write(&global, &stored).unwrap();
+        // As the engine pins what it writes.
+        use sha2::Digest;
+        let digest = sha2::Sha256::digest(stored.as_bytes());
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let pins = serde_json::json!({"global.json": hex}).to_string();
+        std::fs::write(global.parent().unwrap().join("pins.json"), pins).unwrap();
+        let mut app = App::new(engine, rx, None);
+        app.open_ledger();
+        assert_eq!(app.engine.approval_ledger().len(), 1);
+        let Overlay::Ledger(view) = &mut app.overlay else {
+            panic!("ledger not open")
+        };
+        let action = view.handle_key(ratatui::crossterm::event::KeyEvent::from(
+            ratatui::crossterm::event::KeyCode::Char('r'),
+        ));
+        app.ledger_action(action);
+        assert!(matches!(
+            app.overlay,
+            Overlay::Dialog(
+                _,
+                DialogPurpose::Panel(panels::PanelDialog::LedgerRevoke(_))
+            )
+        ));
+        assert!(app.engine.approval_ledger()[0].ended.is_none());
+        app.dialog_outcome(Outcome::Chosen {
+            id: "revoke".into(),
+            text: None,
+        });
+        assert!(app.engine.approval_ledger()[0].ended.is_some());
+        assert!(app.hint.as_ref().unwrap().0.contains("revoked"));
+        assert!(matches!(app.overlay, Overlay::Ledger(_)));
     }
 
     fn missing_agent_item(text: &str) -> Queued {

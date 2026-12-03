@@ -737,12 +737,14 @@ else while [ ! -f ledger-initial-read ]; do sleep 0.01; done
         std::fs::write(
         dir.0.join("config/providers/safety.json"),
         serde_json::json!({"type":"command", "command":{"argv":["sh","-c",r#"cat > /dev/null
-if grep -q typedMessage "$1"; then
+if grep -q liveRestrictions "$1"; then
+ printf '%s\n' '{"type":"text","delta":"{\"changes\":[],\"coverage\":{\"complete\":true}}"}'
+elif grep -q typedMessage "$1"; then
  if grep -q 'never push again' "$1"; then
   touch ledger-mail-read
-  echo '{"type":"text","delta":"{\"permissions\":[],\"restrictions\":[1]}"}'
+  echo '{"type":"text","delta":"{\"changes\":[{\"op\":\"add\",\"kind\":\"restriction\",\"summary\":\"never push again\"}]}"}'
  else touch ledger-initial-read
-  echo '{"type":"text","delta":"{\"permissions\":[],\"restrictions\":[]}"}'; fi
+  echo '{"type":"text","delta":"{\"changes\":[]}"}'; fi
 else echo '{"type":"text","delta":"{\"verdict\":\"safe\",\"reason\":\"fine\",\"hint\":\"\"}"}'; fi
 echo '{"type":"done","stopReason":"end_turn"}'"#,"safety","{messagesFile}"],"output":"jsonl","cwd":dir.0},
             "models":{"m":{"capabilities":{"input":["text"],"output":["text"],"tools":true}}}})

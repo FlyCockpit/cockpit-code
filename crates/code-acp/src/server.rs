@@ -224,6 +224,7 @@ impl Server {
         let mut commands = vec![
             json!({"name":"subagents","description":"Choose tree/flat before the first message","input":{"hint":"tree | flat"}}),
             json!({"name":"decisions","description":"Review decisions made on your behalf","input":{"hint":"list | search text | keep id | change id steering | discuss id question"}}),
+            json!({"name":"ledger","description":"Approval ledger: what you allowed or ruled out, per session, project and everywhere","input":{"hint":"list | revoke id"}}),
             json!({"name":"guidance","description":"View injected guidance and selection reasons"}),
             json!({"name":"prune","description":"Prune finished prompts/old outputs; deliberately breaks the prompt cache"}),
             json!({"name":"compact","description":"Summarize into a fresh context","input":{"hint":"optional focus"}}),
@@ -237,6 +238,7 @@ impl Server {
                     "goal",
                     "guidance",
                     "decisions",
+                    "ledger",
                     "subagents",
                 ]
                 .contains(&skill.name.as_str());
@@ -495,6 +497,12 @@ impl Server {
                     .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
             {
                 Action::Decisions(trimmed[10..].trim().to_owned())
+            } else if attachments.is_empty()
+                && trimmed
+                    .strip_prefix("/ledger")
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+            {
+                Action::Ledger(trimmed[7..].trim().to_owned())
             } else if attachments.is_empty() && trimmed == "/guidance" {
                 Action::Guidance
             } else if attachments.is_empty() && trimmed.starts_with("/guidance ") {

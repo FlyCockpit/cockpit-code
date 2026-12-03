@@ -31,3 +31,6 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 arboard = { version = "3", default-features = false }
+
+[dev-dependencies]
+sha2 = "0.11"

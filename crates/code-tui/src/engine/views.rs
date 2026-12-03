@@ -466,6 +466,9 @@ pub enum UiEvent {
     Answered(String),
     /// Project reviewer guidance needs the user's trust.
     GuidanceTrust(GuidanceView),
+    LedgerRequest(LedgerRequestView),
+    LedgerRequestClosed(String),
+    LedgerChanged(Option<String>),
     /// A scope request changed state (upsert by id).
     Scope(ScopeView),
     /// Subscribed paths changed (delivered to `agent`).
@@ -920,4 +923,43 @@ mod tests {
         assert_eq!(status_text("running"), "running");
         assert_eq!(status_text("queued 2"), "queued 2");
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct LedgerRuleView {
+    pub id: String,
+    pub level: String,
+    pub kind: String,
+    pub summary: String,
+    pub once: bool,
+    pub agent: String,
+    pub source_time: String,
+    pub typed: Option<String>,
+    pub created: String,
+    pub ended: Option<String>,
+    pub used: Option<String>,
+    pub origin: String,
+    pub whole: bool,
+    pub lifts: Vec<String>,
+    pub awaiting: bool,
+}
+#[derive(Clone, Debug)]
+pub struct LedgerLiftView {
+    pub level: String,
+    pub summary: String,
+    pub typed: Option<String>,
+}
+#[derive(Clone, Debug)]
+pub struct LedgerRequestView {
+    pub id: String,
+    pub action: String,
+    pub level: String,
+    pub kind: String,
+    pub summary: String,
+    pub old_summary: Option<String>,
+    pub once: bool,
+    pub typed: String,
+    pub lifts: Vec<LedgerLiftView>,
+    /// Restrictions a rule to keep contradicts: they stay in force.
+    pub stays: Vec<LedgerLiftView>,
 }
