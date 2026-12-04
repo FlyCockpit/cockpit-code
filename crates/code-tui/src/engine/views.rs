@@ -479,6 +479,7 @@ pub enum UiEvent {
     },
     /// Guidance was selected (or nothing / a failure) after a write.
     Guidance(GuidanceSel),
+    SkillSuggestion(code_engine::schema::SkillSuggestion),
     /// `/prune` finished.
     Pruned(PruneView),
     /// Root was compacted while the tree was idle.
@@ -771,6 +772,7 @@ pub enum ReplayItem {
         overflow: bool,
     },
     Guidance(GuidanceSel),
+    SkillSuggestion(code_engine::schema::SkillSuggestion),
     Pruned(PruneView),
     LocalRun(LocalRun),
     /// A tree row.

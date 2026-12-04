@@ -217,8 +217,10 @@ printf '%s\n' '{"type":"text","delta":"done"}' '{"type":"done","stopReason":"end
         }
         std::fs::write(
             root.join("config/config.json"),
-            json!({"defaultModel":main,"helperModels":helpers,"permissions":{"mode":"yolo"}})
-                .to_string(),
+            crate::test_support::session_config(
+                json!({"defaultModel":main,"helperModels":helpers,"permissions":{"mode":"yolo"}}),
+            )
+            .to_string(),
         )
         .unwrap();
         let model =

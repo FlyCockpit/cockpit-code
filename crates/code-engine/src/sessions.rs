@@ -541,6 +541,16 @@ pub(crate) fn read_contexts(
     Ok(all)
 }
 pub(crate) struct Journal {
+    skill_suggestions: BTreeMap<String, SkillSuggestion>,
+    /// First envelope per suggestion id, solely for deduping paged frontend replay.
+    skill_suggestion_events: BTreeMap<String, String>,
+    loaded_skills: BTreeMap<String, BTreeSet<String>>,
+    pending_skill_calls: BTreeMap<String, BTreeMap<String, String>>,
+    skill_tool_names: BTreeMap<String, BTreeMap<String, crate::tool_names::Names>>,
+    /// Lazily resolved aliases for the preceding request, including fallback models.
+    skill_request_names: BTreeMap<String, Option<crate::tool_names::Names>>,
+    #[cfg(test)]
+    skill_request_body_parses: usize,
     pub guidance_selections: BTreeMap<String, crate::guidance_selector::GuidanceSelection>,
     pub subscriptions: BTreeMap<String, Vec<PathBuf>>,
     pub subscription_pending: BTreeMap<String, crate::subscriptions::Pending>,
@@ -839,8 +849,15 @@ impl Journal {
     pub(crate) fn unread_words(&self) -> Option<&crate::user_words::UserWords> {
         self.ledger.next()
     }
+    pub(crate) fn shown_message_words(&self, message: &str) -> Option<String> {
+        self.words(message).map(|words| self.shown_words(words))
+    }
     fn words(&self, message: &str) -> Option<&crate::user_words::UserWords> {
         self.user_words.iter().find(|w| w.message == message)
+    }
+    #[cfg(test)]
+    pub(crate) fn skill_request_body_parses(&self) -> usize {
+        self.skill_request_body_parses
     }
     #[cfg(test)]
     pub(crate) fn user_words(&self) -> &[crate::user_words::UserWords] {
@@ -854,6 +871,11 @@ impl Journal {
     }
     /// Project report order and user words from newly committed or replayed events.
     fn heard(&mut self, envelope: &EventEnvelope) {
+        if let HistoryEvent::SkillSuggestion { suggestion } = &envelope.event {
+            self.skill_suggestion_events
+                .entry(suggestion.id.clone())
+                .or_insert_with(|| envelope.id.clone());
+        }
         let report = match &envelope.event {
             HistoryEvent::AgentReport { report, .. } => Some((envelope.agent_id.as_str(), report)),
             HistoryEvent::JobUpdate { job } if job.kind == "task" => {
@@ -869,6 +891,29 @@ impl Journal {
         {
             self.latest_reports
                 .insert(agent.into(), (envelope.sequence, report.clone()));
+        }
+        if let HistoryEvent::User { text, .. } = &envelope.event
+            && envelope.words.is_some()
+        {
+            static FRAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                regex::Regex::new(r#"^<skill id="([a-zA-Z0-9_-]{1,64})" name="([^"]*)">"#).unwrap()
+            });
+            for frame in crate::user_words::outer_frames(text) {
+                if let Some(captures) = FRAME.captures(frame)
+                    && frame.ends_with(&format!("</skill id=\"{}\">", &captures[1]))
+                {
+                    self.loaded_skills
+                        .entry(envelope.agent_id.clone())
+                        .or_default()
+                        .insert(
+                            captures[2]
+                                .replace("&quot;", "\"")
+                                .replace("&lt;", "<")
+                                .replace("&gt;", ">")
+                                .replace("&amp;", "&"),
+                        );
+                }
+            }
         }
         if envelope.words.is_some() {
             // A fork keeps the session id of what it copied.
@@ -990,6 +1035,14 @@ impl Journal {
             launches_seen: BTreeSet::new(),
             message_sequences: BTreeMap::new(),
             settings_told: BTreeMap::new(),
+            skill_suggestions: BTreeMap::new(),
+            skill_suggestion_events: BTreeMap::new(),
+            loaded_skills: BTreeMap::new(),
+            pending_skill_calls: BTreeMap::new(),
+            skill_tool_names: BTreeMap::new(),
+            skill_request_names: BTreeMap::new(),
+            #[cfg(test)]
+            skill_request_body_parses: 0,
             guidance_selections: BTreeMap::new(),
             subscriptions: BTreeMap::new(),
             subscription_pending: BTreeMap::new(),
@@ -1147,6 +1200,14 @@ impl Journal {
                 launches_seen: BTreeSet::new(),
                 message_sequences: BTreeMap::new(),
                 settings_told: BTreeMap::new(),
+                skill_suggestions: BTreeMap::new(),
+                skill_suggestion_events: BTreeMap::new(),
+                loaded_skills: BTreeMap::new(),
+                pending_skill_calls: BTreeMap::new(),
+                skill_tool_names: BTreeMap::new(),
+                skill_request_names: BTreeMap::new(),
+                #[cfg(test)]
+                skill_request_body_parses: 0,
                 guidance_selections: BTreeMap::new(),
                 subscriptions: BTreeMap::new(),
                 subscription_pending: BTreeMap::new(),
@@ -1686,7 +1747,155 @@ impl Journal {
             }
         }
     }
+    pub(crate) fn loaded_skills(&self, agent: &str) -> BTreeSet<String> {
+        self.loaded_skills.get(agent).cloned().unwrap_or_default()
+    }
+    pub(crate) fn skill_suggestions(&self, agent: Option<&str>) -> Vec<SkillSuggestion> {
+        let mut rows: Vec<_> = self
+            .skill_suggestions
+            .values()
+            .filter(|s| agent.is_none_or(|id| id == s.agent_id))
+            .cloned()
+            .collect();
+        rows.sort_by(|a, b| a.created.cmp(&b.created).then(a.id.cmp(&b.id)));
+        rows
+    }
+    pub(crate) fn original_skill_suggestion(&self, envelope: &EventEnvelope) -> bool {
+        match &envelope.event {
+            HistoryEvent::SkillSuggestion { suggestion } => self
+                .skill_suggestion_events
+                .get(&suggestion.id)
+                .is_none_or(|id| *id == envelope.id),
+            _ => true,
+        }
+    }
+    fn note_loaded_skills(&mut self, agent: &str, event: &HistoryEvent) {
+        if let HistoryEvent::HistoryReplace { history, .. } = event {
+            // A fork inherits before receiving its own PromptContext or request.
+            // Snapshot the parent's durable successful loads at this journal point;
+            // replay observes the same parent state, including aliased calls and
+            // loads whose calls have already been compacted away.
+            if !self.skill_tool_names.contains_key(agent)
+                && let Some(parent) = self.agents.get(agent).and_then(|a| a.parent_id.as_deref())
+            {
+                let inherited = self.loaded_skills(parent);
+                self.loaded_skills
+                    .entry(agent.into())
+                    .or_default()
+                    .extend(inherited);
+            }
+            for nested in history {
+                self.note_loaded_skills(agent, nested);
+            }
+            return;
+        }
+        if let HistoryEvent::ToolResult { id, is_error, .. } = event {
+            if let Some(name) = self
+                .pending_skill_calls
+                .entry(agent.into())
+                .or_default()
+                .remove(id)
+                && !is_error
+            {
+                self.loaded_skills
+                    .entry(agent.into())
+                    .or_default()
+                    .insert(name);
+            }
+            return;
+        }
+        if let HistoryEvent::PromptContext { context } = event {
+            self.skill_tool_names
+                .insert(agent.into(), context.tool_name_sets());
+            if !self.requests.contains_key(agent) {
+                self.skill_request_names.remove(agent);
+            }
+            return;
+        }
+        let calls = match event {
+            HistoryEvent::Assistant { tool_calls, .. } => tool_calls.as_slice(),
+            HistoryEvent::ToolCall { call } | HistoryEvent::ScriptCall { call, .. } => {
+                std::slice::from_ref(call)
+            }
+            _ => &[],
+        };
+        if !calls.iter().any(|call| {
+            call.name == "skill"
+                || self.skill_tool_names.get(agent).is_some_and(|sets| {
+                    sets.values()
+                        .any(|names| names.configured("skill") == call.name)
+                })
+        }) {
+            return;
+        }
+        if !self.skill_request_names.contains_key(agent) {
+            // Activities are live-only; the durable request also identifies fallback
+            // aliases during replay. Parse it only when a possible skill call arrives.
+            let actual = self.requests.get(agent).and_then(|p| {
+                #[cfg(test)]
+                {
+                    self.skill_request_body_parses += 1;
+                }
+                let body: Value = serde_json::from_slice(&p.request.body).ok()?;
+                Some(format!("{}/{}", p.provider_id, body["model"].as_str()?))
+            });
+            let model = actual
+                .as_deref()
+                .or_else(|| {
+                    self.agents
+                        .get(agent)
+                        .and_then(|a| a.model.as_deref())
+                        .or(self.settings.model.as_deref())
+                })
+                .unwrap_or("");
+            let names = self
+                .skill_tool_names
+                .get(agent)
+                .and_then(|names| {
+                    names
+                        .get(model)
+                        .or_else(|| {
+                            model
+                                .split_once('/')
+                                .and_then(|(provider, _)| names.get(&format!("{provider}/")))
+                        })
+                        .or_else(|| names.get(""))
+                })
+                .cloned();
+            self.skill_request_names.insert(agent.into(), names);
+        }
+        let names = self.skill_request_names.get(agent).and_then(Option::as_ref);
+        let loaded = self.loaded_skills.entry(agent.into()).or_default();
+        for call in calls {
+            if names.map_or(call.name.as_str(), |n| n.canonical(&call.name)) == "skill"
+                && let Some(name) = call.arguments["name"].as_str()
+            {
+                match event {
+                    HistoryEvent::ScriptCall {
+                        result: Some(result),
+                        ..
+                    } => {
+                        self.pending_skill_calls
+                            .entry(agent.into())
+                            .or_default()
+                            .remove(&call.id);
+                        if !result.is_error {
+                            loaded.insert(name.into());
+                        }
+                    }
+                    _ => {
+                        self.pending_skill_calls
+                            .entry(agent.into())
+                            .or_default()
+                            .insert(call.id.clone(), name.into());
+                    }
+                }
+            }
+        }
+    }
+
     fn metadata(&mut self, agent: &str, event: &HistoryEvent) {
+        self.note_loaded_skills(agent, event);
         match event {
             HistoryEvent::DecisionRecorded { record }
             | HistoryEvent::DecisionReviewed { record } => {
@@ -1774,8 +1983,10 @@ impl Journal {
             }
             HistoryEvent::Pruned { report, .. } if report.cache_break => {
                 self.requests.remove(agent);
+                self.skill_request_names.remove(agent);
             }
             HistoryEvent::AgentRequest { checkpoint } => {
+                self.skill_request_names.remove(agent);
                 self.requests.insert(agent.into(), *checkpoint.clone());
             }
             HistoryEvent::Usage { usage }
@@ -1835,6 +2046,10 @@ impl Journal {
                 self.agents.insert(agent.agent_id.clone(), agent.clone());
                 self.executions
                     .insert(agent.agent_id.clone(), execution.clone());
+            }
+            HistoryEvent::SkillSuggestion { suggestion } => {
+                self.skill_suggestions
+                    .insert(suggestion.id.clone(), suggestion.clone());
             }
             HistoryEvent::GuidanceSelected { selection } => {
                 self.guidance_selections

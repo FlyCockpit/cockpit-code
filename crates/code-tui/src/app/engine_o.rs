@@ -595,3 +595,26 @@ impl App {
         }
     }
 }
+
+/// Text shown for a skill selection.
+pub(super) fn skill_suggestion_text(s: &code_engine::schema::SkillSuggestion) -> Option<String> {
+    if !s.names.is_empty() {
+        Some(format!("suggested skills: {}", s.names.join(", ")))
+    } else if let Some(error) = &s.error {
+        if error.starts_with("timed out") || error == "selector failed: timeout" {
+            Some("skill selection timed out".into())
+        } else {
+            Some(format!(
+                "skill selection failed: {}",
+                error
+                    .strip_prefix("selector failed: ")
+                    .unwrap_or(error)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+            ))
+        }
+    } else {
+        None
+    }
+}

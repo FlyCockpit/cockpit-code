@@ -243,6 +243,7 @@ pub(super) async fn start_child(
                 HistoryEvent::PromptContext { .. }
                     | HistoryEvent::Goal { .. }
                     | HistoryEvent::GoalState { .. }
+                    | HistoryEvent::SkillSuggestion { .. }
             )
         });
         for event in &mut history {
@@ -913,6 +914,7 @@ async fn launch_child(
         .scheduler
         .register(id.clone(), id.clone(), target, scheduler_parent);
     let task = tokio::spawn(async move {
+        let skills_guard = crate::skill_commands::RunGuard::new(control.clone(), run_id.clone());
         let (tx, mut rx) = mpsc::unbounded_channel();
         let relay_control = control.clone();
         let relay_id = run_id.clone();
@@ -930,6 +932,10 @@ async fn launch_child(
         } else {
             Ok(true)
         };
+        #[cfg(test)]
+        if mail {
+            control.mail_pause(&run_id, "delivered").await;
+        }
         if let ChildInput::Mail(previous_status) = &input
             && !matches!(delivery, Ok(true))
             && !token.is_cancelled()
@@ -951,9 +957,12 @@ async fn launch_child(
                 drop(tx);
                 let _ = relay.await;
                 drop(slot);
+                drop(skills_guard);
                 *run_handle.result.lock().unwrap() =
                     Some(Ok(json!({"agentId":run_id,"status":status})));
                 finished.cancel();
+                #[cfg(test)]
+                control.mail_pause(&run_id, "published").await;
                 control.resume_for_mail(None);
                 run_handle.done.notify_waiters();
                 control.changed.notify_waiters();
@@ -981,6 +990,8 @@ async fn launch_child(
             Ok(_) => run(&mut child_state, input, &tx, &token, barrier.clone()).await,
             Err(error) => Err(error),
         };
+        // Finish startup cleanup before publishing a result that can launch another run.
+        drop(skills_guard);
         if result.is_ok()
             && !control.is_finalizing(&run_id)
             && control.contract(&run_id).review

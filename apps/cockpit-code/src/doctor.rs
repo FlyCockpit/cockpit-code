@@ -9,6 +9,18 @@ pub struct Findings {
     pub warnings: Vec<String>,
 }
 
+/// Note when a large catalog has no selector.
+pub fn skills_note(
+    store: &ConfigStore,
+    cwd: &std::path::Path,
+) -> Result<Option<String>, code_engine::schema::EngineError> {
+    if store.config().skills.suggest {
+        return Ok(None);
+    }
+    let count = code_engine::model_invocable_skill_count(store, cwd)?;
+    Ok((count > 20).then(|| format!("skills.suggest is off: with {count} skills installed, agents find skills only by searching (skills.search in script)")))
+}
+
 /// Why a model reference can't be used.
 #[derive(Debug, PartialEq)]
 pub enum Problem {
@@ -221,6 +233,30 @@ mod tests {
         format!(
             r#"{{"type":"openai-chat","baseUrl":"https://example.invalid/v1","headers":{{"Authorization":"Bearer ${{{key}}}"}},"enabled":{enabled},"models":{{"m":{MODEL}}}}}"#
         )
+    }
+
+    #[test]
+    fn skills_note_counts_model_invocable_project_skills() {
+        let dir = TempDir::new("skills-note");
+        let cwd = dir.path().join("project");
+        for n in 0..21 {
+            let skill = cwd.join(".agents/skills").join(format!("test-skill-{n}"));
+            fs::create_dir_all(&skill).unwrap();
+            fs::write(
+                skill.join("SKILL.md"),
+                format!("---\nname: test-skill-{n}\ndescription: test\n---\nBody\n"),
+            )
+            .unwrap();
+        }
+        let disabled = store(dir.path(), r#"{"skills":{"suggest":false}}"#, &[]);
+        assert!(
+            skills_note(&disabled, &cwd)
+                .unwrap()
+                .unwrap()
+                .contains("skills.suggest is off: with")
+        );
+        let enabled = store(dir.path(), "{}", &[]);
+        assert_eq!(skills_note(&enabled, &cwd).unwrap(), None);
     }
 
     #[test]

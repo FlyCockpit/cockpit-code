@@ -731,7 +731,7 @@ else while [ ! -f ledger-initial-read ]; do sleep 0.01; done
         engine.close().await;
         std::fs::write(
             dir.0.join("config/config.json"),
-            r#"{"defaultModel":"p/m","permissions":{"mode":"unattended","autoModel":"safety/m"}}"#,
+            r#"{"defaultModel":"p/m","permissions":{"mode":"unattended","autoModel":"safety/m"},"skills":{"suggest":false}}"#,
         )
         .unwrap();
         std::fs::write(

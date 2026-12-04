@@ -1564,6 +1564,10 @@ pub(crate) mod test_support {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    pub(crate) fn engine_event(event: EngineEvent) -> Option<UiEvent> {
+        translate(event)
+    }
+
     pub(crate) struct TestDir(pub PathBuf);
 
     impl Drop for TestDir {
@@ -1574,6 +1578,13 @@ pub(crate) mod test_support {
 
     /// A new session on `directories`, opened like `Engine::start` does.
     pub(crate) fn at(directories: Directories, cwd: PathBuf) -> (Engine, EventRx) {
+        let path = directories.config.join("config.json");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        if config["skills"].get("suggest").is_none() {
+            config["skills"]["suggest"] = serde_json::json!(false);
+            std::fs::write(&path, config.to_string()).unwrap();
+        }
         let store = ConfigStore::load(directories.clone()).unwrap();
         let session =
             Session::create(store.clone(), cwd.clone(), SessionOptions::default()).unwrap();
@@ -1683,13 +1694,17 @@ pub(crate) mod test_support {
             cache: path.join("cache"),
         };
         std::fs::create_dir_all(&directories.config).unwrap();
-        std::fs::write(directories.config.join("config.json"), r#"{}"#).unwrap();
+        std::fs::write(
+            directories.config.join("config.json"),
+            r#"{"skills":{"suggest":false}}"#,
+        )
+        .unwrap();
         if let Some(script) = model {
             let providers = directories.config.join("providers");
             std::fs::create_dir_all(&providers).unwrap();
             std::fs::write(
                 directories.config.join("config.json"),
-                r#"{"defaultModel":"p/m","permissions":{"mode":"yolo"}}"#,
+                r#"{"defaultModel":"p/m","permissions":{"mode":"yolo"},"skills":{"suggest":false}}"#,
             )
             .unwrap();
             std::fs::write(
@@ -1710,6 +1725,14 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn skill_suggestions_are_disabled_in_session_test_harnesses() {
+        for script in [None, Some("cat > /dev/null")] {
+            let (_dir, engine, _) = test_support::engine_with(script);
+            assert!(!engine.store.config().skills.suggest);
+        }
+    }
 
     #[test]
     fn queue_hints_describe_each_child_state() {

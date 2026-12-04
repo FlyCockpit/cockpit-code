@@ -67,6 +67,8 @@ pub(super) fn history(events: &[HistoryEvent]) -> Value {
                 HistoryEvent::User { .. }
                 | HistoryEvent::Assistant { .. }
                 | HistoryEvent::ToolResult { .. } => Some(json!(e)),
+                HistoryEvent::SkillSuggestion { suggestion } if !suggestion.frame.is_empty() =>
+                    Some(json!({"kind":"user","text":suggestion.frame,"notice":true})),
                 HistoryEvent::SystemReminder { text }
                 | HistoryEvent::Compaction { summary: text } =>
                     Some(json!({"kind":"user","text":text,"notice":true})),

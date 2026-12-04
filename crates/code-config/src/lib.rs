@@ -4,6 +4,8 @@ mod default_model;
 pub mod discovery;
 pub mod goal;
 mod helper_models;
+mod skills;
+pub use skills::{SkillSelectorConfig, SkillsConfig};
 pub mod lsp;
 pub mod tools;
 pub use assets::Assets;
@@ -209,6 +211,7 @@ pub struct Config {
     pub subscribe: Vec<PathBuf>,
     pub shared_paths: Vec<String>,
     pub guidance: GuidanceConfig,
+    pub skills: SkillsConfig,
     pub goal: GoalConfig,
     pub default_model: Option<String>,
     pub permissions: Permissions,
@@ -323,6 +326,7 @@ impl Default for Config {
             .map(str::to_owned)
             .collect(),
             guidance: GuidanceConfig::default(),
+            skills: SkillsConfig::default(),
             goal: GoalConfig::default(),
             default_model: None,
             permissions: Permissions::default(),
@@ -438,6 +442,11 @@ impl Config {
         if self.lsp.after_write_ms == 0 {
             return Err(ConfigError::Invalid(
                 "lsp.afterWriteMs must be positive".into(),
+            ));
+        }
+        if !(1..=120).contains(&self.skills.suggest_timeout_secs) {
+            return Err(ConfigError::Invalid(
+                "skills.suggestTimeoutSecs must be 1–120".into(),
             ));
         }
         if !(1..=5).contains(&self.guidance.max_items) {

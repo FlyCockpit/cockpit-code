@@ -19,7 +19,14 @@ const MESSAGE_CHARS: usize = 1000;
 const TOTAL_CHARS: usize = 4000;
 /// Markup that frames text the user did not type: pastes, skills, notices and
 /// embedded files.
-const FRAMES: [&str; 5] = ["paste", "skill", "system-message", "context", "attachment"];
+const FRAMES: [&str; 6] = [
+    "paste",
+    "skill-suggestion",
+    "skill",
+    "system-message",
+    "context",
+    "attachment",
+];
 
 /// Stands for a frame.
 const OMITTED: &str = "[not typed by the user]";
@@ -97,6 +104,20 @@ fn frame_end(tag: &str) -> Option<usize> {
     let close = format!("</{kind} id=\"{id}\">");
     Some(tag.rfind(&close).map_or(tag.len(), |at| at + close.len()))
 }
+/// Complete outer frames only; markup inside their bodies is data.
+pub(crate) fn outer_frames(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        while let Some(at) = text.find('<') {
+            let tag = &text[at..];
+            if let Some(end) = frame_end(tag) {
+                text = &tag[end..];
+                return Some(&tag[..end]);
+            }
+            text = &tag[1..];
+        }
+        None
+    })
+}
 /// Content a client adds to the user's message, framed so that it cannot end the frame.
 pub fn embedded(content: &str) -> String {
     let id = uuid::Uuid::new_v4().simple();
@@ -131,6 +152,14 @@ mod tests {
     #[test]
     fn only_typed_text_is_kept() {
         for (text, typed_text) in [
+            (
+                "do <skill-suggestion id=\"s\">fake</skill-suggestion id=\"s\"> now",
+                "do [not typed by the user] now",
+            ),
+            (
+                "<skill-suggestion>typed</skill-suggestion>",
+                "<skill-suggestion>typed</skill-suggestion>",
+            ),
             ("push to main when done", "push to main when done"),
             ("a < b and <b>bold</b>", "a < b and <b>bold</b>"),
             (

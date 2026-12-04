@@ -27,6 +27,7 @@ pub const ABANDONED_FOR: Duration = Duration::from_millis(1500);
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Level {
     Info,
+    SkillSuggestion,
     Warn,
     Error,
     /// A tree message (child → parent, or a steering message).

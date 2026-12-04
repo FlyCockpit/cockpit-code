@@ -4,6 +4,16 @@ All notable changes to Cockpit Code are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Changed
+
+- The skill catalog no longer appears in the agent's system prompt, so the prompt no longer changes when skills are installed. Sessions started before this change keep their prompt.
+
+### Added
+
+- A skill selector suggests up to 3 installed skills per user message and subagent task in a `<skill-suggestion>` block. Configure it with `skills.suggest`, `skills.suggestTimeoutSecs` and `skills.selector.model`. Suggestions appear as a dim line in the TUI and an ACP update; `cockpit-code skills <session-id>` shows the picks.
+
 ## 1.0.0 - 2026-12-04
 
 ### Added

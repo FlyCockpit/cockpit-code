@@ -6,6 +6,7 @@ pub mod context;
 mod discovery;
 mod exclusive;
 mod file_notices;
+mod file_text;
 mod flat;
 pub use code_config::SubagentMode;
 pub use context::{ClientPrompt, ClientPromptMode};
@@ -84,6 +85,9 @@ mod session_tools;
 pub mod sessions;
 mod setting_notices;
 mod skill_commands;
+pub use skill_commands::model_invocable_skill_count;
+pub mod skill_search;
+pub mod skill_selector;
 mod spaces;
 mod spill;
 pub mod subscriptions;
@@ -132,6 +136,20 @@ pub struct SessionOptions {
     pub system_prompt: Option<context::ClientPrompt>,
 }
 pub(crate) struct Control {
+    skill_pending: Mutex<std::collections::BTreeMap<String, Vec<skill_commands::PendingSkills>>>,
+    skill_results: Mutex<std::collections::BTreeMap<String, Vec<schema::SkillSuggestion>>>,
+    skill_runs: Mutex<std::collections::BTreeMap<String, Vec<skill_commands::SelectionRun>>>,
+    #[cfg(test)]
+    skill_compaction_tail_start: Mutex<Option<usize>>,
+    #[cfg(test)]
+    skill_index_delay_ms: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    skill_selection_panic: AtomicBool,
+    #[cfg(test)]
+    skill_index_panic: AtomicBool,
+    #[cfg(test)]
+    skill_validation_panic: AtomicBool,
+    skill_indexes: Mutex<std::collections::VecDeque<(String, skill_commands::SkillIndexCell)>>,
     spaces: Arc<spaces::Spaces>,
     data_dir: PathBuf,
     directories: code_config::Directories,
@@ -541,7 +559,17 @@ impl Control {
             }
             journal.append_typed(agent, event, words)
         };
-        self.committed(agent, result)
+        let envelope = self.committed(agent, result)?;
+        if matches!(envelope.event, HistoryEvent::User { .. }) && envelope.words.is_some() {
+            self.queue_skill_selection(
+                agent,
+                &envelope.id,
+                "user",
+                envelope.words.as_deref().unwrap(),
+                envelope.sequence,
+            );
+        }
+        Ok(envelope)
     }
     /// What follows an event's append to the journal, with no journal lock held.
     fn committed(
@@ -901,6 +929,20 @@ impl Session {
             spaces: Arc::new(spaces),
             data_dir: store.directories().data,
             directories: store.directories(),
+            skill_pending: Mutex::default(),
+            skill_results: Mutex::default(),
+            skill_runs: Mutex::default(),
+            #[cfg(test)]
+            skill_compaction_tail_start: Mutex::new(None),
+            #[cfg(test)]
+            skill_index_delay_ms: Default::default(),
+            #[cfg(test)]
+            skill_selection_panic: Default::default(),
+            #[cfg(test)]
+            skill_index_panic: Default::default(),
+            #[cfg(test)]
+            skill_validation_panic: Default::default(),
+            skill_indexes: Mutex::default(),
             guidance_turns: Mutex::default(),
             guidance_selection_locks: Mutex::default(),
             guidance: Mutex::default(),
@@ -1771,6 +1813,7 @@ fn agent_status(weak: std::sync::Weak<Control>) -> impl Fn(&str, &str) + Send + 
         if let Some(control) = weak.upgrade() {
             if id.starts_with("goal-review-")
                 || id.starts_with("guidance:")
+                || id.starts_with("skills:")
                 || id.starts_with("scope-aux:")
             {
                 return;
@@ -2978,6 +3021,8 @@ async fn run(
     cancel: &CancellationToken,
     barrier: Arc<CommitBarrier>,
 ) -> Result<String, EngineError> {
+    let _skills_guard =
+        skill_commands::RunGuard::new(state.control.clone(), state.agent_id.clone());
     state.control.check_owner()?;
     *state.guidance_turn.lock().unwrap() = guidance_selector::Turn::default();
     state.control.agent_status(&state.agent_id, "running")?;
@@ -2991,19 +3036,28 @@ async fn run(
             state.control.user_message("root", prompt, attachments)?;
             state.control.user_spoke();
         } else {
-            state.control.commit(
+            let input = prompt.clone();
+            let envelope = state.control.commit(
                 &state.agent_id,
                 HistoryEvent::User {
                     text: prompt,
                     attachments,
                 },
             )?;
+            state.control.queue_skill_selection(
+                &state.agent_id,
+                &envelope.id,
+                "task",
+                &input,
+                envelope.sequence,
+            );
         }
     } else {
         state.drain_mailbox()?;
     }
     state.reload()?;
     state.await_model(cancel).await?;
+    state.start_skill_selection(cancel)?;
     if state.agent_id == "root"
         && !state
             .control
@@ -3162,6 +3216,10 @@ async fn run(
         state.model_reminder(&turn_model)?;
         state.control.scope_turn_serviced(&state.agent_id);
         state.drain_mailbox()?;
+        state.start_skill_selection(cancel)?;
+        if state.wait_skill_selection(cancel).await? {
+            continue;
+        }
         let provider = state
             .store
             .provider(&turn_model.provider_id)
@@ -3227,6 +3285,11 @@ async fn run(
                 definitions = state.definitions();
                 request = state.prepare(&model, &definitions, &state.history())?;
             }
+        }
+        // Estimates above may compact; publish completed selections only once the
+        // latest delivered message and the final pre-request context are in place.
+        if state.commit_skill_selection(cancel)? {
+            request = state.prepare(&model, &definitions, &state.history())?;
         }
         if state.budget_notice(&request, &model)? {
             request = state.prepare(&model, &definitions, &state.history())?;
@@ -4314,17 +4377,30 @@ async fn compact(
         _ => false,
     }).and_then(|i| {
         let answered = history[i+1..].iter().any(|e| matches!(e,HistoryEvent::Assistant {tool_calls,status,..} if tool_calls.is_empty() && matches!(status,CompletionStatus::EndTurn|CompletionStatus::Refusal|CompletionStatus::Filtered)));
-        if answered { None } else { Some(match &history[i] {
+        if answered { None } else {
+            let request = match &history[i] {
             HistoryEvent::Message {from,text,..} => HistoryEvent::SystemReminder {text:format!("Latest unanswered message from {from} (continue from the summary; do not repeat completed steps): {text}")},
             HistoryEvent::User { attachments, .. } if !attachments.is_empty() => history[i].clone(),
             HistoryEvent::User { text, .. } => HistoryEvent::SystemReminder {text:format!("Latest unanswered user request (continue from the summary; do not repeat completed steps): {text}")},
             HistoryEvent::SystemReminder { text } => HistoryEvent::SystemReminder { text:injection::body(text).unwrap_or(text).to_owned() },
             event => event.clone(),
-        }) }
+            };
+            Some((i, vec![request]))
+        }
     });
     // Bytes can be scarcer than tokens.
     let max_bytes = state.control.request_limits.get(&model.id());
     let mut tail_start = compaction::tail_start(&history, window / 4, max_bytes / 4);
+    #[cfg(test)]
+    if let Some(at) = state
+        .control
+        .skill_compaction_tail_start
+        .lock()
+        .unwrap()
+        .take()
+    {
+        tail_start = at;
+    }
     let mut focus = focus.unwrap_or_else(|| "all unfinished work".into());
     let focused = focus.clone();
     let mut shortenings = 0;
@@ -4426,10 +4502,18 @@ async fn compact(
         events.push(HistoryEvent::SystemReminder {
             text: state.control.scope_context_snapshot(&state.agent_id),
         });
-        let latest_in_tail =
-            latest.is_some() && tail.iter().any(|e| matches!(e, HistoryEvent::User { .. }));
-        if !latest_in_tail && let Some(latest) = latest.clone() {
-            events.push(latest);
+        if let Some((at, latest)) = &latest
+            && *at < tail_start
+        {
+            events.extend(latest.clone());
+            // Only restore frames dropped with this unanswered request. Retained
+            // events keep their original order, including any suggestion copies.
+            events.extend(
+                history[at + 1..tail_start]
+                    .iter()
+                    .filter(|event| matches!(event, HistoryEvent::SkillSuggestion { .. }))
+                    .cloned(),
+            );
         }
         let tail_len = tail.len();
         events.extend(tail);
@@ -4451,7 +4535,9 @@ async fn compact(
         }
         // Again without a tail, and with a handoff that fits what else is sent.
         let mut rest = events[..events.len() - tail_len].to_vec();
-        if latest_in_tail {
+        if let Some((at, latest)) = &latest
+            && *at >= tail_start
+        {
             rest.extend(latest.clone());
         }
         for event in &mut rest {
@@ -4504,9 +4590,40 @@ async fn compact(
 
 #[cfg(test)]
 mod test_support {
+    pub(crate) fn session_config(mut config: serde_json::Value) -> serde_json::Value {
+        // Real HOME may hold skills; session fixtures opt in to selector calls explicitly.
+        if config.get("skills").is_none() {
+            config["skills"] = serde_json::json!({"suggest":false});
+        }
+        config
+    }
+
+    #[test]
+    fn skill_suggestions_are_opt_in_for_session_fixtures() {
+        let (_temp, store) = store(serde_json::json!({}));
+        assert!(!store.config().skills.suggest);
+    }
+
+    #[test]
+    fn skill_settings_in_session_fixtures_are_preserved() {
+        for skills in [
+            serde_json::json!({}),
+            serde_json::json!({"suggest":true,"suggestTimeoutSecs":2}),
+            serde_json::json!({"suggest":false}),
+        ] {
+            let (_temp, store) = store(serde_json::json!({"skills":skills}));
+            let saved: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(store.directories().config.join("config.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(saved["skills"], skills);
+        }
+    }
+
     pub(crate) fn store(
         config: serde_json::Value,
     ) -> (tempfile::TempDir, code_config::ConfigStore) {
+        let config = session_config(config);
         let temp = tempfile::tempdir().unwrap();
         let config_dir = temp.path().join("config");
         std::fs::create_dir_all(&config_dir).unwrap();
@@ -4606,7 +4723,8 @@ mod tests {
         std::fs::create_dir_all(config.join("providers")).unwrap();
         std::fs::write(
             config.join("config.json"),
-            serde_json::json!({"defaultModel":"p/m"}).to_string(),
+            crate::test_support::session_config(serde_json::json!({"defaultModel":"p/m"}))
+                .to_string(),
         )
         .unwrap();
         // The first call answers in text; the second (after "think") only in
@@ -4662,7 +4780,10 @@ mod tests {
         std::fs::create_dir_all(config.join("providers")).unwrap();
         std::fs::write(
             config.join("config.json"),
-            serde_json::json!({"defaultModel":"p/m","permissions":{"mode":"yolo"}}).to_string(),
+            crate::test_support::session_config(
+                serde_json::json!({"defaultModel":"p/m","permissions":{"mode":"yolo"}}),
+            )
+            .to_string(),
         )
         .unwrap();
         let text = "line\n".repeat(300);
@@ -4725,7 +4846,10 @@ mod tests {
         let store = |web: serde_json::Value| {
             std::fs::write(
                 config.join("config.json"),
-                serde_json::json!({"defaultModel":"p/m","web":web}).to_string(),
+                crate::test_support::session_config(
+                    serde_json::json!({"defaultModel":"p/m","web":web}),
+                )
+                .to_string(),
             )
             .unwrap();
             code_config::ConfigStore::load(code_config::Directories {

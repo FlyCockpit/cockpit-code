@@ -47,7 +47,7 @@ struct Args {
     /// Working directory (default: the current directory).
     #[arg(long, global = true, value_name = "DIR")]
     cwd: Option<PathBuf>,
-    /// Print JSON instead of text (-p, sessions, guidance, compact, prune, init).
+    /// Print JSON instead of text (-p, sessions, guidance, skills, compact, prune, init).
     #[arg(long, global = true)]
     json: bool,
     /// Resume a saved session by id or unique id prefix.
@@ -104,6 +104,11 @@ enum Commands {
     Acp,
     /// View journaled guidance selections and reasons without inference.
     Guidance {
+        /// Session id or unique id prefix.
+        id: String,
+    },
+    /// View journaled skill suggestions and reasons without inference.
+    Skills {
         /// Session id or unique id prefix.
         id: String,
     },
@@ -279,6 +284,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         for e in store.errors() {
             println!("skipped {e}");
         }
+        if let Some(note) = doctor::skills_note(&store, &cwd)? {
+            println!("{note}");
+        }
         let findings = doctor::check(&store);
         for warning in &findings.warnings {
             println!("warning: {warning}");
@@ -341,6 +349,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             );
         } else {
             println!("{}", session.guidance_report());
+        }
+        session.shutdown().await?;
+        return Ok(());
+    }
+    if let Some(Commands::Skills { id }) = &args.command {
+        let session = Session::resume(store, id, options)?;
+        if args.json {
+            println!(
+                "{}",
+                serde_json::to_string(&session.skill_suggestions(None))?
+            );
+        } else {
+            println!("{}", session.skill_suggestion_report());
         }
         session.shutdown().await?;
         return Ok(());

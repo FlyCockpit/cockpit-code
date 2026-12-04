@@ -188,10 +188,7 @@ impl Cache {
                     }
                 }
                 drop(cache);
-                loop {
-                    let Some(cache) = weak.upgrade() else {
-                        break;
-                    };
+                while let Some(cache) = weak.upgrade() {
                     cache.refresh(false).await;
                     drop(cache);
                     tokio::time::sleep(std::time::Duration::from_secs(5)).await;

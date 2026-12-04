@@ -926,6 +926,7 @@ impl Entry {
             Kind::Notice(level, text) => {
                 let (icon, color) = match level {
                     Level::Info => ("·", t.fog),
+                    Level::SkillSuggestion => ("·", t.dim),
                     // ↻ for retries, ! for every other warning.
                     Level::Warn
                         if text.starts_with("retr")
@@ -952,7 +953,12 @@ impl Entry {
                 let mut rows = vec![];
                 for (i, l) in all.iter().take(shown).enumerate() {
                     let base = Style::default().fg(color);
-                    let line = if matches!(level, Level::Job) {
+                    let line = if matches!(level, Level::SkillSuggestion) {
+                        Line::from(crate::wrap::truncate_spans(
+                            vec![Span::styled(l.to_string(), base)],
+                            width.saturating_sub(4),
+                        ))
+                    } else if matches!(level, Level::Job) {
                         Line::from(markdown::inline_truncated(l, base, width.saturating_sub(4)))
                     } else {
                         Line::from(Span::styled(l.to_string(), base))

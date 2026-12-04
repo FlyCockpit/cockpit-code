@@ -194,6 +194,8 @@ async fn detached_mail_does_not_block_a_running_root() {
         // admission. Run the real root loop on a clone so normal queued mail can
         // reach the scheduler while root executes tools, without fabricating slots.
         let mut root_state = scene.session.state.lock().await.for_script(None);
+        // This clone runs the root loop, not a nested script: retain foreground dispatch.
+        root_state.script_depth = 0;
         let (tx, _turn_events) = mpsc::unbounded_channel();
         let turn = tokio::spawn(async move {
             crate::run(

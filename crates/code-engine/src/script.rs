@@ -1004,7 +1004,8 @@ async fn dispatch(
                     .gate
                     .authorize(&state.metadata_operation(call, None), cancel)
                     .await?;
-                return Ok(json!(context.search(query)));
+                let skills = context.model_skills().cloned().collect::<Vec<_>>();
+                return Ok(json!(state.control.skill_index(&skills, &context.cwd).await.map_err(|e|anyhow::anyhow!(e.message))?.search(query, 100)));
             }
             let skill_name = args["name"]
                 .as_str()
@@ -1214,6 +1215,154 @@ async fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn skill_script_dispatch_searches_full_catalog_caps_and_authorizes_reads() {
+        let (temp, store) = crate::test_support::store(
+            json!({"defaultModel":"p/m", "permissions":{"mode":"unattended"}}),
+        );
+        let providers = store.directories().config.join("providers");
+        std::fs::create_dir_all(&providers).unwrap();
+        std::fs::write(providers.join("p.json"), json!({"type":"command","command":{"argv":["false"],"output":"jsonl"},"models":{"m":{"capabilities":{"input":["text"],"output":["text"],"tools":true}}}}).to_string()).unwrap();
+        let store = code_config::ConfigStore::load(store.directories()).unwrap();
+        let root = temp.path().canonicalize().unwrap().join(".agents/skills");
+        for i in 0..2000 {
+            let dir = root.join(format!("skill-{i:04}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!(
+                    "---\nname: skill-{i:04}\ndescription: common topic{i:04}\n---\nbody{i:04}"
+                ),
+            )
+            .unwrap();
+        }
+        let private = root.join("user-only");
+        std::fs::create_dir_all(&private).unwrap();
+        std::fs::write(private.join("SKILL.md"), "---\nname: user-only\ndescription: common privateword\ndisable-model-invocation: true\n---\nprivatebody").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_path = outside.path().join("SKILL.md");
+        std::fs::write(
+            &outside_path,
+            "---\nname: outside\ndescription: outsideword\n---\noutsidebody",
+        )
+        .unwrap();
+        let session = crate::Session::create(
+            store,
+            temp.path().canonicalize().unwrap(),
+            Default::default(),
+        )
+        .unwrap();
+        {
+            let mut state = session.state.lock().await;
+            state.freeze_context().unwrap();
+            let context = state.context_state.frozen.as_mut().unwrap();
+            context.skills.retain(|s| s.scope == "project");
+            context.skills.push(crate::context::Skill {
+                name: "outside".into(),
+                description: "outsideword".into(),
+                path: outside_path,
+                scope: "global".into(),
+                disable_model_invocation: false,
+                shadows_global: false,
+            });
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let cancel = CancellationToken::new();
+            let mut details = ToolResultDetails::default();
+            let barrier = Arc::new(CommitBarrier::default());
+            let defs = vec![];
+            for query in ["", "common"] {
+                let found = dispatch(
+                    &state,
+                    &defs,
+                    "skills.search",
+                    "search",
+                    json!({"query":query}),
+                    &cancel,
+                    barrier.clone(),
+                    &tx,
+                    &mut details,
+                )
+                .await
+                .unwrap();
+                let rows = found.as_array().unwrap();
+                assert_eq!(rows.len(), 100);
+                assert!(rows.iter().all(|row| row["name"] != "user-only"));
+                let row = rows.iter().find(|row| row["name"] == "skill-0000").unwrap();
+                assert_eq!(
+                    row,
+                    &json!({"name":"skill-0000", "description":"common topic0000", "path":root.join("skill-0000/SKILL.md"), "scope":"project", "disableModelInvocation":false, "shadowsGlobal":false})
+                );
+            }
+            let found = dispatch(
+                &state,
+                &defs,
+                "skills.search",
+                "search",
+                json!({"query":"topic1999"}),
+                &cancel,
+                barrier.clone(),
+                &tx,
+                &mut details,
+            )
+            .await
+            .unwrap();
+            assert_eq!(found.as_array().unwrap().len(), 1);
+            assert_eq!(found[0]["name"], "skill-1999");
+            let private = dispatch(
+                &state,
+                &defs,
+                "skills.search",
+                "search",
+                json!({"query":"privateword"}),
+                &cancel,
+                barrier.clone(),
+                &tx,
+                &mut details,
+            )
+            .await
+            .unwrap();
+            assert_eq!(private, json!([]));
+            let read = dispatch(
+                &state,
+                &defs,
+                "skills.read",
+                "read",
+                json!({"name":"skill-1999"}),
+                &cancel,
+                barrier.clone(),
+                &tx,
+                &mut details,
+            )
+            .await
+            .unwrap();
+            assert_eq!(read["name"], "skill-1999");
+            assert_eq!(read["path"], json!(root.join("skill-1999/SKILL.md")));
+            assert!(read["content"].as_str().unwrap().contains("body1999"));
+            for (name, expected) in [
+                ("user-only", "user-only"),
+                ("outside", "safety model unavailable"),
+                ("missing", "skill not found"),
+            ] {
+                let error = dispatch(
+                    &state,
+                    &defs,
+                    "skills.read",
+                    "read",
+                    json!({"name":name}),
+                    &cancel,
+                    barrier.clone(),
+                    &tx,
+                    &mut details,
+                )
+                .await
+                .unwrap_err();
+                assert!(error.contains(expected), "{name}: {error}");
+                assert!(!error.contains("outsidebody"));
+            }
+        }
+        session.shutdown().await.unwrap();
+    }
 
     #[tokio::test]
     async fn discovery_lists_current_intel_and_rejects_unknown_search() {

@@ -2144,6 +2144,12 @@ impl App {
                 overflow,
             } => self.on_subscription(&agent, changes, overflow),
             UiEvent::Guidance(sel) => self.on_guidance(sel),
+            UiEvent::SkillSuggestion(s) => {
+                if let Some(text) = engine_o::skill_suggestion_text(&s)
+                    && let Some(tr) = self.transcript_of(&s.agent_id) {
+                    tr.notice(Level::SkillSuggestion, text);
+                }
+            },
             UiEvent::Pruned(r) => {
                 self.hint = None;
                 let card = engine_o::prune_card(&r);
@@ -2402,6 +2408,11 @@ impl App {
         let tr = &mut a.transcript;
         let mut linked = false;
         match event {
+            UiEvent::SkillSuggestion(s) => {
+                if let Some(text) = engine_o::skill_suggestion_text(&s) {
+                    tr.notice(Level::SkillSuggestion, text);
+                }
+            }
             UiEvent::Text(d) => {
                 if a.compacting {
                     tr.append_compacting(&d);
@@ -5100,6 +5111,11 @@ fn fill(t: &mut Transcript, items: Vec<ReplayItem>, tree: &Tree, agent: &str) {
                 t.card(engine_o::subscription_card(tree, &changes, overflow))
             }
             ReplayItem::Guidance(s) => t.card(engine_o::guidance_card(&s)),
+            ReplayItem::SkillSuggestion(s) => {
+                if let Some(text) = engine_o::skill_suggestion_text(&s) {
+                    t.notice(Level::SkillSuggestion, text);
+                }
+            }
             ReplayItem::Pruned(r) => t.card(engine_o::prune_card(&r)),
             ReplayItem::LocalRun(r) => t.card(engine_o::local_run_card(&r)),
             ReplayItem::Job(job) => {
@@ -5232,6 +5248,146 @@ mod tests {
     fn app() -> (TestDir, App) {
         let (dir, engine, rx) = test_support::engine();
         (dir, App::new(engine, rx, None))
+    }
+
+    #[tokio::test]
+    async fn skill_suggestion_live_and_replay_render_one_dim_line() {
+        let suggestion: code_engine::schema::SkillSuggestion =
+            serde_json::from_value(serde_json::json!({
+                "id":"s", "agentId":"root", "message":"m", "trigger":"user", "model":"p/m",
+                "names":["a", "b"], "reason":"hidden", "durationMs":1,
+                "error":null, "created":"now", "frame":"frame", "dropped":[]
+            }))
+            .unwrap();
+        for width in [80, 140] {
+            for replay in [false, true] {
+                let (_dir, mut app) = app();
+                if replay {
+                    fill(
+                        &mut app.transcript,
+                        vec![
+                            ReplayItem::User("hello".into(), "".into()),
+                            ReplayItem::SkillSuggestion(suggestion.clone()),
+                        ],
+                        &app.tree,
+                        "root",
+                    );
+                } else {
+                    app.transcript.push(Kind::User("hello".into()));
+                    app.on_engine_event(Some(UiEvent::SkillSuggestion(suggestion.clone())));
+                }
+                let mut term =
+                    ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 30)).unwrap();
+                term.draw(|frame| app.draw(frame)).unwrap();
+                let rows = screen_rows(&term);
+                assert_eq!(
+                    rows.iter()
+                        .filter(|row| row.contains("suggested skills: a, b"))
+                        .count(),
+                    1,
+                    "{rows:?}"
+                );
+                let row = rows
+                    .iter()
+                    .position(|row| row.contains("suggested skills: a, b"))
+                    .unwrap();
+                let offset = rows[row].find("suggested skills: a, b").unwrap();
+                let col = rows[row][..offset].chars().count();
+                assert_eq!(
+                    term.backend().buffer()[(col as u16, row as u16)].fg,
+                    theme().dim
+                );
+                assert!(!screen_text(&term).contains("hidden"));
+            }
+        }
+        let mut failed = suggestion.clone();
+        failed.error = Some("invalid selection: dropped bad".into());
+        assert_eq!(
+            engine_o::skill_suggestion_text(&failed).as_deref(),
+            Some("suggested skills: a, b")
+        );
+        failed.names.clear();
+        failed.error = Some("selector failed: timeout".into());
+        assert_eq!(
+            engine_o::skill_suggestion_text(&failed).as_deref(),
+            Some("skill selection timed out")
+        );
+        failed.error = Some("selector failed: invalid tool use".into());
+        assert_eq!(
+            engine_o::skill_suggestion_text(&failed).as_deref(),
+            Some("skill selection failed: invalid tool use")
+        );
+        failed.error = Some("bad\nmore".into());
+        assert_eq!(
+            engine_o::skill_suggestion_text(&failed).as_deref(),
+            Some("skill selection failed: bad")
+        );
+        failed.error = None;
+        failed.names.clear();
+        assert_eq!(engine_o::skill_suggestion_text(&failed), None);
+    }
+
+    #[tokio::test]
+    async fn skill_suggestion_wrapped_child_event_and_replay_render_in_child_view() {
+        let (_dir, mut app) = app();
+        app.tree.add(
+            AgentView {
+                id: "child".into(),
+                parent: "root".into(),
+                role: "worker".into(),
+                model: None,
+                status: "running".into(),
+                task: "helper".into(),
+                background: false,
+                created: String::new(),
+                call_id: None,
+            },
+            true,
+        );
+        let suggestion: code_engine::schema::SkillSuggestion =
+            serde_json::from_value(serde_json::json!({
+                "id":"child-s", "agentId":"child", "message":"m", "trigger":"task", "model":"p/m",
+                "names":["helper"], "reason":"hidden", "durationMs":1, "error":null,
+                "created":"now", "frame":"frame", "dropped":[]
+            }))
+            .unwrap();
+        let event = code_engine::schema::EngineEvent::AgentEvent {
+            agent_id: "child".into(),
+            breadcrumb: "root › child".into(),
+            event: Box::new(code_engine::schema::EngineEvent::SkillSuggested {
+                suggestion: suggestion.clone(),
+            }),
+        };
+        app.on_engine_event(test_support::engine_event(event));
+        app.view = Some("child".into());
+        for replay in [false, true] {
+            if replay {
+                let mut transcript = Transcript::default();
+                fill(
+                    &mut transcript,
+                    vec![ReplayItem::SkillSuggestion(suggestion.clone())],
+                    &app.tree,
+                    "child",
+                );
+                app.tree.get_mut("child").unwrap().transcript = transcript;
+            }
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            term.draw(|frame| app.draw(frame)).unwrap();
+            let rows = screen_rows(&term);
+            let row = rows
+                .iter()
+                .position(|r| r.contains("suggested skills: helper"))
+                .expect("child suggestion invisible");
+            let col = rows[row][..rows[row].find("suggested skills: helper").unwrap()]
+                .chars()
+                .count();
+            assert_eq!(
+                term.backend().buffer()[(col as u16, row as u16)].fg,
+                theme().dim
+            );
+            assert!(!screen_text(&term).contains("hidden"));
+        }
     }
 
     /// A UI whose one command provider discovers with `script`, its provider
@@ -5429,8 +5585,9 @@ mod tests {
         let ctrl_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
         app.on_key(ctrl_d);
         assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "{\n  \"defaultModel\": \"copilot/m\"\n}"
+            serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&path).unwrap())
+                .unwrap(),
+            serde_json::json!({"defaultModel":"copilot/m","skills":{"suggest":false}})
         );
         assert_eq!(app.engine.active_model().as_deref(), Some("copilot/m"));
         assert!(matches!(app.overlay, Overlay::Picker(_)));
@@ -5853,7 +6010,7 @@ mod tests {
             data: dir.0.join("data"),
             cache: dir.0.join("cache"),
         };
-        let config = r#"{"permissions":{"mode":"auto", "autoModel":"copilot/one"}}"#;
+        let config = r#"{"permissions":{"mode":"auto", "autoModel":"copilot/one"},"skills":{"suggest":false}}"#;
         std::fs::write(dirs.config.join("config.json"), config).unwrap();
         let (engine, rx) = test_support::at(dirs, dir.0.clone());
         let mut app = App::new(engine, rx, None);

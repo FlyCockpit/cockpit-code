@@ -76,8 +76,10 @@ impl Reviewed {
         let (provider, model) = setup.safety.split_once('/').unwrap();
         let safety = format!("{provider}-{suffix}/{model}");
         let main = format!("main-{suffix}/m");
-        let settings = json!({"defaultModel":main, "permissions":{"mode":setup.mode, "autoModel":safety,
-                "reviewTimeoutSecs":setup.timeout_secs, "reviewSlotWaitSecs":setup.slot_wait_secs}});
+        let settings = crate::test_support::session_config(
+            json!({"defaultModel":main, "permissions":{"mode":setup.mode, "autoModel":safety,
+                "reviewTimeoutSecs":setup.timeout_secs, "reviewSlotWaitSecs":setup.slot_wait_secs}}),
+        );
         std::fs::write(config.join("config.json"), settings.to_string()).unwrap();
         // The approval ledger's calls. The verifier's input is kept in `verify-N` and
         // its answer is in `verdict`, or else every change is accepted and nothing is

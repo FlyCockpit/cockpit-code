@@ -753,9 +753,14 @@ mod tests {
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             ));
             let config = root.join("config");
+            std::fs::create_dir_all(&config).unwrap();
+            std::fs::write(
+                config.join("config.json"),
+                r#"{"skills":{"suggest":false}}"#,
+            )
+            .unwrap();
             if provider {
                 std::fs::create_dir_all(config.join("providers")).unwrap();
-                std::fs::write(config.join("config.json"), r#"{}"#).unwrap();
                 let log = root.join("requests.log");
                 std::fs::write(config.join("providers/p.json"), json!({
                     "type":"command", "command":{
@@ -880,6 +885,15 @@ mod tests {
         assert_eq!(text.matches("I authorize pushing").count(), 5);
     }
 
+    #[test]
+    fn skill_suggestions_are_disabled_in_server_test_harness() {
+        for provider in [false, true] {
+            let h = Harness::new("skill-default", provider);
+            let store = code_config::ConfigStore::load(h.server.directories.clone()).unwrap();
+            assert!(!store.config().skills.suggest);
+        }
+    }
+
     #[tokio::test]
     async fn initialize_advertises_append_and_override_system_prompts() {
         let mut h = Harness::new("system-prompt-caps", false);
@@ -899,6 +913,145 @@ mod tests {
                 .and_then(|m| m.override_)
                 .is_some()
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn skill_suggestion_session_load_replays_updates_without_reason() {
+        use std::io::Write;
+        let mut h = Harness::new("skill-replay", true);
+        let cwd = h.cwd();
+        let created = h
+            .ok("session/new", json!({"cwd":cwd,"mcpServers":[]}))
+            .await;
+        let sid = created["sessionId"].as_str().unwrap().to_owned();
+        h.prompt(&sid).await;
+        h.ok("session/close", json!({"sessionId":sid})).await;
+        // Append stored events to the closed session, just as the engine did.
+        let dir = h
+            .root
+            .join("data/sessions")
+            .join(&sid)
+            .join("agents/root/contexts");
+        let path = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
+            .max()
+            .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut envelope: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let mut restored = Vec::new();
+        for (i, names, error) in [
+            (0, json!(["a"]), Value::Null),
+            (1, json!([]), Value::Null),
+            (2, json!([]), json!("timed out after 1s")),
+        ] {
+            envelope["sequence"] = json!(envelope["sequence"].as_u64().unwrap() + 1);
+            envelope["eventId"] = json!(format!("skill-replay-{i}"));
+            envelope["kind"] = json!("skill_suggestion");
+            envelope["suggestion"] = json!({"id":format!("skill-{i}"),"agentId":"root","message":"m","trigger":"user","model":"p/m","names":names,"reason":"PRIVATE_REASON","durationMs":7,"error":error,"created":"now","frame":"","dropped":[]});
+            writeln!(file, "{envelope}").unwrap();
+            restored.push(envelope.clone());
+        }
+        drop(file);
+        // Compaction restores the same ids in new envelopes in the next context.
+        let next = path
+            .file_stem()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse::<u32>()
+            .unwrap()
+            + 1;
+        let mut rotated =
+            std::fs::File::create(path.with_file_name(format!("{next:04}.jsonl"))).unwrap();
+        for mut event in restored {
+            envelope["sequence"] = json!(envelope["sequence"].as_u64().unwrap() + 1);
+            event["sequence"] = envelope["sequence"].clone();
+            event["eventId"] = json!(format!("restored-{}", event["eventId"]));
+            writeln!(rotated, "{event}").unwrap();
+        }
+        drop(rotated);
+        let child_dir = h.root.join("data/sessions").join(&sid).join("agents/child");
+        std::fs::create_dir_all(child_dir.join("contexts")).unwrap();
+        let child = code_engine::sessions::AgentRecord {
+            agent_id: "child".into(),
+            parent_id: Some("root".into()),
+            agent: "build".into(),
+            model: Some("p/m".into()),
+            status: "done".into(),
+            created_at: code_engine::sessions::now(),
+            stable_prompt: String::new(),
+        };
+        std::fs::write(
+            child_dir.join("agent.json"),
+            serde_json::to_vec(&child).unwrap(),
+        )
+        .unwrap();
+        envelope["sequence"] = json!(envelope["sequence"].as_u64().unwrap() + 1);
+        envelope["agentId"] = json!("child");
+        envelope["eventId"] = json!("skill-child");
+        envelope["suggestion"]["id"] = json!("skill-child");
+        envelope["suggestion"]["agentId"] = json!("child");
+        envelope["suggestion"]["names"] = json!(["child-helper"]);
+        envelope["suggestion"]["error"] = Value::Null;
+        std::fs::write(
+            child_dir.join("contexts/0001.jsonl"),
+            format!("{envelope}\n"),
+        )
+        .unwrap();
+        envelope["sequence"] = json!(envelope["sequence"].as_u64().unwrap() + 1);
+        envelope["eventId"] = json!("restored-child");
+        std::fs::write(
+            child_dir.join("contexts/0002.jsonl"),
+            format!("{envelope}\n"),
+        )
+        .unwrap();
+        while h.frames.try_recv().is_ok() {}
+        h.next_id += 1;
+        let id = h.next_id;
+        let request = json!({"jsonrpc":"2.0","id":id,"method":"session/load","params":{"sessionId":sid,"cwd":cwd,"mcpServers":[]}});
+        h.server.frame(&request.to_string()).await;
+        let updates = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut updates = Vec::new();
+            loop {
+                let frame: Value = serde_json::from_str(&h.frames.recv().await.unwrap()).unwrap();
+                if frame["id"] == id && frame.get("method").is_none() {
+                    assert!(frame.get("error").is_none(), "{frame}");
+                    return updates;
+                }
+                if let Some(suggestion) =
+                    frame.pointer("/params/update/_meta/cockpit-code/skillSuggestion")
+                {
+                    if suggestion["agentId"] == "child" {
+                        assert_eq!(
+                            frame["params"]["update"]["_meta"]["cockpit-code"]["agentId"],
+                            "child"
+                        );
+                    }
+                    assert!(suggestion.get("reason").is_none());
+                    assert_eq!(suggestion["durationMs"], 7);
+                    updates.push(frame["params"]["update"]["content"]["text"].clone());
+                }
+                assert!(!frame.to_string().contains("PRIVATE_REASON"));
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            updates,
+            [
+                json!("Suggested skills: a\n"),
+                json!("skill selection timed out\n"),
+                json!("Suggested skills: child-helper\n")
+            ]
+        );
+        h.ok("session/close", json!({"sessionId":sid})).await;
     }
 
     #[tokio::test]

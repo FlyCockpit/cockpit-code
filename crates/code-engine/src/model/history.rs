@@ -8,6 +8,9 @@ use serde_json::{Value, json};
 const NO_INPUT: &str = "(No new user message.)";
 
 fn rendered(event: &HistoryEvent) -> bool {
+    if let HistoryEvent::SkillSuggestion { suggestion } = event {
+        return !suggestion.frame.is_empty();
+    }
     matches!(
         event,
         HistoryEvent::User { .. }
@@ -139,6 +142,9 @@ pub(super) fn chat_history(
                 )?);
                 out.push(json!({"role":"user","content":if attachments.is_empty() {json!(text)} else {json!(content)}}));
             }
+            HistoryEvent::SkillSuggestion { suggestion } if !suggestion.frame.is_empty() => {
+                out.push(json!({"role":"user","content":suggestion.frame}));
+            }
             HistoryEvent::SystemReminder { text } | HistoryEvent::Compaction { summary: text } => {
                 out.push(json!({"role":"user","content":text}))
             }
@@ -201,6 +207,9 @@ pub(super) fn anthropic_history(
                     attachments,
                 )?);
                 ("user", content)
+            }
+            HistoryEvent::SkillSuggestion { suggestion } if !suggestion.frame.is_empty() => {
+                ("user", vec![json!({"type":"text","text":suggestion.frame})])
             }
             HistoryEvent::SystemReminder { text } | HistoryEvent::Compaction { summary: text } => {
                 ("user", vec![json!({"type":"text","text":text})])
@@ -293,6 +302,7 @@ pub(super) fn responses_history(
             content.extend(crate::attachments::blocks(ProviderType::OpenaiResponses, assets, attachments)?);
             out.push(json!({"role":"user","content":if attachments.is_empty() {json!(text)} else {json!(content)}}));
         },
+        HistoryEvent::SkillSuggestion {suggestion} if !suggestion.frame.is_empty() => out.push(json!({"role":"user","content":suggestion.frame})),
         HistoryEvent::SystemReminder {text} | HistoryEvent::Compaction {summary:text} => out.push(json!({"role":"user","content":text})),
         HistoryEvent::Assistant {text,reasoning,tool_calls,replay,..} => {
             if let Some(native) = replay.as_ref().filter(|r| r.wire == ProviderType::OpenaiResponses && !r.items.is_empty()) { out.extend(native.items.clone()); continue; }
@@ -458,6 +468,54 @@ pub(crate) mod tests {
             assert_eq!(last(&first).0, "assistant", "{wire}");
             let next = append(&first, &[reply("two")]).unwrap();
             assert!(!String::from_utf8(next.body).unwrap().contains(NO_INPUT));
+        }
+    }
+    #[test]
+    fn skill_suggestions_render_only_frames_on_every_wire() {
+        let mut suggestion = crate::schema::SkillSuggestion {
+            id: "0".repeat(32),
+            agent_id: "root".into(),
+            message: "m".into(),
+            trigger: "user".into(),
+            model: "p/m".into(),
+            names: vec!["skill".into()],
+            reason: "PRIVATE_REASON".into(),
+            duration_ms: 1,
+            error: None,
+            created: "time".into(),
+            frame: "FRAME_TEXT".into(),
+            dropped: vec!["PRIVATE_DROPPED".into()],
+        };
+        for wire in WIRES {
+            let model = model(wire, false);
+            let event = HistoryEvent::SkillSuggestion {
+                suggestion: suggestion.clone(),
+            };
+            let input = vec![user("typed"), event];
+            let actual = prepare(&model, &input);
+            let reminder = prepare(
+                &model,
+                &[
+                    user("typed"),
+                    HistoryEvent::SystemReminder {
+                        text: suggestion.frame.clone(),
+                    },
+                ],
+            );
+            assert_eq!(actual.body, reminder.body, "{wire}");
+            let body = String::from_utf8(actual.body).unwrap();
+            assert!(!body.contains("PRIVATE_REASON"));
+            assert!(!body.contains("PRIVATE_DROPPED"));
+            suggestion.frame.clear();
+            let event = HistoryEvent::SkillSuggestion {
+                suggestion: suggestion.clone(),
+            };
+            assert!(!rendered(&event));
+            let actual = prepare(&model, &[user("typed"), reply("done"), event]);
+            let expected = prepare(&model, &[user("typed"), reply("done")]);
+            assert_eq!(actual.body, expected.body, "{wire}");
+            assert!(last(&actual).1.contains(NO_INPUT));
+            suggestion.frame = "FRAME_TEXT".into();
         }
     }
 }

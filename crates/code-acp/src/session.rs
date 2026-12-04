@@ -1200,6 +1200,11 @@ impl AcpSession {
             EngineEvent::DecisionUpdated { record, open_count } => {
                 out.update(sid,json!({"sessionUpdate":"agent_message_chunk","content":text_block(&format!("Decision {}: {} → {} ({} open)\n",record.id,record.question,record.choice,open_count)),"_meta":{"cockpit-code":{"decision":record,"decisionOpenCount":open_count}}}));
             }
+            EngineEvent::SkillSuggested { suggestion } => {
+                if let Some(update) = crate::skill_suggestion::update(&suggestion) {
+                    out.update(sid, update);
+                }
+            }
             EngineEvent::GuidanceSelected { selection } => {
                 out.update(sid,json!({"sessionUpdate":"agent_message_chunk","content":text_block(&format!("Guidance {}: {}",selection.ids.join(", "),selection.reason)),"_meta":{"cockpit-code":{"guidanceSelection":selection}}}));
             }
@@ -1745,7 +1750,11 @@ mod tests {
         )));
         let config = root.0.join("config");
         std::fs::create_dir_all(&config).unwrap();
-        std::fs::write(config.join("config.json"), r#"{}"#).unwrap();
+        std::fs::write(
+            config.join("config.json"),
+            r#"{"skills":{"suggest":false}}"#,
+        )
+        .unwrap();
         if command {
             std::fs::create_dir(config.join("providers")).unwrap();
             std::fs::write(config.join("providers/p.json"), json!({

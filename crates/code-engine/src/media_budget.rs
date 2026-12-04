@@ -348,7 +348,10 @@ printf '%s\n' '{"type":"text","delta":"done"}' '{"type":"done","stopReason":"end
         std::fs::write(root.join("next"), "1").unwrap();
         std::fs::write(
             root.join("config/config.json"),
-            json!({"defaultModel":"mb/m","permissions":{"mode":"yolo"}}).to_string(),
+            crate::test_support::session_config(
+                json!({"defaultModel":"mb/m","permissions":{"mode":"yolo"}}),
+            )
+            .to_string(),
         )
         .unwrap();
         std::fs::write(
@@ -598,8 +601,10 @@ printf '%s\n' '{"type":"text","delta":"done"}' '{"type":"done","stopReason":"end
         std::fs::write(root.join("describe"), "").unwrap();
         std::fs::write(
             root.join("config/config.json"),
-            json!({"defaultModel":"mb/m","permissions":{"mode":"yolo"},"helperModels":{"image":"mb/eyes"}})
-                .to_string(),
+            crate::test_support::session_config(
+                json!({"defaultModel":"mb/m","permissions":{"mode":"yolo"},"helperModels":{"image":"mb/eyes"}}),
+            )
+            .to_string(),
         )
         .unwrap();
         images(&root, 1);

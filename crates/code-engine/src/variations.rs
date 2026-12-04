@@ -15,6 +15,16 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+fn fork_display(purpose: &str, agent: &str, owner: &str) -> String {
+    if matches!(purpose, "guidance" | "skills") {
+        format!("{purpose}:{agent}")
+    } else if owner != agent {
+        format!("scope-aux:{agent}")
+    } else {
+        agent.into()
+    }
+}
+
 impl Control {
     pub(crate) async fn private_fork(
         &self,
@@ -38,13 +48,7 @@ impl Control {
         cancel: &CancellationToken,
     ) -> Result<(), EngineError> {
         crate::exclusive::check_model(&self.journal.lock().unwrap().settings, &fork.model)?;
-        let display = if fork.purpose == "guidance" {
-            format!("guidance:{}", fork.agent_id)
-        } else if scheduling_owner != fork.agent_id {
-            format!("scope-aux:{}", fork.agent_id)
-        } else {
-            fork.agent_id.clone()
-        };
+        let display = fork_display(&fork.purpose, &fork.agent_id, scheduling_owner);
         let _slot = self
             .scheduler
             .short_named(scheduling_owner, &display, &fork.model, cancel)
@@ -81,7 +85,17 @@ impl Control {
                     outcome: outcome.clone(),
                 },
             )?;
+            let failure = (!outcome.succeeded && matches!(task, ForkTask::SkillSelection { .. }))
+                .then(|| {
+                    outcome
+                        .reason
+                        .clone()
+                        .unwrap_or_else(|| "skill selector failed".into())
+                });
             self.emit(EngineEvent::HiddenForkFinished { outcome });
+            if let Some(reason) = failure {
+                return Err(EngineError::bad(reason));
+            }
         }
         Ok(())
     }
@@ -353,6 +367,14 @@ fn candidate_index(decision: &Value, synthesize: bool, candidates: usize) -> usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skill_selector_display_names_the_auxiliary_work() {
+        assert_eq!(fork_display("skills", "agent", "agent"), "skills:agent");
+        assert_eq!(fork_display("skills", "scope", "owner"), "skills:scope");
+        assert_eq!(fork_display("guidance", "agent", "agent"), "guidance:agent");
+        assert_eq!(fork_display("other", "scope", "owner"), "scope-aux:scope");
+    }
 
     #[test]
     fn judge_indices_are_zero_based_and_bounded() {

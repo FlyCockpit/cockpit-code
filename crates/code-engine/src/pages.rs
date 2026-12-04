@@ -80,6 +80,12 @@ impl Session {
             .transpose()?
             .flatten()
             .unwrap_or(u64::MAX);
+        // Restored frames belong in model context, but only the original
+        // suggestion belongs in the transcript across lazily loaded pages.
+        {
+            let journal = self.control.journal.lock().unwrap();
+            out.retain(|event| journal.original_skill_suggestion(event));
+        }
         // A child's own report belongs to its parent's transcript, just as live.
         out.retain(|event| {
             !matches!(&event.event,

@@ -195,6 +195,15 @@ impl View {
     ) {
         let task_of = |v: &Self, id: &str| v.child_task.get(id).cloned();
         match event {
+            EngineEvent::SkillSuggested { suggestion } => {
+                if let Some(mut update) = crate::skill_suggestion::update(&suggestion) {
+                    if let Some((id, breadcrumb)) = agent {
+                        update["_meta"]["cockpit-code"]["agentId"] = json!(id);
+                        update["_meta"]["cockpit-code"]["breadcrumb"] = json!(breadcrumb);
+                    }
+                    out.update(sid, update);
+                }
+            }
             EngineEvent::AgentStarted {
                 agent: record,
                 execution,
@@ -353,6 +362,37 @@ fn show(out: &Out, sid: &str, call_id: &str, call: &CallView) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn skill_suggestion_wrapped_child_event_keeps_agent_identity() {
+        let suggestion = serde_json::from_value(json!({
+            "id":"s", "agentId":"child", "message":"m", "trigger":"task", "model":"p/m",
+            "names":["helper"], "reason":"PRIVATE", "durationMs":1, "error":null,
+            "created":"now", "frame":"frame", "dropped":[]
+        }))
+        .unwrap();
+        let (tx, mut frames) = tokio::sync::mpsc::unbounded_channel();
+        let out = Out::new(tx);
+        View::default().child(
+            &out,
+            "session",
+            None,
+            EngineEvent::AgentEvent {
+                agent_id: "child".into(),
+                breadcrumb: "root › child".into(),
+                event: Box::new(EngineEvent::SkillSuggested { suggestion }),
+            },
+        );
+        let frame: Value = serde_json::from_str(&frames.try_recv().unwrap()).unwrap();
+        let update = &frame["params"]["update"];
+        assert_eq!(update["content"]["text"], "Suggested skills: helper\n");
+        assert_eq!(update["_meta"]["cockpit-code"]["agentId"], "child");
+        assert_eq!(
+            update["_meta"]["cockpit-code"]["breadcrumb"],
+            "root › child"
+        );
+        assert!(!frame.to_string().contains("PRIVATE"));
+    }
+
     #[tokio::test]
     async fn loaded_child_refusal_falls_back_to_a_session_message() {
         // Mutant: View::child silently drops errors without a historical task card.
@@ -367,7 +407,11 @@ mod tests {
         ));
         let config = root.join("config");
         std::fs::create_dir_all(&config).unwrap();
-        std::fs::write(config.join("config.json"), r#"{"skillsDirs":[]}"#).unwrap();
+        std::fs::write(
+            config.join("config.json"),
+            r#"{"skills":{"suggest":false}}"#,
+        )
+        .unwrap();
         let store = ConfigStore::load(Directories {
             config,
             data: root.join("data"),

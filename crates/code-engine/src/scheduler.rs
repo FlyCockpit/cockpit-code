@@ -828,4 +828,34 @@ mod tests {
         soon(fork.released_while(&cancel, work)).await.unwrap();
         soon(scheduler.acquire("fork", &cancel)).await.unwrap();
     }
+    #[tokio::test]
+    async fn skill_selection_reviews_precede_selector_at_one_slot() {
+        let scheduler = Arc::new(Scheduler::default());
+        let target = one_slot();
+        let cancel = CancellationToken::new();
+        let _agent = scheduler.register("agent".into(), "agent".into(), target.clone(), None);
+        soon(scheduler.acquire("agent", &cancel)).await.unwrap();
+        let review = scheduler.register_kind(
+            Kind::Review,
+            "review".into(),
+            "agent".into(),
+            target.clone(),
+            Some("agent"),
+        );
+        let selector = scheduler.register_kind(
+            Kind::Short,
+            "selector".into(),
+            "agent".into(),
+            target,
+            Some("agent"),
+        );
+        scheduler.pause("agent");
+        assert!(waits(&scheduler, "selector").await);
+        soon(scheduler.acquire("review", &cancel)).await.unwrap();
+        assert!(waits(&scheduler, "selector").await);
+        drop(review);
+        soon(scheduler.acquire("selector", &cancel)).await.unwrap();
+        drop(selector);
+        soon(scheduler.acquire("agent", &cancel)).await.unwrap();
+    }
 }

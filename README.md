@@ -29,7 +29,7 @@ Cockpit Code (`cockpit-code`) is a coding agent you can use in three ways. You c
 - **Sessions**: every session is saved to disk. Resume one with `--resume <id>` or `--continue` (the TUI skips untitled sessions), fork it with `--fork <id>[@point]` (the TUI takes only a point of root, `@root:<context>:<line>`), and list them with `cockpit-code sessions`. Compact or prune long histories from the TUI or the CLI (a `/compact` sent during a turn waits for its end), and scroll back past a compaction.
 - **Shell and jobs**: commands run in pipes or a PTY, in bash (else sh) or another installed shell (zsh, fish, dash, ksh) per call. Commands still running after 15 seconds (one second in a PTY; adjustable per call) become background jobs that you and the agent can inspect, send input to or kill.
 - **User terminals**: in the TUI, an agent can hand you a private terminal in a right-hand sidebar, for example to log in or type a password. Press `ctrl+]` to type in it and use `/terminal` to show or hide it. You decide what output, if any, the agent sees.
-- **Extras**: web search (with a Firecrawl or TinyFish key) and fetch, a sandboxed Python `script` tool for multi-step tool calls, skills from `~/.agents/skills`, file attachments such as images and PDFs (`--attach` in headless mode), vim keys, and themes.
+- **Extras**: web search (with a Firecrawl or TinyFish key) and fetch, a sandboxed Python `script` tool for multi-step tool calls, skills from `~/.agents/skills` (not listed in the prompt; a selector model suggests up to 3 per message and subagent task, agents search with `skills.search`/`skills.read` in `script`, and `cockpit-code skills <session-id>` shows picks), file attachments such as images and PDFs (`--attach` in headless mode), vim keys, and themes.
 
 ## How it works
 
@@ -159,6 +159,7 @@ Beyond the TUI and headless `-p` runs, the binary has these commands:
 | `cockpit-code provider discover <provider> [--refresh]` | Lists one command provider's models (same as `discover <provider>`). |
 | `cockpit-code sessions [--all]` | Lists saved sessions. |
 | `cockpit-code compact <id>` / `prune <id>` | Shrinks a saved session's history. |
+| `cockpit-code skills <id>` | Shows a session's journaled skill suggestions and reasons, without inference. |
 | `cockpit-code guidance <id>` | Shows a session's journaled guidance selections and the reasons for them, without inference. |
 | `cockpit-code acp` | Serves ACP on stdio. |
 

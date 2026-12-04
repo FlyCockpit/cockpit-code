@@ -127,8 +127,36 @@ fn parse_time(s: &str) -> Result<chrono::DateTime<chrono::FixedOffset>> {
     }
     Ok(chrono::DateTime::parse_from_rfc3339(s)?)
 }
+fn hide_skill_reasons(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            if map.get("kind").and_then(Value::as_str) == Some("skill_suggestion") {
+                map.remove("suggestion");
+            }
+            if map.get("kind").and_then(Value::as_str) == Some("hidden_fork_outcome")
+                && map
+                    .get("outcome")
+                    .and_then(|v| v.get("purpose"))
+                    .and_then(Value::as_str)
+                    == Some("skills")
+            {
+                map.remove("outcome");
+            }
+            for value in map.values_mut() {
+                hide_skill_reasons(value);
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                hide_skill_reasons(value);
+            }
+        }
+        _ => {}
+    }
+}
 fn normalized(e: &EventEnvelope) -> Value {
     let mut value = serde_json::to_value(e).unwrap();
+    hide_skill_reasons(&mut value);
     match &e.event {
         HistoryEvent::ToolCall { call } | HistoryEvent::CallUpdate { call, .. } => {
             value["kind"] = json!("tool_call");
@@ -357,6 +385,9 @@ pub(crate) fn history(
                 continue;
             }
             for (line, envelope) in events.iter().enumerate() {
+                if matches!(envelope.event, HistoryEvent::SkillSuggestion { .. }) {
+                    continue;
+                }
                 let turn = envelope
                     .turn_id
                     .as_ref()
@@ -441,7 +472,7 @@ pub(crate) fn history(
                     continue;
                 }
                 if action == "get" {
-                    return Ok(serde_json::to_string(envelope)?);
+                    return Ok(v.to_string());
                 }
                 if action == "search" {
                     let score = regex.as_ref().map_or(1, |r| r.find_iter(&hay).count());

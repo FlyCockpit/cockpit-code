@@ -3,6 +3,23 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillSuggestion {
+    pub id: String,
+    pub agent_id: String,
+    pub message: String,
+    pub trigger: String,
+    pub model: String,
+    pub names: Vec<String>,
+    pub reason: String,
+    pub duration_ms: u64,
+    pub error: Option<String>,
+    pub created: String,
+    pub frame: String,
+    pub dropped: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ToolCall {
     pub id: String,
     pub name: String,
@@ -89,6 +106,9 @@ pub struct Attachment {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HistoryEvent {
+    SkillSuggestion {
+        suggestion: SkillSuggestion,
+    },
     /// Diagnostic only: never injected into the model's retained context.
     CompactionDraftRejected {
         draft: String,
@@ -815,6 +835,9 @@ pub fn reduce(history: &mut Vec<HistoryEvent>, event: &HistoryEvent) {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EngineEvent {
+    SkillSuggested {
+        suggestion: SkillSuggestion,
+    },
     /// Metadata only. Terminal bytes use Session::subscribe_terminals.
     TerminalChanged {
         terminal: crate::terminals::TerminalInfo,

@@ -21,6 +21,7 @@ pub(super) fn replay_items(
 ) -> Vec<ReplayItem> {
     let mut out = vec![];
     let mut spoke = false;
+    let mut suggestions = std::collections::HashSet::new();
     for e in envelopes {
         match &e.event {
             HistoryEvent::User { text, attachments } => {
@@ -133,6 +134,11 @@ pub(super) fn replay_items(
                 changes: change_views(changes.clone()),
                 overflow: *overflow,
             }),
+            HistoryEvent::SkillSuggestion { suggestion } => {
+                if suggestions.insert(&suggestion.id) {
+                    out.push(ReplayItem::SkillSuggestion(suggestion.clone()));
+                }
+            }
             HistoryEvent::GuidanceSelected { selection } => {
                 out.push(ReplayItem::Guidance(guidance_sel(selection.clone())))
             }
@@ -257,6 +263,7 @@ pub(super) fn translate(event: EngineEvent) -> Option<UiEvent> {
         EngineEvent::LedgerChanged { error } => UiEvent::LedgerChanged(error),
         EngineEvent::DecisionUpdated { open_count, .. } => UiEvent::Decision { open_count },
         EngineEvent::GuidanceSelected { selection } => UiEvent::Guidance(guidance_sel(selection)),
+        EngineEvent::SkillSuggested { suggestion } => UiEvent::SkillSuggestion(suggestion),
         EngineEvent::SubscriptionNotice {
             agent_id,
             changes,
@@ -580,6 +587,32 @@ pub(super) fn translate(event: EngineEvent) -> Option<UiEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skill_suggestion_replay_deduplicates_suggestion_ids() {
+        let mut event = serde_json::json!({
+            "version":1,"eventId":"original","sessionId":"s","agentId":"root",
+            "sequence":1,"ts":"now","kind":"skill_suggestion",
+            "suggestion":{"id":"pick","agentId":"root","message":"m","trigger":"user",
+            "model":"p/m","names":["helper"],"reason":"private","durationMs":1,
+            "created":"now","frame":"","dropped":[]}
+        });
+        let first: EventEnvelope = serde_json::from_value(event.clone()).unwrap();
+        event["eventId"] = serde_json::json!("restored");
+        event["sequence"] = serde_json::json!(2);
+        let duplicate = serde_json::from_value(event.clone()).unwrap();
+        event["suggestion"]["id"] = serde_json::json!("another-pick");
+        let other = serde_json::from_value(event).unwrap();
+        let items = replay_items("root", &[first, duplicate, other], Path::new("."));
+        let ids: Vec<_> = items
+            .into_iter()
+            .filter_map(|item| match item {
+                ReplayItem::SkillSuggestion(s) => Some(s.id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, ["pick", "another-pick"]);
+    }
 
     #[test]
     fn a_finished_model_call_ends_the_reply_of_its_agent() {

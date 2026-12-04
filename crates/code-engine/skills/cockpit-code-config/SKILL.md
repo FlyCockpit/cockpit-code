@@ -83,7 +83,7 @@ Read only the one you need (paths are relative to this skill's directory):
 
 - `references/providers.md`: every provider and model field (reasoning, cost, `reportedCost`, `priorThinking`, `selfEvaluateWrites`, `maxConcurrentContexts`, `compactAt`, `fallback`, `generateParams`, ...), media models, subagent eligibility.
 - `references/command-providers.md`: `type: "command"` providers that wrap a CLI (argv placeholders including per-agent `{conversationId}` and prompt-family `{cacheKey}`, `output`, `history`, `discover`).
-- `references/config-json.md`: every `config.json` key, including `permissions`, `subagents`, `helperModels`, `edit`, `benchmarks`, `web` and frozen `/goal` policy.
+- `references/config-json.md`: every `config.json` key, including `permissions`, `subagents`, `helperModels`, `edit`, `benchmarks`, `web`, `skills.suggest`, `skills.suggestTimeoutSecs`, `skills.selector.model` and frozen `/goal` policy.
 - `references/mcps.md`: MCP server files.
 
 `goal` defaults: USD/time/token limits disabled; noProgressTurns 3; repeatedGapRounds 3; reviewPanel true; maxReviewRounds 3; usageResume max 3 and backoffSecs 30 (doubling to 300). See references/config-json.md. Changing config never changes a goal already created.

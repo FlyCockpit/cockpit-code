@@ -61,10 +61,10 @@ impl ReadMemory {
         let Ok(meta) = std::fs::metadata(path) else {
             return fallback();
         };
-        if meta.len() > FILE as u64 {
+        if !meta.is_file() || meta.len() > FILE as u64 {
             return fallback();
         }
-        let Ok(new) = std::fs::read_to_string(path) else {
+        let Ok(new) = crate::file_text::read(path, FILE) else {
             return fallback();
         };
         if old == &new {
@@ -87,6 +87,37 @@ impl ReadMemory {
 #[cfg(test)]
 mod tests {
     use super::ReadMemory;
+
+    #[cfg(unix)]
+    #[test]
+    fn file_notices_refuse_fifo_and_devices_promptly_and_keep_regular_files() {
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        let cpath = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        let device = dir.path().join("device");
+        symlink("/dev/zero", &device).unwrap();
+        for path in [fifo, device] {
+            let mut memory = ReadMemory::default();
+            memory.remember(&path, b"old");
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(memory.notice(&path));
+            });
+            let notice = rx
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .expect("notice blocked on a special file");
+            assert!(notice.contains("diff unavailable"));
+        }
+        let path = dir.path().join("regular");
+        let mut memory = ReadMemory::default();
+        memory.remember(&path, b"same\n");
+        std::fs::write(&path, "same\n").unwrap();
+        assert_eq!(memory.notice(&path), "");
+        std::fs::write(&path, "changed\n").unwrap();
+        assert!(memory.notice(&path).contains("-same\n+changed\n"));
+    }
 
     #[test]
     fn moved_blocks_keep_the_shortest_diff_and_original_tie_breaking() {

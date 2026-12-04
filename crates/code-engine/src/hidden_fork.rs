@@ -15,6 +15,23 @@ use std::{
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+/// Fixed categories only: selector failures must never carry model text to an agent.
+pub(crate) fn skill_failure(message: &str) -> &'static str {
+    match message {
+        "turn cancelled" | "cancelled" | "selector failed: cancelled" => {
+            "selector failed: cancelled"
+        }
+        "skill selector finished without select"
+        | "hidden fork exhausted its model step limit"
+        | "selector failed: no selection" => "selector failed: no selection",
+        "selector failed: index error" => "selector failed: index error",
+        "selector failed: task error" => "selector failed: task error",
+        "selector failed: invalid tool use" => "selector failed: invalid tool use",
+        text if text.starts_with("turn ended:") => "selector failed: invalid tool use",
+        _ => "selector failed: model error",
+    }
+}
+
 /// A function available only in the private script VM. The index identifies its copy.
 #[derive(Clone)]
 pub struct ForkFunction {
@@ -38,6 +55,9 @@ pub struct HiddenFork {
 #[derive(Clone)]
 pub(crate) enum ForkTask {
     Functions,
+    SkillSelection {
+        selected: Arc<std::sync::atomic::AtomicBool>,
+    },
     Guidance {
         injected: Arc<std::sync::atomic::AtomicBool>,
     },
@@ -191,7 +211,13 @@ impl HiddenFork {
             Ok(()) => outcome.succeeded = true,
             Err(error) => {
                 outcome.reason = Some(if cancel.is_cancelled() {
-                    "cancelled".into()
+                    if matches!(task, ForkTask::SkillSelection { .. }) {
+                        skill_failure("cancelled").into()
+                    } else {
+                        "cancelled".into()
+                    }
+                } else if matches!(task, ForkTask::SkillSelection { .. }) {
+                    skill_failure(&error.message).into()
                 } else {
                     error.message
                 })
@@ -244,6 +270,7 @@ impl HiddenFork {
             self.prepare()?
         };
         let mut called = false;
+        let mut skill_nudged = false;
         let mut unknown_tools = crate::repair::UnknownTools::default();
         loop {
             if *steps > 0
@@ -353,6 +380,17 @@ impl HiddenFork {
                 *accepted_plain_text = true;
                 return Ok(());
             }
+            if completion.tool_calls.is_empty() && matches!(task, ForkTask::SkillSelection { .. }) {
+                if skill_nudged {
+                    return Err(EngineError::bad("skill selector finished without select"));
+                }
+                skill_nudged = true;
+                request = crate::model::history::append_user(
+                    &request,
+                    "Finish by calling select(names=[...], reason='...') in script; select(names=[], ...) when none applies.",
+                )?;
+                continue;
+            }
             if completion.tool_calls.is_empty() && matches!(task, ForkTask::Guidance { .. }) {
                 request = crate::model::history::append(
                     &request,
@@ -406,6 +444,7 @@ impl HiddenFork {
                     ForkTask::AgentAsk { .. } => "Allowed actions: read, grep, glob, and script using those functions plus report_agent_answer(answer=...).".into(),
                     ForkTask::GoalReview { .. } => "Allowed actions: read, grep, glob, and script using those functions, goal_check(id=...), report_goal_review(passed=..., gaps=[...], nextStep=...).".into(),
                     ForkTask::Guidance { .. } => format!("Private guidance selector: the author write already committed. A refused fork call does not undo that write. Only {} using search_guidance, read_guidance and inject is allowed. List trusted items, then inject applicable IDs; do not replay the author task.",self.author.offered_tools.iter().find(|t|self.author.canonical_tool_name(&t.name)=="script").map(|t|t.name.as_str()).unwrap_or("script")),
+                    ForkTask::SkillSelection { .. } => "Allowed actions: script using skills.search(query=...), skills.read(name=...), and select(names=[...], reason='...').".into(),
                     ForkTask::Functions => format!(
                         "Allowed actions: script calling {}.",
                         self.functions
@@ -449,14 +488,19 @@ impl HiddenFork {
                     ForkTask::GoalReview { reader } | ForkTask::AgentAsk { reader } => {
                         reader.call(&call, cancel).await
                     }
-                    ForkTask::Functions | ForkTask::Guidance { .. }
+                    ForkTask::Functions
+                    | ForkTask::Guidance { .. }
+                    | ForkTask::SkillSelection { .. }
                         if call.name == "script" && call.complete =>
                     {
                         self.script(
                             index,
                             &call.arguments,
                             cancel,
-                            matches!(task, ForkTask::Guidance { .. }),
+                            matches!(
+                                task,
+                                ForkTask::Guidance { .. } | ForkTask::SkillSelection { .. }
+                            ),
                         )
                         .await
                         .map(|v| v.to_string())
@@ -475,10 +519,11 @@ impl HiddenFork {
                     ForkTask::Candidate { reader, .. } => reader.call(&call, cancel).await,
                     _ => Err(EngineError::bad(&allowed)),
                 };
-                accepted |= result.is_ok()
-                    && (matches!(task, ForkTask::Functions)
-                        || matches!(task,ForkTask::Guidance{injected} if injected.load(std::sync::atomic::Ordering::Acquire))
-                        || proposed);
+                accepted |= matches!(task,ForkTask::SkillSelection{selected} if selected.load(std::sync::atomic::Ordering::Acquire))
+                    || result.is_ok()
+                        && (matches!(task, ForkTask::Functions)
+                            || matches!(task,ForkTask::Guidance{injected} if injected.load(std::sync::atomic::Ordering::Acquire))
+                            || proposed);
                 let is_error = result.is_err();
                 let output = result.unwrap_or_else(|e| format!("Refused: {} {allowed}", e.message));
                 tail.push(HistoryEvent::ToolResult {
