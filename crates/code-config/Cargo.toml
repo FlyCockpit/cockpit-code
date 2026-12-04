@@ -13,5 +13,6 @@ publish = false
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+url = "2"
 
 libc = "0.2"

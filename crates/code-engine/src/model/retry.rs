@@ -39,7 +39,7 @@ pub(super) fn retry_allowed(
 /// Connection setup gets at most 30 s and always ends before the
 /// first-token deadline, so a connection that never opens surfaces as a
 /// connect error (`Network`, nothing sent) rather than a deadline.
-pub(super) fn connect_timeout(first_token_secs: u64) -> Duration {
+pub(crate) fn connect_timeout(first_token_secs: u64) -> Duration {
     Duration::from_millis(first_token_secs.saturating_mul(750)).min(Duration::from_secs(30))
 }
 

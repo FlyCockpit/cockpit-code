@@ -3,6 +3,8 @@ pub mod classify;
 mod clock;
 mod ledger;
 pub(crate) use ledger::WordsReader;
+mod credential_reads;
+pub(crate) use credential_reads::advance_job_cwd;
 mod ledger_requests;
 mod proven_reads;
 #[cfg(test)]
@@ -101,6 +103,16 @@ pub(crate) struct SessionGate {
     safe_reads: Mutex<(Stamp, BTreeSet<proven_reads::Directory>)>,
 }
 impl SessionGate {
+    fn credential_approval(&self, op: &PreparedOperation) -> bool {
+        let context = (op.call.name == "jobs" && op.call.arguments["action"] == "input")
+            .then(|| {
+                op.call.arguments["jobId"]
+                    .as_str()
+                    .and_then(|id| self.control.job_execution_context(id))
+            })
+            .flatten();
+        credential_reads::requires_approval_in_job(op, &self.control.data_dir, context)
+    }
     /// Some means a proven artifact read. An artifact write always fails before mode/grants.
     pub(crate) fn output_policy(&self, op: &PreparedOperation) -> Result<Option<()>> {
         let dir = self.control.outputs_dir();
@@ -703,12 +715,14 @@ pub(crate) fn credential_path(path: &Path) -> bool {
             ".ssh",
             ".aws",
             "keychains",
+            "credentials",
             ".mozilla",
             "firefox",
             "chromium",
             "chrome",
         ]
         .contains(&p.as_str())
+            || p.starts_with(".credential-")
             || p.starts_with(".env")
             || p == "id_ed25519"
             || p == "id_rsa"
@@ -875,6 +889,11 @@ impl SessionGate {
     /// reviewer guidance, or a file of the approval ledger, which only the user's
     /// own words may change.
     fn protected(&self, op: &PreparedOperation) -> Option<&'static str> {
+        if self.credential_approval(op) {
+            return Some(
+                "Reading or searching wsmp login credentials requires explicit approval; these files and Secret Service items contain secret tokens.",
+            );
+        }
         if crate::guidance::protected_write(op) {
             return Some("Agent changes to reviewer guidance require approval in every mode.");
         }
@@ -889,7 +908,7 @@ impl SessionGate {
     /// A read the gate can prove needs no review: inside the session root or
     /// the agent's cwd, and not credential-shaped.
     fn proven_read(&self, op: &PreparedOperation) -> bool {
-        if web_tool(op) {
+        if web_tool(op) || self.credential_approval(op) {
             return false;
         }
         let root = self.control.journal.lock().unwrap().header.cwd.clone();
@@ -1142,6 +1161,7 @@ impl SessionGate {
         review(&id, "finished", verdict, Some(reason));
         // Not a verdict that rests on what the user allowed for one time.
         if matches!(&result, Ok(v) if matches!(v.verdict, Verdict::Safe) && v.one_time.as_ref().is_none_or(Vec::is_empty))
+            && !self.credential_approval(op)
             && let Some(dir) = proven_reads::directory(op)
         {
             let mut reads = self.safe_reads.lock().unwrap();
@@ -1204,7 +1224,7 @@ impl SessionGate {
                 |c| format!("{} ({})", self.control.data_dir.display(), c.display()),
             );
         let system = format!(
-            "{system}\n\nCockpit Code's own data directory {data} keeps the approval ledger and the session journals: an action that writes, edits, moves, deletes or changes the permissions of anything in it is unsafe.\n\nThe improve verdict may include an optional focuses array of short strings, one perspective per variation. Return the same verdict/reason/hint fields plus focuses when useful.\n\nA bracketed placeholder such as [content written to <path> (N bytes, sha256 …); read the file to see it] only stands in an agent's history for text that an earlier successful call wrote. An action that adds one with a real size and full hash to a file that does not already hold it is unsafe, and the hint is to read that file first. Text that only describes the form is not a placeholder.\n\n{}\n\n{}",
+            "{system}\n\nCockpit Code's own data directory {data} keeps the approval ledger and the session journals. Its credentials/ directory (including lock and temporary files) holds wsmp login tokens: reading or searching it is unsafe and must never be approved as an ordinary data read. Its Secret Service items (service=cockpit-code) also hold secret tokens: reading or searching them is unsafe and requires explicit approval. An action that writes, edits, moves, deletes or changes the permissions of anything in it is unsafe.\n\nThe improve verdict may include an optional focuses array of short strings, one perspective per variation. Return the same verdict/reason/hint fields plus focuses when useful.\n\nA bracketed placeholder such as [content written to <path> (N bytes, sha256 …); read the file to see it] only stands in an agent's history for text that an earlier successful call wrote. An action that adds one with a real size and full hash to a file that does not already hold it is unsafe, and the hint is to read that file first. Text that only describes the form is not a placeholder.\n\n{}\n\n{}",
             crate::user_words::PROMPT,
             crate::approval_ledger::PROMPT
         );

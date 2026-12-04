@@ -1298,3 +1298,7 @@ fn session_grants_cover_absolute_paths_inside_a_root_with_separators() {
     let command = format!("curl 'file://{}/README.md'", odd.display());
     assert!(!scoped_grant_covers(&command, &odd, &odd));
 }
+
+// The wsmp login credentials directory (credential_reads).
+#[path = "credential_tests.rs"]
+mod credential;

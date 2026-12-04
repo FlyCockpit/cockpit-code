@@ -152,3 +152,27 @@ Provider defaults/model overrides `modelPrompt`, `modelReminder`, and
 frozen for the session after the role and before AGENTS.md; reminders append every
 N completed model turns. Safety reviewer, title and thinking-summary roles exclude
 this steering. Start a new session to apply changed steering text.
+
+## wsmp login authentication
+
+`/login wsmp <host>` or `cockpit-code login wsmp <host>` writes a provider with
+an `auth` block:
+
+```json
+"auth": {
+  "type": "wsmp",
+  "origin": "https://models.example.com",
+  "store": "file"
+}
+```
+
+`type` is `wsmp`; `origin` is the instance origin confirmed during login;
+`store` is `file` or `keychain` (Linux Secret Service only). macOS uses the file
+store until a signing identity is available. This block holds no secret. Login stores the
+credential separately and supplies a bearer token for each model request,
+refreshing it when needed. The provider ID (the file stem) locates the credential.
+
+`auth` requires an HTTP provider type. Its resolved `baseUrl` must be on exactly
+`auth.origin` (scheme, host and port), and it cannot also configure an
+`Authorization` or `Host` header, regardless of header casing. Use login and logout to
+manage credentials; `cockpit-code doctor` reports their store and status.

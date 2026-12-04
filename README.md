@@ -13,7 +13,22 @@
   <a href="https://github.com/FlyCockpit"><img src="https://shieldcn.dev/badge/part%20of-FlyCockpit-0ea5e9.svg" alt="Part of FlyCockpit"></a>
 </p>
 
-Cockpit Code (`cockpit-code`) is a coding agent you can use in three ways. You can work with it interactively in a full-screen terminal UI, run it as a one-shot command in scripts and CI, or connect it to an editor over the [Agent Client Protocol](https://agentclientprotocol.com). All three share one engine. It talks to Anthropic, OpenAI-compatible (Chat Completions or Responses) and any other model you can wrap in a small command-line adapter. Configuration is plain JSON files, and secrets stay in environment variables.
+Cockpit Code (`cockpit-code`) is a coding agent you can use in three ways. You can work with it interactively in a full-screen terminal UI, run it as a one-shot command in scripts and CI, or connect it to an editor over the [Agent Client Protocol](https://agentclientprotocol.com). All three share one engine. It talks to Anthropic, OpenAI-compatible (Chat Completions or Responses) and any other model you can wrap in a small command-line adapter. Configuration is plain JSON files. API keys stay in environment variables, and wsmp credentials use a separate credential store.
+
+## Use your own wsmp instance
+
+Run `/login wsmp <host>` in the TUI, or
+`cockpit-code login wsmp <host> [--device]` in a terminal. Confirm the instance
+origin and approve access in your browser, then pick a model with `/model`.
+Use `--device` over SSH to enter a code in a browser on another device.
+
+Linux uses Secret Service when available, otherwise a 0600 file in the data
+directory. macOS and other systems use the file store (macOS until a signing
+identity is available). Cockpit Code ships for Linux and macOS. Override with
+`COCKPIT_CODE_CREDENTIAL_STORE=file|keychain`. Provider files hold no secrets.
+`/logout wsmp` or `cockpit-code logout wsmp` revokes and deletes the credential;
+`cockpit-code doctor` reports its store and status. See [wsmp login](docs/wsmp-login.md)
+for flows, multiple instances, refresh and revocation.
 
 ## Features
 

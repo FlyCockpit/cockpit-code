@@ -1,5 +1,6 @@
 mod doctor;
 mod init;
+mod login;
 use clap::{Parser, Subcommand};
 use code_config::{ConfigStore, Directories, PermissionMode, ProviderType, ThinkingMode};
 use code_engine::{
@@ -47,7 +48,7 @@ struct Args {
     /// Working directory (default: the current directory).
     #[arg(long, global = true, value_name = "DIR")]
     cwd: Option<PathBuf>,
-    /// Print JSON instead of text (-p, sessions, guidance, skills, compact, prune, init).
+    /// Print JSON instead of text (-p, sessions, guidance, skills, compact, prune, init, login, logout).
     #[arg(long, global = true)]
     json: bool,
     /// Resume a saved session by id or unique id prefix.
@@ -73,6 +74,16 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Commands {
+    /// Log in to a model provider.
+    Login {
+        #[command(subcommand)]
+        target: login::LoginTarget,
+    },
+    /// Revoke a model provider login.
+    Logout {
+        #[command(subcommand)]
+        target: login::LogoutTarget,
+    },
     /// Scaffold config, provider templates, tool defaults and the config skill.
     Init(init::InitArgs),
     /// List command-provider models, vendor efforts and common-scale mappings.
@@ -150,7 +161,12 @@ enum ProviderCommand {
 }
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
-    match run().await {
+    let mut drained = false;
+    let result = run(&mut drained).await;
+    if !drained {
+        login::finish().await;
+    }
+    match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             if let Some(exit) = e.downcast_ref::<GoalExit>() {
@@ -161,7 +177,7 @@ async fn main() -> std::process::ExitCode {
         }
     }
 }
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
+async fn run(_drained: &mut bool) -> Result<(), Box<dyn std::error::Error>> {
     let mut args = Args::parse();
     if args.goal && args.prompt.as_deref().is_some_and(|p| p.trim().is_empty()) {
         return Err("--goal needs the goal text: cockpit-code -p \"<goal>\" --goal".into());
@@ -178,6 +194,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             args.json,
             &args.cwd.clone().unwrap_or(std::env::current_dir()?),
         );
+    }
+    match &args.command {
+        Some(Commands::Login { target }) => {
+            return login::login(target, args.json, Directories::resolve()?).await;
+        }
+        Some(Commands::Logout { target }) => {
+            return login::logout(target, args.json, Directories::resolve()?).await;
+        }
+        _ => {}
     }
     install_bundled_skills();
     if let Some(Commands::Acp) = &args.command {
@@ -254,6 +279,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
         for (id, p) in store.providers() {
             println!("provider {id} type={:?} enabled={}", p.kind, p.enabled);
+            if let Some(login) = p.login() {
+                println!("  {}", code_login::describe(&login).await);
+            }
             for (_, _, model, c) in store.models().filter(|(pid, ..)| *pid == id) {
                 println!(
                     "  model {id}/{model} type={:?} concurrency={}",
@@ -406,18 +434,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let Some(prompt) = args.prompt else {
         #[cfg(feature = "tui")]
-        return Ok(code_tui::run(code_tui::Options {
-            model: options.model,
-            effort: options.effort,
-            cwd,
-            resume: args.resume,
-            continue_session: args.continue_session,
-            fork: args.fork,
-            claim_lock: args.claim_lock,
-            mode: args.mode,
-            flat: args.flat,
-        })
-        .await?);
+        {
+            let result = code_tui::run(code_tui::Options {
+                model: options.model,
+                effort: options.effort,
+                cwd,
+                resume: args.resume,
+                continue_session: args.continue_session,
+                fork: args.fork,
+                claim_lock: args.claim_lock,
+                mode: args.mode,
+                flat: args.flat,
+            })
+            .await;
+            *_drained = true;
+            return Ok(result?);
+        }
         #[cfg(not(feature = "tui"))]
         return Err("this binary was built without the tui feature; use -p or acp".into());
     };

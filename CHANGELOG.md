@@ -12,6 +12,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- `/login wsmp [instance] [--device]` in the TUI and `cockpit-code login wsmp` connect Cockpit Code to your own wsmp instance: you confirm the instance, approve in a browser (or type a code on another device, for example over SSH), and a `wsmp` provider with the models you allowed is added. Tokens live in the Linux Secret Service, or in a private file (0600) on macOS and wherever no keychain is available, never in config files, and refresh automatically. `/logout wsmp` and `cockpit-code logout wsmp` revoke access and delete the credential; `cockpit-code doctor` shows where it is stored. Quitting waits up to six minutes for an in-flight token save (a second Ctrl-C quits at once). See `docs/wsmp-login.md`.
 - A skill selector suggests up to 3 installed skills per user message and subagent task in a `<skill-suggestion>` block. Configure it with `skills.suggest`, `skills.suggestTimeoutSecs` and `skills.selector.model`. Suggestions appear as a dim line in the TUI and an ACP update; `cockpit-code skills <session-id>` shows the picks.
 
 ## 1.0.0 - 2026-12-04

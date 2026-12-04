@@ -1,0 +1,33 @@
+[package]
+name = "code-login"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Login to a ws-model-proxy instance for cockpit-code: discovery, OAuth flows, credential store and tokens"
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+code-config = { path = "../code-config" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+async-trait = "0.1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form"] }
+url = "2"
+sha2 = "0.11"
+base64 = "0.23"
+getrandom = "0.3"
+libc = "0.2"
+webpki-root-certs = "1.0.12"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+secret-service = { version = "6", default-features = false, features = ["rt-tokio", "crypto-rust"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

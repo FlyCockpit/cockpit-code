@@ -22,22 +22,48 @@ pub(crate) fn http_client(
     }
 }
 
+/// Login endpoints must never redirect credentials to another origin.
+pub fn login_client() -> reqwest::Result<reqwest::Client> {
+    shared(Duration::from_secs(30))
+}
+
 /// The model requests' client for one connect timeout. It is shared, per
 /// runtime (its connections belong to one), because building one loads the
 /// trust store (about 16 ms) and models are rebuilt many times per turn.
 pub(crate) fn shared(connect_timeout: Duration) -> reqwest::Result<reqwest::Client> {
-    type Key = (Option<tokio::runtime::Id>, Duration);
+    shared_with_routing(connect_timeout, false)
+}
+
+/// Plain HTTP login origins are loopback-only and must never use an environment proxy.
+pub(crate) fn for_login_origin(
+    client: &reqwest::Client,
+    origin: &str,
+    connect_timeout: Duration,
+) -> reqwest::Result<reqwest::Client> {
+    if url::Url::parse(origin).is_ok_and(|url| url.scheme() == "http") {
+        shared_with_routing(connect_timeout, true)
+    } else {
+        Ok(client.clone())
+    }
+}
+
+fn shared_with_routing(
+    connect_timeout: Duration,
+    direct: bool,
+) -> reqwest::Result<reqwest::Client> {
+    type Key = (Option<tokio::runtime::Id>, Duration, bool);
     static CLIENTS: OnceLock<Mutex<HashMap<Key, reqwest::Client>>> = OnceLock::new();
     let runtime = tokio::runtime::Handle::try_current().ok();
-    let key = (runtime.map(|handle| handle.id()), connect_timeout);
+    let key = (runtime.map(|handle| handle.id()), connect_timeout, direct);
     let mut clients = CLIENTS.get_or_init(Mutex::default).lock().unwrap();
     if let Some(client) = clients.get(&key) {
         return Ok(client.clone());
     }
     let client = http_client(|| {
-        reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(connect_timeout)
+            .connect_timeout(connect_timeout);
+        if direct { builder.no_proxy() } else { builder }
     })?;
     clients.insert(key, client.clone());
     Ok(client)
@@ -214,5 +240,60 @@ mod tests {
             .is_err()
         );
         assert_eq!(attempts.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn direct_login_client_honors_configured_connect_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let supplied = reqwest::Client::builder().no_proxy().build().unwrap();
+        let selected =
+            super::for_login_origin(&supplied, "http://localhost", Duration::from_millis(25))
+                .unwrap();
+        // TLS handshake time belongs to connect_timeout. A localhost peer
+        // that never replies makes the client's chosen bound observable.
+        let request =
+            tokio::spawn(async move { selected.get(format!("https://{address}/")).send().await });
+        let (_stalled, _) = listener.accept().await.unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .expect("direct client discarded the configured connect timeout")
+            .unwrap()
+            .unwrap_err();
+        assert!(error.is_timeout());
+    }
+    #[tokio::test]
+    async fn https_login_preserves_the_configured_proxy() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let recording = calls.clone();
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::custom(move |_| {
+                recording.fetch_add(1, Ordering::SeqCst);
+                Some("http://127.0.0.1:9")
+            }))
+            .build()
+            .unwrap();
+        let selected = super::for_login_origin(
+            &client,
+            "https://instance.invalid",
+            Duration::from_millis(750),
+        )
+        .unwrap();
+        assert!(
+            selected
+                .get("https://instance.invalid/v1/models")
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await
+                .is_err()
+        );
+        assert!(
+            calls.load(Ordering::SeqCst) > 0,
+            "HTTPS proxy setting was discarded"
+        );
     }
 }

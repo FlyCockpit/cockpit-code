@@ -90,7 +90,6 @@ impl Walk {
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 return Scan::Refused;
             };
-            let parent = dir.file_name().unwrap_or_default();
             for entry in entries {
                 self.seen += 1;
                 if self.seen > MAX_ENTRIES || Instant::now() > self.deadline {
@@ -104,7 +103,7 @@ impl Walk {
                 if !hidden && is_hidden(&name) {
                     continue;
                 }
-                if credential_path(&Path::new(parent).join(&name)) {
+                if credential_path(&entry.path()) {
                     return Scan::Refused;
                 }
                 if kind.is_dir() {

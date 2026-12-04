@@ -25,6 +25,7 @@ pub(crate) struct JobHandle {
     pub(crate) input: tokio::sync::Mutex<Option<Input>>,
     input_ready: tokio::sync::Notify,
     input_closed: CancellationToken,
+    execution: Mutex<Option<(std::path::PathBuf, bool, bool)>>,
     read_cursor: Mutex<u64>,
     pub(crate) terminal_tx:
         Mutex<Option<tokio::sync::broadcast::Sender<crate::terminals::TerminalEvent>>>,
@@ -36,6 +37,12 @@ pub(crate) enum Input {
     Closed,
 }
 impl JobHandle {
+    pub(crate) fn set_execution_context(&self, cwd: std::path::PathBuf, command: &str) {
+        let mut cwd = cwd;
+        let mut unknown = false;
+        crate::permissions::advance_job_cwd(&mut cwd, &mut unknown, command);
+        *self.execution.lock().unwrap() = Some((cwd, unknown, interpreter_input(command)));
+    }
     pub async fn set_input(&self, input: Input) {
         *self.input.lock().await = Some(input);
         self.input_ready.notify_waiters();
@@ -63,6 +70,13 @@ impl JobHandle {
     }
 }
 impl Control {
+    pub(crate) fn job_execution_context(
+        &self,
+        id: &str,
+    ) -> Option<(std::path::PathBuf, bool, bool)> {
+        let job = self.runtime.jobs.lock().unwrap().get(id).cloned()?;
+        job.execution.lock().unwrap().clone()
+    }
     pub(crate) fn start_job(
         &self,
         owner: &str,
@@ -121,6 +135,7 @@ impl Control {
             input: tokio::sync::Mutex::new(None),
             input_ready: tokio::sync::Notify::new(),
             input_closed: CancellationToken::new(),
+            execution: Mutex::new(None),
             read_cursor: Mutex::new(0),
             terminal_tx: Mutex::new(None),
         });
@@ -400,7 +415,7 @@ impl Control {
                 return Err(EngineError::bad("job has finished"));
             }
             if let Some(input) = input.as_mut() {
-                return tokio::select! {
+                let result = tokio::select! {
                     _ = job.cancel.cancelled() => Err(EngineError::cancelled()),
                     _ = job.input_closed.cancelled() => Err(EngineError::bad("job has finished")),
                     result = async { match input {
@@ -409,6 +424,14 @@ impl Control {
                         Input::Closed => Err(std::io::Error::other("this command was started without input; start it with tty:true or background:true to send some")),
                     } } => result.map_err(|e| EngineError::bad(e.to_string())),
                 };
+                if result.is_ok()
+                    && let Some((cwd, unknown, interpreter)) =
+                        job.execution.lock().unwrap().as_mut()
+                {
+                    crate::permissions::advance_job_cwd(cwd, unknown, chars);
+                    *interpreter |= interpreter_input(chars);
+                }
+                return result;
             }
             drop(input);
             ready.await;
@@ -472,6 +495,18 @@ impl Control {
         }
         self.yielded_output(id)
     }
+}
+
+fn input_words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '\'' | '"' | '(' | ')'))
+}
+fn interpreter_input(text: &str) -> bool {
+    input_words(text).any(|word| {
+        matches!(
+            word.rsplit('/').next().unwrap_or(word),
+            "python" | "python3" | "node" | "perl" | "ruby"
+        )
+    })
 }
 
 #[cfg(test)]

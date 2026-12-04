@@ -18,6 +18,9 @@ tui = ["dep:code-tui"]
 
 [dependencies]
 code-config = { path = "../../crates/code-config" }
+code-login = { path = "../../crates/code-login" }
+async-trait = "0.1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 code-engine = { path = "../../crates/code-engine" }
 code-tui = { path = "../../crates/code-tui", optional = true }
 code-acp = { path = "../../crates/code-acp" }

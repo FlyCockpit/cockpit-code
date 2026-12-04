@@ -17,6 +17,7 @@ mod highlight;
 mod ledgerview;
 mod links;
 mod list;
+mod login;
 mod markdown;
 mod pager;
 mod paste;
@@ -250,6 +251,15 @@ impl EarlyInput {
 
 /// Run the TUI until the user quits.
 pub async fn run(options: Options) -> Result<(), String> {
+    let mut drained = false;
+    let result = run_inner(options, &mut drained).await;
+    if !drained {
+        login::finish(&mut login::State::default()).await;
+    }
+    result
+}
+
+async fn run_inner(options: Options, drained: &mut bool) -> Result<(), String> {
     let early = EarlyInput::begin();
     let started = engine::Engine::start(engine::Launch {
         model: options.model,
@@ -304,6 +314,7 @@ pub async fn run(options: Options) -> Result<(), String> {
     restore();
     let hint = app.resume_hint();
     app.shutdown().await;
+    *drained = true;
     if result.is_ok()
         && let Some(id) = hint
     {

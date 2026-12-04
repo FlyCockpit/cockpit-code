@@ -1379,6 +1379,11 @@ impl ToolBox {
             token.clone(),
             Arc::new(CommitBarrier::default()),
         )?;
+        job.set_execution_context(
+            self.resolver
+                .resolve(call.arguments["cwd"].as_str().unwrap_or("."))?,
+            field(&call.arguments, "command")?,
+        );
         control.guidance_job(&call.id, &job.id);
         let mut toolbox = self.clone();
         toolbox.foreground = None;

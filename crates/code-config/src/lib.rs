@@ -1,9 +1,13 @@
 //! User-owned JSON configuration. Resolved connection values are deliberately not serializable.
 mod assets;
 mod default_model;
+mod directories;
+pub use directories::Directories;
 pub mod discovery;
 pub mod goal;
 mod helper_models;
+mod login;
+pub use login::{AuthKind, CredentialStoreKind, LoginRef, ProviderAuth};
 mod skills;
 pub use skills::{SkillSelectorConfig, SkillsConfig};
 pub mod lsp;
@@ -34,68 +38,6 @@ pub enum ConfigError {
 }
 type Result<T> = std::result::Result<T, ConfigError>;
 
-#[derive(Clone, Debug, Serialize)]
-pub struct Directories {
-    pub config: PathBuf,
-    pub data: PathBuf,
-    pub cache: PathBuf,
-}
-impl Directories {
-    /// Resolve once at startup. No directories are created as a side effect.
-    pub fn resolve() -> Result<Self> {
-        if let Some(root) = env::var_os("COCKPIT_CODE_HOME").filter(|s| !s.is_empty()) {
-            let root = PathBuf::from(root);
-            return Ok(Self {
-                config: root.clone(),
-                data: root.clone(),
-                cache: root.join("cache"),
-            });
-        }
-        let home = PathBuf::from(env::var_os("HOME").ok_or(ConfigError::NoHome)?);
-        let xdg = home.join(".config").is_dir();
-        let fallback = home.join(".cockpit-code");
-        let resolve = |var: &str, default: &str, fallback: PathBuf| {
-            env::var_os(var)
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .map(|p| p.join("cockpit-code"))
-                .unwrap_or_else(|| {
-                    if xdg {
-                        home.join(default).join("cockpit-code")
-                    } else {
-                        fallback
-                    }
-                })
-        };
-        Ok(Self {
-            config: resolve("XDG_CONFIG_HOME", ".config", fallback.clone()),
-            data: resolve("XDG_DATA_HOME", ".local/share", fallback.clone()),
-            cache: resolve("XDG_CACHE_HOME", ".cache", fallback.join("cache")),
-        })
-    }
-    /// Default config directories that hold provider files but are not the
-    /// one in use.
-    pub fn unread_configs(&self) -> Vec<PathBuf> {
-        env::var_os("HOME").map_or_else(Vec::new, |home| self.unread_under(Path::new(&home)))
-    }
-    fn unread_under(&self, home: &Path) -> Vec<PathBuf> {
-        let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-        [
-            home.join(".config/cockpit-code"),
-            home.join(".cockpit-code"),
-        ]
-        .into_iter()
-        .filter(|dir| real(dir) != real(&self.config))
-        .filter(|dir| {
-            fs::read_dir(dir.join("providers")).is_ok_and(|files| {
-                files
-                    .flatten()
-                    .any(|file| file.path().extension().is_some_and(|e| e == "json"))
-            })
-        })
-        .collect()
-    }
-}
 fn yes() -> bool {
     true
 }
@@ -904,6 +846,9 @@ pub struct Provider {
     pub kind: ProviderType,
     pub label: Option<String>,
     pub base_url: Option<String>,
+    pub auth: Option<ProviderAuth>,
+    #[serde(skip)]
+    resolved_login: Option<(String, PathBuf)>,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
     #[serde(default = "yes")]
@@ -931,6 +876,13 @@ pub struct Provider {
     resolved_command: Option<ResolvedCommand>,
 }
 impl Provider {
+    pub fn login(&self) -> Option<LoginRef> {
+        let (id, data) = self.resolved_login.as_ref()?;
+        Some(LoginRef::new(id.clone(), data.clone(), self.auth.clone()?))
+    }
+    fn bind_login(&mut self, id: &str, data: &Path) {
+        self.resolved_login = self.auth.as_ref().map(|_| (id.to_owned(), data.to_owned()));
+    }
     pub fn connection_url(&self) -> Option<&str> {
         self.resolved_url.as_deref()
     }
@@ -1037,6 +989,15 @@ impl Provider {
         self.budget.clone()
     }
     fn resolve(&mut self) -> Result<()> {
+        login::validate_kind(
+            self.auth.is_some(),
+            self.kind == ProviderType::Command
+                || self
+                    .models
+                    .values()
+                    .any(|m| m.kind == Some(ProviderType::Command)),
+        )
+        .map_err(ConfigError::Invalid)?;
         if self
             .budget
             .as_ref()
@@ -1044,6 +1005,23 @@ impl Provider {
         {
             return Err(ConfigError::Invalid(
                 "budget.usd must be positive and finite".into(),
+            ));
+        }
+        login::validate_headers(
+            self.auth.is_some(),
+            self.headers
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case("authorization")),
+        )
+        .map_err(ConfigError::Invalid)?;
+        if self.auth.is_some()
+            && self
+                .headers
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case("host"))
+        {
+            return Err(ConfigError::Invalid(
+                "remove the Host header: the wsmp login requires the confirmed origin".into(),
             ));
         }
         self.resolved_usage_argv = self
@@ -1095,6 +1073,9 @@ impl Provider {
         }
         self.resolved_url = self.base_url.as_deref().map(expand).transpose()?;
         self.resolved_headers = expand_map(&self.headers)?;
+        login::validate_origin(self.auth.as_ref(), self.resolved_url.as_deref())
+            .map_err(ConfigError::Invalid)?;
+
         self.resolved_command = self
             .command
             .as_ref()
@@ -1439,7 +1420,7 @@ impl ConfigStore {
     /// Load static configuration and the last discovered models, however old,
     /// without running commands.
     pub fn load(directories: Directories) -> Result<Self> {
-        let (mut snapshot, stamp) = load(&directories.config)?;
+        let (mut snapshot, stamp) = load_with_directories(&directories)?;
         discovery::enrich(&mut snapshot, &directories, &BTreeSet::new(), false);
         Ok(Self {
             directories,
@@ -1459,7 +1440,7 @@ impl ConfigStore {
         force: bool,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<()> {
-        let (mut snapshot, stamp) = load(&self.directories.config)?;
+        let (mut snapshot, stamp) = load_with_directories(&self.directories)?;
         let refresh = force.then(|| provider.to_owned()).into_iter().collect();
         discovery::enrich_selected(
             &mut snapshot,
@@ -1484,7 +1465,7 @@ impl ConfigStore {
             .into_iter()
             .map(|p| p.as_ref().to_owned())
             .collect();
-        let (mut snapshot, stamp) = load(&self.directories.config)?;
+        let (mut snapshot, stamp) = load_with_directories(&self.directories)?;
         discovery::enrich(&mut snapshot, &self.directories, &providers, true);
         self.snapshot = Arc::new(snapshot);
         self.stamp = stamp;
@@ -1516,7 +1497,7 @@ impl ConfigStore {
         {
             return Ok(false);
         }
-        let (mut snapshot, stamp) = load(&self.directories.config)?;
+        let (mut snapshot, stamp) = load_with_directories(&self.directories)?;
         discovery::enrich(&mut snapshot, &self.directories, &BTreeSet::new(), false);
         let old = std::mem::replace(
             self,
@@ -1673,6 +1654,13 @@ fn parse<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
             ),
         )
     })
+}
+fn load_with_directories(directories: &Directories) -> Result<(Snapshot, Stamp)> {
+    let (mut snapshot, stamp) = load(&directories.config)?;
+    for (id, provider) in &mut snapshot.providers {
+        provider.bind_login(id, &directories.data);
+    }
+    Ok((snapshot, stamp))
 }
 fn load(root: &Path) -> Result<(Snapshot, Stamp)> {
     let stamp = stamps(root)?;

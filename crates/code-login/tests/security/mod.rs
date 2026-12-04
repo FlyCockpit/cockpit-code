@@ -1,0 +1,795 @@
+mod lifecycle;
+mod regressions;
+#[path = "../support/mod.rs"]
+pub(crate) mod support;
+use crate::{
+    store::{self, Credential, CredentialStore},
+    *,
+};
+use code_config::{CredentialStoreKind, LoginRef};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use support::{Server, Ui};
+use tokio_util::sync::CancellationToken;
+
+async fn instance(server: &Server) -> Instance {
+    discover(&server.client(), &parse_instance(&server.origin()).unwrap())
+        .await
+        .unwrap()
+}
+async fn seed(server: &Server, data: &std::path::Path, expires: u64) -> LoginRef {
+    let instance = instance(server).await;
+    let response = serde_json::from_value(json!({"access_token":"access-secret-0","refresh_token":"refresh-secret-0","token_type":"Bearer","expires_in":expires,"scope":"models:invoke offline_access"})).unwrap();
+    let credential = Credential::new(&instance, response).unwrap();
+    let login = server.login_ref(data);
+    store::backend(&login)
+        .unwrap()
+        .save(&credential)
+        .await
+        .unwrap();
+    login
+}
+fn request(server: &Server, tmp: &tempfile::TempDir) -> LoginRequest {
+    LoginRequest {
+        instance: server.origin(),
+        force_device: true,
+        provider_id: None,
+        config_dir: tmp.path().join("config"),
+        data_dir: tmp.path().join("data"),
+        machine_name: Some("test machine".into()),
+    }
+}
+async fn run_login(
+    server: &Server,
+    tmp: &tempfile::TempDir,
+    ui: &Ui,
+) -> Result<LoginOutcome, LoginError> {
+    crate::session::login_inner(
+        &server.client(),
+        request(server, tmp),
+        ui,
+        &CancellationToken::new(),
+        Some((CredentialStoreKind::File, Flow::Device)),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn discovery_rejects_off_origin_marker_issuer_and_disabled_oauth() {
+    for case in 0..9 {
+        let server = Server::start().await;
+        let mut marker = server.marker();
+        let mut metadata = server.metadata();
+        match case {
+            0 => marker["service"] = "other".into(),
+            1 => marker["origin"] = "https://elsewhere.invalid".into(),
+            2 => marker["modelApiBaseUrl"] = "https://elsewhere.invalid/v1".into(),
+            3 => {
+                marker["oauth"]["authorizationServerMetadataUrl"] =
+                    "https://elsewhere.invalid/metadata".into()
+            }
+            4 => metadata["issuer"] = server.origin().into(),
+            5 => metadata["token_endpoint"] = "https://elsewhere.invalid/token".into(),
+            6 => marker["version"] = 2.into(),
+            7 => marker["oauth"] = Value::Null,
+            _ => metadata["code_challenge_methods_supported"] = json!(["plain"]),
+        }
+        server.set_marker(marker);
+        server.set_metadata(metadata);
+        let result = discover(&server.client(), &parse_instance(&server.origin()).unwrap()).await;
+        assert!(result.is_err());
+        if case == 6 {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("update cockpit-code")
+            );
+        } else if case == 7 {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("create an API key")
+            );
+        }
+    }
+}
+
+fn browser_ui(server: Arc<Server>, bad_state: bool) -> Ui {
+    let shared = server;
+    Ui::new().with_browser(move |url| {
+        shared.expect_authorize(url);
+        let url = url::Url::parse(url).unwrap();
+        let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        let mut callback = url::Url::parse(query.get("redirect_uri").unwrap()).unwrap();
+        callback.query_pairs_mut().extend_pairs([
+            ("code", "authorization-secret"),
+            (
+                "state",
+                if bad_state {
+                    "wrong-state"
+                } else {
+                    query.get("state").unwrap()
+                },
+            ),
+            ("iss", &format!("{}/api/auth", shared.origin())),
+        ]);
+        let client = shared.client();
+        let mut valid = callback.clone();
+        valid.query_pairs_mut().clear().extend_pairs([
+            ("code", "authorization-secret"),
+            ("state", query.get("state").unwrap().as_str()),
+            ("iss", &format!("{}/api/auth", shared.origin())),
+        ]);
+        tokio::spawn(async move {
+            let response = client.get(callback).send().await.unwrap();
+            if bad_state {
+                assert_eq!(response.status(), 404);
+                client.get(valid).send().await.unwrap();
+            }
+        });
+    })
+}
+
+#[tokio::test]
+async fn loopback_pkce_resource_and_state_checks() {
+    for bad_state in [false, true] {
+        let server = Arc::new(Server::start().await);
+        let instance = instance(&server).await;
+        let ui = browser_ui(server.clone(), bad_state);
+        let result = flow::authorize(
+            &server.client(),
+            &instance,
+            Flow::Loopback,
+            "machine",
+            &ui,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(result.unwrap().credential().current(None).is_some());
+        assert_eq!(server.count("/api/auth/oauth2/token"), 1);
+        assert!(
+            ui.notices()
+                .iter()
+                .any(|notice| matches!(notice, Notice::Browser { opened: false, .. }))
+        );
+    }
+}
+
+#[tokio::test]
+async fn device_pending_success_and_never_shows_complete_uri() {
+    let server = Server::start().await;
+    server.polls(&["authorization_pending"]);
+    let instance = instance(&server).await;
+    let ui = Ui::new();
+    assert!(
+        flow::authorize(
+            &server.client(),
+            &instance,
+            Flow::Device,
+            "machine",
+            &ui,
+            &CancellationToken::new()
+        )
+        .await
+        .is_ok()
+    );
+    let notices = ui.notices();
+    assert_eq!(notices.len(), 1);
+    assert!(
+        matches!(&notices[0], Notice::DeviceCode { verification_uri, user_code, .. } if verification_uri == &format!("{}/device", server.origin()) && user_code == "WDJB-MJHT")
+    );
+    assert!(!format!("{notices:?}").contains("NEVER-SHOW"));
+    assert_eq!(server.count("/api/auth/oauth2/token"), 2);
+}
+#[tokio::test]
+async fn device_slow_down_increases_interval() {
+    let server = Server::start().await;
+    server.polls(&["slow_down"]);
+    let instance = instance(&server).await;
+    assert!(
+        flow::authorize(
+            &server.client(),
+            &instance,
+            Flow::Device,
+            "machine",
+            &Ui::new(),
+            &CancellationToken::new()
+        )
+        .await
+        .is_ok()
+    );
+    assert!(
+        server
+            .poll_gaps()
+            .iter()
+            .all(|gap| *gap >= std::time::Duration::from_secs(6))
+    );
+}
+#[tokio::test]
+async fn device_denial_expiry_invalid_grant_and_cancel() {
+    for code in ["access_denied", "expired_token", "invalid_grant"] {
+        let server = Server::start().await;
+        server.polls(&[code]);
+        let instance = instance(&server).await;
+        let result = flow::authorize(
+            &server.client(),
+            &instance,
+            Flow::Device,
+            "machine",
+            &Ui::new(),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(
+            (code, result),
+            ("access_denied", Err(LoginError::Denied(_)))
+                | ("expired_token", Err(LoginError::TimedOut(_)))
+                | ("invalid_grant", Err(LoginError::Protocol(_)))
+        ));
+    }
+    let server = Server::start().await;
+    server.set_device(json!({"device_code":"device-secret","user_code":"WDJB-MJHT","verification_uri":format!("{}/device",server.origin()),"expires_in":0,"interval":1}));
+    let instance = instance(&server).await;
+    assert!(matches!(
+        flow::authorize(
+            &server.client(),
+            &instance,
+            Flow::Device,
+            "machine",
+            &Ui::new(),
+            &CancellationToken::new()
+        )
+        .await,
+        Err(LoginError::TimedOut(_))
+    ));
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    assert!(matches!(
+        flow::authorize(
+            &server.client(),
+            &instance,
+            Flow::Device,
+            "machine",
+            &Ui::new(),
+            &cancel
+        )
+        .await,
+        Err(LoginError::Cancelled)
+    ));
+}
+#[tokio::test]
+async fn device_off_origin_and_disabled_refused() {
+    let server = Server::start().await;
+    server.set_device(json!({"device_code":"device-secret","user_code":"WDJB-MJHT","verification_uri":"https://elsewhere.invalid/device","expires_in":600}));
+    let discovered = instance(&server).await;
+    let ui = Ui::new();
+    assert!(
+        flow::authorize(
+            &server.client(),
+            &discovered,
+            Flow::Device,
+            "machine",
+            &ui,
+            &CancellationToken::new()
+        )
+        .await
+        .is_err()
+    );
+    assert!(ui.notices().is_empty());
+    let mut marker = server.marker();
+    marker["oauth"]["deviceAuthorization"] = false.into();
+    server.set_marker(marker);
+    let discovered = instance(&server).await;
+    let count = server.count("/api/auth/device/code");
+    let error = flow::authorize(
+        &server.client(),
+        &discovered,
+        Flow::Device,
+        "machine",
+        &ui,
+        &CancellationToken::new(),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(error.to_string().contains("admin turned device login off"));
+    assert_eq!(server.count("/api/auth/device/code"), count);
+}
+
+#[tokio::test]
+async fn refresh_before_expiry_rejected_and_newer_token() {
+    let server = Server::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let login = seed(&server, tmp.path(), 30).await;
+    let first = access_token(&server.client(), &login, None).await.unwrap();
+    assert!(first.expose() == "access-secret-1");
+    let path = store::credential_path(&login).unwrap();
+    let mut stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    stored["accessExpiresAt"] = (store::now() + 30).into();
+    std::fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
+    let newer = access_token(
+        &server.client(),
+        &login,
+        Some(&Secret::new("access-secret-0")),
+    )
+    .await
+    .unwrap();
+    assert!(newer == first);
+    assert_eq!(server.refresh_count(), 1);
+    let second = access_token(&server.client(), &login, Some(&first))
+        .await
+        .unwrap();
+    assert!(second.expose() == "access-secret-2");
+    assert_eq!(server.refresh_count(), 2);
+}
+#[tokio::test]
+async fn refresh_single_flight_with_process_and_file_locks() {
+    for bypass_process_mutex in [false, true] {
+        let server = Server::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let login = seed(&server, tmp.path(), 30).await;
+        let call = |login: LoginRef, client: reqwest::Client| async move {
+            if bypass_process_mutex {
+                let _file = store::lock_file(&login).await?;
+                let backend = store::backend(&login).unwrap();
+                crate::tokens::refresh_locked(&client, &login, None, backend.as_ref())
+                    .await
+                    .map(|(token, _)| token)
+            } else {
+                access_token(&client, &login, None).await
+            }
+        };
+        let a = tokio::spawn(call(login.clone(), server.client()));
+        let b = tokio::spawn(call(login, server.client()));
+        let (a, b) = tokio::join!(a, b);
+        assert!(a.unwrap().is_ok() && b.unwrap().is_ok());
+        assert_eq!(server.refresh_count(), 1);
+    }
+}
+#[tokio::test]
+async fn invalid_grant_deletes_and_missing_never_calls_network() {
+    let server = Server::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let login = seed(&server, tmp.path(), 30).await;
+    server.invalid_refresh();
+    assert!(matches!(
+        access_token(&server.client(), &login, None).await,
+        Err(TokenError::LoggedOut { .. })
+    ));
+    assert!(!store::credential_path(&login).unwrap().exists());
+    assert!(matches!(
+        access_token(&server.client(), &login, None).await,
+        Err(TokenError::LoggedOut { .. })
+    ));
+    assert_eq!(server.refresh_count(), 1);
+    let empty = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        access_token(&server.client(), &server.login_ref(empty.path()), None).await,
+        Err(TokenError::LoggedOut { .. })
+    ));
+    assert_eq!(server.refresh_count(), 1);
+}
+#[tokio::test]
+async fn refresh_missing_rotation_and_retryable_errors_preserve_credential() {
+    for status in [None, Some(429), Some(500)] {
+        let server = Server::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let login = seed(&server, tmp.path(), 30).await;
+        let path = store::credential_path(&login).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        match status {
+            Some(status) => server.token_failure(status),
+            None => server.missing_refresh(),
+        }
+        assert!(matches!(
+            access_token(&server.client(), &login, None).await,
+            Err(TokenError::Unavailable(_))
+        ));
+        assert!(std::fs::read(path).unwrap() == before);
+    }
+}
+struct FailingSave {
+    inner: Box<dyn CredentialStore>,
+}
+#[async_trait::async_trait]
+impl CredentialStore for FailingSave {
+    async fn load(&self) -> Result<Option<Credential>, LoginError> {
+        self.inner.load().await
+    }
+    async fn save(&self, _: &Credential) -> Result<(), LoginError> {
+        Err(LoginError::Store("injected save failure".into()))
+    }
+    async fn delete(&self) -> Result<(), LoginError> {
+        self.inner.delete().await
+    }
+}
+#[tokio::test]
+async fn rotation_save_failure_never_returns_token() {
+    let server = Server::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let login = seed(&server, tmp.path(), 30).await;
+    let before = std::fs::read(store::credential_path(&login).unwrap()).unwrap();
+    let failing = FailingSave {
+        inner: store::backend(&login).unwrap(),
+    };
+    let _guard = store::lock_file(&login).await.unwrap();
+    assert!(matches!(
+        crate::tokens::refresh_locked(&server.client(), &login, None, &failing).await,
+        Err(TokenError::Store(_))
+    ));
+    assert_eq!(server.refresh_count(), 1);
+    assert!(std::fs::read(store::credential_path(&login).unwrap()).unwrap() == before);
+}
+#[tokio::test]
+async fn tampered_origin_and_endpoint_never_send_tokens() {
+    for field in ["origin", "tokenEndpoint", "revocationEndpoint"] {
+        let server = Server::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let login = seed(&server, tmp.path(), 30).await;
+        let path = store::credential_path(&login).unwrap();
+        let mut json: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        json[field] = "https://elsewhere.invalid/secret".into();
+        std::fs::write(path, serde_json::to_vec(&json).unwrap()).unwrap();
+        assert!(matches!(
+            access_token(&server.client(), &login, None).await,
+            Err(TokenError::Store(_))
+        ));
+        assert_eq!(server.refresh_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn login_refresh_logout_and_no_secret_in_config() {
+    for remove in [true, false] {
+        let server = Server::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let ui = if remove {
+            Ui::new()
+        } else {
+            Ui::new().keep_provider()
+        };
+        let outcome = run_login(&server, &tmp, &ui).await.unwrap();
+        assert_eq!(outcome.provider_id, "wsmp");
+        assert_eq!(outcome.models, vec!["minimal", "pool/text"]);
+        let config = tmp.path().join("config");
+        let data = tmp.path().join("data");
+        let provider_path = config.join("providers/wsmp.json");
+        let value: Value = serde_json::from_slice(&std::fs::read(&provider_path).unwrap()).unwrap();
+        assert_eq!(
+            value["auth"],
+            json!({"type":"wsmp","origin":server.origin(),"store":"file"})
+        );
+        assert_eq!(
+            value["models"]["minimal"]["capabilities"],
+            json!({"input":["text"],"output":["text"],"tools":true})
+        );
+        assert_eq!(value["models"]["pool/text"]["contextWindow"], 32000);
+        assert_eq!(value["models"]["pool/text"]["maxOutputTokens"], 4096);
+        let login = server.login_ref(&data);
+        assert!(describe(&login).await.ends_with(", present"));
+        assert_no_secret(tmp.path(), &store::credential_path(&login).unwrap());
+        access_token(
+            &server.client(),
+            &login,
+            Some(&Secret::new("access-secret-0")),
+        )
+        .await
+        .unwrap();
+        assert_no_secret(tmp.path(), &store::credential_path(&login).unwrap());
+        let outcome = logout(
+            &server.client(),
+            LogoutRequest {
+                provider_id: None,
+                config_dir: config,
+                data_dir: data,
+            },
+            &ui,
+        )
+        .await
+        .unwrap();
+        assert!(outcome.revoked);
+        assert_eq!(outcome.provider_removed, remove);
+        assert!(server.saw_revocation("refresh-secret-1"));
+        assert!(!store::credential_path(&login).unwrap().exists());
+        assert_eq!(provider_path.exists(), !remove);
+        assert!(describe(&login).await.contains("missing"));
+        // Logout also drops this process's cached access token.
+        assert!(matches!(
+            access_token(&server.client(), &login, None).await,
+            Err(TokenError::LoggedOut { .. })
+        ));
+    }
+}
+#[tokio::test]
+async fn fresh_token_is_cached_and_a_401_still_refreshes() {
+    let server = Server::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let login = seed(&server, tmp.path(), 30).await;
+    let first = access_token(&server.client(), &login, None).await.unwrap();
+    assert_eq!(server.refresh_count(), 1);
+    // Served from the cache: even a missing credential file is not read.
+    std::fs::rename(
+        store::credential_path(&login).unwrap(),
+        tmp.path().join("moved.json"),
+    )
+    .unwrap();
+    assert_eq!(
+        access_token(&server.client(), &login, None).await.unwrap(),
+        first
+    );
+    std::fs::rename(
+        tmp.path().join("moved.json"),
+        store::credential_path(&login).unwrap(),
+    )
+    .unwrap();
+    let second = access_token(&server.client(), &login, Some(&first))
+        .await
+        .unwrap();
+    assert_ne!(second, first);
+    assert_eq!(server.refresh_count(), 2);
+}
+#[tokio::test]
+async fn replacing_a_logged_in_provider_revokes_its_old_grant() {
+    let server = Server::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    run_login(&server, &tmp, &Ui::new()).await.unwrap();
+    let login = server.login_ref(&tmp.path().join("data"));
+    access_token(
+        &server.client(),
+        &login,
+        Some(&Secret::new("access-secret-0")),
+    )
+    .await
+    .unwrap();
+    assert!(!server.saw_revocation("refresh-secret-1"));
+    let ui = Ui::new();
+    run_login(&server, &tmp, &ui).await.unwrap();
+    assert!(
+        ui.questions()
+            .iter()
+            .any(|q| matches!(q, Question::ReplaceProvider { .. }))
+    );
+    assert!(server.saw_revocation("refresh-secret-1"));
+    assert!(store::credential_path(&login).unwrap().exists());
+}
+fn assert_no_secret(path: &std::path::Path, credential: &std::path::Path) {
+    for entry in std::fs::read_dir(path).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            assert_no_secret(&path, credential);
+        } else if path != credential {
+            let bytes = std::fs::read(path).unwrap();
+            let contents = String::from_utf8_lossy(&bytes);
+            assert!(!contents.contains("access-secret") && !contents.contains("refresh-secret"));
+        }
+    }
+}
+#[tokio::test]
+async fn provider_id_collision_and_decline_before_authorization() {
+    let server = Server::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("config");
+    let data = tmp.path().join("data");
+    let instance = instance(&server).await;
+    std::fs::create_dir_all(config.join("providers")).unwrap();
+    std::fs::write(
+        config.join("providers/wsmp.json"),
+        br#"{"auth":{"type":"wsmp","origin":"https://other.invalid","store":"file"}}"#,
+    )
+    .unwrap();
+    let id = provider::choose_id(&config, &data, None, &instance, &Ui::new())
+        .await
+        .unwrap();
+    assert_eq!(id.0, "wsmp-127-0-0-1");
+    let ui = Ui::new().decline_replace();
+    let mut req = request(&server, &tmp);
+    req.provider_id = Some("wsmp".into());
+    assert!(matches!(
+        session::login_inner(
+            &server.client(),
+            req,
+            &ui,
+            &CancellationToken::new(),
+            Some((CredentialStoreKind::File, Flow::Device))
+        )
+        .await,
+        Err(LoginError::Cancelled)
+    ));
+    assert!(
+        ui.questions()
+            .iter()
+            .any(|q| matches!(q, Question::ReplaceProvider { .. }))
+    );
+    assert_eq!(server.count("/api/auth/device/code"), 0);
+    assert_eq!(server.count("/api/auth/oauth2/token"), 0);
+    assert!(matches!(
+        run_login(&server, &tmp, &Ui::new().decline_confirm()).await,
+        Err(LoginError::Cancelled)
+    ));
+    assert_eq!(server.count("/api/auth/device/code"), 0);
+}
+#[tokio::test]
+async fn failed_model_list_revokes_and_removes_saved_credential() {
+    let server = Server::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    server.models_fail();
+    assert!(run_login(&server, &tmp, &Ui::new()).await.is_err());
+    assert!(server.saw_revocation("refresh-secret-0"));
+    assert!(!tmp.path().join("data/credentials/wsmp.json").exists());
+    assert!(!tmp.path().join("config/providers/wsmp.json").exists());
+}
+#[tokio::test]
+async fn secret_service_separates_data_directories_when_enabled() {
+    if std::env::var("COCKPIT_CODE_TEST_SECRET_SERVICE").as_deref() != Ok("1") {
+        eprintln!("skipping Secret Service round trip: set COCKPIT_CODE_TEST_SECRET_SERVICE=1");
+        return;
+    }
+    let server = Server::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let file = seed(&server, tmp.path(), 600).await;
+    let credential = store::backend(&file)
+        .unwrap()
+        .load()
+        .await
+        .unwrap()
+        .unwrap();
+    let login = LoginRef::new(
+        format!("test-{}", std::process::id()),
+        tmp.path(),
+        code_config::ProviderAuth {
+            kind: code_config::AuthKind::Wsmp,
+            origin: server.origin(),
+            store: CredentialStoreKind::Keychain,
+        },
+    );
+    let keychain = store::backend(&login).unwrap();
+    keychain.save(&credential).await.unwrap();
+    let loaded = keychain.load().await.unwrap().unwrap();
+    assert!(loaded.current(None) == credential.current(None));
+    let other_dir = tempfile::tempdir().unwrap();
+    let other_login = LoginRef::new(
+        login.provider_id(),
+        other_dir.path(),
+        code_config::ProviderAuth {
+            kind: code_config::AuthKind::Wsmp,
+            origin: server.origin(),
+            store: CredentialStoreKind::Keychain,
+        },
+    );
+    let other = store::backend(&other_login).unwrap();
+    let mut different = credential.clone();
+    different.rotate(serde_json::from_value(json!({"access_token":"access-secret-other", "refresh_token":"refresh-secret-other", "token_type":"Bearer", "expires_in":600, "scope":"models:invoke offline_access"})).unwrap()).unwrap();
+    other.save(&different).await.unwrap();
+    assert!(keychain.load().await.unwrap().unwrap().current(None) == credential.current(None));
+    assert!(other.load().await.unwrap().unwrap().current(None) == different.current(None));
+    keychain.delete().await.unwrap();
+    assert!(keychain.load().await.unwrap().is_none());
+    assert!(other.load().await.unwrap().is_some());
+    other.delete().await.unwrap();
+}
+
+#[tokio::test]
+async fn whole_login_loopback_writes_provider_and_logs_out() {
+    let server = Arc::new(Server::start().await);
+    let tmp = tempfile::tempdir().unwrap();
+    let ui = browser_ui(server.clone(), false);
+    let result = session::login_inner(
+        &server.client(),
+        request(&server, &tmp),
+        &ui,
+        &CancellationToken::new(),
+        Some((CredentialStoreKind::File, Flow::Loopback)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.flow, Flow::Loopback);
+    assert_eq!(server.count("/api/auth/oauth2/token"), 1);
+    assert_eq!(server.count("/api/auth/device/code"), 0);
+    let login = server.login_ref(&tmp.path().join("data"));
+    assert_no_secret(tmp.path(), &store::credential_path(&login).unwrap());
+    let outcome = logout(
+        &server.client(),
+        LogoutRequest {
+            provider_id: None,
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+        },
+        &ui,
+    )
+    .await
+    .unwrap();
+    assert!(outcome.revoked && outcome.provider_removed);
+}
+#[tokio::test]
+async fn device_request_denied_rate_limited_and_error_redaction() {
+    for (status, code) in [
+        (400, "unauthorized_client"),
+        (429, "slow_down"),
+        (400, "NEVER-SHOW"),
+    ] {
+        let server = Server::start().await;
+        server.device_error(status, code);
+        let discovered = instance(&server).await;
+        let error = flow::authorize(
+            &server.client(),
+            &discovered,
+            Flow::Device,
+            "machine",
+            &Ui::new(),
+            &CancellationToken::new(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(!error.to_string().contains("NEVER-SHOW"));
+        if code == "unauthorized_client" {
+            assert!(error.to_string().contains("admin turned device login off"));
+        }
+        if status == 429 {
+            assert!(error.to_string().contains("2 seconds"));
+        }
+        assert_eq!(server.count("/api/auth/oauth2/token"), 0);
+    }
+}
+#[tokio::test]
+async fn logout_revoke_failure_still_deletes_and_notifies() {
+    let server = Server::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let ui = Ui::new().keep_provider();
+    run_login(&server, &tmp, &ui).await.unwrap();
+    server.revoke_failure();
+    let outcome = logout(
+        &server.client(),
+        LogoutRequest {
+            provider_id: None,
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+        },
+        &ui,
+    )
+    .await
+    .unwrap();
+    assert!(!outcome.revoked);
+    assert!(!tmp.path().join("data/credentials/wsmp.json").exists());
+    assert!(
+        ui.notices().iter().any(
+            |notice| matches!(notice, Notice::Status(message) if message.contains("dashboard"))
+        )
+    );
+    assert!(!format!("{:?}", ui.notices()).contains("NEVER-SHOW"));
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn existing_loose_file_and_directory_modes_are_tightened() {
+    use std::os::unix::fs::PermissionsExt;
+    let server = Server::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let login = seed(&server, tmp.path(), 600).await;
+    let path = store::credential_path(&login).unwrap();
+    let dir = path.parent().unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(
+        store::backend(&login)
+            .unwrap()
+            .load()
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}
+#[test]
+fn secret_debug_and_display_are_redacted() {
+    let secret = Secret::new("NEVER-SHOW");
+    assert_eq!(format!("{secret:?} {secret}"), "[redacted] [redacted]");
+}

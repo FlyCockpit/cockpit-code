@@ -27,6 +27,7 @@ use crate::engine::{
 };
 use crate::forkchat::ForkChat;
 use crate::list::{self, ListPicker};
+use crate::login::{self, Command, Update};
 use crate::pager::{self, Pager};
 use crate::picker::{self, Picker, fmt_tokens};
 use crate::questions::{self, QDialog};
@@ -34,6 +35,7 @@ use crate::theme::theme;
 use crate::transcript::{Level, PageKey, Transcript, entry::Kind};
 use crate::ui::{self, Hits, ScrollId, StatusSeg, Target};
 use crate::wrap::{truncate, wrap_lines};
+use code_login::Question;
 use goal::{EditPurpose, GoalAction, GoalPrompt};
 use layout::Layout;
 use mouse::Press;
@@ -53,6 +55,8 @@ use usage_view::{UsageData, UsageView};
 use view::{CostView, Focus, Menu, Sel};
 
 const COMMANDS: &[(&str, &str)] = &[
+    ("login", "Connect to a wsmp instance"),
+    ("logout", "Revoke a wsmp login"),
     ("model", "pick the model; toggle subagent availability"),
     ("effort", "pick the reasoning effort"),
     ("permissions", "pick the permission mode"),
@@ -198,6 +202,7 @@ struct ModelStats {
 }
 
 enum DialogPurpose {
+    Login(tokio::sync::oneshot::Sender<bool>),
     Quit,
     Effort,
     Mode,
@@ -296,6 +301,7 @@ enum ModelsNotice {
 }
 
 pub struct App {
+    login: login::State,
     /// Errors from background engine calls (scope answers).
     async_errors: (
         std::sync::mpsc::Sender<String>,
@@ -504,6 +510,7 @@ impl App {
         let catalog = engine.catalog();
         crate::wrap::set_cwd(engine.cwd());
         let mut app = Self {
+            login: login::State::default(),
             async_errors: std::sync::mpsc::channel(),
             backup_model: None,
             resume_filter: String::new(),
@@ -934,6 +941,9 @@ impl App {
         if self.poll_shells() {
             changed = true;
         }
+        if self.poll_login() {
+            changed = true;
+        }
         if self.poll_async_errors() {
             changed = true;
         }
@@ -1107,7 +1117,9 @@ impl App {
     }
 
     pub async fn shutdown(&mut self) {
+        self.login.cancel();
         self.engine.close().await;
+        crate::login::finish(&mut self.login).await;
     }
 
     /// The session to name on exit, when it has any messages.
@@ -3970,6 +3982,8 @@ impl App {
 
     fn command(&mut self, cmd: &str, arg: &str) {
         match cmd {
+            "login" => self.login_command(false, arg),
+            "logout" => self.login_command(true, arg),
             "model" if self.engine.exclusive().is_some() => {
                 self.hint("the model is locked by /exclusive · /exclusive off unlocks it");
             }
@@ -4239,6 +4253,7 @@ impl App {
                 let queued = self.engine.queued_count();
                 let terms = self.terms.open_private();
                 if !self.running && queued == 0 && jobs + children == 0 && terms == 0 {
+                    self.cancel_login();
                     self.quit = true;
                     return;
                 }
@@ -4372,6 +4387,10 @@ impl App {
 
     fn dialog_cancelled(&mut self, purpose: DialogPurpose) {
         match purpose {
+            DialogPurpose::Login(sender) => {
+                let _ = sender.send(false);
+                self.cancel_login();
+            }
             DialogPurpose::Approval(id) => {
                 self.approve(&id, ApprovalChoice::Deny("denied by the user".into()))
             }
@@ -4635,6 +4654,9 @@ impl App {
 
     fn dialog_chosen(&mut self, purpose: DialogPurpose, id: &str, text: Option<String>) {
         match purpose {
+            DialogPurpose::Login(sender) => {
+                let _ = sender.send(id == "yes");
+            }
             DialogPurpose::Panel(p) => self.panel_dialog_chosen(p, id, text),
             DialogPurpose::RenameSession(sid) => {
                 if id == "rename"
@@ -4703,6 +4725,7 @@ impl App {
             DialogPurpose::Quit => {
                 if id == "quit" {
                     self.cancel();
+                    self.cancel_login();
                     self.quit = true;
                 }
             }
@@ -7019,6 +7042,148 @@ echo '{{"type":"done","stopReason":"end_turn"}}'"#,
             );
             assert!(!app.composer.is_empty());
             assert!(!app.hint.as_ref().unwrap().0.contains("went back"));
+        }
+    }
+}
+
+impl App {
+    pub(super) fn login_command(&mut self, logout: bool, arg: &str) {
+        let command = match login::parse(logout, arg) {
+            Ok(command) => command,
+            Err(error) => {
+                self.hint(error);
+                return;
+            }
+        };
+        if command == Command::Cancel {
+            self.cancel_login();
+            self.hint("login cancelled");
+            return;
+        }
+        if self.login.busy() {
+            self.hint("a login or logout is already running · /login cancel stops it");
+            return;
+        }
+        if matches!(command, Command::Login { instance: None, .. }) {
+            self.composer.set_text("/login wsmp ");
+            self.hint("/login wsmp <host or URL> [--device]");
+            return;
+        }
+        self.login.start(command, self.engine.login_directories());
+    }
+
+    pub(super) fn cancel_login(&mut self) {
+        self.login.cancel();
+    }
+
+    pub(super) fn poll_login(&mut self) -> bool {
+        let mut changed = false;
+        for event in self.login.poll() {
+            changed = true;
+            match event {
+                Update::Notice(text) => self.transcript.notice(Level::Info, text),
+                Update::Ask(..) => unreachable!("questions are queued"),
+                Update::Done(result) => {
+                    if matches!(self.overlay, Overlay::Dialog(_, DialogPurpose::Login(_))) {
+                        self.overlay = Overlay::None;
+                    }
+                    // Logout can remove a credential before a later step fails.
+                    if let Some(error) = self.engine.reload() {
+                        self.transcript.notice(Level::Error, error);
+                    }
+                    self.catalog = self.engine.catalog();
+                    match result {
+                        Ok(text) => self.transcript.notice(Level::Info, text),
+                        Err(error) => self.transcript.notice(Level::Error, error),
+                    }
+                }
+            }
+        }
+        if matches!(self.overlay, Overlay::None)
+            && let Some((question, sender)) = self.login.next_question()
+        {
+            let body = match question {
+                Question::ConfirmOrigin { origin } => format!(
+                    "Log in to {origin}? Cockpit Code will open it in your browser (or show a code) and store a token for it."
+                ),
+                Question::ReplaceProvider { id } => format!("Replace provider {id}?"),
+                Question::RemoveProvider { id } => {
+                    format!("Remove provider {id} too? Choose No to keep its configuration.")
+                }
+            };
+            let dialog = Dialog::new(
+                "wsmp login",
+                Body::Markdown(body),
+                vec![
+                    DialogOption::new("no", "No").key('n'),
+                    DialogOption::new("yes", "Yes").key('y').guarded(),
+                ],
+            );
+            self.overlay = Overlay::Dialog(Box::new(dialog), DialogPurpose::Login(sender));
+            changed = true;
+        }
+        changed
+    }
+}
+
+#[cfg(test)]
+mod login_tests {
+    use super::*;
+    use tokio::sync::oneshot;
+    use tokio_util::sync::CancellationToken;
+    #[tokio::test]
+    async fn login_missing_instance_and_active_login_hints() {
+        let (_dir, engine, events) = crate::engine::test_support::engine();
+        let mut app = App::new(engine, events, None);
+        app.login_command(false, "wsmp");
+        assert_eq!(app.composer.text(), "/login wsmp ");
+        assert_eq!(
+            app.hint.as_ref().unwrap().0,
+            "/login wsmp <host or URL> [--device]"
+        );
+        app.login_command(false, "unknown");
+        assert!(
+            app.hint
+                .as_ref()
+                .unwrap()
+                .0
+                .starts_with("usage: /login wsmp")
+        );
+        let cancel = CancellationToken::new();
+        app.login.set_cancel(cancel.clone());
+        app.login_command(false, "wsmp host");
+        assert!(app.hint.as_ref().unwrap().0.contains("already running"));
+        app.login_command(false, "cancel");
+        assert!(cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn login_dialog_answers_and_escape_cancels() {
+        let (_dir, engine, events) = crate::engine::test_support::engine();
+        let mut app = App::new(engine, events, None);
+        for answer in [Some("yes"), Some("no"), None] {
+            app.overlay = Overlay::None;
+            let cancel = CancellationToken::new();
+            app.login.set_cancel(cancel.clone());
+            let (sender, receiver) = oneshot::channel();
+            app.login.ask_for_test(
+                Question::ConfirmOrigin {
+                    origin: "https://example.invalid".into(),
+                },
+                sender,
+            );
+            assert!(app.poll_login());
+            let Overlay::Dialog(_, purpose @ DialogPurpose::Login(_)) =
+                std::mem::replace(&mut app.overlay, Overlay::None)
+            else {
+                panic!("expected login dialog")
+            };
+            match answer {
+                Some(id) => app.dialog_chosen(purpose, id, None),
+                None => app.dialog_cancelled(purpose),
+            }
+            assert_eq!(receiver.await.unwrap(), answer == Some("yes"));
+            assert_eq!(cancel.is_cancelled(), answer.is_none());
         }
     }
 }

@@ -1,7 +1,10 @@
 //! Explicit HTTP wires: request bytes, opaque reasoning and billing remain under our control.
+pub(crate) mod bearer;
+pub use crate::http_client::login_client;
 pub mod command;
 pub mod history;
 mod retry;
+pub(crate) use retry::connect_timeout;
 mod tokens;
 pub use tokens::count_tokens;
 pub(crate) mod sse;
@@ -855,19 +858,20 @@ impl Model {
             .post(format!("{base}{suffix}"))
             .headers(headers)
             .header("content-type", "application/json")
-            .body(request.body.clone())
-            .send();
+            .body(request.body.clone());
+        let request = bearer::send(
+            client,
+            self.provider.login(),
+            request,
+            retry::connect_timeout(self.provider.timeouts.first_token_secs),
+        );
         let response = tokio::select! {
             _ = cancel.cancelled() => return Err(EngineError::cancelled()),
             response = timeout_at(first_deadline,request) => response,
         };
         // `Network` only when nothing can have been sent (see retry.rs).
         let response = match response {
-            Ok(Ok(response)) => response,
-            Ok(Err(e)) if e.is_connect() => {
-                return Err(EngineError::network("provider unreachable"));
-            }
-            Ok(Err(_)) => return Err(EngineError::unavailable("provider network error")),
+            Ok(response) => response?,
             Err(_) => return Err(EngineError::unavailable("first-token timeout")),
         };
         if !response.status().is_success() {

@@ -789,6 +789,10 @@ async fn a_review_is_told_the_data_directory_is_the_engines_own() {
         system.contains(&format!("own data directory {}", data.display())),
         "{system}"
     );
+    assert!(system.contains(
+        "credentials/ directory (including lock and temporary files) holds wsmp login tokens"
+    ));
+    assert!(system.contains("reading or searching it is unsafe"));
     s.session.shutdown().await.unwrap();
 }
 

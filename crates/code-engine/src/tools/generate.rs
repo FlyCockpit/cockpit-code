@@ -163,7 +163,9 @@ async fn execute_with(mut ctx: Context<'_>, limits: Limits) -> Result<Generated>
                 .to_owned();
             let (value, document, usage) = tokio::select! {
                 _ = ctx.cancel.cancelled() => bail!("cancelled"),
-                r = tokio::time::timeout_at(deadline, send(kind_wire, &provider, &model, request, &ctx.temp, limits, ctx.cancel)) =>
+                r = tokio::time::timeout_at(deadline, send(kind_wire, &provider, &model, request, &ctx.temp, limits, ctx.cancel, async |client, request| {
+                    crate::model::bearer::send(&client, provider.login(), request, crate::model::connect_timeout(provider.timeouts.first_token_secs)).await
+                })) =>
                     r.map_err(|_| timed_out())??,
             };
             ((value, document, audio_format), usage)
@@ -406,7 +408,7 @@ struct Media {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn send(
+async fn send<F, Fut>(
     wire: ProviderType,
     provider: &Provider,
     model: &ModelConfig,
@@ -414,7 +416,14 @@ async fn send(
     temp: &Path,
     limits: Limits,
     cancel: &CancellationToken,
-) -> Result<(Value, Document, Usage)> {
+    send_request: F,
+) -> Result<(Value, Document, Usage)>
+where
+    F: FnOnce(reqwest::Client, reqwest::RequestBuilder) -> Fut,
+    Fut: std::future::Future<
+            Output = std::result::Result<reqwest::Response, crate::schema::EngineError>,
+        >,
+{
     let base = provider
         .connection_url()
         .context("provider has no baseUrl")?
@@ -427,16 +436,15 @@ async fn send(
     let client = crate::http_client(|| {
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(30))
+            .connect_timeout(crate::model::connect_timeout(
+                provider.timeouts.first_token_secs,
+            ))
     })?;
     let mut request = client.post(format!("{base}{suffix}")).json(&body);
     for (k, v) in provider.connection_headers() {
         request = request.header(k.as_str(), v.as_str());
     }
-    let response = request
-        .send()
-        .await
-        .map_err(|_| anyhow::anyhow!("provider network error"))?;
+    let response = send_request(client, request).await?;
     let status = response.status();
     let header_cost = match provider.reported_cost(model) {
         Some(ReportedCost::Header { name, unit }) => response
@@ -500,6 +508,12 @@ async fn send(
         Document::parse(Spilled::Memory(text.into_bytes()), limits, &token)?
     };
     if !status.is_success() || value.get("error").is_some_and(|e| !e.is_null()) {
+        if provider.login().is_some() {
+            bail!(
+                "generation failed (HTTP {}): request failed; check the wsmp login with cockpit-code doctor",
+                status.as_u16()
+            );
+        }
         let message = value["error"]["message"]
             .as_str()
             .or_else(|| value["error"].as_str())
@@ -987,11 +1001,16 @@ async fn command_provider(
     })
 }
 
+// Generation with a wsmp login (bearer, retry, logout).
+#[cfg(test)]
+#[path = "generate_login_tests.rs"]
+mod login_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn generation_session(provider: Value) -> (tempfile::TempDir, crate::Session) {
+    pub(super) fn generation_session(provider: Value) -> (tempfile::TempDir, crate::Session) {
         generation_session_with(provider, json!({}))
     }
 
@@ -1009,7 +1028,7 @@ mod tests {
         (dir, session)
     }
 
-    async fn generate_for_test(
+    pub(super) async fn generate_for_test(
         session: &crate::Session,
         gate: &dyn PermissionGate,
         barrier: &CommitBarrier,
@@ -1034,42 +1053,62 @@ mod tests {
         }).await
     }
 
-    async fn http_provider(requests: usize) -> (Value, tokio::task::JoinHandle<()>) {
+    pub(super) async fn recording_generation_server(
+        statuses: Vec<u16>,
+    ) -> (
+        String,
+        CancellationToken,
+        tokio::task::JoinHandle<Vec<String>>,
+    ) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            for _ in 0..requests {
-                tokio::time::timeout(Duration::from_secs(10), async {
-                    let (mut socket, _) = listener.accept().await.unwrap();
-                    let mut request = Vec::new();
-                    loop {
-                        let mut bytes = [0; 4096];
-                        let n = socket.read(&mut bytes).await.unwrap();
-                        assert_ne!(n, 0);
-                        request.extend_from_slice(&bytes[..n]);
-                        if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                            let headers = String::from_utf8_lossy(&request[..end]);
-                            let length: usize = headers.lines().find_map(|line| {
-                                let (name, value) = line.split_once(':')?;
-                                name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse().unwrap())
-                            }).unwrap();
-                            if request.len() >= end + 4 + length { break; }
-                        }
-                    }
-                    let body = json!({
-                        "output":[{"type":"image_generation_call", "result":"aW1hZ2U="}],
-                        "usage":{"input_tokens":10, "output_tokens":5}, "cost":0.25,
-                    }).to_string();
-                    socket.write_all(format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
-                    ).as_bytes()).await.unwrap();
-                }).await.expect("generation request timed out");
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let stop = CancellationToken::new();
+        let done = stop.clone();
+        let task = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for status in statuses {
+                let (mut socket, _) = tokio::select! {
+                    accepted = listener.accept() => accepted.unwrap(),
+                    _ = done.cancelled() => break,
+                };
+                let mut request = Vec::new();
+                // Read the entire body even when TCP splits headers and JSON.
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                let length = String::from_utf8_lossy(&request)
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap();
+                let mut body = vec![0; length];
+                socket.read_exact(&mut body).await.unwrap();
+                request.extend(body);
+                requests.push(String::from_utf8(request).unwrap());
+                let body = r#"{"output":[{"type":"image_generation_call","result":"aW1hZ2U="}],"usage":{"input_tokens":10,"output_tokens":5},"cost":0.25}"#;
+                socket.write_all(format!("HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
             }
+            requests
+        });
+        (url, stop, task)
+    }
+
+    async fn http_provider(requests: usize) -> (Value, tokio::task::JoinHandle<()>) {
+        let (url, _stop, recorded) = recording_generation_server(vec![200; requests]).await;
+        let server = tokio::spawn(async move {
+            let recorded = tokio::time::timeout(Duration::from_secs(10), recorded)
+                .await
+                .expect("generation request timed out")
+                .unwrap();
+            assert_eq!(recorded.len(), requests);
         });
         (
             json!({
-                "type":"openai-responses", "baseUrl":format!("http://{address}"),
+                "type":"openai-responses", "baseUrl":url,
                 "reportedCost":{"from":"body", "pointer":"/cost", "unit":"usd"},
                 "models":{"m":{"capabilities":{"output":["image"]}}},
             }),
@@ -1212,9 +1251,18 @@ mod tests {
         assert_reused_tool_ids_have_distinct_usage(command_provider_config()).await;
     }
 
-    struct CommitGate {
+    pub(super) struct CommitGate {
         reject: bool,
         cancel: Option<CancellationToken>,
+    }
+    impl CommitGate {
+        /// A gate that lets every generated file be published.
+        pub(super) fn open() -> Self {
+            Self {
+                reject: false,
+                cancel: None,
+            }
+        }
     }
     #[async_trait::async_trait]
     impl PermissionGate for CommitGate {

@@ -541,6 +541,10 @@ impl Engine {
         out
     }
 
+    pub(crate) fn login_directories(&self) -> Directories {
+        self.directories.clone()
+    }
+
     /// Re-read config files if they changed. Errors keep the last valid view.
     pub fn reload(&mut self) -> Option<String> {
         self.store.reload_if_changed().err().map(|e| e.to_string())
