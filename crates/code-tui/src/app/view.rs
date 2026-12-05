@@ -368,6 +368,7 @@ impl App {
             Overlay::Diff(d) => d.render(frame, area, &mut self.hits),
             Overlay::Agents(v) => v.render(frame, area, &mut self.hits),
             Overlay::Decisions(v) => v.render(frame, area, &mut self.hits),
+            Overlay::Queue(v) => v.render(frame, area, &mut self.hits),
             Overlay::Ledger(v) => v.render(frame, area, &mut self.hits),
         }
         self.paint_hover(frame);
@@ -1252,6 +1253,28 @@ impl App {
                 Some(StatusSeg::Terminals),
             );
         }
+        // Waiting queued user actions (click: /queue).
+        if self.queue_waiting > 0 || self.inbox_unread > 0 {
+            push(&mut spans, sep.clone(), None);
+            let label = if self.queue_waiting > 0 && self.inbox_unread > 0 {
+                format!(
+                    "▸ {} queued · {} inbox",
+                    self.queue_waiting, self.inbox_unread
+                )
+            } else if self.queue_waiting > 0 {
+                format!("▸ {} queued", self.queue_waiting)
+            } else {
+                format!("▸ {} inbox", self.inbox_unread)
+            };
+            push(
+                &mut spans,
+                Span::styled(
+                    label,
+                    Style::default().fg(t.yellow).add_modifier(Modifier::BOLD),
+                ),
+                Some(StatusSeg::Queue),
+            );
+        }
         // Open decisions made on the user's behalf (click: /decisions).
         if self.decision_count > 0 {
             push(&mut spans, sep.clone(), None);
@@ -1378,6 +1401,8 @@ impl App {
                 if self.terms.waiting() { 8 } else { 4 }
             } else if segs.contains(&StatusSeg::Agents) || segs.contains(&StatusSeg::Jobs) {
                 4
+            } else if segs.contains(&StatusSeg::Queue) {
+                8
             } else if segs.contains(&StatusSeg::Decisions) {
                 5
             } else if segs.contains(&StatusSeg::Git) {

@@ -36,6 +36,13 @@ pub(crate) type JobWaits = Vec<(Arc<JobWait>, Option<Arc<crate::foreground::Outp
 struct Entry {
     message: QueuedMessage,
     since: Instant,
+    /// When `Some(sender)`, this entry is untrusted system/job mail (e.g., a user-action
+    /// result resuming an ended child) and MUST be committed as `HistoryEvent::Message`
+    /// with `words = None`, NEVER as human-typed `HistoryEvent::User`.
+    mail_from: Option<String>,
+    /// Structured source item ID for user-action results so drop/ack never rely on
+    /// substring matching against arbitrary text.
+    source_item_id: Option<String>,
 }
 // Session owns state access; Control only schedules this launch capability.
 type MailContinuation = Arc<
@@ -72,7 +79,7 @@ pub(crate) struct Queue {
     compaction: Compaction,
 }
 impl Queue {
-    fn push(
+    pub(crate) fn push(
         &mut self,
         agent: &str,
         text: String,
@@ -90,13 +97,48 @@ impl Queue {
                 class,
             },
             since: Instant::now(),
+            mail_from: None,
+            source_item_id: None,
         });
         id
+    }
+    /// Enqueue untrusted system/job mail to wake/resume a child without ever promoting
+    /// it to human-typed `UserWords` / `HistoryEvent::User`.
+    pub(crate) fn push_mail(
+        &mut self,
+        agent: &str,
+        from: &str,
+        text: String,
+        source_item_id: Option<String>,
+    ) -> u64 {
+        self.next += 1;
+        let id = self.next;
+        self.entries.push(Entry {
+            message: QueuedMessage {
+                id,
+                agent: agent.into(),
+                text,
+                attachments: vec![],
+                class: QueueClass::NextTurn,
+            },
+            since: Instant::now(),
+            mail_from: Some(from.into()),
+            source_item_id,
+        });
+        id
+    }
+    /// Remove stranded system mail entries for `agent` by exact structured `source_item_id`.
+    pub(crate) fn drop_mail(&mut self, agent: &str, source_item_id: &str) {
+        self.entries.retain(|e| {
+            !(e.message.agent == agent
+                && e.mail_from.is_some()
+                && e.source_item_id.as_deref() == Some(source_item_id))
+        });
     }
     fn messages(&self, agent: &str) -> Vec<QueuedMessage> {
         self.entries
             .iter()
-            .filter(|e| e.message.agent == agent)
+            .filter(|e| e.message.agent == agent && e.mail_from.is_none())
             .map(|e| e.message.clone())
             .collect()
     }
@@ -109,7 +151,7 @@ impl Queue {
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.message.id == id)
+            .find(|e| e.message.id == id && e.mail_from.is_none())
             .ok_or_else(|| EngineError::bad("that message was already sent"))?;
         check(&entry.message.agent)?;
         // A promotion starts its wait when it first becomes steering.
@@ -120,7 +162,10 @@ impl Queue {
         Ok(entry.message.agent.clone())
     }
     fn remove(&mut self, id: u64) -> Option<(QueuedMessage, usize)> {
-        let index = self.entries.iter().position(|e| e.message.id == id)?;
+        let index = self
+            .entries
+            .iter()
+            .position(|e| e.message.id == id && e.mail_from.is_none())?;
         Some((self.entries.remove(index).message, index))
     }
     fn hold_compaction(
@@ -166,7 +211,10 @@ impl Queue {
         );
         self.resume = Some(resume);
     }
-    fn request_continuation(&mut self, id: &str) {
+    pub(crate) fn has_resume(&self) -> bool {
+        self.resume.is_some()
+    }
+    pub(crate) fn request_continuation(&mut self, id: &str) {
         self.refused.remove(id);
         if self.pending.contains(id) {
             self.explicit_retry.insert(id.into());
@@ -212,7 +260,7 @@ impl Queue {
         }
         explicit || (!permanent && retry)
     }
-    fn refusal(&self, id: &str) -> Option<String> {
+    pub(crate) fn refusal(&self, id: &str) -> Option<String> {
         self.refused.get(id).cloned()
     }
     fn refuse_delivery(&mut self, id: &str, error: &EngineError) {
@@ -230,7 +278,8 @@ impl Queue {
     }
     pub(crate) fn has_mail(&self, agent: &str, next_turn: bool) -> bool {
         self.entries.iter().any(|e| {
-            e.message.agent == agent && (next_turn || e.message.class != QueueClass::NextTurn)
+            e.message.agent == agent
+                && (next_turn || e.mail_from.is_some() || e.message.class != QueueClass::NextTurn)
         })
     }
     fn has_interrupt(&self, agent: &str) -> bool {
@@ -253,13 +302,16 @@ impl Queue {
         next_turn: bool,
         mail_start: bool,
         prepare: impl FnOnce() -> Result<(), EngineError>,
-        mut commit: impl FnMut(&QueuedMessage) -> Result<(), EngineError>,
+        mut commit: impl FnMut(&QueuedMessage, Option<&str>, Option<&str>) -> Result<(), EngineError>,
     ) -> (usize, usize, Result<bool, EngineError>) {
         let total = self
             .entries
             .iter()
             .filter(|e| {
-                e.message.agent == agent && (next_turn || e.message.class != QueueClass::NextTurn)
+                e.message.agent == agent
+                    && (next_turn
+                        || e.mail_from.is_some()
+                        || e.message.class != QueueClass::NextTurn)
             })
             .count();
         let mut delivered = 0;
@@ -268,7 +320,11 @@ impl Queue {
             prepare()?;
             while index < self.entries.len() {
                 let m = &self.entries[index].message;
-                if m.agent != agent || (!next_turn && m.class == QueueClass::NextTurn) {
+                let mail_from = self.entries[index].mail_from.as_deref();
+                let source_item_id = self.entries[index].source_item_id.as_deref();
+                if m.agent != agent
+                    || (!next_turn && mail_from.is_none() && m.class == QueueClass::NextTurn)
+                {
                     index += 1;
                     continue;
                 }
@@ -290,7 +346,7 @@ impl Queue {
                         *left -= 1;
                     }
                 }
-                commit(m)?;
+                commit(m, mail_from, source_item_id)?;
                 self.entries.remove(index);
                 delivered += 1;
             }
@@ -625,13 +681,18 @@ impl Control {
                     .finish_continuation(&id, refusal);
                 control.queue_changed();
                 let succeeded = result.is_ok();
-                if let Err(error) = result
+                if let Err(error) = &result
                     && !retry
                     && !cancel.is_cancelled()
                 {
                     control.emit_for(&id, EngineEvent::Error { error: EngineError::bad(format!(
                         "Could not start {id}'s next turn: {error}; the message is still queued"
                     )) });
+                    // Only route to parent/inbox fallback on permanent (non-retryable) failures;
+                    // retryable capacity failures keep pending mail queued for retry.
+                    if !error.retryable {
+                        control.fallback_pending_user_queue_deliveries(&id);
+                    }
                 }
                 if succeeded || retry {
                     // Also covers a very short run finishing before pending clears.
@@ -640,7 +701,7 @@ impl Control {
             }));
         }
     }
-    pub(crate) fn refuse_mail(&self, id: &str, error: &EngineError) {
+    pub(crate) fn refuse_mail(self: &Arc<Self>, id: &str, error: &EngineError) {
         self.emit_for(
             id,
             EngineEvent::Error {
@@ -650,6 +711,9 @@ impl Control {
             },
         );
         self.queue_changed();
+        if !error.retryable {
+            self.fallback_pending_user_queue_deliveries(id);
+        }
     }
     pub(crate) fn mail_pending(&self) -> bool {
         self.queue.lock().unwrap().mail_pending()
@@ -703,7 +767,7 @@ impl Control {
     ) -> Result<(), EngineError> {
         self.queue.lock().unwrap().choose_model(switch, commit)
     }
-    fn queue_changed(&self) {
+    pub(crate) fn queue_changed(&self) {
         self.emit(EngineEvent::QueueChanged);
         self.changed.notify_waiters();
     }
@@ -850,8 +914,32 @@ impl Control {
         if agent == "root" && next_turn && queue.has_compaction() {
             return Ok(false);
         }
-        let (total, delivered, result) =
-            queue.deliver(agent, next_turn, cancel.is_some(), prepare, |m| {
+        let mut user_delivered = 0usize;
+        let mut delivered_source_ids: Vec<String> = Vec::new();
+        let (total, delivered, result) = queue.deliver(
+            agent,
+            next_turn,
+            cancel.is_some(),
+            prepare,
+            |m, mail_from, source_item_id| {
+                if let Some(from) = mail_from {
+                    // Untrusted system/job mail: commit as HistoryEvent::Message with words = None.
+                    // Never promote to HistoryEvent::User / UserWords / user_spoke().
+                    self.commit_typed_guarded(
+                        agent,
+                        HistoryEvent::Message {
+                            from: from.to_owned(),
+                            to: agent.into(),
+                            text: m.text.clone(),
+                        },
+                        None,
+                        cancel,
+                    )?;
+                    if let Some(item_id) = source_item_id {
+                        delivered_source_ids.push(item_id.to_owned());
+                    }
+                    return Ok(());
+                }
                 if self.discussing(agent) {
                     self.commit(
                         agent,
@@ -872,13 +960,20 @@ impl Control {
                     Some(crate::user_words::typed(&m.text).unwrap_or_default()),
                     cancel,
                 )?;
+                user_delivered += 1;
                 self.emit(EngineEvent::QueuedMessageDelivered { message: m.clone() });
                 Ok(())
-            });
+            },
+        );
         let partial = cancel.is_some() && delivered > 0 && result.is_err();
         drop(queue);
+        for item_id in delivered_source_ids {
+            self.ack_user_queue_delivery(agent, &item_id);
+        }
         if delivered > 0 {
             self.queue_changed();
+        }
+        if user_delivered > 0 {
             self.user_spoke();
         }
         if partial {

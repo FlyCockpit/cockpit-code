@@ -83,6 +83,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "decisions agents made on your behalf: keep, change, discuss",
     ),
     (
+        "queue",
+        "queued user terminals and scripts: review warnings, open, edit, reject, inbox",
+    ),
+    (
         "subagents",
         "tree or flat subagents for this session (before the first message)",
     ),
@@ -274,6 +278,8 @@ enum Overlay {
     Agents(Box<crate::agentsview::AgentsView>),
     /// `/decisions`.
     Decisions(Box<crate::decisionsview::DecisionsView>),
+    /// `/queue`.
+    Queue(Box<crate::queueview::QueueView>),
     Ledger(Box<crate::ledgerview::LedgerView>),
 }
 
@@ -456,6 +462,9 @@ pub struct App {
     wake_reasons: Vec<String>,
     /// Open decisions (status bar).
     decision_count: usize,
+    /// Waiting queued user actions and unread inbox items (status bar).
+    queue_waiting: usize,
+    inbox_unread: usize,
     /// Root mail held by a user cancel.
     mail_held: bool,
     /// Finished `agents ask` / `stop` calls.
@@ -608,6 +617,8 @@ impl App {
             finalizing: vec![],
             wake_reasons: vec![],
             decision_count: 0,
+            queue_waiting: 0,
+            inbox_unread: 0,
             mail_held: false,
             agent_done: std::sync::mpsc::channel(),
             terms: Terms::default(),
@@ -1252,6 +1263,8 @@ impl App {
             ),
         );
         self.decision_count = self.engine.decision_open_count();
+        self.queue_waiting = self.engine.waiting_user_queue_count();
+        self.inbox_unread = self.engine.unread_user_inbox_count();
     }
 
     /// Switch sessions; asks first while background work runs (it is stopped).
@@ -2198,6 +2211,14 @@ impl App {
                 self.decision_count = open_count;
                 self.refresh_panels();
             }
+            UiEvent::UserQueue { waiting_count } => {
+                self.queue_waiting = waiting_count;
+                self.refresh_panels();
+            }
+            UiEvent::UserInbox { unread_count } => {
+                self.inbox_unread = unread_count;
+                self.refresh_panels();
+            }
             UiEvent::IdleCompacted => self.transcript.notice(
                 Level::Info,
                 "compacted while idle, while the provider cache was warm · the full history stays on disk",
@@ -2902,6 +2923,7 @@ impl App {
                     | Overlay::Diff(_)
                     | Overlay::Agents(_)
                     | Overlay::Decisions(_)
+                    | Overlay::Queue(_)
                     | Overlay::Ledger(_)
                     | Overlay::Menu(_) => {}
                     Overlay::None => {
@@ -3350,6 +3372,10 @@ impl App {
             Overlay::Decisions(v) => {
                 let action = v.handle_key(key);
                 return self.decisions_action(action);
+            }
+            Overlay::Queue(v) => {
+                let action = v.handle_key(key);
+                return self.queue_action(action);
             }
             Overlay::Pager(p) => {
                 let id = p.id.clone();
@@ -4146,6 +4172,7 @@ impl App {
             "criteria" => self.open_criteria(),
             "agents" => self.open_agents(None),
             "decisions" => self.open_decisions(),
+            "queue" => self.open_queue(),
             "ledger" => self.open_ledger(),
             "subagents" => self.subagents_command(arg.trim()),
             "jobs" => self.open_jobs(None),
@@ -5955,6 +5982,8 @@ mod tests {
                 run_once: false,
                 status: "running".into(),
                 exit: None,
+                review: None,
+                changed_by_agent: false,
             });
             app.term_close_dialog(i);
         });

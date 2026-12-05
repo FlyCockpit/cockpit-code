@@ -1309,6 +1309,44 @@ impl App {
                     Span::styled(format!("  {}", proposed_text(&info)), t.faint()),
                 ]));
             }
+            if info.changed_by_agent {
+                head.push(Line::from(Span::styled(
+                    " [changed by the agent]",
+                    Style::default().fg(t.yellow).add_modifier(Modifier::BOLD),
+                )));
+            }
+            if let Some(review) = &info.review {
+                let (label, color) = match review.status {
+                    code_engine::schema::UserReviewStatus::Safe => (" review: safe ", t.green),
+                    code_engine::schema::UserReviewStatus::Warn => (" WARNING ", t.red),
+                    code_engine::schema::UserReviewStatus::NotReviewed => {
+                        (" not reviewed ", t.yellow)
+                    }
+                };
+                let clean_reason: String = review
+                    .reason
+                    .chars()
+                    .filter_map(|c| match c {
+                        '\n' | '\r' | '\t' => Some(' '),
+                        c if c.is_control() => None,
+                        c => Some(c),
+                    })
+                    .collect();
+                head.push(Line::from(vec![
+                    Span::styled(
+                        label,
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        truncate(&clean_reason, w.saturating_sub(label.len() + 2)),
+                        if review.status == code_engine::schema::UserReviewStatus::Warn {
+                            Style::default().fg(t.yellow)
+                        } else {
+                            t.faint()
+                        },
+                    ),
+                ]));
+            }
             head.push(Line::from(vec![
                 Span::styled(" cwd ", t.muted()),
                 Span::styled(truncate(&info.cwd, w.saturating_sub(6)), t.faint()),
@@ -1625,6 +1663,8 @@ mod tests {
             run_once: false,
             status: status.into(),
             exit: None,
+            review: None,
+            changed_by_agent: false,
         }
     }
 

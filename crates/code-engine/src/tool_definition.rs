@@ -32,6 +32,18 @@ impl ToolDefinition {
     pub fn is_user_terminal(&self) -> bool {
         self.schema["x-cockpit-user-terminal"] == true
     }
+    /// The user-run Monty script tool, whatever its configured name.
+    pub fn is_user_script(&self) -> bool {
+        self.schema["x-cockpit-user-script"] == true
+    }
+    /// The agent-facing user-queue management tool, whatever its configured name.
+    pub fn is_user_queue(&self) -> bool {
+        self.schema["x-cockpit-user-queue"] == true
+    }
+    /// Any tool in the user-run action family (absent without an interactive frontend).
+    pub fn is_user_action(&self) -> bool {
+        self.is_user_terminal() || self.is_user_script() || self.is_user_queue()
+    }
 }
 impl Names {
     pub fn configured<'a>(&'a self, canonical: &'a str) -> &'a str {

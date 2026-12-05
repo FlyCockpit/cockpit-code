@@ -71,8 +71,8 @@ impl AgentTools<'_> {
             script
                 && self.usable(tool)
                 && !self.native.iter().any(|n| n.name == tool.name)
-                // Follows the mode: a notice says when it is usable.
-                && !tool.is_user_terminal()
+                // Follows frontend availability: a notice says when mode restricts wait.
+                && !tool.is_user_action()
         })
     }
     fn usable(&self, tool: &ToolDefinition) -> bool {

@@ -542,25 +542,34 @@ impl FrozenContext {
                 None => self.offered_tools.as_mut(),
             };
             let Some(native) = native else { continue };
-            let had = native.iter().any(tools::ToolDefinition::is_user_terminal);
-            let at = catalog
+            let catalog_user_actions: Vec<(usize, tools::ToolDefinition)> = catalog
                 .iter()
-                .position(tools::ToolDefinition::is_user_terminal);
-            if had == offer || (offer && at.is_none()) {
+                .enumerate()
+                .filter(|(_, tool)| tool.is_user_action())
+                .map(|(i, tool)| (i, tool.clone()))
+                .collect();
+            if !offer {
+                let before_len = native.len();
+                native.retain(|tool| !tool.is_user_action());
+                if native.len() != before_len {
+                    changed = true;
+                }
                 continue;
             }
-            changed = true;
-            let Some(at) = at.filter(|_| offer) else {
-                native.retain(|tool| !tool.is_user_terminal());
-                continue;
-            };
-            // Native tools keep the catalog's order.
-            let before = native
-                .iter()
-                .filter(|tool| catalog[..at].iter().any(|c| c.name == tool.name))
-                .count();
-            let terminal = crate::tool_profiles::native(&catalog[at..=at], profile, &names);
-            native.splice(before..before, terminal);
+            for (at, _) in catalog_user_actions {
+                let candidate = crate::tool_profiles::native(&catalog[at..=at], profile, &names);
+                for tool in candidate {
+                    if native.iter().any(|existing| existing.name == tool.name) {
+                        continue;
+                    }
+                    let before = native
+                        .iter()
+                        .filter(|existing| catalog[..at].iter().any(|c| c.name == existing.name))
+                        .count();
+                    native.insert(before, tool);
+                    changed = true;
+                }
+            }
         }
         changed
     }

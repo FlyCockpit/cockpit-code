@@ -493,6 +493,43 @@ impl Control {
         for id in questions {
             self.release_question_wait(&id)?;
         }
+        // No parked blocking user-action call survives process restart or fork:
+        // convert waiting blocking items to whenever and clear stale terminal handles.
+        let blocking_items: Vec<UserQueueItem> = self
+            .journal
+            .lock()
+            .unwrap()
+            .user_queue()
+            .into_iter()
+            .filter(|item| {
+                item.status.is_waiting()
+                    && (item.wait == "blocking"
+                        || item.terminal_id.is_some()
+                        || item.status == UserActionStatus::Running)
+            })
+            .collect();
+        for mut item in blocking_items {
+            item.wait = "whenever".into();
+            item.terminal_id = None;
+            if item.status == UserActionStatus::Running {
+                item.status = UserActionStatus::Opened;
+            }
+            item.updated_at = sessions::now();
+            let agent = {
+                let j = self.journal.lock().unwrap();
+                if j.agents.contains_key(&item.agent_id) {
+                    item.agent_id.clone()
+                } else {
+                    "root".into()
+                }
+            };
+            self.commit(
+                &agent,
+                HistoryEvent::UserQueueUpserted {
+                    item: Box::new(item),
+                },
+            )?;
+        }
         Ok(())
     }
 }

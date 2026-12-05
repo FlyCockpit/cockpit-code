@@ -239,6 +239,20 @@ impl PreparedOperation {
         self.execution_cwd.as_deref().unwrap_or(&self.cwd)
     }
 }
+/// Request sent to the safety reviewer for a user-run action (`terminal` or `user_script`).
+#[derive(Clone, Debug)]
+pub struct UserRunReviewRequest {
+    pub id: String,
+    pub agent_id: String,
+    pub breadcrumb: String,
+    pub cwd: PathBuf,
+    pub kind: crate::schema::UserActionKind,
+    pub prompt: String,
+    pub share: crate::terminals::ShareMode,
+    pub changed_by_agent: bool,
+    pub edited_by_user: bool,
+    pub revision: u64,
+}
 #[async_trait]
 pub trait PermissionGate: Send + Sync {
     /// Candidate selection precedes authorization; the dispatcher re-prepares every revision.
@@ -255,6 +269,20 @@ pub trait PermissionGate: Send + Sync {
         operation: &PreparedOperation,
         cancel: &CancellationToken,
     ) -> Result<()>;
+    /// Advisory review for a user-run action (warn only, never blocks).
+    async fn review_user_action(
+        &self,
+        request: &UserRunReviewRequest,
+        _cancel: &CancellationToken,
+    ) -> crate::schema::UserActionReview {
+        crate::schema::UserActionReview {
+            status: crate::schema::UserReviewStatus::NotReviewed,
+            reason: "no safety reviewer attached".into(),
+            hint: None,
+            model: None,
+            reviewed_revision: request.revision,
+        }
+    }
     /// Holds any session ownership guard across the final filesystem replacement.
     fn commit(&self, action: Box<dyn FnOnce() -> Result<()> + Send + '_>) -> Result<()> {
         action()
@@ -635,6 +663,7 @@ impl ToolBox {
         definitions.push(lsp::definition());
         definitions.extend(crate::intel::definitions());
         definitions.push(crate::user_terminal::definition());
+        definitions.push(crate::user_terminal::queue::queue_definition());
         definitions
     }
     pub fn read_only(name: &str) -> bool {
@@ -1475,6 +1504,8 @@ impl ToolBox {
                         run_once: false,
                         exit_status: None,
                         shared_selection_bytes: 0,
+                        review: None,
+                        changed_by_agent: false,
                     };
                     control
                         .terminals

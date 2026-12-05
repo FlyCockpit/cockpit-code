@@ -14,6 +14,7 @@ mod searched;
 mod space_tests;
 #[cfg(test)]
 mod tests;
+mod user_run;
 use crate::{
     Control,
     model::Model,
@@ -85,6 +86,13 @@ impl PermissionGate for CustomGate {
     }
     fn commit(&self, action: Box<dyn FnOnce() -> Result<()> + Send + '_>) -> Result<()> {
         self.custom.commit(action)
+    }
+    async fn review_user_action(
+        &self,
+        request: &crate::tools::UserRunReviewRequest,
+        cancel: &CancellationToken,
+    ) -> crate::schema::UserActionReview {
+        self.policy.review_user_action(request, cancel).await
     }
 }
 
@@ -827,7 +835,7 @@ async fn bounded<T>(
     Err(why)
 }
 /// Every text in `value`, as `shown` shows it.
-fn shown_contract(value: &mut serde_json::Value, shown: &dyn Fn(&str) -> String) {
+pub(super) fn shown_contract(value: &mut serde_json::Value, shown: &dyn Fn(&str) -> String) {
     match value {
         serde_json::Value::String(text) => *text = shown(text),
         serde_json::Value::Array(items) => items.iter_mut().for_each(|v| shown_contract(v, shown)),
@@ -1753,5 +1761,12 @@ impl PermissionGate for SessionGate {
     }
     async fn authorize(&self, op: &PreparedOperation, cancel: &CancellationToken) -> Result<()> {
         self.authorize_operation(op, cancel).await
+    }
+    async fn review_user_action(
+        &self,
+        request: &crate::tools::UserRunReviewRequest,
+        cancel: &CancellationToken,
+    ) -> crate::schema::UserActionReview {
+        SessionGate::review_user_action(self, request, cancel).await
     }
 }

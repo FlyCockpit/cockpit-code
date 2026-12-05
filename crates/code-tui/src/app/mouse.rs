@@ -96,6 +96,10 @@ impl App {
                     let action = v.click_act(a);
                     self.decisions_action(action);
                 }
+                Overlay::Queue(v) => {
+                    let action = v.click_act(a);
+                    self.queue_action(action);
+                }
                 _ => {}
             },
             Target::Open(path, line) => self.open_in_pager(std::path::Path::new(&path), line),
@@ -140,6 +144,7 @@ impl App {
             Overlay::Diff(d) => d.scroll(delta),
             Overlay::Agents(v) => v.wheel(delta),
             Overlay::Decisions(v) => v.wheel(delta),
+            Overlay::Queue(v) => v.wheel(delta),
             // Menus are short and never scroll; the wheel leaves the
             // highlighted item alone.
             Overlay::Menu(_) | Overlay::Ledger(_) | Overlay::None => {}
@@ -191,6 +196,7 @@ impl App {
                 self.agents_action(action);
             }
             Overlay::Decisions(v) => v.click(i),
+            Overlay::Queue(v) => v.click(i),
             Overlay::Criteria(v) => v.click(i),
             Overlay::Contract(ed, _) => ed.click(i),
             Overlay::Diff(d) => d.click(i),
@@ -461,6 +467,7 @@ impl App {
                 }
                 StatusSeg::Agents => self.open_agents(None),
                 StatusSeg::Decisions => self.open_decisions(),
+                StatusSeg::Queue => self.open_queue(),
                 StatusSeg::Jobs => self.open_jobs(None),
                 StatusSeg::Git => self.command("diff", ""),
                 StatusSeg::Pending => self.command("answer", ""),
@@ -571,7 +578,11 @@ impl App {
                 Overlay::Diff(d) => d.set_offset(off),
                 Overlay::Agents(v) => v.set_scroll(id, off),
                 Overlay::Decisions(v) => v.set_scroll(id, off),
-                Overlay::Menu(_) | Overlay::ForkChat(_) | Overlay::Ledger(_) | Overlay::None => {}
+                Overlay::Menu(_)
+                | Overlay::ForkChat(_)
+                | Overlay::Ledger(_)
+                | Overlay::Queue(_)
+                | Overlay::None => {}
             },
         }
     }

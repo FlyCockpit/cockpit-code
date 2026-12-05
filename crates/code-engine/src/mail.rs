@@ -24,6 +24,10 @@ pub(crate) fn wants_turn(text: &str) -> bool {
     text.starts_with("Message from ")
         || text.starts_with("Answer to question ")
         || text.starts_with("The user resolved scope request ")
+        || text.starts_with("User terminal result for ")
+        || text.starts_with("User script result for ")
+        || text.starts_with("User action result for ")
+        || text.starts_with("Heartbeat check-in")
 }
 
 impl Session {

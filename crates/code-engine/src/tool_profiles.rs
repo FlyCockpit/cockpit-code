@@ -33,7 +33,7 @@ impl Available {
     pub fn definitions(&self) -> Vec<ToolDefinition> {
         let mut definitions = ToolBox::definitions();
         definitions.retain(|d| d.name != "lsp" || self.lsp);
-        definitions.retain(|d| d.name != "terminal" || self.terminal);
+        definitions.retain(|d| !d.is_user_action() || self.terminal);
         definitions.push(crate::script::definition());
         definitions.extend(crate::session_tools::definitions());
         definitions.extend(crate::tools::web::definitions());
@@ -88,6 +88,7 @@ pub(crate) fn native(
                         | "history"
                         | "question"
                         | "terminal"
+                        | "user_queue"
                         | "answer"
                         | "escalate"
                         | "message"

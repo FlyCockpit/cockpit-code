@@ -30,6 +30,10 @@ pub struct TermInfo {
     /// running · exited · closed (user); running · done · failed · killed (job).
     pub status: String,
     pub exit: Option<i32>,
+    /// Safety review for user-run terminals (advisory warning; never blocks).
+    pub review: Option<code_engine::schema::UserActionReview>,
+    /// Whether the agent modified this queued item before it was opened.
+    pub changed_by_agent: bool,
 }
 
 impl TermInfo {
@@ -53,6 +57,8 @@ pub(super) fn term_info(t: TerminalInfo) -> TermInfo {
         run_once: t.run_once,
         status: t.status,
         exit: t.exit_status,
+        review: t.review,
+        changed_by_agent: t.changed_by_agent,
     }
 }
 
@@ -198,5 +204,73 @@ impl Engine {
         self.session
             .terminal_share_output(id, text)
             .map_err(|e| e.message)
+    }
+
+    pub fn user_queue(&self) -> Vec<code_engine::schema::UserQueueItem> {
+        self.session.user_queue()
+    }
+
+    pub fn waiting_user_queue_count(&self) -> usize {
+        self.session.waiting_user_queue_count()
+    }
+
+    pub fn user_inbox(&self) -> Vec<code_engine::schema::SessionInboxItem> {
+        self.session.user_inbox()
+    }
+
+    pub fn unread_user_inbox_count(&self) -> usize {
+        self.session.unread_user_inbox_count()
+    }
+
+    pub fn mark_user_inbox_read(&self, id: &str) -> Result<(), String> {
+        self.session.mark_user_inbox_read(id).map_err(|e| e.message)
+    }
+
+    pub fn user_queue_make_private(&self, id: &str) -> Result<(), String> {
+        self.session
+            .user_queue_set_share(id, ShareMode::Status)
+            .map(|_| ())
+            .map_err(|e| e.message)
+    }
+
+    pub fn spawn_user_queue_open(&self, id: String, errors: std_mpsc::Sender<String>) {
+        let session = self.session.clone();
+        tokio::spawn(async move {
+            if let Err(e) = session.user_queue_open(&id).await {
+                let _ = errors.send(format!("open queued item: {}", e.message));
+            }
+        });
+    }
+
+    pub fn spawn_user_queue_edit(
+        &self,
+        id: String,
+        new_text: String,
+        expected_revision: Option<u64>,
+        errors: std_mpsc::Sender<String>,
+    ) {
+        let session = self.session.clone();
+        tokio::spawn(async move {
+            if let Err(e) = session
+                .user_queue_edit(&id, new_text, expected_revision)
+                .await
+            {
+                let _ = errors.send(format!("edit queued item: {}", e.message));
+            }
+        });
+    }
+
+    pub fn spawn_user_queue_reject(
+        &self,
+        id: String,
+        note: Option<String>,
+        errors: std_mpsc::Sender<String>,
+    ) {
+        let session = self.session.clone();
+        tokio::spawn(async move {
+            if let Err(e) = session.user_queue_reject(&id, note).await {
+                let _ = errors.send(format!("reject queued item: {}", e.message));
+            }
+        });
     }
 }

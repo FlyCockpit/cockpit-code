@@ -262,6 +262,8 @@ pub(super) fn translate(event: EngineEvent) -> Option<UiEvent> {
         EngineEvent::LedgerRequestClosed { id } => UiEvent::LedgerRequestClosed(id),
         EngineEvent::LedgerChanged { error } => UiEvent::LedgerChanged(error),
         EngineEvent::DecisionUpdated { open_count, .. } => UiEvent::Decision { open_count },
+        EngineEvent::UserQueueChanged { waiting_count, .. } => UiEvent::UserQueue { waiting_count },
+        EngineEvent::UserInboxChanged { unread_count } => UiEvent::UserInbox { unread_count },
         EngineEvent::GuidanceSelected { selection } => UiEvent::Guidance(guidance_sel(selection)),
         EngineEvent::SkillSuggested { suggestion } => UiEvent::SkillSuggestion(suggestion),
         EngineEvent::SubscriptionNotice {
@@ -530,9 +532,14 @@ pub(super) fn translate(event: EngineEvent) -> Option<UiEvent> {
             id: agent_id,
             status,
         },
-        // Terminal metadata is top-level whoever asked.
+        // Terminal metadata and user queue updates are top-level whoever asked.
         EngineEvent::AgentEvent { event, .. }
-            if matches!(*event, EngineEvent::TerminalChanged { .. }) =>
+            if matches!(
+                *event,
+                EngineEvent::TerminalChanged { .. }
+                    | EngineEvent::UserQueueChanged { .. }
+                    | EngineEvent::UserInboxChanged { .. }
+            ) =>
         {
             return translate(*event);
         }

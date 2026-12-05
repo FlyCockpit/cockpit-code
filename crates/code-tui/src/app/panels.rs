@@ -7,6 +7,7 @@ use crate::agentsview::{AgentRow, AgentsAction, AgentsView};
 use crate::decisionsview::{DecisionsAction, DecisionsView};
 use crate::dialog::{Body, Dialog, DialogOption};
 use crate::engine::{AgentDone, Review, agent_filters};
+use crate::queueview::{QueueAction, QueueView};
 use crate::transcript::{Card, CardPart, Level, Tone};
 use crate::wrap::truncate;
 use serde_json::Value;
@@ -19,6 +20,8 @@ pub(super) enum PanelDialog {
     LedgerRevoke(String),
     DecisionChange(String),
     DecisionDiscuss(String),
+    QueueEdit(String, u64),
+    QueueReject(String),
     Subagents,
 }
 
@@ -249,12 +252,15 @@ impl App {
                 self.decision_labels(),
             ),
             Overlay::Decisions(d) => d.set(self.engine.decisions(), self.decision_labels()),
+            Overlay::Queue(q) => q.set(self.engine.user_queue(), self.engine.user_inbox()),
             _ => {}
         }
         if matches!(self.overlay, Overlay::None) {
             self.overlay = overlay;
         }
         self.decision_count = self.engine.decision_open_count();
+        self.queue_waiting = self.engine.waiting_user_queue_count();
+        self.inbox_unread = self.engine.unread_user_inbox_count();
     }
 
     pub(super) fn agents_action(&mut self, action: AgentsAction) {
@@ -543,6 +549,91 @@ impl App {
         }
     }
 
+    pub(super) fn open_queue(&mut self) {
+        let v = QueueView::new(self.engine.user_queue(), self.engine.user_inbox());
+        self.overlay = Overlay::Queue(Box::new(v));
+    }
+
+    pub(super) fn queue_action(&mut self, action: QueueAction) {
+        match action {
+            QueueAction::None => {}
+            QueueAction::Close => self.overlay = Overlay::None,
+            QueueAction::Open(id) => {
+                self.engine
+                    .spawn_user_queue_open(id, self.async_errors.0.clone());
+                self.overlay = Overlay::None;
+                self.hint("opening queued item…");
+            }
+            QueueAction::Edit(id) => {
+                let Some(item) = self.engine.user_queue().into_iter().find(|i| i.id == id) else {
+                    return;
+                };
+                let initial = match &item.kind {
+                    code_engine::schema::UserActionKind::Terminal { command, .. } => {
+                        command.clone().unwrap_or_default()
+                    }
+                    code_engine::schema::UserActionKind::UserScript { code, .. } => code.clone(),
+                };
+                let clean_prompt: String = item
+                    .prompt
+                    .chars()
+                    .filter_map(|c| match c {
+                        '\n' | '\r' | '\t' => Some(' '),
+                        c if c.is_control() => None,
+                        c => Some(c),
+                    })
+                    .collect();
+                let mut dialog = Dialog::new(
+                    format!("Edit queued item: {}", truncate(&clean_prompt, 50)),
+                    Body::Markdown(
+                        "Editing runs a fresh safety review before the item can be run.".into(),
+                    ),
+                    vec![
+                        DialogOption::new("save", "Save & re-review")
+                            .key('s')
+                            .guarded(),
+                        DialogOption::new("cancel", "Cancel"),
+                    ],
+                )
+                .with_text("command or script")
+                .needs_text(&["save"])
+                .text_option("save", true);
+                dialog.paste(&initial);
+                self.panel_dialog(dialog, PanelDialog::QueueEdit(id, item.revision));
+            }
+            QueueAction::Reject(id) => {
+                let dialog = Dialog::new(
+                    "Reject queued item",
+                    Body::Markdown(
+                        "Reject this queued item and report back to the asking agent (or inbox)."
+                            .into(),
+                    ),
+                    vec![
+                        DialogOption::new("reject", "Reject").key('r').guarded(),
+                        DialogOption::new("cancel", "Cancel"),
+                    ],
+                )
+                .with_text("optional note for the agent")
+                .text_option("reject", true);
+                self.panel_dialog(dialog, PanelDialog::QueueReject(id));
+            }
+            QueueAction::DowngradeShare(id) => {
+                match self.engine.user_queue_make_private(&id) {
+                    Ok(()) => self.hint("sharing set to status only"),
+                    Err(e) => self.hint(e),
+                }
+                self.refresh_panels();
+            }
+            QueueAction::MarkInboxRead(id) => {
+                match self.engine.mark_user_inbox_read(&id) {
+                    Ok(()) => self.hint("inbox item marked read"),
+                    Err(e) => self.hint(e),
+                }
+                self.refresh_panels();
+            }
+        }
+    }
+
     // ---- /subagents ----------------------------------------------
 
     /// The session header names the mode: keep it true after a change.
@@ -680,6 +771,25 @@ impl App {
                     Ok(None) => {}
                     Err(e) => self.hint(e),
                 }
+            }
+            PanelDialog::QueueEdit(qid, expected_rev) if id == "save" => {
+                if let Some(new_text) = text {
+                    self.engine.spawn_user_queue_edit(
+                        qid,
+                        new_text,
+                        Some(expected_rev),
+                        self.async_errors.0.clone(),
+                    );
+                    self.hint("reviewing edited item…");
+                }
+            }
+            PanelDialog::QueueReject(qid) if id == "reject" => {
+                self.engine.spawn_user_queue_reject(
+                    qid,
+                    text.filter(|s| !s.trim().is_empty()),
+                    self.async_errors.0.clone(),
+                );
+                self.hint("rejected queued item");
             }
             PanelDialog::Subagents => {
                 let want = id == "flat";

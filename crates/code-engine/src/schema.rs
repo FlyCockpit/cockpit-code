@@ -367,6 +367,15 @@ pub enum HistoryEvent {
     Compaction {
         summary: String,
     },
+    UserQueueUpserted {
+        item: Box<UserQueueItem>,
+    },
+    UserInboxAdded {
+        item: SessionInboxItem,
+    },
+    UserInboxRead {
+        id: String,
+    },
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -762,7 +771,10 @@ pub fn reduce(history: &mut Vec<HistoryEvent>, event: &HistoryEvent) {
         | HistoryEvent::SettingChange { .. }
         | HistoryEvent::SettingNoticed { .. }
         | HistoryEvent::UserSpoke
-        | HistoryEvent::ApprovalLedger { .. } => {}
+        | HistoryEvent::ApprovalLedger { .. }
+        | HistoryEvent::UserQueueUpserted { .. }
+        | HistoryEvent::UserInboxAdded { .. }
+        | HistoryEvent::UserInboxRead { .. } => {}
         HistoryEvent::ThinkingUpdate {
             assistant,
             call_id,
@@ -841,6 +853,13 @@ pub enum EngineEvent {
     /// Metadata only. Terminal bytes use Session::subscribe_terminals.
     TerminalChanged {
         terminal: crate::terminals::TerminalInfo,
+    },
+    UserQueueChanged {
+        item: Box<UserQueueItem>,
+        waiting_count: usize,
+    },
+    UserInboxChanged {
+        unread_count: usize,
     },
     DecisionUpdated {
         record: Box<crate::DecisionRecord>,
@@ -1091,6 +1110,103 @@ pub enum EngineEvent {
     TurnEnd {
         stop_reason: String,
     },
+}
+
+/// Safety review outcome for a user-run action (warn only, never blocks).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserReviewStatus {
+    Safe,
+    Warn,
+    NotReviewed,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserActionReview {
+    pub status: UserReviewStatus,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub reviewed_revision: u64,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UserActionKind {
+    #[serde(rename_all = "camelCase")]
+    Terminal {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
+        cwd: std::path::PathBuf,
+        run_once: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    UserScript {
+        code: String,
+        cwd: std::path::PathBuf,
+        cpu_secs: u64,
+        max_calls: usize,
+    },
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserActionStatus {
+    Queued,
+    Opened,
+    Running,
+    Completed,
+    Failed,
+    Rejected,
+    Cancelled,
+}
+impl UserActionStatus {
+    pub fn is_waiting(self) -> bool {
+        matches!(self, Self::Queued | Self::Opened | Self::Running)
+    }
+    pub fn is_final(self) -> bool {
+        !self.is_waiting()
+    }
+}
+/// One lasting per-session queued user-run action (`terminal` or `user_script`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserQueueItem {
+    pub id: String,
+    pub agent_id: String,
+    pub breadcrumb: String,
+    pub prompt: String,
+    #[serde(flatten)]
+    pub kind: UserActionKind,
+    pub share: crate::terminals::ShareMode,
+    pub wait: String,
+    pub status: UserActionStatus,
+    pub opened: bool,
+    #[serde(default)]
+    pub changed_by_agent: bool,
+    pub revision: u64,
+    pub review: UserActionReview,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default)]
+    pub result_delivered: bool,
+}
+/// Fallback session inbox item when an asking agent and its parents cannot be resumed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionInboxItem {
+    pub id: String,
+    pub source_item_id: String,
+    pub agent_id: String,
+    pub breadcrumb: String,
+    pub summary: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub read: bool,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

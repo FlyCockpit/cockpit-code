@@ -598,6 +598,8 @@ pub(crate) struct Journal {
     pub partial_reports: BTreeMap<String, String>,
     pub finalizing: BTreeSet<String>,
     pub growth_pending: BTreeMap<String, Vec<crate::reporting::GrowthNotice>>,
+    user_queue: BTreeMap<String, UserQueueItem>,
+    user_inbox: Vec<SessionInboxItem>,
     pub decisions: BTreeMap<String, crate::DecisionRecord>,
     /// What images show, by asset path.
     descriptions: BTreeMap<String, String>,
@@ -1020,6 +1022,8 @@ impl Journal {
             partial_reports: BTreeMap::new(),
             finalizing: BTreeSet::new(),
             growth_pending: BTreeMap::new(),
+            user_queue: BTreeMap::new(),
+            user_inbox: Vec::new(),
             decisions: BTreeMap::new(),
             descriptions: BTreeMap::new(),
             used: BTreeMap::new(),
@@ -1185,6 +1189,8 @@ impl Journal {
                 partial_reports: BTreeMap::new(),
                 finalizing: BTreeSet::new(),
                 growth_pending: BTreeMap::new(),
+                user_queue: BTreeMap::new(),
+                user_inbox: Vec::new(),
                 decisions: BTreeMap::new(),
                 descriptions: BTreeMap::new(),
                 used: BTreeMap::new(),
@@ -1260,6 +1266,14 @@ impl Journal {
                 }
                 if matches!(envelope.event, HistoryEvent::AgentState { .. }) {
                     journal.agent_updated.insert(id.clone(), envelope.ts);
+                }
+            }
+            for item in journal.user_queue.values_mut() {
+                if item.terminal_id.is_some() {
+                    item.terminal_id = None;
+                }
+                if item.status == UserActionStatus::Running {
+                    item.status = UserActionStatus::Opened;
                 }
             }
             if let Some(run) = &mut journal.header.goal {
@@ -1747,6 +1761,131 @@ impl Journal {
             }
         }
     }
+    pub(crate) fn user_queue(&self) -> Vec<UserQueueItem> {
+        let mut items: Vec<_> = self.user_queue.values().cloned().collect();
+        items.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+        items
+    }
+    pub(crate) fn user_queue_item(&self, id: &str) -> Option<UserQueueItem> {
+        self.user_queue.get(id).cloned()
+    }
+    pub(crate) fn waiting_user_queue_count(&self) -> usize {
+        self.user_queue
+            .values()
+            .filter(|item| item.status.is_waiting())
+            .count()
+    }
+    pub(crate) fn user_inbox(&self) -> Vec<SessionInboxItem> {
+        self.user_inbox.clone()
+    }
+    pub(crate) fn unread_user_inbox_count(&self) -> usize {
+        self.user_inbox.iter().filter(|item| !item.read).count()
+    }
+}
+
+/// Parse a direct blocking `terminal` or `user_script` tool result (after stripping any
+/// trailing `<ctxPercentage>` tag) and return its item ID ONLY if it is an authoritative
+/// final result — never a `wait: "whenever"` queued receipt or a scripted mail-redirect
+/// placeholder.
+pub(crate) fn direct_final_user_action_id(raw: &str) -> Option<String> {
+    let clean = crate::pressure::untagged(raw).trim();
+    let v: serde_json::Value = serde_json::from_str(clean).ok()?;
+    if v.get("output").and_then(serde_json::Value::as_str)
+        == Some("delivered as a message at the next model boundary")
+    {
+        return None;
+    }
+    if let Some(id) = v.get("terminalId").and_then(serde_json::Value::as_str)
+        && v.get("ended").is_some()
+    {
+        return Some(id.to_owned());
+    }
+    if let Some(id) = v.get("userScriptId").and_then(serde_json::Value::as_str)
+        && matches!(
+            v.get("status").and_then(serde_json::Value::as_str),
+            Some("completed" | "failed" | "rejected" | "cancelled")
+        )
+    {
+        return Some(id.to_owned());
+    }
+    None
+}
+
+impl Journal {
+    pub(crate) fn user_queue_pending_deliveries(&self) -> Vec<UserQueueItem> {
+        let mut items: Vec<_> = self
+            .user_queue
+            .values()
+            .filter(|item| {
+                item.status.is_final() && !item.result_delivered && item.result.is_some()
+            })
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+        items
+    }
+    fn is_user_action_tool(&self, agent_id: &str, tool_name: &str) -> bool {
+        let base = tool_name.split('.').next().unwrap_or(tool_name);
+        if matches!(base, "terminal" | "user_script") {
+            return true;
+        }
+        self.skill_tool_names.get(agent_id).is_some_and(|sets| {
+            sets.values()
+                .any(|names| matches!(names.canonical(base), "terminal" | "user_script"))
+        })
+    }
+    pub(crate) fn user_action_already_delivered(&self, item_id: &str) -> bool {
+        if self
+            .user_inbox
+            .iter()
+            .any(|item| item.source_item_id == item_id)
+        {
+            return true;
+        }
+        let matches_job_mail = |text: &str| -> bool {
+            (text.starts_with("User terminal result for ")
+                || text.starts_with("User script result for ")
+                || text.starts_with("User action result for "))
+                && text
+                    .split_once("): ")
+                    .and_then(|(_, payload)| direct_final_user_action_id(payload))
+                    .is_some_and(|id| id == item_id)
+        };
+        if self.mailbox.values().any(|msgs| {
+            msgs.iter().any(|m| {
+                let body = m.strip_prefix("Message from jobs: ").unwrap_or(m);
+                matches_job_mail(body)
+            })
+        }) {
+            return true;
+        }
+        self.histories.iter().any(|(agent_id, events)| {
+            events.iter().any(|ev| match ev {
+                HistoryEvent::Message { from, text, .. } => {
+                    from == "jobs" && matches_job_mail(text)
+                }
+                HistoryEvent::ToolResult {
+                    name,
+                    output,
+                    is_error,
+                    ..
+                } if !is_error && self.is_user_action_tool(agent_id, name) => {
+                    direct_final_user_action_id(output).is_some_and(|id| id == item_id)
+                }
+                HistoryEvent::ScriptCall {
+                    call,
+                    result: Some(res),
+                    ..
+                } if !res.is_error && self.is_user_action_tool(agent_id, &call.name) => {
+                    direct_final_user_action_id(&res.output).is_some_and(|id| id == item_id)
+                }
+                _ => false,
+            })
+        })
+    }
+}
+
+impl Journal {
     pub(crate) fn loaded_skills(&self, agent: &str) -> BTreeSet<String> {
         self.loaded_skills.get(agent).cloned().unwrap_or_default()
     }
@@ -1900,6 +2039,23 @@ impl Journal {
             HistoryEvent::DecisionRecorded { record }
             | HistoryEvent::DecisionReviewed { record } => {
                 self.decisions.insert(record.id.clone(), record.clone());
+            }
+            HistoryEvent::UserQueueUpserted { item } => {
+                self.user_queue.insert(item.id.clone(), (**item).clone());
+            }
+            HistoryEvent::UserInboxAdded { item } => {
+                if !self
+                    .user_inbox
+                    .iter()
+                    .any(|existing| existing.id == item.id)
+                {
+                    self.user_inbox.push(item.clone());
+                }
+            }
+            HistoryEvent::UserInboxRead { id } => {
+                if let Some(item) = self.user_inbox.iter_mut().find(|i| i.id == *id) {
+                    item.read = true;
+                }
             }
             HistoryEvent::MediaDescribed { path, description } => {
                 self.descriptions.insert(path.clone(), description.clone());

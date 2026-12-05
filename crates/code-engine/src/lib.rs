@@ -1782,16 +1782,19 @@ async fn shutdown_tree(
 }
 impl Control {
     fn cancel_tree(&self, coordinator: &Mutex<Coordinator>) {
-        if let Some(turn) = &coordinator.lock().unwrap().active {
-            turn.barrier.revoke();
-            turn.cancel.cancel();
-        }
-        self.runtime.cancel_all();
+        // Mark terminal work closing BEFORE cancelling active turns/children so
+        // parked `await_terminal_result` tasks observe `work.closing == true` and
+        // preserve lasting queue items via quiet teardown.
         {
             let mut work = self.terminals.work.lock().unwrap();
             work.closing = true;
             work.cancel.cancel();
         }
+        if let Some(turn) = &coordinator.lock().unwrap().active {
+            turn.barrier.revoke();
+            turn.cancel.cancel();
+        }
+        self.runtime.cancel_all();
         self.title_work.lock().unwrap().cancel.cancel();
     }
 }
@@ -2202,11 +2205,29 @@ impl State {
             .iter()
             .any(tools::ToolDefinition::is_user_terminal)
     }
-    /// The user terminal is among this agent's native tools, usable or not.
+    /// This agent's frozen catalog includes `user_queue`, usable or not.
+    fn offers_user_queue(&self) -> bool {
+        self.available_definitions()
+            .iter()
+            .any(tools::ToolDefinition::is_user_queue)
+    }
+    /// This agent's frozen catalog includes `user_script`, usable or not.
+    fn offers_user_script(&self) -> bool {
+        self.available_definitions()
+            .iter()
+            .any(tools::ToolDefinition::is_user_script)
+    }
+    /// This agent's frozen catalog includes any user-action tool (`terminal`, `user_script`, `user_queue`).
+    fn offers_user_action(&self) -> bool {
+        self.available_definitions()
+            .iter()
+            .any(tools::ToolDefinition::is_user_action)
+    }
+    /// Any user-action tool is among this agent's native tools, usable or not.
     fn native_user_terminal(&self) -> bool {
         self.definitions()
             .iter()
-            .any(tools::ToolDefinition::is_user_terminal)
+            .any(tools::ToolDefinition::is_user_action)
     }
     /// Frozen allowed capabilities, including extensions omitted from native tools.
     fn available_definitions(&self) -> Vec<tools::ToolDefinition> {
@@ -2243,10 +2264,11 @@ impl State {
         self.hold_back_terminal(&mut native);
         native
     }
-    /// Tools frozen while unattended have the user terminal in their catalog only.
+    /// User actions stay available in unattended mode (non-blocking only) whenever the
+    /// interactive frontend opted in; without a frontend they are absent from the catalog.
     fn hold_back_terminal(&self, native: &mut Vec<tools::ToolDefinition>) {
-        if self.control.unattended() {
-            native.retain(|d| !d.is_user_terminal());
+        if !self.control.user_terminals_enabled() {
+            native.retain(|d| !d.is_user_action());
         }
     }
     fn definitions(&self) -> Vec<tools::ToolDefinition> {
@@ -2405,6 +2427,13 @@ impl State {
                     context: Box::new(context.clone()),
                 },
             )?;
+            self.control.commit(
+                &self.agent_id,
+                HistoryEvent::SettingNoticed {
+                    key: "terminal".into(),
+                    value: serde_json::json!(self.control.terminal_availability_notice()),
+                },
+            )?;
         }
         let observed = context.observe_sources(|path, bytes| {
             self.context_state
@@ -2466,12 +2495,9 @@ impl State {
         self.control.deliver_subscriptions(&self.agent_id)?;
         self.control.deliver_growth(&self.agent_id)?;
         self.freeze_context()?;
-        if self.native_user_terminal()
-            && !self.control.user_terminals_enabled()
-            && !self.control.unattended()
-        {
+        if self.native_user_terminal() && !self.control.user_terminals_enabled() {
             return Err(EngineError::bad(
-                "this frozen session requires an interactive terminal frontend; headless and ACP use require unattended mode or a new session",
+                "this frozen session includes user-action tools and requires an interactive terminal frontend; headless and ACP runs must start a new session",
             ));
         }
         let context = self.context_state.frozen.as_ref().unwrap();
@@ -3929,6 +3955,14 @@ async fn run(
                             is_error: result.is_error,
                         },
                     )?;
+                    if !result.is_error
+                        && matches!(
+                            state.tool_names().canonical(&call.name),
+                            "terminal" | "user_script"
+                        )
+                    {
+                        state.control.ack_blocking_tool_result(&result.output);
+                    }
                     let _ = tx.send(EngineEvent::ToolEnd {
                         details: result.details,
                         id: call.id,
@@ -4121,7 +4155,9 @@ fn execute_inner<'a>(
                     call.arguments["action"].as_str(),
                     Some("list" | "show" | "ask")
                 ));
-        let draft_allowed = draft_allowed || call.name == "decisions";
+        let is_queue_cancel =
+            call.name == "user_queue" && call.arguments["action"].as_str() == Some("cancel");
+        let draft_allowed = draft_allowed || call.name == "decisions" || is_queue_cancel;
         if drafting && !draft_allowed {
             return ToolOutput { details: Default::default(),output:"Goal drafting is read-only. Allowed: read, grep, glob, history, models, criteria draft changes, and script containing those functions.".into(),is_error:true,canonical_call:call};
         }
@@ -4132,6 +4168,7 @@ fn execute_inner<'a>(
             .is_some()
             && !(call.name == "criteria"
                 && matches!(call.arguments["action"].as_str(), Some("show" | "query")))
+            && !is_queue_cancel
         {
             return ToolOutput{ details: Default::default(),output:"Contract is roadblocked; stop and wait for the owner to pivot, stop or override.".into(),is_error:true,canonical_call:call};
         }
@@ -4189,6 +4226,7 @@ fn execute_inner<'a>(
         match call.name.as_str(){
             "release_asset" => state.release_asset(&call.arguments),
             "terminal" => user_terminal::execute(state, &call, &cancel).await,
+            "user_queue" => user_terminal::queue::execute_queue(state, &call, &cancel).await,
             "skill" => skill_commands::read(state, &call.arguments, &cancel, barrier.clone(), tx).await,
             "script" => script::execute(state, &call, &cancel, barrier.clone(), tx).await,
             "history"=>{
@@ -4233,6 +4271,7 @@ fn execute_inner<'a>(
                     | "skill"
                     | "question"
                     | "terminal"
+                    | "user_queue"
                     | "script"
                     | "web_search"
                     | "web_fetch"

@@ -145,6 +145,8 @@ pub enum StatusSeg {
     Pending,
     /// Open decisions: opens `/decisions`.
     Decisions,
+    /// Waiting queued user actions: opens `/queue`.
+    Queue,
     /// Terminals: shows or hides the sidebar.
     Terminals,
 }

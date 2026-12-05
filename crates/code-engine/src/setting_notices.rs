@@ -91,40 +91,57 @@ impl State {
         }
         self.deliver_terminal()
     }
-    /// The frozen catalog keeps the user terminal; say when its use changes.
+    /// The frozen catalog keeps user actions; say when blocking wait changes with mode.
     fn deliver_terminal(&self) -> Result<(), EngineError> {
         const KEY: &str = "terminal";
         // Tools not frozen yet, or not restored yet after a resume, come first.
-        if self.context_state.frozen.is_none() || !self.offers_user_terminal() {
+        if self.context_state.frozen.is_none() || !self.offers_user_action() {
             return Ok(());
         }
         let native = self.native_user_terminal();
         if !native && !self.has_tool("script") {
             return Ok(());
         }
-        let journal = self.control.journal.lock().unwrap();
-        // An agent told nothing knows the native tools it was given.
-        let known = journal
-            .setting_known(&self.agent_id, KEY)
-            .map_or(native, |known| known == true);
-        drop(journal);
-        let usable = self.control.user_terminal_allowed();
-        if usable == known {
+        let current = json!(self.control.terminal_availability_notice());
+        let known = {
+            let journal = self.control.journal.lock().unwrap();
+            crate::user_terminal::normalize_terminal_notice(
+                journal.setting_known(&self.agent_id, KEY),
+                native,
+            )
+        };
+        if current == known {
             return Ok(());
         }
-        let text = if usable && native {
-            "The user terminal tool is re-enabled: the session is no longer unattended.".into()
-        } else if usable {
-            self.tool_names().rewrite(
-                "The user terminal tool is available through script as `terminal(...)`; `tools.describe(name='terminal')` returns its schema.",
-            )
-        } else if self.control.unattended() {
-            "The user terminal tool is disabled: the session is now unattended. Calls to it will be refused.".into()
-        } else if native {
-            // The boundary refuses such a session.
-            return Ok(());
-        } else {
-            "The user terminal tool is disabled: there is no interactive terminal frontend. Calls to it will be refused.".into()
+        let (subject_cap, subject_low, verb_allow, verb_remain, verb_be) =
+            if self.offers_user_script() {
+                (
+                    "User terminal and user script tools",
+                    "user terminal and user script tools",
+                    "allow",
+                    "remain",
+                    "are",
+                )
+            } else {
+                ("User terminal", "user terminal", "allows", "remains", "is")
+            };
+        let text = match current.as_str() {
+            Some("full") if native => {
+                format!("{subject_cap} {verb_allow} blocking and non-blocking wait again: the session is no longer unattended.")
+            }
+            Some("full") => self.tool_names().rewrite(&format!(
+                "{subject_cap} {verb_be} available through script; `tools.describe(name='terminal')` returns the schema."
+            )),
+            Some("whenever_only") => {
+                format!("The session is now unattended: {subject_low} {verb_remain} available with wait: \"whenever\" only (blocking wait is refused). Queued items wait for the user.")
+            }
+            _ if native => {
+                // The boundary refuses such a session.
+                return Ok(());
+            }
+            _ => {
+                format!("{subject_cap} {verb_be} disabled: there is no interactive terminal frontend. Calls will be refused.")
+            }
         };
         self.control
             .commit(&self.agent_id, HistoryEvent::SystemReminder { text })?;
@@ -132,7 +149,7 @@ impl State {
             &self.agent_id,
             HistoryEvent::SettingNoticed {
                 key: KEY.into(),
-                value: json!(usable),
+                value: current,
             },
         )?;
         Ok(())

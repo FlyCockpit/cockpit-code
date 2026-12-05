@@ -497,6 +497,14 @@ pub enum UiEvent {
     Decision {
         open_count: usize,
     },
+    /// The user-action queue changed: waiting item count.
+    UserQueue {
+        waiting_count: usize,
+    },
+    /// The fallback session inbox changed: unread item count.
+    UserInbox {
+        unread_count: usize,
+    },
     /// Background model discovery finished: re-read the catalog.
     DiscoveryUpdated,
     /// An agent's criteria contract changed.

@@ -22,6 +22,10 @@ pub struct TerminalInfo {
     pub run_once: bool,
     pub exit_status: Option<i32>,
     pub shared_selection_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<crate::schema::UserActionReview>,
+    #[serde(default)]
+    pub changed_by_agent: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -75,6 +79,10 @@ pub(crate) struct Hub {
     pub user: Mutex<BTreeMap<String, std::sync::Arc<crate::user_terminal::UserTerminal>>>,
     pub enabled: std::sync::atomic::AtomicBool,
     pub work: Mutex<crate::TitleWork>,
+    pub queue_waiters:
+        Mutex<BTreeMap<String, tokio::sync::oneshot::Sender<Result<String, EngineError>>>>,
+    pub queue_cancels: Mutex<BTreeMap<String, tokio_util::sync::CancellationToken>>,
+    pub pending_resume_deliveries: Mutex<BTreeMap<String, Vec<String>>>,
 }
 impl Default for Hub {
     fn default() -> Self {
@@ -84,6 +92,9 @@ impl Default for Hub {
             user: Mutex::default(),
             enabled: std::sync::atomic::AtomicBool::new(false),
             work: Mutex::default(),
+            queue_waiters: Mutex::default(),
+            queue_cancels: Mutex::default(),
+            pending_resume_deliveries: Mutex::default(),
         }
     }
 }

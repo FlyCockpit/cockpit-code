@@ -1160,6 +1160,9 @@ async fn launch_child(
         };
         #[cfg(test)]
         control.mail_pause(&run_id, "published").await;
+        if !matches!(status.as_str(), "done" | "failed") {
+            control.fallback_pending_user_queue_deliveries(&run_id);
+        }
         control.resume_for_mail(None);
         if detached {
             let _ = control.message(

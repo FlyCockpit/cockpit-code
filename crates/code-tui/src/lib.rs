@@ -23,6 +23,7 @@ mod pager;
 mod paste;
 mod picker;
 mod questions;
+mod queueview;
 mod rows;
 mod termview;
 mod textbuf;

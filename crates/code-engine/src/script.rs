@@ -471,7 +471,14 @@ fn functions(defs: &[ToolDefinition], names: &crate::tool_names::Names) -> Vec<H
     for d in defs {
         if matches!(
             names.canonical(&d.name),
-            "criteria" | "history" | "jobs" | "models" | "scope" | "agents" | "decisions"
+            "criteria"
+                | "history"
+                | "jobs"
+                | "models"
+                | "scope"
+                | "agents"
+                | "decisions"
+                | "user_queue"
         ) && let Some(actions) = d.schema["properties"]["action"]["enum"].as_array()
         {
             for action in actions.iter().filter_map(Value::as_str) {
@@ -877,15 +884,21 @@ async fn run(
                 details.duration_ms =
                     Some(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
                 let record = |result: &Result<Value, String>, details| {
+                    let output = match result {
+                        Ok(Value::String(text)) => text.clone(),
+                        Ok(v) => v.to_string(),
+                        Err(e) => e.clone(),
+                    };
+                    let is_error = result.is_err();
                     emit(Some(ToolResultData {
-                        output: match result {
-                            Ok(Value::String(text)) => text.clone(),
-                            Ok(v) => v.to_string(),
-                            Err(e) => e.clone(),
-                        },
-                        is_error: result.is_err(),
+                        output: output.clone(),
+                        is_error,
                         details,
-                    }))
+                    }))?;
+                    if !is_error && matches!(names.canonical(base), "terminal" | "user_script") {
+                        state.control.ack_blocking_tool_result(&output);
+                    }
+                    Ok(())
                 };
                 if details.media.is_empty() {
                     record(&result, details)?;
@@ -914,6 +927,9 @@ async fn run(
 }
 /// Whether the root may call a canonical tool name while it drafts a goal.
 fn drafting_allows(name: &str) -> bool {
+    if name == "user_queue.cancel" {
+        return true;
+    }
     matches!(
         name.split('.').next().unwrap_or(name),
         "read"
@@ -1042,11 +1058,11 @@ async fn dispatch(
                 .authorize(&state.metadata_operation(call, None), cancel)
                 .await?;
             // As of this call: the mode and exclusive setting may have changed.
-            let terminal = state.control.user_terminal_allowed();
+            let terminal = state.control.user_terminals_enabled();
             let offline = state.blocks_network();
             let defs = defs
                 .iter()
-                .filter(|d| terminal || !d.is_user_terminal())
+                .filter(|d| terminal || !d.is_user_action())
                 .filter(|d| !offline || !tools::web::handles(names.canonical(&d.name)))
                 .collect::<Vec<_>>();
             if name == "tools.list" {
@@ -1163,7 +1179,7 @@ async fn dispatch(
             bail!("tool {name} is unavailable to this agent; use tools.search(query='...') for allowed capabilities, then tools.describe(name='...')");
         }
         if let Some(action) = action {
-            if !matches!(base, "jobs" | "models" | "criteria" | "history" | "scope" | "agents" | "decisions") {
+            if !matches!(base, "jobs" | "models" | "criteria" | "history" | "scope" | "agents" | "decisions" | "user_queue") {
                 bail!("unknown builtin method");
             }
             args["action"] = json!(action);
