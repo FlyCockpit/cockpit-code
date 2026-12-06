@@ -369,6 +369,7 @@ impl App {
             Overlay::Agents(v) => v.render(frame, area, &mut self.hits),
             Overlay::Decisions(v) => v.render(frame, area, &mut self.hits),
             Overlay::Queue(v) => v.render(frame, area, &mut self.hits),
+            Overlay::Heartbeats(v) => v.render(frame, area, &mut self.hits),
             Overlay::UserScript(v) => v.render(frame, area, &mut self.hits),
             Overlay::ScriptPrompt(v) => v.render(frame, area, &mut self.hits),
             Overlay::Ledger(v) => v.render(frame, area, &mut self.hits),
@@ -1277,6 +1278,18 @@ impl App {
                 Some(StatusSeg::Queue),
             );
         }
+        // Active heartbeats (click: /heartbeats).
+        if self.heartbeat_active > 0 {
+            push(&mut spans, sep.clone(), None);
+            push(
+                &mut spans,
+                Span::styled(
+                    format!("↻ {} hb", self.heartbeat_active),
+                    Style::default().fg(t.accent),
+                ),
+                Some(StatusSeg::Heartbeats),
+            );
+        }
         // Open decisions made on the user's behalf (click: /decisions).
         if self.decision_count > 0 {
             push(&mut spans, sep.clone(), None);
@@ -1405,6 +1418,8 @@ impl App {
                 4
             } else if segs.contains(&StatusSeg::Queue) {
                 8
+            } else if segs.contains(&StatusSeg::Heartbeats) {
+                6
             } else if segs.contains(&StatusSeg::Decisions) {
                 5
             } else if segs.contains(&StatusSeg::Git) {

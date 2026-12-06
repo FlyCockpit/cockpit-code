@@ -110,7 +110,12 @@ impl Control {
             .unknown_cost_calls
             .saturating_sub(run.baseline_unknown_cost_calls);
         run.active_seconds += self.goal_clock.lock().unwrap().take();
-        let envelope = {
+        let goal_finished = matches!(run.disposition.as_str(), "complete" | "cleared");
+        let (envelope, is_new_terminal, dropped_queue_mail) = {
+            // Preserve the standard queue -> journal lock ordering when terminating a goal
+            // so pending child heartbeat mail in `Control::queue` is invalidated atomically
+            // alongside `GoalState` commitment.
+            let mut q = goal_finished.then(|| self.queue.lock().unwrap());
             let mut j = self.journal.lock().unwrap();
             if let Some(current) = &j.header.goal {
                 if current.id == run.id && current.history.len() > run.history.len() {
@@ -132,17 +137,36 @@ impl Control {
                         .unwrap_or_else(|| run.contract.clone());
                 }
             }
-            j.append(
+            let is_new_terminal = goal_finished
+                && !j.header.goal.as_ref().is_some_and(|prev| {
+                    prev.id == run.id
+                        && prev.disposition == run.disposition
+                        && prev.history.len() == run.history.len()
+                });
+            let envelope = j.append(
                 "root",
                 HistoryEvent::GoalState {
                     state: Box::new(run.clone()),
                 },
-            )?
+            )?;
+            let dropped_queue_mail = if is_new_terminal {
+                q.as_deref_mut()
+                    .is_some_and(|queue| queue.drop_heartbeat_mail(None, None))
+            } else {
+                false
+            };
+            (envelope, is_new_terminal, dropped_queue_mail)
         };
         self.emit(EngineEvent::Committed { envelope });
         self.emit(EngineEvent::GoalUpdate {
             state: Box::new(run),
         });
+        if dropped_queue_mail {
+            self.queue_changed();
+        }
+        if is_new_terminal {
+            self.end_all_heartbeats("goal finished");
+        }
         self.changed.notify_waiters();
         Ok(())
     }

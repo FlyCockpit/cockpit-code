@@ -479,6 +479,7 @@ fn functions(defs: &[ToolDefinition], names: &crate::tool_names::Names) -> Vec<H
                 | "agents"
                 | "decisions"
                 | "user_queue"
+                | "heartbeat"
         ) && let Some(actions) = d.schema["properties"]["action"]["enum"].as_array()
         {
             for action in actions.iter().filter_map(Value::as_str) {
@@ -571,6 +572,7 @@ impl State {
             context_state: self.context_state.clone(),
             active_model: self.active_model.clone(),
             model_cache: self.model_cache.clone(),
+            heartbeat_epoch: self.heartbeat_epoch,
         }
     }
     /// Guidance for writes a script made outlives the script's error.
@@ -927,7 +929,10 @@ async fn run(
 }
 /// Whether the root may call a canonical tool name while it drafts a goal.
 fn drafting_allows(name: &str) -> bool {
-    if name == "user_queue.cancel" {
+    if matches!(
+        name,
+        "user_queue.cancel" | "heartbeat.list" | "heartbeat.stop"
+    ) {
         return true;
     }
     matches!(
@@ -1179,7 +1184,7 @@ async fn dispatch(
             bail!("tool {name} is unavailable to this agent; use tools.search(query='...') for allowed capabilities, then tools.describe(name='...')");
         }
         if let Some(action) = action {
-            if !matches!(base, "jobs" | "models" | "criteria" | "history" | "scope" | "agents" | "decisions" | "user_queue") {
+            if !matches!(base, "jobs" | "models" | "criteria" | "history" | "scope" | "agents" | "decisions" | "user_queue" | "heartbeat") {
                 bail!("unknown builtin method");
             }
             args["action"] = json!(action);
@@ -1210,6 +1215,7 @@ async fn dispatch(
                 | "agents"
                 | "decide"
                 | "decisions"
+                | "heartbeat"
                 | "release_asset"
         ) {
             state

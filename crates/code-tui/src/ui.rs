@@ -147,6 +147,8 @@ pub enum StatusSeg {
     Decisions,
     /// Waiting queued user actions: opens `/queue`.
     Queue,
+    /// Active heartbeats: opens `/heartbeats`.
+    Heartbeats,
     /// Terminals: shows or hides the sidebar.
     Terminals,
 }

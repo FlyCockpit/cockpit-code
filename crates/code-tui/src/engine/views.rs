@@ -501,6 +501,10 @@ pub enum UiEvent {
     UserQueue {
         waiting_count: usize,
     },
+    /// Active heartbeats changed: active heartbeat count.
+    Heartbeats {
+        active_count: usize,
+    },
     /// The fallback session inbox changed: unread item count.
     UserInbox {
         unread_count: usize,

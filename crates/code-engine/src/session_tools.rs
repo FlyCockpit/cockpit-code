@@ -38,6 +38,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
             json!({"questions":crate::questions::schema(),"wait":{"type":"string","enum":["blocking","whenever"]}}),
             json!(["questions"]),
         ),
+        crate::mail::heartbeat::definition(),
     ]
 }
 pub(crate) fn breadcrumb(agents: &BTreeMap<String, AgentRecord>, id: &str) -> String {

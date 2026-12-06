@@ -268,6 +268,7 @@ pub(super) fn translate(event: EngineEvent) -> Option<UiEvent> {
         EngineEvent::UserScriptPromptClosed { item_id, prompt_id } => {
             UiEvent::UserScriptPromptClosed { item_id, prompt_id }
         }
+        EngineEvent::HeartbeatChanged { active_count, .. } => UiEvent::Heartbeats { active_count },
         EngineEvent::GuidanceSelected { selection } => UiEvent::Guidance(guidance_sel(selection)),
         EngineEvent::SkillSuggested { suggestion } => UiEvent::SkillSuggestion(suggestion),
         EngineEvent::SubscriptionNotice {
@@ -545,6 +546,7 @@ pub(super) fn translate(event: EngineEvent) -> Option<UiEvent> {
                     | EngineEvent::UserInboxChanged { .. }
                     | EngineEvent::UserScriptPrompt { .. }
                     | EngineEvent::UserScriptPromptClosed { .. }
+                    | EngineEvent::HeartbeatChanged { .. }
             ) =>
         {
             return translate(*event);

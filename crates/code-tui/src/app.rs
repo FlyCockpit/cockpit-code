@@ -87,6 +87,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "queued user terminals and scripts: review warnings, open, edit, reject, inbox",
     ),
     (
+        "heartbeats",
+        "scheduled agent check-ins: inspect status, cancel",
+    ),
+    (
         "subagents",
         "tree or flat subagents for this session (before the first message)",
     ),
@@ -280,6 +284,8 @@ enum Overlay {
     Decisions(Box<crate::decisionsview::DecisionsView>),
     /// `/queue`.
     Queue(Box<crate::queueview::QueueView>),
+    /// `/heartbeats`.
+    Heartbeats(Box<crate::heartbeatview::HeartbeatView>),
     /// Review/edit/run view for a queued `user_script`.
     UserScript(Box<crate::scriptview::ScriptView>),
     /// Interactive prompt modal from a running `user_script`.
@@ -480,6 +486,8 @@ pub struct App {
     /// Waiting queued user actions and unread inbox items (status bar).
     queue_waiting: usize,
     inbox_unread: usize,
+    /// Active heartbeats (status bar).
+    heartbeat_active: usize,
     /// Root mail held by a user cancel.
     mail_held: bool,
     /// Finished `agents ask` / `stop` calls.
@@ -640,6 +648,7 @@ impl App {
             decision_count: 0,
             queue_waiting: 0,
             inbox_unread: 0,
+            heartbeat_active: 0,
             mail_held: false,
             agent_done: std::sync::mpsc::channel(),
             terms: Terms::default(),
@@ -1295,6 +1304,7 @@ impl App {
         self.decision_count = self.engine.decision_open_count();
         self.queue_waiting = self.engine.waiting_user_queue_count();
         self.inbox_unread = self.engine.unread_user_inbox_count();
+        self.heartbeat_active = self.engine.active_heartbeat_count();
         self.overlay_back = None;
         self.script_prompts.clear();
         self.pending_script_edits.clear();
@@ -2257,6 +2267,10 @@ impl App {
                 self.inbox_unread = unread_count;
                 self.refresh_panels();
             }
+            UiEvent::Heartbeats { active_count } => {
+                self.heartbeat_active = active_count;
+                self.refresh_panels();
+            }
             UiEvent::UserScriptPrompt(request) => {
                 self.enqueue_script_prompt(request);
             }
@@ -2279,9 +2293,10 @@ impl App {
             }
             UiEvent::GoalUpdate => {
                 // Events can trail the state (one per save); announce the
-                // engine's current state once per change.
+                // engine's current state once per change and refresh panels/status pills.
                 self.refresh_goal();
                 self.announce_goal();
+                self.refresh_panels();
             }
             ev @ (UiEvent::GoalDraft(_)
             | UiEvent::ProposalRequest { .. }
@@ -2983,6 +2998,7 @@ impl App {
                     | Overlay::Agents(_)
                     | Overlay::Decisions(_)
                     | Overlay::Queue(_)
+                    | Overlay::Heartbeats(_)
                     | Overlay::Ledger(_)
                     | Overlay::Menu(_) => {}
                     Overlay::None => {
@@ -3435,6 +3451,10 @@ impl App {
             Overlay::Queue(v) => {
                 let action = v.handle_key(key);
                 return self.queue_action(action);
+            }
+            Overlay::Heartbeats(v) => {
+                let action = v.handle_key(key);
+                return self.heartbeat_action(action);
             }
             Overlay::UserScript(v) => {
                 let action = v.handle_key(key);
@@ -4240,6 +4260,7 @@ impl App {
             "agents" => self.open_agents(None),
             "decisions" => self.open_decisions(),
             "queue" => self.open_queue(),
+            "heartbeats" | "heartbeat" => self.open_heartbeats(),
             "ledger" => self.open_ledger(),
             "subagents" => self.subagents_command(arg.trim()),
             "jobs" => self.open_jobs(None),
@@ -5320,13 +5341,15 @@ While a child's transcript is open, the composer sends it a steering message (de
 
 **Attention**: when an approval, question, proposal, roadblock or trust prompt starts waiting, or a turn finishes, the terminal bell rings (tmux flags the window) and the window title gets a `●` marker until you come back; `attention: desktop` in config.json also sends an OSC 9 / OSC 777 desktop notification, `attention: off` disables it.
 
-**Commands** `/model` `/effort` `/permissions` `/compact [focus]` (queued while a turn runs, before any queued message; again replaces the focus; `/compact cancel` drops it) `/resume` (`/session`, `/sessions`) `/fork` `/new` `/rename <title>` `/goal [text|pause|resume|edit|clear|status]` `/criteria` `/agents` `/decisions` `/subagents [tree|flat]` `/jobs` `/terminal` `/mcp` `/answer` `/btw [question]` `/diff [staged|turn]` `/guidance` `/prune` `/cost` `/usage` `/copy` `/mouse` `/vim` `/exclusive [model|off]` `/help` `/quit` (`/exit`)
+**Commands** `/model` `/effort` `/permissions` `/compact [focus]` (queued while a turn runs, before any queued message; again replaces the focus; `/compact cancel` drops it) `/resume` (`/session`, `/sessions`) `/fork` `/new` `/rename <title>` `/goal [text|pause|resume|edit|clear|status]` `/criteria` `/agents` `/decisions` `/queue` `/heartbeats` `/ledger` `/subagents [tree|flat]` `/jobs` `/terminal` `/mcp` `/answer` `/btw [question]` `/diff [staged|turn]` `/guidance` `/prune` `/cost` `/usage` `/copy` `/mouse` `/vim` `/exclusive [model|off]` `/help` `/quit` (`/exit`)
 
 **Scopes**: a child given `scope` dirs writes only there; a write outside asks the owner. Requests show as `⇄ scope request` rows (click for the diff); the owner answers apply/reject/grant, or escalates with a reason; only then a dialog offers apply · reject with a reason · grant scope (esc puts it off, `/answer` reopens it). Watched-path changes show as `✎` rows (who changed what; click for the diffs). The agent strip shows a viewed child's scope and watched paths.
 
 **Agents**: `/agents` is the whole tree: filter by state, context, subtree and model (click the chips or 1–4), `/` searches titles, briefs and reports; ⏎ opens a transcript, `a` asks a child for its status (a read-only fork answers, the child is not interrupted), `f` finalizes a branch bottom-up (each agent writes a last report with tools disabled), `s` stops it. The strip offers the same for the viewed child. Rows show partial reports (`◐`, replaced in place), new descendants (`↳`), finalize progress (`◇`) and stops (`■`). When children report to an idle root, a `↻ children reported` row explains why a turn started; after esc, results wait (status bar) until you send a message. `/subagents` picks tree or flat (one layer) before the first message; the mode shows in the session header.
 
-**Terminals**: when an agent asks you to do something in a terminal (enter a password, log in), the sidebar opens on the right (at 100+ columns beside the chat, drag its left edge to resize; narrower it covers the chat above the composer) and the bell rings. The header shows who asked, the prompt, the proposed command (typed, not run; if it is run-once, Enter runs it and the shell then exits), the cwd and the sharing mode: **status only** (the agent gets your note, Worked or Didn't work if you choose it, and how it ended: the shell's exit status or that you closed it, each command's exit status and whether it was the proposed one, and whether you submitted the proposed command unedited) or **output shared on close** (the last 64 KiB). You can always make it more private, or select rows (drag, or `s` then ↑↓) and stage just that excerpt. Nothing is sent before you close it; keystrokes and command text are never recorded, and the screen is discarded on close. The terminal takes keys only after ctrl+] or a click (it takes focus by itself only when you are idle, never mid-typing). Selection there never copies to the clipboard. Tty jobs agents start (`shell tty:true`) show as red **agent-visible output** tabs you can watch and type into. `/terminal` shows or hides the sidebar.
+**Terminals & User Scripts (`/queue`)**: agents can queue terminal commands (`terminal`) and Monty scripts (`user_script`) for you to review, edit and run (available in manual/auto/yolo blocking or non-blocking, and in unattended non-blocking only; never offered in ACP or headless `-p`). Every queued action is reviewed by the safety model (`runner: user`) as a warning that never blocks; editing triggers a fresh review, and agent edits before you open an item are marked `[changed by the agent]`. Queued items persist per session across restarts: acting later resumes the asking agent (or falls back to its parent or the session inbox). Inside a `user_script`, `user.secret` / `user.text` / `user.confirm` / `user.choose` prompt you interactively; secret values stay sealed in opaque handles, substitute only inside the host at tool dispatch, and are redacted as `[secret]` across journals, transcripts, events, logs, ACP views, errors and shared output (known gap: a tool or MCP server can still store or misuse a secret itself). For `terminal`, the sidebar opens on the right (at 100+ columns beside the chat, drag its left edge to resize; narrower it covers the chat above the composer) and the bell rings. The header shows who asked, the prompt, the proposed command (typed, not run; if it is run-once, Enter runs it and the shell then exits), the cwd, the safety review banner, and the sharing mode: **status only** or **output shared on close** (the last 64 KiB). You can always make sharing more private, or select rows (drag, or `s` then ↑↓) and stage just that excerpt. Nothing is sent before you close it; keystrokes and command text are never recorded, and the screen is discarded on close. The terminal takes keys only after ctrl+] or a click (it takes focus by itself only when you are idle, never mid-typing). Selection there never copies to the clipboard. Tty jobs agents start (`shell tty:true`) show as red **agent-visible output** tabs you can watch and type into. `/terminal` shows or hides the sidebar; `/queue` lists waiting/all queued actions and the session inbox.
+
+**Heartbeats (`/heartbeats`)**: agents in any mode can schedule bounded recurring or one-shot check-ins (`heartbeat`, minimum 5-minute interval, required time limit, optional count such as `count: 1`). Each check-in arrives as a new turn with a short status summary (queued items, jobs, changed files). Heartbeats end with the session or when a `/goal` finishes or clears. `/heartbeats` (or the status bar badge) lists them and lets you cancel any active heartbeat with `x`.
 
 **Decisions**: choices agents made for you (scope answers, proposal and roadblock resolutions, safety verdicts, fallbacks, stops, `decide` calls) go to `/decisions`: keep closes one, change steers the deciding agent, discuss opens a private side chat. The status bar shows the open count.
 

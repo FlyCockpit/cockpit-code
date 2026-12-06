@@ -100,6 +100,10 @@ impl App {
                     let action = v.click_act(a);
                     self.queue_action(action);
                 }
+                Overlay::Heartbeats(v) => {
+                    let action = v.click_act(a);
+                    self.heartbeat_action(action);
+                }
                 Overlay::UserScript(v) => {
                     let action = v.click_act(a);
                     self.script_action(action);
@@ -153,6 +157,7 @@ impl App {
             Overlay::Agents(v) => v.wheel(delta),
             Overlay::Decisions(v) => v.wheel(delta),
             Overlay::Queue(v) => v.wheel(delta),
+            Overlay::Heartbeats(v) => v.wheel(delta),
             Overlay::UserScript(v) => v.wheel(delta),
             // Menus are short and never scroll; the wheel leaves the
             // highlighted item alone.
@@ -206,6 +211,7 @@ impl App {
             }
             Overlay::Decisions(v) => v.click(i),
             Overlay::Queue(v) => v.click(i),
+            Overlay::Heartbeats(v) => v.click(i),
             Overlay::ScriptPrompt(v) => v.click(i),
             Overlay::Criteria(v) => v.click(i),
             Overlay::Contract(ed, _) => ed.click(i),
@@ -479,6 +485,7 @@ impl App {
                 StatusSeg::Agents => self.open_agents(None),
                 StatusSeg::Decisions => self.open_decisions(),
                 StatusSeg::Queue => self.open_queue(),
+                StatusSeg::Heartbeats => self.open_heartbeats(),
                 StatusSeg::Jobs => self.open_jobs(None),
                 StatusSeg::Git => self.command("diff", ""),
                 StatusSeg::Pending => self.command("answer", ""),
@@ -593,6 +600,7 @@ impl App {
                 | Overlay::ForkChat(_)
                 | Overlay::Ledger(_)
                 | Overlay::Queue(_)
+                | Overlay::Heartbeats(_)
                 | Overlay::UserScript(_)
                 | Overlay::ScriptPrompt(_)
                 | Overlay::None => {}

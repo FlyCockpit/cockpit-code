@@ -149,10 +149,11 @@ The separate native tier setting is `"tools":{"profile":"full"}` or `"core"`
 in config.json. Provider/model `tools` objects may mix `profile` with canonical
 tool overrides, for example `"tools":{"profile":"core","grep":{"name":"find_text"},"lsp":{"enabled":false}}`.
 Profile precedence is model, provider, global; the default remains `full`.
-Core exposes 19 root tools (read, write, edit, shell, grep, glob, code, script, history,
-question, answer, escalate, message, task, agents, jobs, scope, criteria, skill).
+Core exposes 20 root tools (read, write, edit, shell, grep, glob, code, script, history,
+question, heartbeat, answer, escalate, message, task, agents, jobs, scope, criteria, skill;
+plus terminal, user_script and user_queue when an interactive frontend opts in).
 Tree children add report/compact; flat children drop task/agents/message/answer/
-escalate and retain compact (15 tools). Disabled tools reduce those counts.
+escalate and retain compact (16 tools before user-action tools). Disabled tools reduce those counts.
 Code intelligence, models, ledger, web and eligible media remain
 callable through Monty: `print(tools.search(query='lsp'))`, then
 `print(tools.describe(name='lsp'))` and call the described keyword function.
@@ -199,4 +200,4 @@ Discovery accepts `tools.list()` (name and one-line summary of every callable to
 
 ### Interactive engine tools
 
-`shell` adds tty (boolean), yieldMs (0–600000 integer, default 15000, tty default 1000), timeout_secs (1–600 integer, a hard kill limit that also applies to background jobs; default none, 120 in a script that waits), shell (an installed sh, bash, zsh, fish, dash or ksh; default bash, else sh) and cwd (string relative to agent cwd). jobs adds action input with jobId/chars; input is permission-gated as a mutation, including empty polls. These are tool arguments, not global config keys. `terminal` is a tool configurable via `tools.terminal` (rename, description, enabled), eligible only with an explicitly capable interactive frontend, never in headless/ACP, and refused while the session is unattended. `{"terminal":{"enabled":false}}` in `tools.json` disables it in new sessions. There is no config override for frontend capability, private sharing limits, or the script store cap. Monty store/load are reserved names for new tool renames; state is per agent, memory-only, ≤1 MiB/1024 keys and cleared at agent end/restart. Frozen native/catalog schemas and descriptions stay unchanged in existing sessions.
+`shell` adds tty (boolean), yieldMs (0–600000 integer, default 15000, tty default 1000), timeout_secs (1–600 integer, a hard kill limit that also applies to background jobs; default none, 120 in a script that waits), shell (an installed sh, bash, zsh, fish, dash or ksh; default bash, else sh) and cwd (string relative to agent cwd). `jobs` adds action `input` with `jobId`/`chars`; input is permission-gated as a mutation, including empty polls. These are tool arguments, not global config keys. `terminal`, `user_script` and `user_queue` are configurable via `tools.<name>` (rename, description, enabled), eligible only with an explicitly capable interactive frontend, never in headless/ACP, and non-blocking (`wait: "whenever"`) only while unattended. Every queued `terminal` and `user_script` action is reviewed by the safety model (`runner: "user"`, warn-only); `user_script` supports `user.secret/text/confirm/choose/format_secret` with opaque sealed secret handles substituted only in the host and redacted everywhere (known gap: a tool or MCP server can still store or misuse a secret itself). `heartbeat` is available in every mode (minimum 300s interval, bounded `maxDurationSecs`, optional `count`, max 4 active per agent / 16 per session, ends with the session or goal completion/clear). There is no config override for frontend capability, private sharing limits, secret sealing, heartbeat floors/caps, or the script store cap. Monty `store`/`load` are reserved names for new tool renames; state is per agent, memory-only, ≤1 MiB/1024 keys and cleared at agent end/restart. Frozen native/catalog schemas and descriptions stay unchanged in existing sessions.

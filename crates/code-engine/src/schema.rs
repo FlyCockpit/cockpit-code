@@ -376,6 +376,9 @@ pub enum HistoryEvent {
     UserInboxRead {
         id: String,
     },
+    HeartbeatUpserted {
+        heartbeat: Box<HeartbeatRecord>,
+    },
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -774,7 +777,8 @@ pub fn reduce(history: &mut Vec<HistoryEvent>, event: &HistoryEvent) {
         | HistoryEvent::ApprovalLedger { .. }
         | HistoryEvent::UserQueueUpserted { .. }
         | HistoryEvent::UserInboxAdded { .. }
-        | HistoryEvent::UserInboxRead { .. } => {}
+        | HistoryEvent::UserInboxRead { .. }
+        | HistoryEvent::HeartbeatUpserted { .. } => {}
         HistoryEvent::ThinkingUpdate {
             assistant,
             call_id,
@@ -867,6 +871,10 @@ pub enum EngineEvent {
     UserScriptPromptClosed {
         item_id: String,
         prompt_id: String,
+    },
+    HeartbeatChanged {
+        heartbeat: Box<HeartbeatRecord>,
+        active_count: usize,
     },
     DecisionUpdated {
         record: Box<crate::DecisionRecord>,
@@ -1333,6 +1341,46 @@ impl SessionTotals {
             self.cost_display()
         )
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeartbeatStatus {
+    Active,
+    Completed,
+    Expired,
+    Stopped,
+    Cancelled,
+    Ended,
+}
+
+impl HeartbeatStatus {
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Active)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeartbeatRecord {
+    pub id: String,
+    pub agent_id: String,
+    pub breadcrumb: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    pub interval_secs: u64,
+    pub max_duration_secs: u64,
+    #[serde(default)]
+    pub max_count: Option<u64>,
+    pub fired_count: u64,
+    pub status: HeartbeatStatus,
+    pub created_at: String,
+    pub expires_at: String,
+    pub next_fire_at: String,
+    pub last_check_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub end_reason: Option<String>,
 }
 
 #[cfg(test)]

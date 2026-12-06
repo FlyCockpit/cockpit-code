@@ -18,7 +18,11 @@ impl Control {
                 "agents finalize is unavailable in flat mode",
             ));
         }
-        let (target, ids, envelope) = {
+        let (target, ids, all_subtree_ids, envelope, dropped_mail) = {
+            // Hold queue -> journal across AgentFinalizeRequested so queued child
+            // heartbeat check-ins are dropped atomically alongside in-memory terminal
+            // intent (installed by Journal::metadata) before finalization is observable.
+            let mut q = self.queue.lock().unwrap();
             let mut j = self.journal.lock().unwrap();
             let target = j.resolve_agent_id(target)?;
             if !crate::agents::descendant(&j, caller, &target) {
@@ -40,12 +44,15 @@ impl Control {
                     "target is already terminal; inspect it with agents show",
                 ));
             }
-            let mut ids = j
+            let all_subtree_ids = j
                 .agents
                 .keys()
-                .filter(|id| {
-                    (**id == target || crate::agents::descendant(&j, &target, id)) && active(&j, id)
-                })
+                .filter(|id| **id == target || crate::agents::descendant(&j, &target, id))
+                .cloned()
+                .collect::<Vec<_>>();
+            let mut ids = all_subtree_ids
+                .iter()
+                .filter(|id| active(&j, id))
                 .cloned()
                 .collect::<Vec<_>>();
             ids.sort_by_key(|id| std::cmp::Reverse((j.depth(id), j.agents[id].created_at.clone())));
@@ -56,8 +63,18 @@ impl Control {
                     agents: ids.clone(),
                 },
             )?;
-            (target, ids, envelope)
+            let mut dropped_mail = false;
+            for id in &all_subtree_ids {
+                dropped_mail |= q.drop_heartbeat_mail(Some(id), None);
+            }
+            (target, ids, all_subtree_ids, envelope, dropped_mail)
         };
+        if dropped_mail {
+            self.queue_changed();
+        }
+        for id in &all_subtree_ids {
+            self.end_agent_heartbeats(id, HeartbeatStatus::Ended, "agent finalizing");
+        }
         self.emit(EngineEvent::Committed {
             envelope: envelope.clone(),
         });

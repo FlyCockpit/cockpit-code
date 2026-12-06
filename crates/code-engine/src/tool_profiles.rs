@@ -90,6 +90,7 @@ pub(crate) fn native(
                         | "terminal"
                         | "user_script"
                         | "user_queue"
+                        | "heartbeat"
                         | "answer"
                         | "escalate"
                         | "message"

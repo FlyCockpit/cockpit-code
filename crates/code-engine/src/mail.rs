@@ -1,4 +1,7 @@
 //! Root mailbox delivery, independent of the frontend's turn receiver.
+pub(crate) mod heartbeat;
+#[cfg(test)]
+mod heartbeat_tests;
 use crate::{Action, Control, Session, schema::EngineError};
 use std::sync::{Arc, atomic::Ordering};
 use tokio::time::{Duration, sleep};
@@ -6,14 +9,33 @@ use tokio::time::{Duration, sleep};
 impl Control {
     pub(crate) fn set_mail_taken(&self, taken: bool) {
         self.root_mail_taken.store(taken, Ordering::Release);
+        if !taken {
+            self.root_heartbeat_mail_taken.lock().unwrap().clear();
+        }
     }
     pub(crate) fn root_mail_pending(&self) -> bool {
-        self.journal
-            .lock()
-            .unwrap()
-            .mailbox
-            .get("root")
-            .is_some_and(|mail| mail.iter().any(|text| wants_turn(text)))
+        let has_mailbox_or_hb = {
+            let j = self.journal.lock().unwrap();
+            let mailbox_pending = j
+                .mailbox
+                .get("root")
+                .is_some_and(|mail| mail.iter().any(|text| wants_turn(text)));
+            let mut hb_taken = self.root_heartbeat_mail_taken.lock().unwrap();
+            hb_taken.retain(|(hb_id, goal_gen)| {
+                *goal_gen == j.goal_generation()
+                    && !j.has_pending_heartbeat_end(hb_id)
+                    && j.heartbeat(hb_id).is_some_and(|h| {
+                        !matches!(
+                            h.status,
+                            crate::schema::HeartbeatStatus::Stopped
+                                | crate::schema::HeartbeatStatus::Cancelled
+                                | crate::schema::HeartbeatStatus::Ended
+                        )
+                    })
+            });
+            mailbox_pending || !hb_taken.is_empty()
+        };
+        has_mailbox_or_hb
             || self.root_mail_taken.load(Ordering::Acquire)
             || self.scope_service_needed("root")
     }
@@ -94,6 +116,7 @@ impl Session {
                     && !self.control.mail_pending()
                     && !self.control.runtime.has_unfinished()
                     && !self.has_pending_mail()
+                    && self.active_heartbeat_count() == 0
                     && !waiting)
             {
                 return Ok(());

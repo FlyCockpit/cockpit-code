@@ -7,6 +7,7 @@ use crate::agentsview::{AgentRow, AgentsAction, AgentsView};
 use crate::decisionsview::{DecisionsAction, DecisionsView};
 use crate::dialog::{Body, Dialog, DialogOption};
 use crate::engine::{AgentDone, Review, agent_filters};
+use crate::heartbeatview::{HeartbeatAction, HeartbeatView};
 use crate::queueview::{QueueAction, QueueView};
 use crate::scriptview::{PromptAction, ScriptAction, ScriptView};
 use crate::transcript::{Card, CardPart, Level, Tone};
@@ -254,6 +255,7 @@ impl App {
             ),
             Overlay::Decisions(d) => d.set(self.engine.decisions(), self.decision_labels()),
             Overlay::Queue(q) => q.set(self.engine.user_queue(), self.engine.user_inbox()),
+            Overlay::Heartbeats(h) => h.set(self.engine.heartbeats()),
             Overlay::UserScript(v) => {
                 if let Some(updated) = self
                     .engine
@@ -273,6 +275,7 @@ impl App {
         self.decision_count = self.engine.decision_open_count();
         self.queue_waiting = self.engine.waiting_user_queue_count();
         self.inbox_unread = self.engine.unread_user_inbox_count();
+        self.heartbeat_active = self.engine.active_heartbeat_count();
     }
 
     pub(super) fn agents_action(&mut self, action: AgentsAction) {
@@ -565,6 +568,25 @@ impl App {
     pub(super) fn open_queue(&mut self) {
         let v = QueueView::new(self.engine.user_queue(), self.engine.user_inbox());
         self.overlay = Overlay::Queue(Box::new(v));
+    }
+
+    pub(super) fn open_heartbeats(&mut self) {
+        let v = HeartbeatView::new(self.engine.heartbeats());
+        self.overlay = Overlay::Heartbeats(Box::new(v));
+    }
+
+    pub(super) fn heartbeat_action(&mut self, action: HeartbeatAction) {
+        match action {
+            HeartbeatAction::None => {}
+            HeartbeatAction::Close => self.overlay = Overlay::None,
+            HeartbeatAction::Cancel(id) => match self.engine.cancel_heartbeat(&id) {
+                Ok(_) => {
+                    self.hint("heartbeat cancelled");
+                    self.refresh_panels();
+                }
+                Err(e) => self.hint(e),
+            },
+        }
     }
 
     pub(super) fn queue_action(&mut self, action: QueueAction) {

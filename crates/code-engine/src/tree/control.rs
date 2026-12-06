@@ -61,6 +61,9 @@ impl Control {
             "Stopped by {caller}: {reason}\nPartial progress:\n{}",
             crate::progress::facts(self, &target)
         );
+        for id in &ids {
+            self.end_agent_heartbeats(id, HeartbeatStatus::Stopped, "agent stopped");
+        }
         self.commit(
             caller,
             HistoryEvent::AgentStopped {
@@ -139,6 +142,18 @@ impl Control {
             question_id: question_id.map(str::to_owned),
         });
         self.scope_owner_ended(id, &status)?;
+        if id != "root" {
+            match status.as_str() {
+                "killed" => self.end_agent_heartbeats(id, HeartbeatStatus::Stopped, "agent killed"),
+                "stopped" => {
+                    self.end_agent_heartbeats(id, HeartbeatStatus::Stopped, "agent stopped")
+                }
+                "roadblocked" => {
+                    self.end_agent_heartbeats(id, HeartbeatStatus::Ended, "agent roadblocked")
+                }
+                _ => {}
+            }
+        }
         self.changed.notify_waiters();
         Ok(status)
     }

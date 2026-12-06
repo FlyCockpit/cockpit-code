@@ -13,6 +13,7 @@ mod diffview;
 mod engine;
 mod forkchat;
 mod git;
+mod heartbeatview;
 mod highlight;
 mod ledgerview;
 mod links;

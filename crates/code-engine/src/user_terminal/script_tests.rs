@@ -1344,7 +1344,7 @@ except Exception as e:
     errors["skill"] = str(e)
 
 # Agent-channel mutation tools must be refused inside user_script
-for forbidden in ["decide", "message", "criteria", "question", "report", "user_queue"]:
+for forbidden in ["decide", "message", "criteria", "question", "report", "user_queue", "heartbeat"]:
     errors[f"forbid_{forbidden}"] = not any(t["name"] == forbidden for t in tools.list())
 
 # Derived format_secret must NOT poison redaction needles with attacker-controlled text
@@ -1420,6 +1420,7 @@ res = shell(command=user.format_secret("printf '%s|%s' {} {}", both, s2))
         "question",
         "report",
         "user_queue",
+        "heartbeat",
     ] {
         assert_eq!(
             errs[format!("forbid_{forbidden}")],

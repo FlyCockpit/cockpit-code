@@ -544,6 +544,7 @@ pub(crate) async fn after_scope_apply(
             model_cache: Arc::default(),
             guidance_turn: control.guidance_turn(&request.requester),
             guidance_notices: Arc::default(),
+            heartbeat_epoch: control.heartbeat_epoch(),
         })
     })();
     match setup {

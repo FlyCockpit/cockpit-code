@@ -43,6 +43,9 @@ struct Entry {
     /// Structured source item ID for user-action results so drop/ack never rely on
     /// substring matching against arbitrary text.
     source_item_id: Option<String>,
+    /// Structured `(heartbeat_id, goal_generation)` for queued heartbeat check-ins so
+    /// delivery can validate generation and heartbeat lifecycle under the journal lock.
+    heartbeat_meta: Option<(String, u64)>,
 }
 // Session owns state access; Control only schedules this launch capability.
 type MailContinuation = Arc<
@@ -99,6 +102,7 @@ impl Queue {
             since: Instant::now(),
             mail_from: None,
             source_item_id: None,
+            heartbeat_meta: None,
         });
         id
     }
@@ -124,6 +128,32 @@ impl Queue {
             since: Instant::now(),
             mail_from: Some(from.into()),
             source_item_id,
+            heartbeat_meta: None,
+        });
+        id
+    }
+    /// Enqueue a heartbeat check-in with structured `(heartbeat_id, goal_generation)` metadata.
+    pub(crate) fn push_heartbeat_mail(
+        &mut self,
+        agent: &str,
+        text: String,
+        heartbeat_id: String,
+        goal_generation: u64,
+    ) -> u64 {
+        self.next += 1;
+        let id = self.next;
+        self.entries.push(Entry {
+            message: QueuedMessage {
+                id,
+                agent: agent.into(),
+                text,
+                attachments: vec![],
+                class: QueueClass::NextTurn,
+            },
+            since: Instant::now(),
+            mail_from: Some("jobs".into()),
+            source_item_id: None,
+            heartbeat_meta: Some((heartbeat_id, goal_generation)),
         });
         id
     }
@@ -282,6 +312,27 @@ impl Queue {
                 && (next_turn || e.mail_from.is_some() || e.message.class != QueueClass::NextTurn)
         })
     }
+    pub(crate) fn has_heartbeat_mail(&self, agent: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.message.agent == agent && e.heartbeat_meta.is_some())
+    }
+    pub(crate) fn drop_heartbeat_mail(&mut self, agent: Option<&str>, hb_id: Option<&str>) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|e| {
+            if agent.is_some_and(|a| e.message.agent != a) {
+                return true;
+            }
+            let Some((entry_hb_id, _)) = &e.heartbeat_meta else {
+                return true;
+            };
+            match hb_id {
+                None => false,
+                Some(id) => entry_hb_id != id,
+            }
+        });
+        self.entries.len() != before
+    }
     fn has_interrupt(&self, agent: &str) -> bool {
         self.entries
             .iter()
@@ -302,8 +353,13 @@ impl Queue {
         next_turn: bool,
         mail_start: bool,
         prepare: impl FnOnce() -> Result<(), EngineError>,
-        mut commit: impl FnMut(&QueuedMessage, Option<&str>, Option<&str>) -> Result<(), EngineError>,
-    ) -> (usize, usize, Result<bool, EngineError>) {
+        mut commit: impl FnMut(
+            &QueuedMessage,
+            Option<&str>,
+            Option<&str>,
+            Option<(&str, u64)>,
+        ) -> Result<bool, EngineError>,
+    ) -> (usize, usize, usize, Result<bool, EngineError>) {
         let total = self
             .entries
             .iter()
@@ -315,6 +371,7 @@ impl Queue {
             })
             .count();
         let mut delivered = 0;
+        let mut dropped_stale = 0;
         let mut index = 0;
         let result = (|| {
             prepare()?;
@@ -322,6 +379,10 @@ impl Queue {
                 let m = &self.entries[index].message;
                 let mail_from = self.entries[index].mail_from.as_deref();
                 let source_item_id = self.entries[index].source_item_id.as_deref();
+                let heartbeat_meta = self.entries[index]
+                    .heartbeat_meta
+                    .as_ref()
+                    .map(|(id, generation)| (id.as_str(), *generation));
                 if m.agent != agent
                     || (!next_turn && mail_from.is_none() && m.class == QueueClass::NextTurn)
                 {
@@ -346,9 +407,13 @@ impl Queue {
                         *left -= 1;
                     }
                 }
-                commit(m, mail_from, source_item_id)?;
+                let committed = commit(m, mail_from, source_item_id, heartbeat_meta)?;
                 self.entries.remove(index);
-                delivered += 1;
+                if committed {
+                    delivered += 1;
+                } else {
+                    dropped_stale += 1;
+                }
             }
             Ok(delivered > 0)
         })();
@@ -358,7 +423,7 @@ impl Queue {
         {
             self.refuse_delivery(agent, error);
         }
-        (total, delivered, result)
+        (total, delivered, dropped_stale, result)
     }
     /// Report a dropped compaction in the same critical section as its removal.
     fn drop_compaction(&mut self, dropped: impl FnOnce(QueuedCompaction)) -> bool {
@@ -692,6 +757,11 @@ impl Control {
                     // retryable capacity failures keep pending mail queued for retry.
                     if !error.retryable {
                         control.fallback_pending_user_queue_deliveries(&id);
+                        control.end_agent_heartbeats(
+                            &id,
+                            HeartbeatStatus::Ended,
+                            "agent not resumable",
+                        );
                     }
                 }
                 if succeeded || retry {
@@ -713,6 +783,7 @@ impl Control {
         self.queue_changed();
         if !error.retryable {
             self.fallback_pending_user_queue_deliveries(id);
+            self.end_agent_heartbeats(id, HeartbeatStatus::Ended, "agent not resumable");
         }
     }
     pub(crate) fn mail_pending(&self) -> bool {
@@ -900,7 +971,7 @@ impl Control {
     }
     /// Normal boundaries return readiness (root compaction goes first); mail startup
     /// returns whether input was delivered, checking cancellation at each journal append.
-    fn deliver_queue(
+    pub(crate) fn deliver_queue(
         self: &Arc<Self>,
         agent: &str,
         next_turn: bool,
@@ -916,12 +987,22 @@ impl Control {
         }
         let mut user_delivered = 0usize;
         let mut delivered_source_ids: Vec<String> = Vec::new();
-        let (total, delivered, result) = queue.deliver(
+        let (total, delivered, dropped_stale, result) = queue.deliver(
             agent,
             next_turn,
             cancel.is_some(),
             prepare,
-            |m, mail_from, source_item_id| {
+            |m, mail_from, source_item_id, heartbeat_meta| {
+                if let Some((hb_id, goal_generation)) = heartbeat_meta {
+                    return self.commit_heartbeat_mail_guarded(
+                        agent,
+                        mail_from.unwrap_or("jobs"),
+                        m.text.clone(),
+                        hb_id,
+                        goal_generation,
+                        cancel,
+                    );
+                }
                 if let Some(from) = mail_from {
                     // Untrusted system/job mail: commit as HistoryEvent::Message with words = None.
                     // Never promote to HistoryEvent::User / UserWords / user_spoke().
@@ -938,7 +1019,7 @@ impl Control {
                     if let Some(item_id) = source_item_id {
                         delivered_source_ids.push(item_id.to_owned());
                     }
-                    return Ok(());
+                    return Ok(true);
                 }
                 if self.discussing(agent) {
                     self.commit(
@@ -962,7 +1043,7 @@ impl Control {
                 )?;
                 user_delivered += 1;
                 self.emit(EngineEvent::QueuedMessageDelivered { message: m.clone() });
-                Ok(())
+                Ok(true)
             },
         );
         let partial = cancel.is_some() && delivered > 0 && result.is_err();
@@ -970,7 +1051,7 @@ impl Control {
         for item_id in delivered_source_ids {
             self.ack_user_queue_delivery(agent, &item_id);
         }
-        if delivered > 0 {
+        if delivered > 0 || dropped_stale > 0 {
             self.queue_changed();
         }
         if user_delivered > 0 {

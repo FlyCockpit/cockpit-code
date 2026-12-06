@@ -214,6 +214,21 @@ impl Engine {
         self.session.waiting_user_queue_count()
     }
 
+    pub fn heartbeats(&self) -> Vec<code_engine::schema::HeartbeatRecord> {
+        self.session.heartbeats()
+    }
+
+    pub fn active_heartbeat_count(&self) -> usize {
+        self.session.active_heartbeat_count()
+    }
+
+    pub fn cancel_heartbeat(
+        &self,
+        id: &str,
+    ) -> Result<code_engine::schema::HeartbeatRecord, String> {
+        self.session.cancel_heartbeat(id).map_err(|e| e.message)
+    }
+
     pub fn user_inbox(&self) -> Vec<code_engine::schema::SessionInboxItem> {
         self.session.user_inbox()
     }

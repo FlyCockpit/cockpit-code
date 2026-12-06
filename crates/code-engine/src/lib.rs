@@ -192,6 +192,8 @@ pub(crate) struct Control {
     ledger_store: approval_ledger::Store,
     scheduler: Arc<scheduler::Scheduler>,
     health_cancel: CancellationToken,
+    heartbeat_notify: Arc<tokio::sync::Notify>,
+    heartbeat_backoff: Mutex<HashMap<String, chrono::DateTime<chrono::Utc>>>,
     fork_busy: Mutex<std::collections::BTreeSet<String>>,
     /// Orders fork-chat record writes and their live events against a
     /// reopen's read and snapshot (see `question_chat`).
@@ -200,6 +202,10 @@ pub(crate) struct Control {
     queue: Mutex<queue::Queue>,
     /// Root mailbox content already in history that still needs an answering turn.
     root_mail_taken: AtomicBool,
+    /// Heartbeat check-ins taken into root history without an answering turn (e.g.
+    /// compaction), tagged with `(heartbeat_id, goal_generation)` so goal/session/heartbeat
+    /// termination invalidates them without disturbing unrelated root mail.
+    root_heartbeat_mail_taken: Mutex<Vec<(String, u64)>>,
     mail_since: Mutex<HashMap<String, tokio::time::Instant>>,
     /// Root's waits, with the foreground script they run in, if any.
     job_waits: Mutex<queue::JobWaits>,
@@ -513,6 +519,9 @@ impl Control {
         }
         result
     }
+    pub(crate) fn heartbeat_epoch(&self) -> u64 {
+        self.journal.lock().unwrap().goal_generation()
+    }
     fn commit(&self, agent: &str, event: HistoryEvent) -> Result<EventEnvelope, EngineError> {
         self.commit_typed(agent, event, None)
     }
@@ -570,6 +579,54 @@ impl Control {
             );
         }
         Ok(envelope)
+    }
+    /// Commits a queued child heartbeat check-in only if its heartbeat and goal generation
+    /// are still valid under the journal lock; returns `Ok(false)` to drop stale mail.
+    pub(crate) fn commit_heartbeat_mail_guarded(
+        &self,
+        agent: &str,
+        from: &str,
+        text: String,
+        hb_id: &str,
+        goal_generation: u64,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<bool, EngineError> {
+        let result = {
+            let mut journal = self.journal.lock().unwrap();
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(EngineError::cancelled());
+            }
+            let owner_terminated = agent != "root"
+                && (journal.finalizing.contains(agent)
+                    || journal.agents.get(agent).is_none_or(|a| {
+                        matches!(a.status.as_str(), "killed" | "stopped" | "roadblocked")
+                    }));
+            if owner_terminated
+                || journal.goal_generation() != goal_generation
+                || journal.has_pending_heartbeat_end(hb_id)
+                || !journal.heartbeat(hb_id).is_some_and(|h| {
+                    !matches!(
+                        h.status,
+                        HeartbeatStatus::Stopped
+                            | HeartbeatStatus::Cancelled
+                            | HeartbeatStatus::Ended
+                    )
+                })
+            {
+                return Ok(false);
+            }
+            journal.append_typed(
+                agent,
+                HistoryEvent::Message {
+                    from: from.to_owned(),
+                    to: agent.into(),
+                    text,
+                },
+                None,
+            )
+        };
+        self.committed(agent, result)?;
+        Ok(true)
     }
     /// What follows an event's append to the journal, with no journal lock held.
     fn committed(
@@ -754,6 +811,7 @@ struct State {
     context_state: context::BoundaryState,
     active_model: Option<model::Model>,
     model_cache: ModelCache,
+    heartbeat_epoch: u64,
 }
 struct ActiveTurn {
     idle_compaction: bool,
@@ -804,8 +862,9 @@ impl Drop for SessionLifetime {
                 .iter()
                 .any(|task| !task.is_finished());
         if idle {
-            self.control.script_values.lock().unwrap().clear();
             self.control.health_cancel.cancel();
+            self.control.end_all_heartbeats("session ended");
+            self.control.script_values.lock().unwrap().clear();
             self.control.spaces.close();
             let _ = self.control.journal.lock().unwrap().close();
             return;
@@ -977,10 +1036,13 @@ impl Session {
             ledger_store: approval_ledger::Store::new(&store.directories().data, &cwd),
             scheduler: Arc::new(scheduler::Scheduler::reporting(agent_status(weak.clone()))),
             health_cancel: CancellationToken::new(),
+            heartbeat_notify: Arc::new(tokio::sync::Notify::new()),
+            heartbeat_backoff: Mutex::default(),
             fork_busy: Mutex::default(),
             chat_io: Mutex::default(),
             queue: Mutex::default(),
             root_mail_taken: AtomicBool::new(false),
+            root_heartbeat_mail_taken: Mutex::default(),
             mail_since: Mutex::default(),
             job_waits: Mutex::default(),
             foreground: Mutex::default(),
@@ -1045,6 +1107,7 @@ impl Session {
             context_state: context::BoundaryState::default(),
             active_model: None,
             model_cache: Arc::default(),
+            heartbeat_epoch: control.heartbeat_epoch(),
         };
         let coordinator = Arc::new(Mutex::new(Coordinator {
             mail_suspended: control.journal.lock().unwrap().root_mail_suspended,
@@ -1064,7 +1127,9 @@ impl Session {
             gate,
         };
         session.configure_mail();
+        session.control.end_stale_heartbeats_on_resume();
         session.watch_mail_turns();
+        session.watch_heartbeats();
         session.refresh_discovery();
         if let Some(id) = &safety {
             session.control.discover_safety(id);
@@ -1491,6 +1556,8 @@ impl Session {
                 "running work requires Session::shutdown().await",
             ));
         }
+        self.control.health_cancel.cancel();
+        self.control.end_all_heartbeats("session ended");
         self.control.spaces.close();
         self.control.journal.lock().unwrap().close()?;
         self.control.script_values.lock().unwrap().clear();
@@ -1775,6 +1842,7 @@ async fn shutdown_tree(
     control.finish_owned(tree::MAIL_OWNER).await;
     control.mcp.shutdown().await;
     control.lsp.shutdown().await;
+    control.end_all_heartbeats("session ended");
     control.script_values.lock().unwrap().clear();
     let spaces = control.spaces.clone();
     let _ = tokio::task::spawn_blocking(move || spaces.close()).await;
@@ -2779,12 +2847,52 @@ impl State {
             .unwrap_or_default();
         mail_since.remove(&self.agent_id);
         drop(mail_since);
-        if !answering && self.agent_id == "root" && messages.iter().any(|m| mail::wants_turn(m)) {
-            self.control.set_mail_taken(true);
-        }
         for text in messages {
+            if let Some(hb_id) = sessions::heartbeat_mail_id(&text).map(str::to_owned) {
+                // Revalidate heartbeat mail atomically under the journal lock before
+                // committing the reminder so a concurrent goal clear/session end/stop
+                // cannot race between snapshot and commit.
+                let committed = {
+                    let mut j = self.control.journal.lock().unwrap();
+                    let still_queued = j
+                        .mailbox
+                        .get(&self.agent_id)
+                        .is_some_and(|q| q.iter().any(|entry| entry == &text));
+                    let hb_valid = !j.has_pending_heartbeat_end(&hb_id)
+                        && j.heartbeat(&hb_id).is_some_and(|h| {
+                            !matches!(
+                                h.status,
+                                HeartbeatStatus::Stopped
+                                    | HeartbeatStatus::Cancelled
+                                    | HeartbeatStatus::Ended
+                            )
+                        });
+                    if !still_queued || !hb_valid {
+                        None
+                    } else {
+                        let goal_gen = j.goal_generation();
+                        let res = j.append(&self.agent_id, HistoryEvent::SystemReminder { text });
+                        Some((res, goal_gen))
+                    }
+                };
+                if let Some((res, goal_gen)) = committed {
+                    self.control.committed(&self.agent_id, res)?;
+                    if !answering && self.agent_id == "root" {
+                        self.control
+                            .root_heartbeat_mail_taken
+                            .lock()
+                            .unwrap()
+                            .push((hb_id, goal_gen));
+                    }
+                }
+                continue;
+            }
+            let wants_root_turn = !answering && self.agent_id == "root" && mail::wants_turn(&text);
             self.control
                 .commit(&self.agent_id, HistoryEvent::SystemReminder { text })?;
+            if wants_root_turn {
+                self.control.set_mail_taken(true);
+            }
         }
         Ok(())
     }
@@ -3061,6 +3169,12 @@ async fn run(
     let _skills_guard =
         skill_commands::RunGuard::new(state.control.clone(), state.agent_id.clone());
     state.control.check_owner()?;
+    // Admit genuinely new root turns into the current goal generation once at turn start.
+    // Child turns keep the generation captured at launch, and inner-loop config reloads
+    // never advance a stale epoch.
+    if state.agent_id == "root" {
+        state.heartbeat_epoch = state.control.heartbeat_epoch();
+    }
     *state.guidance_turn.lock().unwrap() = guidance_selector::Turn::default();
     state.control.agent_status(&state.agent_id, "running")?;
     state.pair_interrupted_calls()?;
@@ -4168,7 +4282,15 @@ fn execute_inner<'a>(
                 ));
         let is_queue_cancel =
             call.name == "user_queue" && call.arguments["action"].as_str() == Some("cancel");
-        let draft_allowed = draft_allowed || call.name == "decisions" || is_queue_cancel;
+        let is_heartbeat_stop =
+            call.name == "heartbeat" && call.arguments["action"].as_str() == Some("stop");
+        let is_heartbeat_list =
+            call.name == "heartbeat" && call.arguments["action"].as_str() == Some("list");
+        let draft_allowed = draft_allowed
+            || call.name == "decisions"
+            || is_queue_cancel
+            || is_heartbeat_stop
+            || is_heartbeat_list;
         if drafting && !draft_allowed {
             return ToolOutput { details: Default::default(),output:"Goal drafting is read-only. Allowed: read, grep, glob, history, models, criteria draft changes, and script containing those functions.".into(),is_error:true,canonical_call:call};
         }
@@ -4180,6 +4302,7 @@ fn execute_inner<'a>(
             && !(call.name == "criteria"
                 && matches!(call.arguments["action"].as_str(), Some("show" | "query")))
             && !is_queue_cancel
+            && !is_heartbeat_stop
         {
             return ToolOutput{ details: Default::default(),output:"Contract is roadblocked; stop and wait for the owner to pivot, stop or override.".into(),is_error:true,canonical_call:call};
         }
@@ -4239,6 +4362,7 @@ fn execute_inner<'a>(
             "terminal" => user_terminal::execute(state, &call, &cancel).await,
             "user_script" => user_terminal::script::execute(state, &call, &cancel).await,
             "user_queue" => user_terminal::queue::execute_queue(state, &call, &cancel).await,
+            "heartbeat" => mail::heartbeat::execute(state, &call, &cancel, &barrier),
             "skill" => skill_commands::read(state, &call.arguments, &cancel, barrier.clone(), tx).await,
             "script" => script::execute(state, &call, &cancel, barrier.clone(), tx).await,
             "history"=>{
@@ -4285,6 +4409,7 @@ fn execute_inner<'a>(
                     | "terminal"
                     | "user_script"
                     | "user_queue"
+                    | "heartbeat"
                     | "script"
                     | "web_search"
                     | "web_fetch"

@@ -373,6 +373,7 @@ fn forbidden_inner_tool(canonical_base: &str) -> bool {
             | "escalate"
             | "criteria"
             | "user_queue"
+            | "heartbeat"
             | "compact"
             | "release_asset"
             | "open_asset"
@@ -1096,6 +1097,7 @@ impl Session {
             context_state,
             active_model: None,
             model_cache: Arc::default(),
+            heartbeat_epoch: self.control.heartbeat_epoch(),
         }
     }
 }

@@ -601,6 +601,13 @@ pub(crate) struct Journal {
     user_queue: BTreeMap<String, UserQueueItem>,
     user_inbox: Vec<SessionInboxItem>,
     user_action_delivered: BTreeSet<String>,
+    heartbeats: BTreeMap<String, HeartbeatRecord>,
+    goal_generation: u64,
+    pending_heartbeat_ends: BTreeMap<String, (HeartbeatStatus, String)>,
+    #[cfg(test)]
+    pub(crate) fail_next_heartbeat_appends: usize,
+    pending_write_calls: BTreeMap<String, BTreeMap<String, PathBuf>>,
+    changed_files: BTreeMap<String, Vec<(String, PathBuf)>>,
     pub decisions: BTreeMap<String, crate::DecisionRecord>,
     /// What images show, by asset path.
     descriptions: BTreeMap<String, String>,
@@ -1026,6 +1033,13 @@ impl Journal {
             user_queue: BTreeMap::new(),
             user_inbox: Vec::new(),
             user_action_delivered: BTreeSet::new(),
+            heartbeats: BTreeMap::new(),
+            goal_generation: 0,
+            pending_heartbeat_ends: BTreeMap::new(),
+            #[cfg(test)]
+            fail_next_heartbeat_appends: 0,
+            pending_write_calls: BTreeMap::new(),
+            changed_files: BTreeMap::new(),
             decisions: BTreeMap::new(),
             descriptions: BTreeMap::new(),
             used: BTreeMap::new(),
@@ -1194,6 +1208,13 @@ impl Journal {
                 user_queue: BTreeMap::new(),
                 user_inbox: Vec::new(),
                 user_action_delivered: BTreeSet::new(),
+                heartbeats: BTreeMap::new(),
+                goal_generation: 0,
+                pending_heartbeat_ends: BTreeMap::new(),
+                #[cfg(test)]
+                fail_next_heartbeat_appends: 0,
+                pending_write_calls: BTreeMap::new(),
+                changed_files: BTreeMap::new(),
                 decisions: BTreeMap::new(),
                 descriptions: BTreeMap::new(),
                 used: BTreeMap::new(),
@@ -1262,6 +1283,7 @@ impl Journal {
                     }
                     journal.heard(&envelope);
                     journal.metadata(&id, &envelope.event);
+                    journal.note_changed_files(&id, &envelope.event, &envelope.ts);
                     journal.note_use(&id, &envelope, None);
                     journal
                         .agent_activity
@@ -1588,6 +1610,87 @@ impl Journal {
     pub fn append(&mut self, agent: &str, event: HistoryEvent) -> Result<EventEnvelope> {
         self.append_typed(agent, event, None)
     }
+    /// Appends two events to `agent`'s context file in a single write so they
+    /// either both commit on disk or neither does.
+    pub(crate) fn append_pair(
+        &mut self,
+        agent: &str,
+        first: HistoryEvent,
+        second: HistoryEvent,
+    ) -> Result<(EventEnvelope, EventEnvelope)> {
+        self.ensure_persisted()?;
+        let _guard = Guard::acquire(&self.dir)?;
+        self.verify()?;
+        #[cfg(test)]
+        if (matches!(first, HistoryEvent::HeartbeatUpserted { .. })
+            || matches!(second, HistoryEvent::HeartbeatUpserted { .. }))
+            && self.fail_next_heartbeat_appends > 0
+        {
+            self.fail_next_heartbeat_appends -= 1;
+            return Err(bad("injected heartbeat write failure"));
+        }
+        let context = *self
+            .contexts
+            .get(agent)
+            .ok_or_else(|| bad("agent is not registered"))?;
+        let ts = now();
+        let make_envelope = |seq: u64, mut event: HistoryEvent| -> EventEnvelope {
+            let attempt_id = match &event {
+                HistoryEvent::Usage { usage } => Some(usage.call_id.clone()),
+                HistoryEvent::User { .. }
+                | HistoryEvent::SystemReminder { .. }
+                | HistoryEvent::SettingChange { .. }
+                | HistoryEvent::Message { .. }
+                | HistoryEvent::QuestionsAnswered { .. } => None,
+                _ => self.activities.get(agent).and_then(|a| a.1.clone()),
+            };
+            let event_id = Uuid::new_v4().to_string();
+            crate::injection::canonicalize_fresh(&mut event, &event_id);
+            EventEnvelope {
+                version: 1,
+                id: event_id,
+                session_id: self.header.id.clone(),
+                agent_id: agent.into(),
+                turn_id: self.activities.get(agent).map(|a| a.0.clone()),
+                attempt_id,
+                sequence: seq,
+                ts: ts.clone(),
+                words: None,
+                event,
+            }
+        };
+        let env1 = make_envelope(self.sequence + 1, first);
+        let env2 = make_envelope(self.sequence + 2, second);
+        let mut bytes = serde_json::to_vec(&env1).map_err(bad)?;
+        bytes.push(b'\n');
+        serde_json::to_writer(&mut bytes, &env2).map_err(bad)?;
+        bytes.push(b'\n');
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(context_path(&self.dir, agent, context))
+            .map_err(bad)?;
+        append_context(&mut file, &bytes).map_err(bad)?;
+        self.sequence += 2;
+        for env in [&env1, &env2] {
+            self.heard(env);
+            self.metadata(agent, &env.event);
+            self.note_changed_files(agent, &env.event, &env.ts);
+            self.note_use(agent, env, boot_time());
+            self.agent_activity.insert(agent.into(), env.ts.clone());
+            if matches!(env.event, HistoryEvent::GoalState { .. })
+                || (agent == "root" && matches!(env.event, HistoryEvent::Goal { .. }))
+            {
+                write_json(&self.dir.join("session.json"), &self.header)?;
+            }
+            if matches!(env.event, HistoryEvent::AgentState { .. }) {
+                self.agent_updated.insert(agent.into(), env.ts.clone());
+            }
+            reduce(self.histories.entry(agent.into()).or_default(), &env.event);
+        }
+        Ok((env1, env2))
+    }
     /// [`Self::append`] for an event that delivers `words` the user typed.
     pub fn append_typed(
         &mut self,
@@ -1598,6 +1701,13 @@ impl Journal {
         self.ensure_persisted()?;
         let _guard = Guard::acquire(&self.dir)?;
         self.verify()?;
+        #[cfg(test)]
+        if matches!(event, HistoryEvent::HeartbeatUpserted { .. })
+            && self.fail_next_heartbeat_appends > 0
+        {
+            self.fail_next_heartbeat_appends -= 1;
+            return Err(bad("injected heartbeat write failure"));
+        }
         self.sequence += 1;
         let attempt_id = match &event {
             HistoryEvent::Usage { usage } => Some(usage.call_id.clone()),
@@ -1637,6 +1747,7 @@ impl Journal {
         append_context(&mut file, &bytes).map_err(bad)?;
         self.heard(&envelope);
         self.metadata(agent, &envelope.event);
+        self.note_changed_files(agent, &envelope.event, &envelope.ts);
         self.note_use(agent, &envelope, boot_time());
         self.agent_activity
             .insert(agent.into(), envelope.ts.clone());
@@ -1784,6 +1895,184 @@ impl Journal {
     pub(crate) fn unread_user_inbox_count(&self) -> usize {
         self.user_inbox.iter().filter(|item| !item.read).count()
     }
+    pub(crate) fn heartbeats(&self) -> Vec<HeartbeatRecord> {
+        let mut items: Vec<_> = self.heartbeats.values().cloned().collect();
+        items.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+        items
+    }
+    pub(crate) fn heartbeat(&self, id: &str) -> Option<HeartbeatRecord> {
+        self.heartbeats.get(id).cloned()
+    }
+    pub(crate) fn goal_generation(&self) -> u64 {
+        self.goal_generation
+    }
+    /// Records in-memory terminal intent for every active heartbeat before durable
+    /// persistence succeeds. First terminal reason wins so a later bulk cleanup never
+    /// overwrites a preserved earlier reason (e.g. `"previous session ended"`).
+    pub(crate) fn mark_all_active_heartbeats_ended(
+        &mut self,
+        status: HeartbeatStatus,
+        reason: &str,
+    ) -> bool {
+        let mut marked = false;
+        for hb in self.heartbeats.values() {
+            if hb.status.is_active() && !self.pending_heartbeat_ends.contains_key(&hb.id) {
+                self.pending_heartbeat_ends
+                    .insert(hb.id.clone(), (status, reason.to_owned()));
+                marked = true;
+            }
+        }
+        marked | self.drop_all_pending_heartbeat_mail()
+    }
+    pub(crate) fn mark_agent_heartbeats_ended(
+        &mut self,
+        agent_id: &str,
+        status: HeartbeatStatus,
+        reason: &str,
+    ) -> bool {
+        let mut marked = false;
+        for hb in self.heartbeats.values() {
+            if hb.status.is_active()
+                && hb.agent_id == agent_id
+                && !self.pending_heartbeat_ends.contains_key(&hb.id)
+            {
+                self.pending_heartbeat_ends
+                    .insert(hb.id.clone(), (status, reason.to_owned()));
+                marked = true;
+            }
+        }
+        marked | self.drop_heartbeat_mail_for(agent_id, None)
+    }
+    pub(crate) fn pending_heartbeat_end(&self, id: &str) -> Option<(HeartbeatStatus, &str)> {
+        self.heartbeats.get(id).filter(|hb| hb.status.is_active())?;
+        self.pending_heartbeat_ends
+            .get(id)
+            .map(|(st, reason)| (*st, reason.as_str()))
+    }
+    pub(crate) fn has_pending_heartbeat_end(&self, id: &str) -> bool {
+        self.pending_heartbeat_end(id).is_some()
+    }
+    pub(crate) fn heartbeat_is_live(&self, id: &str) -> bool {
+        self.heartbeats
+            .get(id)
+            .is_some_and(|hb| hb.status.is_active())
+            && !self.pending_heartbeat_ends.contains_key(id)
+    }
+    /// Projects in-memory terminal intent (ended previous session, superseded goal,
+    /// or finalizing/stopped agent) onto a heartbeat record for read-only views so
+    /// UI/list counts stay consistent even if a durable ending write transiently failed.
+    pub(crate) fn effective_heartbeat(&self, hb: &HeartbeatRecord) -> HeartbeatRecord {
+        let mut out = hb.clone();
+        if let Some((status, reason)) = self.pending_heartbeat_end(&hb.id) {
+            out.status = status;
+            out.end_reason = Some(reason.to_owned());
+        }
+        out
+    }
+    pub(crate) fn active_heartbeat_count(&self) -> usize {
+        self.heartbeats
+            .values()
+            .filter(|hb| self.heartbeat_is_live(&hb.id))
+            .count()
+    }
+    pub(crate) fn active_heartbeat_count_for(&self, agent_id: &str) -> usize {
+        self.heartbeats
+            .values()
+            .filter(|hb| hb.agent_id == agent_id && self.heartbeat_is_live(&hb.id))
+            .count()
+    }
+    pub(crate) fn changed_files_since(&self, agent_id: &str, since_ts: &str) -> Vec<PathBuf> {
+        let Some(entries) = self.changed_files.get(agent_id) else {
+            return Vec::new();
+        };
+        let since = chrono::DateTime::parse_from_rfc3339(since_ts).ok();
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (ts, path) in entries.iter().rev() {
+            let after = match (since, chrono::DateTime::parse_from_rfc3339(ts).ok()) {
+                (Some(s), Some(t)) => t >= s,
+                _ => ts.as_str() >= since_ts,
+            };
+            if after && seen.insert(path.clone()) {
+                out.push(path.clone());
+            }
+        }
+        out
+    }
+    pub(crate) fn has_pending_heartbeat_mail(&self, agent_id: &str) -> bool {
+        self.mailbox
+            .get(agent_id)
+            .is_some_and(|queue| queue.iter().any(|entry| is_heartbeat_mail_entry(entry)))
+    }
+    pub(crate) fn drop_all_pending_heartbeat_mail(&mut self) -> bool {
+        let mut dropped = false;
+        for queue in self.mailbox.values_mut() {
+            let before = queue.len();
+            queue.retain(|entry| !is_heartbeat_mail_entry(entry));
+            if queue.len() != before {
+                dropped = true;
+            }
+        }
+        dropped
+    }
+    pub(crate) fn drop_heartbeat_mail_for(&mut self, agent_id: &str, hb_id: Option<&str>) -> bool {
+        if let Some(queue) = self.mailbox.get_mut(agent_id) {
+            let before = queue.len();
+            queue.retain(|entry| !matches_heartbeat_mail_entry(entry, hb_id));
+            return queue.len() != before;
+        }
+        false
+    }
+}
+
+pub(crate) fn is_heartbeat_mail_entry(entry: &str) -> bool {
+    entry.starts_with("Message from jobs: Heartbeat check-in")
+        || entry.starts_with("Heartbeat check-in")
+}
+
+pub(crate) fn heartbeat_mail_id(entry: &str) -> Option<&str> {
+    if !is_heartbeat_mail_entry(entry) {
+        return None;
+    }
+    let body = entry.strip_prefix("Message from jobs: ").unwrap_or(entry);
+    let rest = body.strip_prefix("Heartbeat check-in (")?;
+    let end = rest.find([',', ')'])?;
+    let id = &rest[..end];
+    (!id.is_empty()).then_some(id)
+}
+
+fn matches_heartbeat_mail_entry(entry: &str, hb_id: Option<&str>) -> bool {
+    if !is_heartbeat_mail_entry(entry) {
+        return false;
+    }
+    let body = entry.strip_prefix("Message from jobs: ").unwrap_or(entry);
+    match hb_id {
+        None => true,
+        Some(id) => {
+            let tag = format!("Heartbeat check-in ({id},");
+            let tag_end = format!("Heartbeat check-in ({id})");
+            body.starts_with(&tag) || body.starts_with(&tag_end)
+        }
+    }
+}
+
+pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match stack.last() {
+                Some(Component::Normal(_)) => {
+                    stack.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                None | Some(Component::ParentDir | Component::CurDir) => stack.push(comp),
+            },
+            other => stack.push(other),
+        }
+    }
+    stack.into_iter().collect()
 }
 
 /// Parse a direct blocking `terminal` or `user_script` tool result (after stripping any
@@ -2073,6 +2362,122 @@ impl Journal {
         }
     }
 
+    fn note_changed_files(&mut self, agent: &str, event: &HistoryEvent, ts: &str) {
+        if let HistoryEvent::ToolResult { id, is_error, .. } = event {
+            if let Some(path) = self
+                .pending_write_calls
+                .entry(agent.into())
+                .or_default()
+                .remove(id)
+                && !*is_error
+            {
+                let list = self.changed_files.entry(agent.into()).or_default();
+                list.push((ts.to_owned(), path));
+                if list.len() > 256 {
+                    let drop_n = list.len() - 256;
+                    list.drain(..drop_n);
+                }
+            }
+            return;
+        }
+        let calls: &[ToolCall] = match event {
+            HistoryEvent::Assistant { tool_calls, .. } => tool_calls,
+            HistoryEvent::ToolCall { call }
+            | HistoryEvent::CallUpdate { call, .. }
+            | HistoryEvent::ScriptCall { call, .. } => std::slice::from_ref(call),
+            _ => return,
+        };
+        if calls.is_empty() {
+            return;
+        }
+        // Only parse request tool-name aliases when a call could be `write` or `edit`,
+        // preserving lazy parsing for non-write tool calls.
+        let may_be_write = |call: &ToolCall| -> bool {
+            matches!(call.name.as_str(), "write" | "edit")
+                || self.skill_tool_names.get(agent).is_some_and(|sets| {
+                    sets.values().any(|names| {
+                        names.configured("write") == call.name
+                            || names.configured("edit") == call.name
+                    })
+                })
+        };
+        if !calls.iter().any(may_be_write) {
+            if let HistoryEvent::ScriptCall {
+                call,
+                result: Some(_),
+                ..
+            } = event
+                && let Some(pending) = self.pending_write_calls.get_mut(agent)
+            {
+                pending.remove(&call.id);
+            }
+            return;
+        }
+        let base_cwd = self
+            .executions
+            .get(agent)
+            .map(|e| e.cwd.clone())
+            .unwrap_or_else(|| self.header.cwd.clone());
+        let names = self.resolve_request_names(agent).cloned();
+        let resolve_write_path = |call: &ToolCall| -> Option<PathBuf> {
+            let canon = names
+                .as_ref()
+                .map_or(call.name.as_str(), |n| n.canonical(&call.name));
+            if !matches!(canon, "write" | "edit") {
+                return None;
+            }
+            let raw = call.arguments["path"].as_str()?;
+            let p = PathBuf::from(raw);
+            let joined = if p.is_absolute() { p } else { base_cwd.join(p) };
+            Some(normalize_lexical(&joined))
+        };
+        let mut record = |path: PathBuf| {
+            let list = self.changed_files.entry(agent.into()).or_default();
+            list.push((ts.to_owned(), path));
+            if list.len() > 256 {
+                let drop_n = list.len() - 256;
+                list.drain(..drop_n);
+            }
+        };
+        match event {
+            HistoryEvent::Assistant { tool_calls, .. } => {
+                let pending = self.pending_write_calls.entry(agent.into()).or_default();
+                for call in tool_calls {
+                    if let Some(path) = resolve_write_path(call) {
+                        pending.insert(call.id.clone(), path);
+                    }
+                }
+            }
+            HistoryEvent::ToolCall { call } | HistoryEvent::CallUpdate { call, .. } => {
+                if let Some(path) = resolve_write_path(call) {
+                    self.pending_write_calls
+                        .entry(agent.into())
+                        .or_default()
+                        .insert(call.id.clone(), path);
+                }
+            }
+            HistoryEvent::ScriptCall { call, result, .. } => {
+                if let Some(r) = result {
+                    self.pending_write_calls
+                        .entry(agent.into())
+                        .or_default()
+                        .remove(&call.id);
+                    if !r.is_error
+                        && let Some(path) = resolve_write_path(call)
+                    {
+                        record(path);
+                    }
+                } else if let Some(path) = resolve_write_path(call) {
+                    self.pending_write_calls
+                        .entry(agent.into())
+                        .or_default()
+                        .insert(call.id.clone(), path);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn metadata(&mut self, agent: &str, event: &HistoryEvent) {
         self.note_loaded_skills(agent, event);
         self.note_user_action_delivery(agent, event);
@@ -2097,6 +2502,21 @@ impl Journal {
                 if let Some(item) = self.user_inbox.iter_mut().find(|i| i.id == *id) {
                     item.read = true;
                 }
+            }
+            HistoryEvent::HeartbeatUpserted { heartbeat } => {
+                let hb = (**heartbeat).clone();
+                if matches!(
+                    hb.status,
+                    HeartbeatStatus::Stopped | HeartbeatStatus::Cancelled | HeartbeatStatus::Ended
+                ) {
+                    // Durably invalidate any pending unread check-in from a terminated
+                    // or cancelled heartbeat (both live and on replay), keeping the audit log.
+                    self.drop_heartbeat_mail_for(&hb.agent_id, Some(&hb.id));
+                }
+                if !hb.status.is_active() {
+                    self.pending_heartbeat_ends.remove(&hb.id);
+                }
+                self.heartbeats.insert(hb.id.clone(), hb);
             }
             HistoryEvent::MediaDescribed { path, description } => {
                 self.descriptions.insert(path.clone(), description.clone());
@@ -2141,8 +2561,21 @@ impl Journal {
             HistoryEvent::User { .. } if agent == "root" => {
                 self.root_mail_suspended = false;
             }
-            HistoryEvent::AgentFinalizeRequested { agents, .. } => {
+            HistoryEvent::AgentFinalizeRequested { target, agents } => {
                 self.finalizing.extend(agents.iter().cloned());
+                let subtree: Vec<String> = self
+                    .agents
+                    .keys()
+                    .filter(|id| *id == target || self.ancestors(id).any(|a| a == target))
+                    .cloned()
+                    .collect();
+                for id in subtree {
+                    self.mark_agent_heartbeats_ended(
+                        &id,
+                        HeartbeatStatus::Ended,
+                        "agent finalizing",
+                    );
+                }
             }
             HistoryEvent::AgentFinalized => {
                 self.finalizing.remove(agent);
@@ -2323,6 +2756,32 @@ impl Journal {
                     .insert(request.id.clone(), request.clone());
             }
             HistoryEvent::AgentState { agent } => {
+                if agent.agent_id != "root" {
+                    match agent.status.as_str() {
+                        "killed" => {
+                            self.mark_agent_heartbeats_ended(
+                                &agent.agent_id,
+                                HeartbeatStatus::Stopped,
+                                "agent killed",
+                            );
+                        }
+                        "stopped" => {
+                            self.mark_agent_heartbeats_ended(
+                                &agent.agent_id,
+                                HeartbeatStatus::Stopped,
+                                "agent stopped",
+                            );
+                        }
+                        "roadblocked" => {
+                            self.mark_agent_heartbeats_ended(
+                                &agent.agent_id,
+                                HeartbeatStatus::Ended,
+                                "agent roadblocked",
+                            );
+                        }
+                        _ => {}
+                    }
+                }
                 self.agents.insert(agent.agent_id.clone(), agent.clone());
             }
             HistoryEvent::Goal { contract } => {
@@ -2334,6 +2793,16 @@ impl Journal {
                 }
             }
             HistoryEvent::GoalState { state } if agent == "root" => {
+                let is_new_terminal = matches!(state.disposition.as_str(), "complete" | "cleared")
+                    && !self.header.goal.as_ref().is_some_and(|prev| {
+                        prev.id == state.id
+                            && prev.disposition == state.disposition
+                            && prev.history.len() == state.history.len()
+                    });
+                if is_new_terminal {
+                    self.goal_generation = self.goal_generation.saturating_add(1);
+                    self.mark_all_active_heartbeats_ended(HeartbeatStatus::Ended, "goal finished");
+                }
                 self.header.goal = Some(*state.clone());
             }
             HistoryEvent::Question { question } => {
@@ -2483,6 +2952,7 @@ impl Journal {
         append_context(&mut file, &bytes).map_err(bad)?;
         for envelope in &envelopes {
             self.metadata("root", &envelope.event);
+            self.note_changed_files("root", &envelope.event, &envelope.ts);
             reduce(
                 self.histories.entry("root".into()).or_default(),
                 &envelope.event,
@@ -2603,6 +3073,7 @@ impl Journal {
         self.histories.insert(agent.into(), vec![]);
         for envelope in &envelopes {
             self.metadata(agent, &envelope.event);
+            self.note_changed_files(agent, &envelope.event, &envelope.ts);
             self.agent_activity
                 .insert(agent.into(), envelope.ts.clone());
             if matches!(envelope.event, HistoryEvent::AgentState { .. }) {
