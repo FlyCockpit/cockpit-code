@@ -943,25 +943,29 @@ impl EngineHarnessCallbacks {
                             .await
                             .map_err(|e| e.to_string())
                     } else {
-                        if cancel.is_cancelled() {
-                            return Err("cancelled".into());
-                        }
+                        let children_epoch = self
+                            .control
+                            .admit_child_epoch(Some(cancel))
+                            .map_err(|e| e.to_string())?;
                         // Background children must outlive the external parent's normal
                         // turn completion (when `RelayTurnCancelGuard` drops and cancels
                         // the turn-scoped relay token), while still cascading explicit
-                        // parent subtree cancellation and failing closed if cancelled
-                        // before admission returns.
-                        let bg_cancel = if caller_agent_id != "root" {
-                            self.control
+                        // parent subtree cancellation AND indeterminate-steer epoch
+                        // cancellation, and failing closed if cancelled before admission.
+                        let (bg_cancel, _epoch_link) = if caller_agent_id != "root" {
+                            let tok = self
+                                .control
                                 .runtime
                                 .agents
                                 .lock()
                                 .unwrap()
                                 .get(caller_agent_id)
                                 .map(|r| r.cancel.child_token())
-                                .unwrap_or_default()
+                                .unwrap_or_default();
+                            let guard = children_epoch.link(&tok);
+                            (tok, guard)
                         } else {
-                            CancellationToken::new()
+                            (children_epoch.child_token(), None)
                         };
                         let launch_fut = (self.native_launcher)(
                             synthetic,
@@ -1586,6 +1590,12 @@ async fn start_external_harness_core(
     let background = args["background"] == true;
     let child_remaining = parent_remaining.map(|d| d.saturating_sub(1));
 
+    // Capture the shared child-admission epoch token BEFORE checking indeterminate
+    // steers or entering the journal lock so any concurrent indeterminate-steer
+    // cancellation cascade either cancels this token or is already visible via
+    // `has_indeterminate_steers()`, leaving zero escape window for background children.
+    let children_epoch_cancel = control.admit_child_epoch(Some(cancel))?;
+
     let id = format!("{normalized_harness}-{}", Uuid::new_v4());
     let (child_depth, max_depth, agent, execution, run) = {
         let mut j = control.journal.lock().unwrap();
@@ -1722,8 +1732,12 @@ async fn start_external_harness_core(
         };
         let scope = crate::scopes::task_scope(&j, &parent_id, &id, &cwd, args)?;
         // Reserve `AgentRun` atomically inside the journal admission lock so a
-        // concurrent `stop_subtree` can never miss this child or let it proceed uncancelled.
-        let run = AgentRun::new(parent_id.clone(), &CancellationToken::new());
+        // concurrent `stop_subtree` or indeterminate-steer cascade can never miss
+        // this child or let it proceed uncancelled.
+        if cancel.is_cancelled() || children_epoch_cancel.is_cancelled() {
+            return Err(EngineError::cancelled());
+        }
+        let run = AgentRun::new(parent_id.clone(), &children_epoch_cancel.child_token());
         j.register(agent.clone())?;
         let append_res: Result<(EventEnvelope, EventEnvelope, EventEnvelope), EngineError> =
             (|| {

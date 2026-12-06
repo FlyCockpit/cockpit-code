@@ -551,7 +551,9 @@ fn run_blocking_probe(
     let mut reader = LineReader::with_client_limits(stdout);
 
     let probe_err = match plan.transport() {
-        HarnessTransport::CodexAppServer => probe_codex_stdio(&mut stdin, &mut reader, &mut rec),
+        HarnessTransport::CodexAppServer => {
+            probe_codex_stdio(plan, &mut stdin, &mut reader, &mut rec)
+        }
         HarnessTransport::Acp => probe_acp_stdio(plan, cwd, &mut stdin, &mut reader, &mut rec),
     };
 
@@ -723,6 +725,7 @@ fn probe_acp_stdio(
 }
 
 fn probe_codex_stdio(
+    plan: &LaunchPlan,
     stdin: &mut std::process::ChildStdin,
     reader: &mut LineReader<std::process::ChildStdout>,
     rec: &mut HarnessProbeRecord,
@@ -747,7 +750,11 @@ fn probe_codex_stdio(
         rec.agent_version = Some(ua.to_owned());
     }
     rec.agent_name = Some("codex app-server".into());
-    rec.steer_mode = Some("codex_turn_steer".into());
+    rec.steer_mode = Some(if plan.mid_turn_steer_override() == Some(false) {
+        "end_of_turn_queue".into()
+    } else {
+        "codex_turn_steer".into()
+    });
 
     send_json_line(
         stdin,

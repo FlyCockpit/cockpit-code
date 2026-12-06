@@ -702,6 +702,38 @@ impl ExternalHarnessHandle for ConcurrentHarnessHandle {
         }
     }
 
+    fn supports_confirmed_live_steer(&self) -> bool {
+        self.active_session()
+            .is_some_and(|session| session.supports_confirmed_live_steer())
+    }
+
+    fn live_steer_readiness(&self) -> code_engine::harness_api::LiveSteerReadiness {
+        match self.active_session() {
+            Some(session) => session.live_steer_readiness(),
+            None => code_engine::harness_api::LiveSteerReadiness::Unavailable,
+        }
+    }
+
+    async fn wait_live_steer_ready(&self) {
+        if let Some(session) = self.active_session() {
+            session.wait_live_steer_ready().await;
+        }
+    }
+
+    async fn steer_live(
+        &self,
+        text: &str,
+        steer_id: &str,
+    ) -> code_engine::harness_api::LiveSteerOutcome {
+        let Some(session) = self.active_session() else {
+            return code_engine::harness_api::LiveSteerOutcome::DefiniteRefusal {
+                reason: "external harness session is closed".into(),
+                latch_session_off: false,
+            };
+        };
+        session.steer_live(text, steer_id).await
+    }
+
     fn clear_queued_steers(&self) {
         if let Some(session) = self.active_session() {
             session.clear_queued_steers();

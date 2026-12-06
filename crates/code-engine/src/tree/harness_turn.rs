@@ -132,6 +132,7 @@ pub(super) async fn continue_external_harness(
         .to_owned();
     let background = args["background"] == true;
 
+    let children_epoch_cancel = state.control.admit_child_epoch(Some(cancel))?;
     let mut rollback_agent_id: Option<String> = None;
     let cont_res: Result<
         (
@@ -204,6 +205,9 @@ pub(super) async fn continue_external_harness(
         execution.background = background;
         let scope =
             crate::scopes::task_scope(&j, &state.agent_id, &resolved, &execution.cwd, args)?;
+        if cancel.is_cancelled() || children_epoch_cancel.is_cancelled() {
+            return Err(EngineError::cancelled());
+        }
         // Claim turn ownership ONLY after all fallible preconditions succeed.
         if !entry.try_begin_turn() {
             return Err(EngineError::unavailable(
@@ -246,7 +250,7 @@ pub(super) async fn continue_external_harness(
                 return Err(err);
             }
         };
-        let run = AgentRun::new(state.agent_id.clone(), &CancellationToken::new());
+        let run = AgentRun::new(state.agent_id.clone(), &children_epoch_cancel.child_token());
         state
             .control
             .runtime

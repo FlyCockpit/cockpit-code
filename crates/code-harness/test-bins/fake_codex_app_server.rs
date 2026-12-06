@@ -151,12 +151,54 @@ fn main() {
             }
             "turn/steer" => {
                 let text = extract_input_text(&params);
-                steered.lock().unwrap().push(text);
-                if let Some(id) = id {
-                    send_frame(
-                        &stdout,
-                        &json!({ "id": id, "result": { "accepted": true } }),
-                    );
+                let expected_tid = params
+                    .get("expectedTurnId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if let Ok(log_path) = std::env::var("FAKE_CODEX_STEER_LOG")
+                    && let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&log_path)
+                {
+                    let _ = writeln!(f, "{expected_tid}|{text}");
+                }
+                if let Ok(arrived_path) = std::env::var("FAKE_CODEX_STEER_ARRIVED_FILE") {
+                    let _ = std::fs::write(&arrived_path, "arrived");
+                }
+                if let Ok(release_path) = std::env::var("FAKE_CODEX_STEER_RELEASE_FILE") {
+                    while !std::path::Path::new(&release_path).exists() {
+                        if interrupted.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                match std::env::var("FAKE_CODEX_STEER_MODE").as_deref() {
+                    Ok("internal_error") => {
+                        if let Some(id) = id {
+                            send_frame(
+                                &stdout,
+                                &json!({
+                                    "id": id,
+                                    "error": { "code": -32603, "message": "ambiguous internal error during codex turn/steer" }
+                                }),
+                            );
+                        }
+                    }
+                    Ok("eof") => {
+                        std::process::exit(0);
+                    }
+                    Ok("hang") => {}
+                    _ => {
+                        steered.lock().unwrap().push(text);
+                        if let Some(id) = id {
+                            send_frame(
+                                &stdout,
+                                &json!({ "id": id, "result": { "accepted": true } }),
+                            );
+                        }
+                    }
                 }
             }
             "turn/interrupt" => {
@@ -193,6 +235,14 @@ fn main() {
                 let turn_id = format!("turn-{}", turn_seq.fetch_add(1, Ordering::SeqCst));
                 let text = extract_input_text(&params);
                 interrupted.store(false, Ordering::SeqCst);
+                if let Ok(started_path) = std::env::var("FAKE_CODEX_TURN_START_ARRIVED_FILE") {
+                    let _ = std::fs::write(&started_path, &turn_id);
+                }
+                if let Ok(release_path) = std::env::var("FAKE_CODEX_TURN_START_RELEASE_FILE") {
+                    while !std::path::Path::new(&release_path).exists() {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
                 if let Some(id) = id {
                     send_frame(
                         &stdout,

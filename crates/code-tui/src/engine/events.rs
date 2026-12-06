@@ -403,6 +403,32 @@ pub(super) fn translate(event: EngineEvent) -> Option<UiEvent> {
             to: message.agent,
             text: strip_ctx(&message.text),
         },
+        EngineEvent::IndeterminateSteer { steer } => {
+            let short = steer.steer_id.get(..8).unwrap_or(&steer.steer_id);
+            UiEvent::Message {
+                from: "harness".into(),
+                to: "root".into(),
+                text: format!(
+                    "indeterminate mid-turn steer ({short}) for {}: {} — use `/steer resend` or `/steer dismiss`",
+                    steer.harness, steer.reason
+                ),
+            }
+        }
+        EngineEvent::IndeterminateSteerResolved {
+            steer_id,
+            resolution,
+        } => {
+            let short = steer_id.get(..8).unwrap_or(&steer_id);
+            let label = match resolution {
+                code_engine::schema::IndeterminateSteerResolution::Resend => "resent",
+                code_engine::schema::IndeterminateSteerResolution::Dismiss => "dismissed",
+            };
+            UiEvent::Message {
+                from: "harness".into(),
+                to: "root".into(),
+                text: format!("resolved indeterminate steer ({short}): {label}"),
+            }
+        }
         EngineEvent::Usage { usage } => {
             if usage.partial {
                 return None;

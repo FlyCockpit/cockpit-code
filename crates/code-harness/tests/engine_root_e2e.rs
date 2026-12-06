@@ -283,58 +283,35 @@ async fn engine_root_acp_harness_as_main_agent_tools_permissions_steer_resume_an
         session.totals()
     );
 
-    // Mid-turn user messages queue for next turn (no live mid-turn steering on
-    // external roots) with a one-line UI note `"queued: <harness> cannot take input mid-turn"`.
-    // Synchronize deterministically on `ApprovalRequested` via single-channel `sub_q`.
+    // Live mid-turn steering on `claude` root (confirmed `_session/steering` RPC):
+    // synchronize deterministically on `steer_ready;` text delta via single-channel `sub_q`.
     let mut sub_q = session.subscribe();
-    let _q_turn_rx = session.send("PERM");
+    let _q_turn_rx = session.send("STEER_WAIT");
     let mut first_out = String::new();
-    let mut next_turn_out = String::new();
-    let mut queued_sent = false;
-    let mut queued_note_seen = false;
-    let mut turns_ended = 0usize;
+    let mut steer_sent = false;
+    let mut delivered_event_seen = false;
     let q_deadline = tokio::time::sleep(Duration::from_secs(15));
     tokio::pin!(q_deadline);
     loop {
         tokio::select! {
-            _ = &mut q_deadline => panic!("timed out waiting for queued next-turn delivery on claude root (turns_ended={turns_ended})"),
+            _ = &mut q_deadline => panic!("timed out waiting for live steer on claude root; first_out={first_out:?}"),
             ev = sub_q.recv() => {
                 match ev {
-                    Some(EngineEvent::ApprovalRequest { request }) => {
-                        if !queued_sent {
-                            queued_sent = true;
-                            let qid = session
-                                .queue_message("root", "ECHO_CONTEXT", code_config::QueueClass::Steer)
-                                .unwrap();
-                            let reclass_err = session
-                                .reclassify(qid, code_config::QueueClass::Steer)
-                                .unwrap_err();
-                            assert!(
-                                reclass_err.message.contains("cannot take input mid-turn"),
-                                "reclassify to Steer on external root must be refused; got: {}",
-                                reclass_err.message
-                            );
-                        }
-                        session.respond_approval(&request.id, ApprovalDecision::Once).unwrap();
-                    }
-                    Some(EngineEvent::AgentMessage { text, .. })
-                        if text.contains("queued: claude cannot take input mid-turn") =>
-                    {
-                        queued_note_seen = true;
-                    }
                     Some(EngineEvent::Text { delta }) => {
-                        if turns_ended == 0 {
-                            first_out.push_str(&delta);
-                        } else {
-                            next_turn_out.push_str(&delta);
+                        first_out.push_str(&delta);
+                        if !steer_sent && first_out.contains("steer_ready;") {
+                            steer_sent = true;
+                            session
+                                .queue_message("root", "PIVOT_CLAUDE_ROOT", code_config::QueueClass::Steer)
+                                .unwrap();
                         }
                     }
-                    Some(EngineEvent::TurnEnd { .. }) => {
-                        turns_ended += 1;
-                        if turns_ended >= 2 {
-                            break;
-                        }
+                    Some(EngineEvent::QueuedMessageDelivered { message })
+                        if message.agent == "root" && message.text.contains("PIVOT_CLAUDE_ROOT") =>
+                    {
+                        delivered_event_seen = true;
                     }
+                    Some(EngineEvent::TurnEnd { .. }) => break,
                     None => break,
                     _ => {}
                 }
@@ -342,16 +319,12 @@ async fn engine_root_acp_harness_as_main_agent_tools_permissions_steer_resume_an
         }
     }
     assert!(
-        queued_note_seen,
-        "queueing while claude root is active must emit one-line UI note"
+        delivered_event_seen,
+        "live steer on claude root must emit QueuedMessageDelivered"
     );
     assert!(
-        first_out.contains("perm=allow-once;") && !first_out.contains("steered="),
-        "active claude root turn must finish cleanly without mid-turn steer; got: {first_out}"
-    );
-    assert!(
-        next_turn_out.contains("resumed="),
-        "queued user message must execute as the next turn; got: {next_turn_out}"
+        first_out.contains("steered=PIVOT_CLAUDE_ROOT;"),
+        "active claude root turn must receive mid-turn steer live; got: {first_out}"
     );
 
     // Non-suspending Interrupt replacement on active root harness:
@@ -537,44 +510,34 @@ async fn engine_root_codex_app_server_as_main_agent_approvals_relay_and_steer() 
         "codex ungated item must emit HarnessNotGated"
     );
 
-    // Mid-turn user messages queue for next turn on Codex root (no live mid-turn
-    // steering) with the one-line UI note `"queued: codex cannot take input mid-turn"`.
+    // Live mid-turn steering on Codex root (`turn/steer` with `expectedTurnId`):
     let mut sub_q = session.subscribe();
-    let _q_turn_rx = session.send("ALL_APPROVALS");
-    let mut queued_sent = false;
-    let mut queued_note_seen = false;
-    let mut turns_ended = 0usize;
-    let mut next_turn_out = String::new();
+    let _q_turn_rx = session.send("STEER_WAIT");
+    let mut steer_sent = false;
+    let mut delivered_event_seen = false;
+    let mut turn_out = String::new();
     let q_deadline = tokio::time::sleep(Duration::from_secs(15));
     tokio::pin!(q_deadline);
     loop {
         tokio::select! {
-            _ = &mut q_deadline => panic!("timed out waiting for queued next-turn delivery on codex root (turns_ended={turns_ended})"),
+            _ = &mut q_deadline => panic!("timed out waiting for live steer on codex root; turn_out={turn_out:?}"),
             ev = sub_q.recv() => {
                 match ev {
-                    Some(EngineEvent::ApprovalRequest { request }) => {
-                        if !queued_sent {
-                            queued_sent = true;
+                    Some(EngineEvent::Text { delta }) => {
+                        turn_out.push_str(&delta);
+                        if !steer_sent && turn_out.contains("waiting;") {
+                            steer_sent = true;
                             session
-                                .queue_message("root", "NEXT_TURN_CODEX", code_config::QueueClass::Steer)
+                                .queue_message("root", "LIVE_STEER_CODEX", code_config::QueueClass::Steer)
                                 .unwrap();
                         }
-                        session.respond_approval(&request.id, ApprovalDecision::Once).unwrap();
                     }
-                    Some(EngineEvent::AgentMessage { text, .. })
-                        if text.contains("queued: codex cannot take input mid-turn") =>
+                    Some(EngineEvent::QueuedMessageDelivered { message })
+                        if message.agent == "root" && message.text.contains("LIVE_STEER_CODEX") =>
                     {
-                        queued_note_seen = true;
+                        delivered_event_seen = true;
                     }
-                    Some(EngineEvent::Text { delta }) if turns_ended >= 1 => {
-                        next_turn_out.push_str(&delta);
-                    }
-                    Some(EngineEvent::TurnEnd { .. }) => {
-                        turns_ended += 1;
-                        if turns_ended >= 2 {
-                            break;
-                        }
-                    }
+                    Some(EngineEvent::TurnEnd { .. }) => break,
                     None => break,
                     _ => {}
                 }
@@ -582,12 +545,12 @@ async fn engine_root_codex_app_server_as_main_agent_approvals_relay_and_steer() 
         }
     }
     assert!(
-        queued_note_seen,
-        "queueing while codex root is active must emit one-line UI note"
+        delivered_event_seen,
+        "live steer on codex root must emit QueuedMessageDelivered"
     );
     assert!(
-        next_turn_out.contains("codex:NEXT_TURN_CODEX"),
-        "queued message must run as the next Codex root turn; got: {next_turn_out}"
+        turn_out.contains("steered=LIVE_STEER_CODEX;"),
+        "codex root must receive live mid-turn steer; got: {turn_out}"
     );
 
     session.shutdown().await.unwrap();

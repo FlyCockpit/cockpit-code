@@ -81,10 +81,12 @@ pub fn parse_initialize_result(
     let steer_mode = match mid_turn_steer_override {
         Some(false) => SteerMode::EndOfTurnQueue,
         Some(true) => {
-            if supports_acp_steering {
+            if supports_acp_steering || matches!(kind, None | Some(HarnessKind::Claude)) {
                 SteerMode::AcpSteering
-            } else {
+            } else if matches!(kind, Some(HarnessKind::Agy)) {
                 SteerMode::AcpConcurrentPrompt
+            } else {
+                SteerMode::EndOfTurnQueue
             }
         }
         None => {

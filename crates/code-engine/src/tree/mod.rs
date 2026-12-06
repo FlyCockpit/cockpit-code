@@ -32,6 +32,21 @@ impl TurnBarrierRegistry {
             b.revoke();
         }
     }
+
+    pub(crate) fn revoke_all_children(&self) {
+        let barriers: Vec<_> = {
+            let mut map = self.0.lock().unwrap();
+            let keys: Vec<_> = map
+                .keys()
+                .filter(|k| k.as_str() != "root")
+                .cloned()
+                .collect();
+            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+        };
+        for b in barriers {
+            b.revoke();
+        }
+    }
 }
 
 #[derive(Default)]

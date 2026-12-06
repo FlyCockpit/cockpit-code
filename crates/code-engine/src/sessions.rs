@@ -610,6 +610,10 @@ pub(crate) struct Journal {
     pending_heartbeat_ends: BTreeMap<String, (HeartbeatStatus, String)>,
     #[cfg(test)]
     pub(crate) fail_next_heartbeat_appends: usize,
+    #[cfg(test)]
+    pub(crate) fail_next_root_steer_appends: usize,
+    root_steers: BTreeMap<String, RootSteerRecord>,
+    latest_root_history_message_seq: u64,
     pending_write_calls: BTreeMap<String, BTreeMap<String, PathBuf>>,
     changed_files: BTreeMap<String, Vec<(String, PathBuf)>>,
     pub decisions: BTreeMap<String, crate::DecisionRecord>,
@@ -633,7 +637,137 @@ pub(crate) struct Journal {
     /// The effective setting values each agent already knows.
     settings_told: BTreeMap<String, BTreeMap<String, Value>>,
 }
+#[derive(Clone, Debug)]
+struct RootSteerRecord {
+    steer_id: String,
+    text: String,
+    harness: String,
+    status: RootSteerStatus,
+    reason: Option<String>,
+    sequence: u64,
+    dispatched_sequence: u64,
+}
+
 impl Journal {
+    /// Whether `steer_id` was already durably recorded as dispatched/active/accepted/indeterminate
+    /// (excluding confirmed zero-execution `Refused` records).
+    pub(crate) fn has_dispatched_steer(&self, steer_id: &str) -> bool {
+        self.root_steers.get(steer_id).is_some_and(|rec| {
+            matches!(
+                rec.status,
+                RootSteerStatus::Dispatched
+                    | RootSteerStatus::Accepted
+                    | RootSteerStatus::Indeterminate
+            )
+        })
+    }
+
+    /// Durable root steers awaiting next-turn delivery (`Refused` or `ResolvedResend`
+    /// that have not yet been committed as `Delivered` or `ResolvedDismiss`), ordered
+    /// by original dispatch sequence so restart/resume never loses them.
+    pub(crate) fn pending_root_steer_deliveries(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(u64, String, String)> = self
+            .root_steers
+            .values()
+            .filter(|rec| {
+                matches!(
+                    rec.status,
+                    RootSteerStatus::Refused | RootSteerStatus::ResolvedResend
+                ) && !rec.text.is_empty()
+            })
+            .map(|rec| {
+                (
+                    rec.dispatched_sequence,
+                    rec.steer_id.clone(),
+                    rec.text.clone(),
+                )
+            })
+            .collect();
+        out.sort_by_key(|(seq, _, _)| *seq);
+        out.into_iter().map(|(_, id, text)| (id, text)).collect()
+    }
+
+    /// All unresolved root live steers (explicitly `Indeterminate`, or left
+    /// `Dispatched` across a crash/resume) excluding any `steer_id` currently
+    /// in flight in the live turn loop.
+    pub(crate) fn indeterminate_steers(
+        &self,
+        is_in_flight: impl Fn(&str) -> bool,
+    ) -> Vec<IndeterminateSteer> {
+        let mut out: Vec<(u64, IndeterminateSteer)> = self
+            .root_steers
+            .values()
+            .filter(|rec| match rec.status {
+                RootSteerStatus::Indeterminate => true,
+                RootSteerStatus::Dispatched => !is_in_flight(&rec.steer_id),
+                _ => false,
+            })
+            .map(|rec| {
+                let reason = rec.reason.clone().unwrap_or_else(|| {
+                    "session ended while mid-turn steer delivery was in flight".into()
+                });
+                (
+                    rec.sequence,
+                    IndeterminateSteer {
+                        steer_id: rec.steer_id.clone(),
+                        text: rec.text.clone(),
+                        harness: rec.harness.clone(),
+                        reason,
+                        queue_id: None,
+                    },
+                )
+            })
+            .collect();
+        out.sort_by_key(|(seq, _)| *seq);
+        out.into_iter().map(|(_, s)| s).collect()
+    }
+
+    /// Look up one unresolved indeterminate steer by exact `steer_id` (or unique prefix).
+    pub(crate) fn resolve_indeterminate_target(
+        &self,
+        steer_id_or_prefix: &str,
+        is_in_flight: impl Fn(&str) -> bool,
+    ) -> std::result::Result<IndeterminateSteer, EngineError> {
+        let needle = steer_id_or_prefix.trim();
+        let all = self.indeterminate_steers(is_in_flight);
+        if all.is_empty() {
+            return Err(EngineError::bad("no indeterminate steers are waiting"));
+        }
+        if needle.is_empty() {
+            if all.len() == 1 {
+                return Ok(all.into_iter().next().unwrap());
+            }
+            return Err(EngineError::bad(format!(
+                "{} indeterminate steers are waiting; pass a steer id prefix",
+                all.len()
+            )));
+        }
+        if let Some(exact) = all.iter().find(|s| s.steer_id == needle) {
+            return Ok(exact.clone());
+        }
+        let matches: Vec<_> = all
+            .into_iter()
+            .filter(|s| s.steer_id.starts_with(needle))
+            .collect();
+        match matches.len() {
+            0 => Err(EngineError::bad(format!(
+                "steer '{needle}' is not pending resolution"
+            ))),
+            1 => Ok(matches.into_iter().next().unwrap()),
+            n => Err(EngineError::bad(format!(
+                "steer prefix '{needle}' matches {n} pending steers; provide more characters"
+            ))),
+        }
+    }
+
+    /// Shown user words for the newest admitted root user input (such as a
+    /// pre-dispatch live steer) that is chronologically newer than the latest
+    /// root `HistoryEvent::User` / `Message` in history.
+    pub(crate) fn dispatched_root_steer_words(&self) -> Option<String> {
+        let words = self.user_words.iter().rev().find(|w| w.agent == "root")?;
+        (words.sequence > self.latest_root_history_message_seq).then(|| self.shown_words(words))
+    }
+
     /// The value of `key` that `agent` was last told or started from.
     pub(crate) fn setting_known(&self, agent: &str, key: &str) -> Option<&Value> {
         self.settings_told.get(agent)?.get(key)
@@ -952,6 +1086,70 @@ impl Journal {
             self.ledger.said(&words);
             self.user_words.push(words);
         }
+        if envelope.agent_id == "root"
+            && (matches!(&envelope.event, HistoryEvent::User { .. })
+                || matches!(
+                    &envelope.event,
+                    HistoryEvent::Message { from, to, .. } if to == "root" && from != "harness"
+                ))
+        {
+            self.latest_root_history_message_seq =
+                self.latest_root_history_message_seq.max(envelope.sequence);
+        }
+        if let Some(tr) = &envelope.root_steer_transition {
+            let entry = self
+                .root_steers
+                .entry(tr.steer_id.clone())
+                .or_insert_with(|| RootSteerRecord {
+                    steer_id: tr.steer_id.clone(),
+                    text: String::new(),
+                    harness: String::new(),
+                    status: tr.status,
+                    reason: tr.reason.clone(),
+                    sequence: envelope.sequence,
+                    dispatched_sequence: envelope.sequence,
+                });
+            entry.status = tr.status;
+            if tr.reason.is_some() {
+                entry.reason = tr.reason.clone();
+            }
+            entry.sequence = envelope.sequence;
+        }
+        if let HistoryEvent::RootSteer {
+            steer_id,
+            status,
+            text,
+            harness,
+            reason,
+        } = &envelope.event
+        {
+            let entry =
+                self.root_steers
+                    .entry(steer_id.clone())
+                    .or_insert_with(|| RootSteerRecord {
+                        steer_id: steer_id.clone(),
+                        text: text.clone(),
+                        harness: harness.clone(),
+                        status: *status,
+                        reason: reason.clone(),
+                        sequence: envelope.sequence,
+                        dispatched_sequence: envelope.sequence,
+                    });
+            if *status == RootSteerStatus::Dispatched && envelope.words.is_some() {
+                entry.dispatched_sequence = envelope.sequence;
+            }
+            entry.status = *status;
+            if !text.is_empty() {
+                entry.text = text.clone();
+            }
+            if !harness.is_empty() {
+                entry.harness = harness.clone();
+            }
+            if reason.is_some() {
+                entry.reason = reason.clone();
+            }
+            entry.sequence = envelope.sequence;
+        }
         if let HistoryEvent::ApprovalLedger { change } = &envelope.event {
             let at = (envelope.sequence, envelope.session_id.as_str());
             self.ledger.apply(change, at, &self.header.id);
@@ -1048,6 +1246,10 @@ impl Journal {
             pending_heartbeat_ends: BTreeMap::new(),
             #[cfg(test)]
             fail_next_heartbeat_appends: 0,
+            #[cfg(test)]
+            fail_next_root_steer_appends: 0,
+            root_steers: BTreeMap::new(),
+            latest_root_history_message_seq: 0,
             pending_write_calls: BTreeMap::new(),
             changed_files: BTreeMap::new(),
             decisions: BTreeMap::new(),
@@ -1223,6 +1425,10 @@ impl Journal {
                 pending_heartbeat_ends: BTreeMap::new(),
                 #[cfg(test)]
                 fail_next_heartbeat_appends: 0,
+                #[cfg(test)]
+                fail_next_root_steer_appends: 0,
+                root_steers: BTreeMap::new(),
+                latest_root_history_message_seq: 0,
                 pending_write_calls: BTreeMap::new(),
                 changed_files: BTreeMap::new(),
                 decisions: BTreeMap::new(),
@@ -1639,6 +1845,14 @@ impl Journal {
             self.fail_next_heartbeat_appends -= 1;
             return Err(bad("injected heartbeat write failure"));
         }
+        #[cfg(test)]
+        if (matches!(first, HistoryEvent::RootSteer { .. })
+            || matches!(second, HistoryEvent::RootSteer { .. }))
+            && self.fail_next_root_steer_appends > 0
+        {
+            self.fail_next_root_steer_appends -= 1;
+            return Err(bad("injected root_steer write failure"));
+        }
         let context = *self
             .contexts
             .get(agent)
@@ -1666,6 +1880,7 @@ impl Journal {
                 sequence: seq,
                 ts: ts.clone(),
                 words: None,
+                root_steer_transition: None,
                 event,
             }
         };
@@ -1705,8 +1920,19 @@ impl Journal {
     pub fn append_typed(
         &mut self,
         agent: &str,
+        event: HistoryEvent,
+        words: Option<String>,
+    ) -> Result<EventEnvelope> {
+        self.append_with_meta(agent, event, words, None)
+    }
+    /// Single-line crash-atomic append carrying optional `words` and/or an
+    /// embedded [`RootSteerTransition`] on the same JSONL record.
+    pub(crate) fn append_with_meta(
+        &mut self,
+        agent: &str,
         mut event: HistoryEvent,
         words: Option<String>,
+        root_steer_transition: Option<RootSteerTransition>,
     ) -> Result<EventEnvelope> {
         self.ensure_persisted()?;
         let _guard = Guard::acquire(&self.dir)?;
@@ -1717,6 +1943,13 @@ impl Journal {
         {
             self.fail_next_heartbeat_appends -= 1;
             return Err(bad("injected heartbeat write failure"));
+        }
+        #[cfg(test)]
+        if (matches!(event, HistoryEvent::RootSteer { .. }) || root_steer_transition.is_some())
+            && self.fail_next_root_steer_appends > 0
+        {
+            self.fail_next_root_steer_appends -= 1;
+            return Err(bad("injected root steer journal failure"));
         }
         self.sequence += 1;
         let attempt_id = match &event {
@@ -1740,6 +1973,7 @@ impl Journal {
             sequence: self.sequence,
             ts: now(),
             words,
+            root_steer_transition: root_steer_transition.map(Box::new),
             event,
         };
         let context = *self
@@ -3013,6 +3247,7 @@ impl Journal {
                 sequence: self.sequence,
                 ts: now(),
                 words: None,
+                root_steer_transition: None,
                 event: HistoryEvent::SettingChange { key, value, before },
             };
             serde_json::to_writer(&mut bytes, &envelope).map_err(bad)?;
@@ -3136,6 +3371,7 @@ impl Journal {
                 sequence: self.sequence,
                 ts: now(),
                 words: None,
+                root_steer_transition: None,
                 event,
             };
             serde_json::to_writer(&mut temp, &envelope).map_err(bad)?;

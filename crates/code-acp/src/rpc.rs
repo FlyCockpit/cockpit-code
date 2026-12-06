@@ -98,6 +98,19 @@ impl Drop for Registered<'_> {
     }
 }
 
+/// An outbound JSON-RPC request that has already been registered and enqueued
+/// synchronously on [`Out`], ready to be awaited outside any transport lock.
+pub struct PendingRequest<'a> {
+    _registered: Registered<'a>,
+    rx: oneshot::Receiver<Reply>,
+}
+
+impl PendingRequest<'_> {
+    pub async fn wait(self) -> Reply {
+        self.rx.await.unwrap_or_else(|_| Err(RpcError::closed()))
+    }
+}
+
 impl Out {
     pub fn new(tx: mpsc::UnboundedSender<String>) -> Self {
         Self::new_with_options(tx, 0, MAX_FRAME_BYTES)
@@ -273,8 +286,13 @@ impl Out {
         self.notify("session/update", params);
     }
 
-    /// Send a request to the client and wait for its response.
-    pub async fn request(&self, method: &str, params: Value) -> Reply {
+    /// Synchronously register and enqueue an outbound JSON-RPC request so callers
+    /// can serialize dispatch with state/drain locks before awaiting the reply.
+    pub fn start_request(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<PendingRequest<'_>, RpcError> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
@@ -290,9 +308,17 @@ impl Out {
             pending.insert(id, tx);
         }
         // Answered, refused or given up on: it leaves the registry.
-        let _registered = Registered { out: self, id };
+        let registered = Registered { out: self, id };
         self.write(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
-        rx.await.unwrap_or_else(|_| Err(RpcError::closed()))
+        Ok(PendingRequest {
+            _registered: registered,
+            rx,
+        })
+    }
+
+    /// Send a request to the client and wait for its response.
+    pub async fn request(&self, method: &str, params: Value) -> Reply {
+        self.start_request(method, params)?.wait().await
     }
 
     #[cfg(test)]

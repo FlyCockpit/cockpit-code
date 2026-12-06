@@ -14,6 +14,7 @@ impl Session {
     pub fn idle_tick(&self, frontend_busy: bool) -> Option<mpsc::UnboundedReceiver<EngineEvent>> {
         let work = self.running_work();
         let blocked = frontend_busy
+            || self.control.has_indeterminate_steers()
             || self.control.mail_pending()
             || self.control.runtime.has_unfinished()
             || self.is_active()

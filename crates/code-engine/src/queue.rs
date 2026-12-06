@@ -36,6 +36,21 @@ pub(crate) type JobWaits = Vec<(Arc<JobWait>, Option<Arc<crate::foreground::Outp
 struct Entry {
     message: QueuedMessage,
     since: Instant,
+    /// Stable idempotency key for live mid-turn steering of external roots.
+    steer_id: String,
+    /// When `Some(steer_id)`, this root entry is currently being sent via a live
+    /// steer RPC and cannot be edited, unqueued, reclassified, or double-delivered.
+    in_flight: Option<String>,
+    /// True when this entry's `UserWords` were already durably admitted into the
+    /// journal (e.g. pre-dispatch live steer demoted on definite refusal, or
+    /// explicit user resend of an indeterminate steer) so `deliver_queue` does
+    /// not duplicate `UserWords`.
+    words_already_committed: bool,
+    /// When `Some(steer_id)`, this queued entry carries a durable `Refused` or
+    /// `ResolvedResend` root-steer record that must be atomically marked
+    /// `Delivered` when delivered (or `ResolvedDismiss` if unqueued) so restart
+    /// never loses or duplicates it.
+    pending_delivery_steer_id: Option<String>,
     /// When `Some(sender)`, this entry is untrusted system/job mail (e.g., a user-action
     /// result resuming an ended child) and MUST be committed as `HistoryEvent::Message`
     /// with `words = None`, NEVER as human-typed `HistoryEvent::User`.
@@ -46,6 +61,21 @@ struct Entry {
     /// Structured `(heartbeat_id, goal_generation)` for queued heartbeat check-ins so
     /// delivery can validate generation and heartbeat lifecycle under the journal lock.
     heartbeat_meta: Option<(String, u64)>,
+}
+
+/// Result of atomically attempting to claim the head root `Steer` entry for
+/// confirmed live mid-turn delivery (strict FIFO, at most one in flight).
+pub(crate) enum RootSteerClaim {
+    None,
+    BlockedByAttachment,
+    AlreadyInFlight,
+    Claimed {
+        queue_id: u64,
+        steer_id: String,
+        message: QueuedMessage,
+        words_already_committed: bool,
+        pending_delivery_steer_id: Option<String>,
+    },
 }
 // Session owns state access; Control only schedules this launch capability.
 type MailContinuation = Arc<
@@ -89,6 +119,16 @@ impl Queue {
         attachments: Vec<Attachment>,
         class: QueueClass,
     ) -> u64 {
+        self.push_with_words_committed(agent, text, attachments, class, false)
+    }
+    pub(crate) fn push_with_words_committed(
+        &mut self,
+        agent: &str,
+        text: String,
+        attachments: Vec<Attachment>,
+        class: QueueClass,
+        words_already_committed: bool,
+    ) -> u64 {
         self.next += 1;
         let id = self.next;
         self.entries.push(Entry {
@@ -100,10 +140,57 @@ impl Queue {
                 class,
             },
             since: Instant::now(),
+            steer_id: uuid::Uuid::new_v4().to_string(),
+            in_flight: None,
+            words_already_committed,
+            pending_delivery_steer_id: None,
             mail_from: None,
             source_item_id: None,
             heartbeat_meta: None,
         });
+        id
+    }
+    /// Enqueue a durable `Refused` or `ResolvedResend` root steer awaiting
+    /// next-turn delivery. When `ahead_of_next_turn` is true (user `/steer resend`),
+    /// inserts before ordinary root `NextTurn` follow-ups so causal FIFO order is
+    /// preserved ahead of dependent follow-ups.
+    pub(crate) fn push_root_pending_delivery(
+        &mut self,
+        text: String,
+        durable_steer_id: String,
+        ahead_of_next_turn: bool,
+    ) -> u64 {
+        self.next += 1;
+        let id = self.next;
+        let entry = Entry {
+            message: QueuedMessage {
+                id,
+                agent: "root".into(),
+                text,
+                attachments: vec![],
+                class: QueueClass::NextTurn,
+            },
+            since: Instant::now(),
+            steer_id: uuid::Uuid::new_v4().to_string(),
+            in_flight: None,
+            words_already_committed: true,
+            pending_delivery_steer_id: Some(durable_steer_id),
+            mail_from: None,
+            source_item_id: None,
+            heartbeat_meta: None,
+        };
+        if ahead_of_next_turn
+            && let Some(pos) = self.entries.iter().position(|e| {
+                e.message.agent == "root"
+                    && e.mail_from.is_none()
+                    && e.message.class == QueueClass::NextTurn
+                    && e.pending_delivery_steer_id.is_none()
+            })
+        {
+            self.entries.insert(pos, entry);
+        } else {
+            self.entries.push(entry);
+        }
         id
     }
     /// Enqueue untrusted system/job mail to wake/resume a child without ever promoting
@@ -126,6 +213,10 @@ impl Queue {
                 class: QueueClass::NextTurn,
             },
             since: Instant::now(),
+            steer_id: String::new(),
+            in_flight: None,
+            words_already_committed: false,
+            pending_delivery_steer_id: None,
             mail_from: Some(from.into()),
             source_item_id,
             heartbeat_meta: None,
@@ -151,6 +242,10 @@ impl Queue {
                 class: QueueClass::NextTurn,
             },
             since: Instant::now(),
+            steer_id: String::new(),
+            in_flight: None,
+            words_already_committed: false,
+            pending_delivery_steer_id: None,
             mail_from: Some("jobs".into()),
             source_item_id: None,
             heartbeat_meta: Some((heartbeat_id, goal_generation)),
@@ -183,6 +278,9 @@ impl Queue {
             .iter_mut()
             .find(|e| e.message.id == id && e.mail_from.is_none())
             .ok_or_else(|| EngineError::bad("that message was already sent"))?;
+        if entry.in_flight.is_some() {
+            return Err(EngineError::bad("that message is currently being sent"));
+        }
         check(&entry.message.agent)?;
         // A promotion starts its wait when it first becomes steering.
         if entry.message.class == QueueClass::NextTurn && class != QueueClass::NextTurn {
@@ -191,12 +289,149 @@ impl Queue {
         entry.message.class = class;
         Ok(entry.message.agent.clone())
     }
-    fn remove(&mut self, id: u64) -> Option<(QueuedMessage, usize)> {
-        let index = self
+    fn is_admitted(&self, id: u64) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.message.id == id && e.mail_from.is_none() && e.words_already_committed)
+    }
+    fn remove_with(
+        &mut self,
+        id: u64,
+        reject_admitted: bool,
+        before_remove: impl FnOnce(Option<&str>) -> Result<(), EngineError>,
+    ) -> Result<Option<(QueuedMessage, usize)>, EngineError> {
+        let Some(index) = self
             .entries
             .iter()
-            .position(|e| e.message.id == id && e.mail_from.is_none())?;
-        Some((self.entries.remove(index).message, index))
+            .position(|e| e.message.id == id && e.mail_from.is_none())
+        else {
+            return Ok(None);
+        };
+        if self.entries[index].in_flight.is_some() {
+            return Err(EngineError::bad("that message is currently being sent"));
+        }
+        if reject_admitted && self.entries[index].words_already_committed {
+            return Err(EngineError::bad(
+                "this message was already admitted to safety review · delete it or send a new message",
+            ));
+        }
+        let pending_sid = self.entries[index].pending_delivery_steer_id.clone();
+        before_remove(pending_sid.as_deref())?;
+        Ok(Some((self.entries.remove(index).message, index)))
+    }
+    /// Atomically claim the head root `Steer` entry for live mid-turn dispatch.
+    /// Strict FIFO: if the head `Steer` carries attachments, pauses live
+    /// steering so later text-only steers never overtake it.
+    pub(crate) fn claim_next_root_live_steer(&mut self) -> RootSteerClaim {
+        if self
+            .entries
+            .iter()
+            .any(|e| e.message.agent == "root" && e.in_flight.is_some())
+        {
+            return RootSteerClaim::AlreadyInFlight;
+        }
+        let Some(entry) = self.entries.iter_mut().find(|e| {
+            e.message.agent == "root"
+                && e.mail_from.is_none()
+                && e.message.class == QueueClass::Steer
+        }) else {
+            return RootSteerClaim::None;
+        };
+        if !entry.message.attachments.is_empty() {
+            return RootSteerClaim::BlockedByAttachment;
+        }
+        entry.in_flight = Some(entry.steer_id.clone());
+        RootSteerClaim::Claimed {
+            queue_id: entry.message.id,
+            steer_id: entry.steer_id.clone(),
+            message: entry.message.clone(),
+            words_already_committed: entry.words_already_committed,
+            pending_delivery_steer_id: entry.pending_delivery_steer_id.clone(),
+        }
+    }
+    pub(crate) fn has_root_text_steer(&self) -> bool {
+        if self
+            .entries
+            .iter()
+            .any(|e| e.message.agent == "root" && e.in_flight.is_some())
+        {
+            return false;
+        }
+        self.entries
+            .iter()
+            .find(|e| {
+                e.message.agent == "root"
+                    && e.mail_from.is_none()
+                    && e.message.class == QueueClass::Steer
+            })
+            .is_some_and(|e| e.message.attachments.is_empty())
+    }
+    pub(crate) fn complete_root_live_steer(
+        &mut self,
+        queue_id: u64,
+        steer_id: &str,
+    ) -> Option<QueuedMessage> {
+        let idx = self.entries.iter().position(|e| {
+            e.message.id == queue_id
+                && e.message.agent == "root"
+                && e.in_flight.as_deref() == Some(steer_id)
+        })?;
+        Some(self.entries.remove(idx).message)
+    }
+    pub(crate) fn release_root_live_steer(
+        &mut self,
+        queue_id: u64,
+        steer_id: &str,
+        demote_to_next_turn: bool,
+        words_committed: bool,
+        durable_refused_steer_id: Option<&str>,
+    ) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| {
+            e.message.id == queue_id
+                && e.message.agent == "root"
+                && e.in_flight.as_deref() == Some(steer_id)
+        }) {
+            entry.in_flight = None;
+            if demote_to_next_turn {
+                entry.message.class = QueueClass::NextTurn;
+            }
+            if words_committed {
+                entry.words_already_committed = true;
+            }
+            if let Some(durable_id) = durable_refused_steer_id {
+                entry.pending_delivery_steer_id = Some(durable_id.to_owned());
+                // Rotate live-steer attempt ID after a confirmed zero-execution
+                // refusal so reclassifying back to Steer on a later turn never
+                // collides with the Refused record.
+                entry.steer_id = uuid::Uuid::new_v4().to_string();
+            }
+        }
+    }
+    pub(crate) fn demote_root_steers_to_next_turn(&mut self) -> bool {
+        let mut changed = false;
+        for entry in &mut self.entries {
+            if entry.message.agent == "root"
+                && entry.mail_from.is_none()
+                && entry.in_flight.is_none()
+                && entry.message.class == QueueClass::Steer
+            {
+                entry.message.class = QueueClass::NextTurn;
+                changed = true;
+            }
+        }
+        changed
+    }
+    pub(crate) fn is_steer_in_flight(&self, steer_id: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.in_flight.as_deref() == Some(steer_id))
+    }
+    pub(crate) fn release_all_root_in_flight(&mut self) {
+        for entry in &mut self.entries {
+            if entry.message.agent == "root" {
+                entry.in_flight = None;
+            }
+        }
     }
     fn hold_compaction(
         &mut self,
@@ -309,6 +544,7 @@ impl Queue {
     pub(crate) fn has_mail(&self, agent: &str, next_turn: bool) -> bool {
         self.entries.iter().any(|e| {
             e.message.agent == agent
+                && e.in_flight.is_none()
                 && (next_turn || e.mail_from.is_some() || e.message.class != QueueClass::NextTurn)
         })
     }
@@ -382,6 +618,8 @@ impl Queue {
             Option<&str>,
             Option<&str>,
             Option<(&str, u64)>,
+            bool,
+            Option<&str>,
         ) -> Result<bool, EngineError>,
     ) -> (usize, usize, usize, Result<bool, EngineError>) {
         let total = self
@@ -389,6 +627,7 @@ impl Queue {
             .iter()
             .filter(|e| {
                 e.message.agent == agent
+                    && e.in_flight.is_none()
                     && (next_turn
                         || e.mail_from.is_some()
                         || e.message.class != QueueClass::NextTurn)
@@ -407,7 +646,11 @@ impl Queue {
                     .heartbeat_meta
                     .as_ref()
                     .map(|(id, generation)| (id.as_str(), *generation));
+                let words_already_committed = self.entries[index].words_already_committed;
+                let pending_delivery_steer_id =
+                    self.entries[index].pending_delivery_steer_id.as_deref();
                 if m.agent != agent
+                    || self.entries[index].in_flight.is_some()
                     || (!next_turn && mail_from.is_none() && m.class == QueueClass::NextTurn)
                 {
                     index += 1;
@@ -431,7 +674,14 @@ impl Queue {
                         *left -= 1;
                     }
                 }
-                let committed = commit(m, mail_from, source_item_id, heartbeat_meta)?;
+                let committed = commit(
+                    m,
+                    mail_from,
+                    source_item_id,
+                    heartbeat_meta,
+                    words_already_committed,
+                    pending_delivery_steer_id,
+                )?;
                 self.entries.remove(index);
                 if committed {
                     delivered += 1;
@@ -535,6 +785,72 @@ impl Session {
             .map(|(harness, _)| harness)
     }
 
+    /// `(harness_name, supports_confirmed_live_steer)` when the main/root agent
+    /// is an external harness, or `None` for native models.
+    pub fn root_harness_live_steer_status(&self) -> Option<(String, bool)> {
+        self.control.root_harness_supports_live_steer()
+    }
+
+    /// Pending external-harness root steers whose delivery outcome was
+    /// indeterminate and await explicit user resolution (`Resend` or `Dismiss`).
+    pub fn indeterminate_steers(&self) -> Vec<IndeterminateSteer> {
+        self.control.indeterminate_steers()
+    }
+
+    /// Explicitly resolve a pending indeterminate root steer by exact ID, unique
+    /// prefix, or empty string (when exactly one is pending).
+    /// Returns `Ok(Some(queue_id))` on `Resend` and `Ok(None)` on `Dismiss`.
+    pub fn resolve_indeterminate_steer(
+        &self,
+        steer_id_or_prefix: &str,
+        resolution: IndeterminateSteerResolution,
+    ) -> Result<Option<u64>, EngineError> {
+        self.control.check_owner()?;
+        if self.coordinator.lock().unwrap().closing {
+            return Err(EngineError::bad("session is closing"));
+        }
+        let mut queue = self.control.queue.lock().unwrap();
+        let target = {
+            let j = self.control.journal.lock().unwrap();
+            j.resolve_indeterminate_target(steer_id_or_prefix, |sid| queue.is_steer_in_flight(sid))?
+        };
+        let status = match resolution {
+            IndeterminateSteerResolution::Resend => RootSteerStatus::ResolvedResend,
+            IndeterminateSteerResolution::Dismiss => RootSteerStatus::ResolvedDismiss,
+        };
+        self.control.commit(
+            "root",
+            HistoryEvent::RootSteer {
+                steer_id: target.steer_id.clone(),
+                status,
+                text: String::new(),
+                harness: target.harness.clone(),
+                reason: None,
+            },
+        )?;
+        let queued_id = if resolution == IndeterminateSteerResolution::Resend {
+            let id = queue.push_root_pending_delivery(
+                target.text.clone(),
+                target.steer_id.clone(),
+                true,
+            );
+            queue.request_continuation("root");
+            Some(id)
+        } else {
+            None
+        };
+        drop(queue);
+        self.control.emit(EngineEvent::IndeterminateSteerResolved {
+            steer_id: target.steer_id,
+            resolution,
+        });
+        self.control.queue_changed();
+        self.control.changed.notify_waiters();
+        self.control.resume_for_mail(None);
+        self.wake_queue_turn();
+        Ok(queued_id)
+    }
+
     pub fn queue_message(
         &self,
         agent: &str,
@@ -560,14 +876,17 @@ impl Session {
         if closing {
             return Err(EngineError::bad("session is closing"));
         }
-        let external_root_harness = if agent == "root" {
-            self.control.active_root_harness_model().map(|(h, _)| h)
+        let external_root_steer = if agent == "root" {
+            self.control.root_harness_supports_live_steer()
         } else {
             None
         };
-        // External-harness main agents do not steer mid-turn: queue user messages
-        // for delivery as the next turn (Interrupt still cancels and replaces).
-        if external_root_harness.is_some() && class == QueueClass::Steer {
+        // External-harness main agents without confirmed synchronous live-steer
+        // RPCs queue messages for the next turn (Interrupt still cancels/replaces).
+        if let Some((_, supports_live_steer)) = &external_root_steer
+            && !supports_live_steer
+            && class == QueueClass::Steer
+        {
             class = QueueClass::NextTurn;
         }
         if agent == "root" && class == QueueClass::Interrupt {
@@ -608,6 +927,7 @@ impl Session {
                 .ok_or_else(|| EngineError::bad("agent not found"))?;
             refuse_stopped(agent, &target.status)?;
         }
+        let has_attachments = !attachments.is_empty();
         let id = queue.push(agent, text, attachments, class);
         queue.request_continuation(agent);
         drop(queue);
@@ -616,16 +936,25 @@ impl Session {
         }
         self.control.resume_for_mail(Some(agent));
         self.control.queue_changed();
-        if let Some(harness_name) = external_root_harness
+        if let Some((harness_name, supports_live_steer)) = external_root_steer
             && root_active
             && class != QueueClass::Interrupt
         {
-            self.control.emit(EngineEvent::AgentMessage {
-                from: "harness".into(),
-                to: "root".into(),
-                text: format!("queued: {harness_name} cannot take input mid-turn"),
-                breadcrumb: self.control.breadcrumb("root"),
-            });
+            if !supports_live_steer {
+                self.control.emit(EngineEvent::AgentMessage {
+                    from: "harness".into(),
+                    to: "root".into(),
+                    text: format!("queued: {harness_name} cannot take input mid-turn"),
+                    breadcrumb: self.control.breadcrumb("root"),
+                });
+            } else if class == QueueClass::Steer && has_attachments {
+                self.control.emit(EngineEvent::AgentMessage {
+                    from: "harness".into(),
+                    to: "root".into(),
+                    text: format!("queued: {harness_name} delivers attachments at turn end"),
+                    breadcrumb: self.control.breadcrumb("root"),
+                });
+            }
         }
         self.control.changed.notify_waiters();
         self.wake_queue_turn();
@@ -638,7 +967,10 @@ impl Session {
         let agent = self
             .resolve_agent_id(agent)
             .unwrap_or_else(|_| agent.into());
-        if agent == "root" && self.control.active_root_harness_model().is_some() {
+        if agent == "root"
+            && let Some((_, supports_live_steer)) = self.control.root_harness_supports_live_steer()
+            && !supports_live_steer
+        {
             return if default == QueueClass::Steer {
                 QueueClass::NextTurn
             } else {
@@ -677,12 +1009,12 @@ impl Session {
     }
     pub fn reclassify(&self, id: u64, class: QueueClass) -> Result<(), EngineError> {
         self.control.check_owner()?;
-        let external_root_harness = self.control.active_root_harness_model().map(|(h, _)| h);
+        let external_root_steer = self.control.root_harness_supports_live_steer();
         let mut queue = self.control.queue.lock().unwrap();
         let agent = queue.reclassify(id, class, |agent| {
             if agent == "root"
                 && class == QueueClass::Steer
-                && let Some(ref harness) = external_root_harness
+                && let Some((ref harness, false)) = external_root_steer
             {
                 return Err(EngineError::bad(format!(
                     "{harness} cannot take input mid-turn; use next turn or interrupt"
@@ -707,10 +1039,40 @@ impl Session {
         self.wake_queue_turn();
         Ok(())
     }
+    pub fn is_queued_message_admitted(&self, id: u64) -> bool {
+        self.control.queue.lock().unwrap().is_admitted(id)
+    }
     pub fn unqueue(&self, id: u64) -> Result<Option<(QueuedMessage, usize)>, EngineError> {
+        self.unqueue_inner(id, false)
+    }
+    /// Atomically remove a queued message for editing, rejecting both `InFlight`
+    /// and already-admitted (`words_already_committed`) entries under the same
+    /// queue lock so cancelling an edit can never duplicate admitted `UserWords`.
+    pub fn unqueue_for_edit(&self, id: u64) -> Result<Option<(QueuedMessage, usize)>, EngineError> {
+        self.unqueue_inner(id, true)
+    }
+    fn unqueue_inner(
+        &self,
+        id: u64,
+        reject_admitted: bool,
+    ) -> Result<Option<(QueuedMessage, usize)>, EngineError> {
         self.control.check_owner()?;
         let mut queue = self.control.queue.lock().unwrap();
-        let removed = queue.remove(id);
+        let removed = queue.remove_with(id, reject_admitted, |pending_sid| {
+            if let Some(sid) = pending_sid {
+                self.control.commit(
+                    "root",
+                    HistoryEvent::RootSteer {
+                        steer_id: sid.to_owned(),
+                        status: RootSteerStatus::ResolvedDismiss,
+                        text: String::new(),
+                        harness: String::new(),
+                        reason: Some("removed from queue by user".into()),
+                    },
+                )?;
+            }
+            Ok(())
+        })?;
         drop(queue);
         if removed.is_some() {
             self.control.queue_changed();
@@ -795,9 +1157,17 @@ impl Control {
         if work.closing || work.cancel.is_cancelled() {
             return;
         }
+        let children_epoch = self.current_children_cancel();
         let mut queue = self.queue.lock().unwrap();
         let candidates = {
             let j = self.journal.lock().unwrap();
+            if children_epoch.is_cancelled()
+                || !j
+                    .indeterminate_steers(|sid| queue.is_steer_in_flight(sid))
+                    .is_empty()
+            {
+                return;
+            }
             j.agents
                 .values()
                 .filter(|agent| {
@@ -817,7 +1187,9 @@ impl Control {
             let resume = resume.clone();
             let control = self.clone();
             let cancel = work.cancel.child_token();
+            let epoch = children_epoch.clone();
             work.tasks.push(tokio::spawn(async move {
+                let _epoch_link = epoch.link(&cancel);
                 let is_external_role = {
                     let j = control.journal.lock().unwrap();
                     j.agents.get(&id).is_some_and(|a| {
@@ -875,11 +1247,22 @@ impl Control {
                 };
                 #[cfg(test)]
                 control.mail_pause(&id, "attempted").await;
-                let refusal = result
-                    .as_ref()
-                    .err()
-                    .filter(|e| !e.retryable)
-                    .map(ToString::to_string);
+                // Epoch-pause or turn cancellation defers child mail instead of
+                // permanently refusing the recipient or ending its heartbeats.
+                let deferred_by_pause = cancel.is_cancelled()
+                    || epoch.is_cancelled()
+                    || result
+                        .as_ref()
+                        .is_err_and(|e| e.kind == ErrorKind::Unavailable && !e.retryable);
+                let refusal = if deferred_by_pause {
+                    None
+                } else {
+                    result
+                        .as_ref()
+                        .err()
+                        .filter(|e| !e.retryable)
+                        .map(ToString::to_string)
+                };
                 let retry = control
                     .queue
                     .lock()
@@ -889,7 +1272,7 @@ impl Control {
                 let succeeded = result.is_ok();
                 if let Err(error) = &result
                     && !retry
-                    && !cancel.is_cancelled()
+                    && !deferred_by_pause
                 {
                     control.emit_for(&id, EngineEvent::Error { error: EngineError::bad(format!(
                         "Could not start {id}'s next turn: {error}; the message is still queued"
@@ -905,8 +1288,15 @@ impl Control {
                         );
                     }
                 }
-                if succeeded || retry {
-                    // Also covers a very short run finishing before pending clears.
+                if succeeded
+                    || retry
+                    || (deferred_by_pause
+                        && !control.health_cancel.is_cancelled()
+                        && !control.has_indeterminate_steers())
+                {
+                    // Also covers a very short run finishing before pending clears,
+                    // or `/steer` resolving while this epoch-cancelled continuation
+                    // was still unwinding.
                     control.resume_for_mail(Some(&id));
                 }
             }));
@@ -953,8 +1343,40 @@ impl Control {
         });
         Some(compaction)
     }
+    /// Reconstruct durable `Refused` / `ResolvedResend` root steers awaiting
+    /// next-turn delivery when opening/resuming a session.
+    pub(crate) fn restore_pending_root_steers(&self) {
+        let mut queue = self.queue.lock().unwrap();
+        let pending = {
+            let j = self.journal.lock().unwrap();
+            if j.read_only {
+                return;
+            }
+            j.pending_root_steer_deliveries()
+        };
+        if pending.is_empty() {
+            return;
+        }
+        for (steer_id, text) in pending {
+            queue.push_root_pending_delivery(text, steer_id, false);
+        }
+        queue.request_continuation("root");
+    }
+    pub(crate) fn indeterminate_steers(&self) -> Vec<IndeterminateSteer> {
+        let queue = self.queue.lock().unwrap();
+        let j = self.journal.lock().unwrap();
+        j.indeterminate_steers(|sid| queue.is_steer_in_flight(sid))
+    }
+    pub(crate) fn has_indeterminate_steers(&self) -> bool {
+        !self.indeterminate_steers().is_empty()
+    }
     /// Takes what an idle root does next: the compaction, then messages, then its goal.
+    /// Pauses automatic queued/goal follow-ups while an indeterminate live steer
+    /// awaits explicit user resolution.
     pub(crate) fn take_waiting(&self, goal: bool) -> Option<crate::Action> {
+        if self.has_indeterminate_steers() {
+            return None;
+        }
         if let Some(compaction) = self.start_compaction() {
             return Some(crate::Action::Compact(compaction.focus));
         }
@@ -966,6 +1388,9 @@ impl Control {
     }
     /// Whether [`Self::take_waiting`] has something.
     pub(crate) fn work_waits(&self, goal: bool) -> bool {
+        if self.has_indeterminate_steers() {
+            return false;
+        }
         self.compaction_queued()
             || self.has_queued("root", true)
             || (goal && self.goal_state().is_some_and(|g| g.executing()))
@@ -1133,7 +1558,12 @@ impl Control {
             next_turn,
             cancel.is_some(),
             prepare,
-            |m, mail_from, source_item_id, heartbeat_meta| {
+            |m,
+             mail_from,
+             source_item_id,
+             heartbeat_meta,
+             words_already_committed,
+             pending_delivery_steer_id| {
                 if let Some((hb_id, goal_generation)) = heartbeat_meta {
                     return self.commit_heartbeat_mail_guarded(
                         agent,
@@ -1172,17 +1602,44 @@ impl Control {
                     self.changed.notify_waiters();
                 }
                 // User input is canonical at delivery, never while it is held/editable.
-                self.commit_typed_guarded(
-                    agent,
-                    HistoryEvent::User {
-                        text: m.text.clone(),
-                        attachments: m.attachments.clone(),
-                    },
-                    // As user_message: a message without typed words still counts as sent.
-                    Some(crate::user_words::typed(&m.text).unwrap_or_default()),
-                    cancel,
-                )?;
-                user_delivered += 1;
+                // Skip re-recording `UserWords` when pre-dispatch steer admission already
+                // committed them durably. If this entry represents a durable `Refused` or
+                // `ResolvedResend` steer, mark it `Delivered` atomically on the exact same
+                // JSONL record so crash recovery can never split User from Delivered.
+                if let Some(sid) = pending_delivery_steer_id {
+                    self.commit_with_transition_guarded(
+                        agent,
+                        HistoryEvent::User {
+                            text: m.text.clone(),
+                            attachments: m.attachments.clone(),
+                        },
+                        None,
+                        Some(RootSteerTransition {
+                            steer_id: sid.to_owned(),
+                            status: RootSteerStatus::Delivered,
+                            reason: None,
+                        }),
+                        cancel,
+                    )?;
+                } else {
+                    let words = if words_already_committed {
+                        None
+                    } else {
+                        Some(crate::user_words::typed(&m.text).unwrap_or_default())
+                    };
+                    self.commit_typed_guarded(
+                        agent,
+                        HistoryEvent::User {
+                            text: m.text.clone(),
+                            attachments: m.attachments.clone(),
+                        },
+                        words,
+                        cancel,
+                    )?;
+                    if !words_already_committed {
+                        user_delivered += 1;
+                    }
+                }
                 self.emit(EngineEvent::QueuedMessageDelivered { message: m.clone() });
                 Ok(true)
             },

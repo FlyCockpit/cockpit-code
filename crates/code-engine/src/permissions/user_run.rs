@@ -284,12 +284,18 @@ impl SessionGate {
             Some(trusted) => (j.shown_latest(agent, text, trusted), from),
             None => ((j.shown_copy(agent, text), false), from),
         });
-        let (latest_text, latest_from) = match shown {
+        let (mut latest_text, mut latest_from) = match shown {
             Some(((text, true), _)) => (Some(text), Some("user")),
             Some(((text, false), "user")) => (Some(text), Some("harness")),
             Some(((text, false), from)) => (Some(text), Some(from)),
             None => (None, None),
         };
+        if agent == "root"
+            && let Some(words) = j.dispatched_root_steer_words()
+        {
+            latest_text = Some(words);
+            latest_from = Some("user");
+        }
         let contract = j.contracts.get(agent).map(|c| {
             let mut contract = c.open_context();
             super::shown_contract(&mut contract, &|t| j.shown_copy(agent, t));

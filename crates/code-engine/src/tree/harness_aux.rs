@@ -220,6 +220,67 @@ impl Control {
         self.parse_harness_model_id(&selected)
     }
 
+    /// Whether the currently selected external root harness supports confirmed
+    /// live mid-turn steering (`_session/steering` or Codex `turn/steer`).
+    /// Never guesses: consults the live `"root"` handle's negotiated capability
+    /// first, and otherwise uses explicit config + probed capability matrix.
+    pub(crate) fn root_harness_supports_live_steer(&self) -> Option<(String, bool)> {
+        let (harness, _) = self.active_root_harness_model()?;
+        if let Some(entry) = self.external_harnesses.get_entry("root")
+            && entry.handle().harness_name().eq_ignore_ascii_case(&harness)
+        {
+            let supported = entry.handle().supports_confirmed_live_steer()
+                && !entry.is_live_steer_disabled()
+                && !entry.is_draining();
+            return Some((harness, supported));
+        }
+        let resolved = self.resolve_effective_harness(&harness)?;
+        if resolved.mid_turn_steer() == Some(false) {
+            return Some((harness, false));
+        }
+        if resolved.kind() == Some(code_config::HarnessKind::Codex) {
+            return Some((harness, true));
+        }
+        self.ensure_harness_cache_loaded();
+        let probed_mode = self
+            .harness_probes
+            .lock()
+            .unwrap()
+            .capability(&harness)
+            .and_then(|c| c.steer_mode.clone());
+        if let Some(mode) = probed_mode {
+            return Some((
+                harness,
+                matches!(mode.as_str(), "acp_steering" | "codex_turn_steer"),
+            ));
+        }
+        let supported = match resolved.kind() {
+            Some(code_config::HarnessKind::Claude) => true,
+            Some(code_config::HarnessKind::Codex) => true,
+            Some(
+                code_config::HarnessKind::Agy
+                | code_config::HarnessKind::Grok
+                | code_config::HarnessKind::Opencode
+                | code_config::HarnessKind::Copilot,
+            ) => false,
+            None => resolved.mid_turn_steer() == Some(true),
+        };
+        Some((harness, supported))
+    }
+
+    /// Fail-closed cancellation cascade for an indeterminate root live steer:
+    /// rotates and cancels the shared child-admission epoch token first so no
+    /// in-flight background/external admission can escape, then cancels every
+    /// live child (native and external, at every depth) and revokes their commit
+    /// barriers before releasing waiters.
+    pub(crate) fn cancel_all_children_for_indeterminate_steer(&self) {
+        self.cancel_children_epoch();
+        self.runtime.cancel_all();
+        self.harness_turn_barriers.revoke_all_children();
+        self.external_harnesses.cancel_all_children();
+        self.changed.notify_waiters();
+    }
+
     /// Split `<harness>/<model>` when `id` targets a configured external harness
     /// (and is not shadowed by an explicit native provider).
     pub(crate) fn parse_harness_model_id(&self, id: &str) -> Option<(String, String)> {

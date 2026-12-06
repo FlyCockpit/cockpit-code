@@ -1462,8 +1462,20 @@ impl Engine {
     }
     // ---- queued messages ---------------------------------------
 
-    pub fn active_root_harness_name(&self) -> Option<String> {
-        self.session.active_root_harness_name()
+    pub fn root_harness_live_steer_status(&self) -> Option<(String, bool)> {
+        self.session.root_harness_live_steer_status()
+    }
+    pub fn indeterminate_steers(&self) -> Vec<code_engine::schema::IndeterminateSteer> {
+        self.session.indeterminate_steers()
+    }
+    pub fn resolve_indeterminate_steer(
+        &self,
+        steer_id_or_prefix: &str,
+        resolution: code_engine::schema::IndeterminateSteerResolution,
+    ) -> Result<Option<u64>, String> {
+        self.session
+            .resolve_indeterminate_steer(steer_id_or_prefix, resolution)
+            .map_err(err)
     }
     pub fn queue_effect(&self, agent: &str, class: QueueClass) -> String {
         self.queue_effect_for(agent, class, false)
@@ -1473,10 +1485,14 @@ impl Engine {
     }
     fn queue_effect_for(&self, agent: &str, class: QueueClass, retry: bool) -> String {
         if agent == "root"
-            && class != QueueClass::Interrupt
-            && let Some(harness) = self.active_root_harness_name()
+            && let Some((harness, supports_live_steer)) = self.root_harness_live_steer_status()
         {
-            return format!("{harness} cannot take input mid-turn; sent when the turn ends");
+            if !supports_live_steer && class != QueueClass::Interrupt {
+                return format!("{harness} cannot take input mid-turn; sent when the turn ends");
+            }
+            if supports_live_steer && class == QueueClass::Steer {
+                return format!("sent live mid-turn to {harness}");
+            }
         }
         let agents = self.session.agents();
         let child = agents
@@ -1532,9 +1548,13 @@ impl Engine {
     pub fn reclassify(&mut self, id: u64, class: QueueClass) -> Result<(), String> {
         self.session.reclassify(id, class.config()).map_err(err)
     }
-    pub fn unqueue(&mut self, id: u64) -> Option<(Queued, usize)> {
-        let (item, at) = self.session.unqueue(id).ok()??;
-        Some((queued_view(item, &self.assets_dir()), at))
+    pub fn unqueue_for_edit(&mut self, id: u64) -> Result<Option<(Queued, usize)>, String> {
+        let removed = self.session.unqueue_for_edit(id).map_err(err)?;
+        Ok(removed.map(|(item, at)| (queued_view(item, &self.assets_dir()), at)))
+    }
+    pub fn unqueue(&mut self, id: u64) -> Result<Option<(Queued, usize)>, String> {
+        let removed = self.session.unqueue(id).map_err(err)?;
+        Ok(removed.map(|(item, at)| (queued_view(item, &self.assets_dir()), at)))
     }
     pub fn queued(&self, agent: &str) -> Vec<Queued> {
         self.session
@@ -1553,7 +1573,7 @@ impl Engine {
     pub fn drain_queue(&mut self, agent: &str) -> Vec<Queued> {
         self.queued(agent)
             .into_iter()
-            .filter_map(|item| self.unqueue(item.id).map(|(item, _)| item))
+            .filter_map(|item| self.unqueue(item.id).ok().flatten().map(|(item, _)| item))
             .collect()
     }
 

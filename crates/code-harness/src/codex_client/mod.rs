@@ -32,8 +32,9 @@ use crate::{
 };
 use code_acp::{
     codec::{CLIENT_MAX_FRAME_BYTES, LineReader},
-    rpc::{Out, RpcError},
+    rpc::{INVALID_PARAMS, METHOD_NOT_FOUND, Out, RpcError},
 };
+use code_engine::harness_api::{LiveSteerOutcome, LiveSteerReadiness};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -77,6 +78,7 @@ pub struct CodexSession {
     revoker: Option<RelayRevoker>,
     bridge: Arc<PermissionBridge>,
     draining: std::sync::atomic::AtomicBool,
+    live_steer_disabled: std::sync::atomic::AtomicBool,
     toolless: bool,
     effort: Option<String>,
 }
@@ -89,6 +91,13 @@ enum ApprovalDecisionCheck {
 
 enum SteerTurnLookup {
     Idle,
+    Starting,
+    Ready(String),
+}
+
+enum LiveSteerLookup {
+    Idle,
+    Cancelling,
     Starting,
     Ready(String),
 }
@@ -193,6 +202,30 @@ impl CodexTurnManager {
             Some(st) => match st.turn_id.clone() {
                 Some(tid) => SteerTurnLookup::Ready(tid),
                 None => SteerTurnLookup::Starting,
+            },
+        }
+    }
+
+    fn live_steer_readiness(&self) -> LiveSteerReadiness {
+        match self.active.as_ref() {
+            None => LiveSteerReadiness::TurnStarting,
+            Some(st) if st.cancel.is_cancelled() || st.interrupt_sent => {
+                LiveSteerReadiness::Unavailable
+            }
+            Some(st) if st.turn_id.is_some() => LiveSteerReadiness::Ready,
+            Some(_) => LiveSteerReadiness::TurnStarting,
+        }
+    }
+
+    fn lookup_live_steer(&self) -> LiveSteerLookup {
+        match self.active.as_ref() {
+            None => LiveSteerLookup::Idle,
+            Some(st) if st.cancel.is_cancelled() || st.interrupt_sent => {
+                LiveSteerLookup::Cancelling
+            }
+            Some(st) => match st.turn_id.clone() {
+                Some(tid) => LiveSteerLookup::Ready(tid),
+                None => LiveSteerLookup::Starting,
             },
         }
     }
@@ -495,13 +528,18 @@ impl CodexSession {
             }
         });
 
+        let steer_mode = if plan.mid_turn_steer_override() == Some(false) {
+            SteerMode::EndOfTurnQueue
+        } else {
+            SteerMode::CodexTurnSteer
+        };
         let mut session = Self {
             thread_id,
             capabilities: HarnessCapabilities::new(
                 "codex",
                 "codex app-server".into(),
                 None,
-                SteerMode::CodexTurnSteer,
+                steer_mode,
                 true,
                 false,
                 false,
@@ -523,6 +561,7 @@ impl CodexSession {
             revoker,
             bridge,
             draining: std::sync::atomic::AtomicBool::new(false),
+            live_steer_disabled: std::sync::atomic::AtomicBool::new(false),
             toolless: plan.is_toolless(),
             effort: plan.effort().map(ToOwned::to_owned),
         };
@@ -570,11 +609,12 @@ impl CodexSession {
                 )));
             }
         };
+        let steer_mode = self.capabilities.steer_mode();
         self.capabilities = HarnessCapabilities::new(
             "codex",
             "codex app-server".into(),
             user_agent,
-            SteerMode::CodexTurnSteer,
+            steer_mode,
             true,
             false,
             false,
@@ -847,8 +887,148 @@ impl CodexSession {
 
     /// Native mid-turn steer via `turn/steer`.
     pub fn clear_queued_steers(&self) {
+        let _mgr = self.turn_mgr.lock().unwrap_or_else(|e| e.into_inner());
         self.draining
             .store(true, std::sync::atomic::Ordering::Release);
+        drop(_mgr);
+        self.turn_id_ready.notify_waiters();
+    }
+
+    pub fn supports_confirmed_live_steer(&self) -> bool {
+        self.capabilities.supports_confirmed_live_steer()
+            && !self
+                .live_steer_disabled
+                .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Inspect current pre-dispatch readiness for confirmed live steering without
+    /// writing any wire bytes.
+    pub fn live_steer_readiness(&self) -> LiveSteerReadiness {
+        if !self.supports_confirmed_live_steer() {
+            return LiveSteerReadiness::Unsupported;
+        }
+        if self.draining.load(std::sync::atomic::Ordering::Acquire)
+            || self.session_cancel.is_cancelled()
+            || self.out.is_closed()
+        {
+            return LiveSteerReadiness::Unavailable;
+        }
+        let mgr = self.turn_mgr.lock().unwrap_or_else(|e| e.into_inner());
+        if self.draining.load(std::sync::atomic::Ordering::Acquire) {
+            return LiveSteerReadiness::Unavailable;
+        }
+        mgr.live_steer_readiness()
+    }
+
+    /// Wait deterministically via `Notify` until `turn/start` establishes
+    /// `turn_id` or the turn/session stops.
+    pub async fn wait_live_steer_ready(&self) {
+        loop {
+            let notified = self.turn_id_ready.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.live_steer_readiness() != LiveSteerReadiness::TurnStarting {
+                return;
+            }
+            tokio::select! {
+                biased;
+                _ = &mut notified => {}
+                _ = self.session_cancel.cancelled() => return,
+                _ = self.out.wait_closed() => return,
+            }
+        }
+    }
+
+    /// Single-path confirmed live mid-turn steer via `turn/steer` (never delegates
+    /// to `steer()` with a second draining check, so pre-dispatch drain races
+    /// always classify deterministically with zero wire bytes sent).
+    pub async fn steer_live(&self, text: &str, _steer_id: &str) -> LiveSteerOutcome {
+        if !self.supports_confirmed_live_steer() {
+            return LiveSteerOutcome::DefiniteRefusal {
+                reason: "harness 'codex' does not support confirmed mid-turn steering".into(),
+                latch_session_off: true,
+            };
+        }
+        if self.session_cancel.is_cancelled() || self.out.is_closed() {
+            return LiveSteerOutcome::DefiniteRefusal {
+                reason: "codex session is closed or cancelled".into(),
+                latch_session_off: false,
+            };
+        }
+        let tid_str = self.thread_id();
+        let pending = {
+            let mgr = self.turn_mgr.lock().unwrap_or_else(|e| e.into_inner());
+            if self.draining.load(std::sync::atomic::Ordering::Acquire) {
+                return LiveSteerOutcome::DefiniteRefusal {
+                    reason: "harness 'codex' is draining".into(),
+                    latch_session_off: false,
+                };
+            }
+            let turn_id = match mgr.lookup_live_steer() {
+                LiveSteerLookup::Idle => {
+                    return LiveSteerOutcome::DefiniteRefusal {
+                        reason: "no active codex turn".into(),
+                        latch_session_off: false,
+                    };
+                }
+                LiveSteerLookup::Cancelling => {
+                    return LiveSteerOutcome::DefiniteRefusal {
+                        reason: "codex turn is cancelling".into(),
+                        latch_session_off: false,
+                    };
+                }
+                LiveSteerLookup::Starting => return LiveSteerOutcome::TurnStarting,
+                LiveSteerLookup::Ready(tid) => tid,
+            };
+            // Register and enqueue synchronously while holding `turn_mgr` so
+            // `clear_queued_steers()` cannot race between the drain check and write.
+            match self
+                .out
+                .start_request("turn/steer", turn_steer_params(&tid_str, &turn_id, text))
+            {
+                Ok(pending) => pending,
+                Err(err) => {
+                    let clean = redact_token(&err.message, self.secret.as_ref());
+                    return LiveSteerOutcome::DefiniteRefusal {
+                        reason: format!("codex turn/steer not sent: {clean}"),
+                        latch_session_off: false,
+                    };
+                }
+            }
+        };
+        match pending.wait().await {
+            Ok(val) => {
+                if val.get("accepted").and_then(Value::as_bool) == Some(false) {
+                    LiveSteerOutcome::DefiniteRefusal {
+                        reason: "codex declined mid-turn steer".into(),
+                        latch_session_off: false,
+                    }
+                } else {
+                    LiveSteerOutcome::Accepted
+                }
+            }
+            Err(err) => {
+                let clean = redact_token(&err.message, self.secret.as_ref());
+                match err.code {
+                    METHOD_NOT_FOUND => {
+                        self.live_steer_disabled
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        self.turn_id_ready.notify_waiters();
+                        LiveSteerOutcome::DefiniteRefusal {
+                            reason: format!("codex turn/steer unsupported (-32601): {clean}"),
+                            latch_session_off: true,
+                        }
+                    }
+                    INVALID_PARAMS | -32600 => LiveSteerOutcome::DefiniteRefusal {
+                        reason: format!("codex turn/steer refused ({}): {clean}", err.code),
+                        latch_session_off: false,
+                    },
+                    _ => LiveSteerOutcome::Indeterminate {
+                        reason: format!("codex turn/steer indeterminate ({}): {clean}", err.code),
+                    },
+                }
+            }
+        }
     }
 
     pub async fn steer(&self, text: &str) -> Result<SteerOutcome> {
@@ -890,6 +1070,7 @@ impl CodexSession {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .cancel_active();
+        self.turn_id_ready.notify_waiters();
         self.send_interrupt_once().await;
     }
 

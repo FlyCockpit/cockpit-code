@@ -97,7 +97,7 @@ impl App {
                 self.queue_scroll = usize::MAX;
                 if agent == "root"
                     && class != QueueClass::Interrupt
-                    && let Some(harness) = self.engine.active_root_harness_name()
+                    && let Some((harness, false)) = self.engine.root_harness_live_steer_status()
                 {
                     self.hint(format!("queued: {harness} cannot take input mid-turn"));
                 } else {
@@ -124,8 +124,10 @@ impl App {
         };
         let next = if last.agent == "root"
             && last.class == QueueClass::NextTurn
-            && self.engine.active_root_harness_name().is_some()
-        {
+            && matches!(
+                self.engine.root_harness_live_steer_status(),
+                Some((_, false))
+            ) {
             Some(QueueClass::Interrupt)
         } else {
             last.class.escalated()
@@ -166,9 +168,12 @@ impl App {
             QAct::Toggle => self.set_class(id, item.class.toggled()),
             QAct::Edit => self.edit_queued(id),
             QAct::Cancel => {
-                self.engine.unqueue(id);
+                match self.engine.unqueue(id) {
+                    Ok(Some(_)) => self.hint("queued message removed"),
+                    Ok(None) => {}
+                    Err(e) => self.hint(e),
+                }
                 self.queue_changed();
-                self.hint("queued message removed");
             }
         }
     }
@@ -189,14 +194,69 @@ impl App {
         }) {
             return self.hint("this recipient was stopped · delete the queued message or ask its parent for a new task");
         }
-        if let Some((item, at)) = self.engine.unqueue(id) {
-            self.composer.set_wire(&item.text);
-            self.composer.edited();
-            self.queue_edit = Some((item, at));
-            self.queue_focus = None;
-            self.hint("editing a queued message · enter puts it back");
+        match self.engine.unqueue_for_edit(id) {
+            Ok(Some((item, at))) => {
+                self.composer.set_wire(&item.text);
+                self.composer.edited();
+                self.queue_edit = Some((item, at));
+                self.queue_focus = None;
+                self.hint("editing a queued message · enter puts it back");
+            }
+            Ok(None) => {}
+            Err(e) => self.hint(e),
         }
         self.queue_changed();
+    }
+
+    pub(super) fn steer_command(&mut self, arg: &str) {
+        let mut parts = arg.split_whitespace();
+        let sub = parts.next().unwrap_or("list");
+        let id = parts.next().unwrap_or("");
+        match sub {
+            "list" | "status" => {
+                let pending = self.engine.indeterminate_steers();
+                if pending.is_empty() {
+                    self.hint("no indeterminate mid-turn steers waiting");
+                    return;
+                }
+                let summary: Vec<String> = pending
+                    .iter()
+                    .map(|s| {
+                        let short = s.steer_id.get(..8).unwrap_or(&s.steer_id);
+                        format!("{short} ({}): {}", s.harness, truncate(&s.text, 48))
+                    })
+                    .collect();
+                self.hint(format!(
+                    "indeterminate steers: {} · run /steer resend [id] or /steer dismiss [id]",
+                    summary.join("; ")
+                ));
+            }
+            "resend" => match self.engine.resolve_indeterminate_steer(
+                id,
+                code_engine::schema::IndeterminateSteerResolution::Resend,
+            ) {
+                Ok(_) => {
+                    self.queue_changed();
+                    self.hint("indeterminate steer queued to resend");
+                }
+                Err(e) => self.hint(e),
+            },
+            "dismiss" => match self.engine.resolve_indeterminate_steer(
+                id,
+                code_engine::schema::IndeterminateSteerResolution::Dismiss,
+            ) {
+                Ok(_) => {
+                    self.queue_changed();
+                    self.hint("indeterminate steer dismissed");
+                }
+                Err(e) => self.hint(e),
+            },
+            other => {
+                self.hint(format!(
+                    "unknown /steer subcommand '{other}' (use: /steer, /steer resend [id], /steer dismiss [id])"
+                ));
+            }
+        }
     }
 
     /// Leave a queued-message edit: the message goes back in its place,

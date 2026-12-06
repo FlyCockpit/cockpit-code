@@ -1037,13 +1037,22 @@ impl SessionGate {
             Some(trusted) => (j.shown_latest(agent, text, trusted), from),
             None => ((j.shown_copy(agent, text), false), from),
         });
-        let (latest, from) = match shown {
+        let (mut latest, mut from) = match shown {
             Some(((text, true), _)) => (Some(text), Some("user")),
             // Only words the harness recorded as the user's are theirs.
             Some(((text, false), "user")) => (Some(text), Some("harness")),
             Some(((text, false), from)) => (Some(text), Some(from)),
             None => (None, None),
         };
+        // Pre-dispatch live steers commit `UserWords` before `HistoryEvent::User`;
+        // ensure root permission reviews immediately see the newly admitted words
+        // as `latestMessage` even while the steer RPC is still in flight or indeterminate.
+        if agent == "root"
+            && let Some(shown_words) = j.dispatched_root_steer_words()
+        {
+            latest = Some(shown_words);
+            from = Some("user");
+        }
         // A goal's contract may hold what the user typed, or copy it anywhere.
         let contract = j.contracts.get(agent).map(|c| {
             let mut contract = c.open_context();
@@ -1817,7 +1826,11 @@ impl SessionGate {
         }
         let decided = match verdict {
             Ok(verdict) if matches!(verdict.verdict, Verdict::Safe | Verdict::Improve) => {
-                self.use_once(op, &verdict, stamp, mode, cancel).await
+                if self.stamp() != stamp {
+                    Ok(Decided::Again)
+                } else {
+                    self.use_once(op, &verdict, stamp, mode, cancel).await
+                }
             }
             Ok(verdict) if mode == PermissionMode::Unattended => {
                 Err(anyhow::anyhow!("permission denied: {}", verdict.reason))

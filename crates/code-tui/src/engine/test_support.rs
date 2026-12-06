@@ -58,6 +58,7 @@ pub(crate) async fn paged_session(items: usize) -> (TestDir, Engine, EventRx) {
                 sequence,
                 ts: "2026-01-01T00:00:00Z".into(),
                 words: None,
+                root_steer_transition: None,
                 event,
             };
             serde_json::to_writer(&mut file, &envelope).unwrap();

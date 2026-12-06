@@ -22,9 +22,10 @@ use crate::{
 };
 use code_acp::{
     codec::{CLIENT_MAX_FRAME_BYTES, LineReader},
-    rpc::{METHOD_NOT_FOUND, Out, RpcError},
+    rpc::{INVALID_PARAMS, METHOD_NOT_FOUND, Out, RpcError},
 };
 use code_config::HarnessKind;
+use code_engine::harness_api::{LiveSteerOutcome, LiveSteerReadiness};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -34,7 +35,7 @@ use std::{
 };
 use tokio::{
     io::AsyncWriteExt,
-    sync::{Mutex as AsyncMutex, Semaphore, mpsc},
+    sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc},
     task::{JoinHandle, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
@@ -49,6 +50,7 @@ const AGY_STEER_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 struct TurnState {
     active: bool,
     draining: bool,
+    live_steer_disabled: bool,
     queued_steers: VecDeque<String>,
     cancel: Option<CancellationToken>,
     cancel_sent: bool,
@@ -77,6 +79,7 @@ pub struct AcpSession {
     stderr_fallback: Arc<Mutex<String>>,
     events_tx: mpsc::Sender<HarnessEvent>,
     turn_state: Arc<Mutex<TurnState>>,
+    turn_ready: Arc<Notify>,
     turn_not_gated: Arc<Mutex<TurnNotGatedBuffer>>,
     turn_output: Arc<Mutex<TurnOutputSink>>,
     prompt_lock: AsyncMutex<()>,
@@ -124,6 +127,7 @@ impl AcpSession {
         let out = Arc::new(out_raw);
         let session_cancel = CancellationToken::new();
         let turn_state = Arc::new(Mutex::new(TurnState::default()));
+        let turn_ready = Arc::new(Notify::new());
         let turn_not_gated = Arc::new(Mutex::new(TurnNotGatedBuffer::new()));
         let turn_output = Arc::new(Mutex::new(TurnOutputSink::new(secret.clone())));
 
@@ -297,6 +301,7 @@ impl AcpSession {
             stderr_fallback,
             events_tx,
             turn_state,
+            turn_ready,
             turn_not_gated,
             turn_output,
             prompt_lock: AsyncMutex::new(()),
@@ -550,9 +555,11 @@ impl AcpSession {
             }
             st.agy_dispatched = false;
         }
+        self.turn_ready.notify_waiters();
 
         struct PromptDropGuard<'a> {
             turn_state: &'a Mutex<TurnState>,
+            turn_ready: &'a Notify,
             op_cancel: CancellationToken,
             session_cancel: &'a CancellationToken,
             out: &'a Out,
@@ -574,6 +581,7 @@ impl AcpSession {
                     }
                     st.agy_dispatched = false;
                 }
+                self.turn_ready.notify_waiters();
                 if !self.completed {
                     if !self.session_id.is_empty() {
                         let _ = self
@@ -591,6 +599,7 @@ impl AcpSession {
         }
         let mut prompt_guard = PromptDropGuard {
             turn_state: &self.turn_state,
+            turn_ready: &self.turn_ready,
             op_cancel: op_cancel.clone(),
             session_cancel: &self.session_cancel,
             out: &self.out,
@@ -903,12 +912,164 @@ impl AcpSession {
         }
     }
 
+    /// Whether this live ACP session supports confirmed synchronous mid-turn
+    /// steering via `_session/steering` (and has not latched it off).
+    pub fn supports_confirmed_live_steer(&self) -> bool {
+        self.capabilities.supports_confirmed_live_steer()
+            && !self
+                .turn_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .live_steer_disabled
+    }
+
+    /// Inspect current pre-dispatch readiness for confirmed live steering without
+    /// writing any wire bytes.
+    pub fn live_steer_readiness(&self) -> LiveSteerReadiness {
+        let st = self.turn_state.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.capabilities.supports_confirmed_live_steer() || st.live_steer_disabled {
+            return LiveSteerReadiness::Unsupported;
+        }
+        if st.draining
+            || st.cancel_sent
+            || self.session_cancel.is_cancelled()
+            || self.out.is_closed()
+            || st
+                .cancel
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+        {
+            return LiveSteerReadiness::Unavailable;
+        }
+        if st.active {
+            LiveSteerReadiness::Ready
+        } else {
+            LiveSteerReadiness::TurnStarting
+        }
+    }
+
+    /// Wait deterministically via `Notify` until this session transitions out of
+    /// [`LiveSteerReadiness::TurnStarting`].
+    pub async fn wait_live_steer_ready(&self) {
+        loop {
+            let notified = self.turn_ready.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.live_steer_readiness() != LiveSteerReadiness::TurnStarting {
+                return;
+            }
+            tokio::select! {
+                biased;
+                _ = &mut notified => {}
+                _ = self.session_cancel.cancelled() => return,
+                _ = self.out.wait_closed() => return,
+            }
+        }
+    }
+
+    /// Attempt confirmed live mid-turn steering via ACP `_session/steering`
+    /// with idempotency key `steer_id`. Never falls back to an internal queue.
+    pub async fn steer_live(&self, text: &str, steer_id: &str) -> LiveSteerOutcome {
+        let pending = {
+            let st = self.turn_state.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.capabilities.supports_confirmed_live_steer() || st.live_steer_disabled {
+                return LiveSteerOutcome::DefiniteRefusal {
+                    reason: format!(
+                        "harness '{}' does not support confirmed mid-turn steering",
+                        self.harness_name
+                    ),
+                    latch_session_off: true,
+                };
+            }
+            if st.draining {
+                return LiveSteerOutcome::DefiniteRefusal {
+                    reason: format!("harness '{}' is draining", self.harness_name),
+                    latch_session_off: false,
+                };
+            }
+            if !st.active
+                || st.cancel_sent
+                || self.session_cancel.is_cancelled()
+                || self.out.is_closed()
+                || st
+                    .cancel
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+            {
+                return LiveSteerOutcome::DefiniteRefusal {
+                    reason: format!(
+                        "harness '{}' has no active steerable turn",
+                        self.harness_name
+                    ),
+                    latch_session_off: false,
+                };
+            }
+            // Register and enqueue synchronously while holding `turn_state` so
+            // `clear_queued_steers()` cannot race between the drain check and write.
+            match self.out.start_request(
+                "_session/steering",
+                json!({
+                    "sessionId": self.session_id,
+                    "prompt": [{ "type": "text", "text": text }],
+                    "idleBehavior": "promptRequired",
+                    "_meta": { "cockpitSteerId": steer_id },
+                }),
+            ) {
+                Ok(pending) => pending,
+                Err(err) => {
+                    let clean = redact_token(&err.message, self.secret.as_ref());
+                    return LiveSteerOutcome::DefiniteRefusal {
+                        reason: format!("_session/steering not sent: {clean}"),
+                        latch_session_off: false,
+                    };
+                }
+            }
+        };
+        match pending.wait().await {
+            Ok(val) => {
+                if val.get("accepted").and_then(Value::as_bool) == Some(false) {
+                    LiveSteerOutcome::DefiniteRefusal {
+                        reason: format!("harness '{}' declined mid-turn steer", self.harness_name),
+                        latch_session_off: false,
+                    }
+                } else {
+                    LiveSteerOutcome::Accepted
+                }
+            }
+            Err(err) => {
+                let clean = redact_token(&err.message, self.secret.as_ref());
+                match err.code {
+                    METHOD_NOT_FOUND => {
+                        self.turn_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .live_steer_disabled = true;
+                        self.turn_ready.notify_waiters();
+                        LiveSteerOutcome::DefiniteRefusal {
+                            reason: format!("_session/steering unsupported (-32601): {clean}"),
+                            latch_session_off: true,
+                        }
+                    }
+                    INVALID_PARAMS | -32600 => LiveSteerOutcome::DefiniteRefusal {
+                        reason: format!("_session/steering refused ({}): {clean}", err.code),
+                        latch_session_off: false,
+                    },
+                    _ => LiveSteerOutcome::Indeterminate {
+                        reason: format!("_session/steering indeterminate ({}): {clean}", err.code),
+                    },
+                }
+            }
+        }
+    }
+
     /// Mark draining and drop any queued end-of-turn steers (e.g. when a harness
     /// is disabled mid-session and enters drain-after-current-turn mode).
     pub fn clear_queued_steers(&self) {
         let mut st = self.turn_state.lock().unwrap_or_else(|e| e.into_inner());
         st.draining = true;
         st.queued_steers.clear();
+        drop(st);
+        self.turn_ready.notify_waiters();
     }
 
     /// Cancel the currently running turn and drop any stale queued steers.
@@ -932,6 +1093,7 @@ impl AcpSession {
         if should_send {
             self.send_cancel_notification();
         }
+        self.turn_ready.notify_waiters();
     }
 
     /// Interrupt the current turn (cancel it and clear stale queued steers),
@@ -958,6 +1120,7 @@ impl AcpSession {
         if should_send {
             self.send_cancel_notification();
         }
+        self.turn_ready.notify_waiters();
     }
 
     fn send_cancel_notification(&self) {

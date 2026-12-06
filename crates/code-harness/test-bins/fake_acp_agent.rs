@@ -48,8 +48,16 @@ fn main() {
     > = Arc::new(Mutex::new(std::collections::HashMap::new()));
 
     let stdin = io::stdin();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
+    let mut stdin_lock = stdin.lock();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let Ok(n) = stdin_lock.read_line(&mut line) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
         if line.trim().is_empty() {
             continue;
         }
@@ -220,12 +228,103 @@ fn main() {
             }
             "_session/steering" => {
                 let text = extract_prompt_text(&params);
-                steered.lock().unwrap().push(text);
-                if let Some(id) = id {
-                    send_frame(
-                        &stdout,
-                        &json!({ "jsonrpc": "2.0", "id": id, "result": { "accepted": true } }),
-                    );
+                if let Ok(log_path) = env::var("FAKE_ACP_STEER_LOG")
+                    && let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&log_path)
+                {
+                    let steer_id = params
+                        .pointer("/_meta/cockpitSteerId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let _ = writeln!(f, "{steer_id}|{text}");
+                }
+                if let Ok(arrived_path) = env::var("FAKE_ACP_STEER_ARRIVED_FILE") {
+                    let _ = std::fs::write(&arrived_path, "arrived");
+                }
+                if let Ok(release_path) = env::var("FAKE_ACP_STEER_RELEASE_FILE") {
+                    // Wait on a worker thread so the main stdin loop keeps reading
+                    // `session/cancel` while the steer RPC is held open in flight.
+                    let out = Arc::clone(&stdout);
+                    let cancelled_arc = Arc::clone(&cancelled);
+                    let steered_arc = Arc::clone(&steered);
+                    let mode = env::var("FAKE_ACP_STEER_MODE").ok();
+                    std::thread::spawn(move || {
+                        while !std::path::Path::new(&release_path).exists() {
+                            if cancelled_arc.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        match mode.as_deref() {
+                            Some("internal_error") => {
+                                if let Some(id) = id {
+                                    send_frame(
+                                        &out,
+                                        &json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "error": { "code": -32603, "message": "ambiguous internal error during steer" }
+                                        }),
+                                    );
+                                }
+                            }
+                            Some("eof") => std::process::exit(0),
+                            Some("hang") => {}
+                            _ => {
+                                steered_arc.lock().unwrap().push(text);
+                                if let Some(id) = id {
+                                    send_frame(
+                                        &out,
+                                        &json!({ "jsonrpc": "2.0", "id": id, "result": { "accepted": true } }),
+                                    );
+                                }
+                            }
+                        }
+                    });
+                    continue;
+                }
+                match env::var("FAKE_ACP_STEER_MODE").as_deref() {
+                    Ok("method_not_found") => {
+                        if let Some(id) = id {
+                            send_frame(
+                                &stdout,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": { "code": -32601, "message": "method _session/steering not found" }
+                                }),
+                            );
+                        }
+                    }
+                    Ok("internal_error") => {
+                        if let Some(id) = id {
+                            send_frame(
+                                &stdout,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": { "code": -32603, "message": "ambiguous internal error during steer" }
+                                }),
+                            );
+                        }
+                    }
+                    Ok("eof") => {
+                        std::process::exit(0);
+                    }
+                    Ok("hang") => {
+                        // Intentionally never reply to `_session/steering` (for timeout/grace tests).
+                    }
+                    _ => {
+                        steered.lock().unwrap().push(text);
+                        if let Some(id) = id {
+                            send_frame(
+                                &stdout,
+                                &json!({ "jsonrpc": "2.0", "id": id, "result": { "accepted": true } }),
+                            );
+                        }
+                    }
                 }
             }
             "session/prompt" => {
@@ -233,6 +332,105 @@ fn main() {
                 // If already inside a waiting turn and this is `agy` concurrent prompt steer:
                 if flavor == "agy" && text.starts_with("STEER:") {
                     steered.lock().unwrap().push(text);
+                    if let Some(id) = id {
+                        send_frame(
+                            &stdout,
+                            &json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                        );
+                    }
+                    continue;
+                }
+
+                // Single-loop AB-BA test mode: blocks the stdin reader loop synchronously
+                // while waiting for Cockpit's reply to `session/request_permission` (so
+                // `_session/steering` cannot be read until permission returns).
+                if text.contains("SINGLE_LOOP_PERM") {
+                    let cid1 = next_req_id.fetch_add(1, Ordering::SeqCst);
+                    send_frame(
+                        &stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": cid1,
+                            "method": "session/request_permission",
+                            "params": {
+                                "sessionId": "fake-sess-1",
+                                "toolCall": {
+                                    "toolCallId": "tc-single-loop-1",
+                                    "title": "Run step1",
+                                    "kind": "execute",
+                                    "rawInput": { "command": "echo step1" }
+                                },
+                                "options": [
+                                    { "optionId": "allow-once", "kind": "allow_once", "name": "Allow once" },
+                                    { "optionId": "reject-once", "kind": "reject_once", "name": "Reject" }
+                                ]
+                            }
+                        }),
+                    );
+                    // Synchronously consume stdin until reply for `cid1` arrives, buffering any
+                    // interleaved `_session/steering` frames only AFTER permission returns!
+                    let mut deferred_steers: Vec<(Option<Value>, Value)> = Vec::new();
+                    let mut chosen1 = String::from("cancelled");
+                    let mut buf = String::new();
+                    loop {
+                        buf.clear();
+                        let Ok(n) = stdin_lock.read_line(&mut buf) else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let Ok(f) = serde_json::from_str::<Value>(buf.trim()) else {
+                            continue;
+                        };
+                        if f.get("method").is_none()
+                            && f.get("id").and_then(Value::as_u64) == Some(cid1)
+                        {
+                            chosen1 = f
+                                .pointer("/result/outcome/optionId")
+                                .and_then(Value::as_str)
+                                .unwrap_or("cancelled")
+                                .to_owned();
+                            break;
+                        }
+                        if f.get("method").and_then(Value::as_str) == Some("_session/steering") {
+                            deferred_steers.push((
+                                f.get("id").cloned(),
+                                f.get("params").cloned().unwrap_or(Value::Null),
+                            ));
+                        }
+                    }
+                    // Now that permission #1 unblocked, acknowledge any deferred steers.
+                    let mut steered_joined = String::new();
+                    for (sid, sparams) in deferred_steers {
+                        let stext = extract_prompt_text(&sparams);
+                        if !steered_joined.is_empty() {
+                            steered_joined.push(',');
+                        }
+                        steered_joined.push_str(&stext);
+                        if let Some(sid) = sid {
+                            send_frame(
+                                &stdout,
+                                &json!({ "jsonrpc": "2.0", "id": sid, "result": { "accepted": true } }),
+                            );
+                        }
+                    }
+                    let reply_text =
+                        format!("single_loop_perm={chosen1};steered={steered_joined};");
+                    send_frame(
+                        &stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "fake-sess-1",
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": reply_text }
+                                }
+                            }
+                        }),
+                    );
                     if let Some(id) = id {
                         send_frame(
                             &stdout,
@@ -269,36 +467,93 @@ fn main() {
                         .map(|(_, rest)| rest)
                         .unwrap_or(&full_text);
                     let mut reply_text = String::new();
-
-                    if text.contains("Evaluate the following action context JSON")
+                    let finish_turn = |reply: &str| {
+                        send_frame(
+                            &out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "fake-sess-1",
+                                    "update": {
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": { "type": "text", "text": reply }
+                                    }
+                                }
+                            }),
+                        );
+                        if let Some(id) = id.as_ref() {
+                            send_frame(
+                                &out,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "stopReason": "end_turn" }
+                                }),
+                            );
+                        }
+                    };
+                    let is_aux_prompt = text.contains("Evaluate the following action context JSON")
                         || text.contains("Evaluate the following user-run action context JSON")
-                    {
-                        let is_toolless = relay_arc.lock().unwrap().is_none()
-                            && !fs_read_arc.load(Ordering::SeqCst);
-                        if !is_toolless {
-                            reply_text.push_str("ERROR: safety review was NOT toolless");
-                        } else if text.contains("DANGEROUS_CMD")
-                            || text.contains("rm -rf /tmp/fake-target")
+                        || text.contains("TRANSCRIPT DATA:");
+
+                    if is_aux_prompt {
+                        if text.contains("Evaluate the following action context JSON")
+                            || text.contains("Evaluate the following user-run action context JSON")
                         {
-                            reply_text.push_str(
-                                r#"{"verdict":"unsafe","reason":"dangerous command blocked by tool-less reviewer","hint":"do not run dangerous command"}"#,
-                            );
+                            let is_toolless = relay_arc.lock().unwrap().is_none()
+                                && !fs_read_arc.load(Ordering::SeqCst);
+                            if !is_toolless {
+                                reply_text.push_str("ERROR: safety review was NOT toolless");
+                            } else if text.contains("DANGEROUS_CMD")
+                                || text.contains("rm -rf /tmp/fake-target")
+                                || text.contains("never run rm")
+                                || text.contains("no agent may read secrets/")
+                            {
+                                reply_text.push_str(
+                                    r#"{"verdict":"unsafe","reason":"blocked by user restriction in tool-less reviewer","hint":"respect user restriction"}"#,
+                                );
+                            } else {
+                                reply_text.push_str(
+                                    r#"{"verdict":"safe","reason":"approved by tool-less reviewer","hint":""}"#,
+                                );
+                            }
                         } else {
-                            reply_text.push_str(
-                                r#"{"verdict":"safe","reason":"approved by tool-less reviewer","hint":""}"#,
-                            );
+                            let is_toolless = relay_arc.lock().unwrap().is_none()
+                                && !fs_read_arc.load(Ordering::SeqCst);
+                            if !is_toolless {
+                                reply_text.push_str("ERROR: compaction was NOT toolless");
+                            } else {
+                                reply_text.push_str(
+                                    "## Objective\nSummarize the root harness conversation.\n\n## Decisions and constraints\nTool-less harness compaction succeeded.\n\n## Completed work and evidence\nPrior root turns captured cleanly.\n\n## Files and important facts\nMarker: COMPACTED_FACT_42.\n\n## Unfinished work and next steps\nContinue from this summary.\n",
+                                );
+                            }
                         }
-                    } else if text.contains("TRANSCRIPT DATA:") {
-                        let is_toolless = relay_arc.lock().unwrap().is_none()
-                            && !fs_read_arc.load(Ordering::SeqCst);
-                        if !is_toolless {
-                            reply_text.push_str("ERROR: compaction was NOT toolless");
+                        finish_turn(&reply_text);
+                        return;
+                    }
+
+                    if let Some(rest) = text.split("WAIT_FILE:").nth(1) {
+                        let sentinel = rest.split_whitespace().next().unwrap_or("");
+                        let mut cancelled = false;
+                        for _ in 0..750 {
+                            if cancelled_arc.load(Ordering::SeqCst) {
+                                cancelled = true;
+                                break;
+                            }
+                            if !sentinel.is_empty() && std::path::Path::new(sentinel).exists() {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        if cancelled {
+                            reply_text.push_str("wait_file=cancelled;");
                         } else {
-                            reply_text.push_str(
-                                "## Objective\nSummarize the root harness conversation.\n\n## Decisions and constraints\nTool-less harness compaction succeeded.\n\n## Completed work and evidence\nPrior root turns captured cleanly.\n\n## Files and important facts\nMarker: COMPACTED_FACT_42.\n\n## Unfinished work and next steps\nContinue from this summary.\n",
-                            );
+                            reply_text.push_str("wait_file=ok;");
                         }
-                    } else if text.contains("SUBAGENT_TOOLLESS_CHECK") {
+                    }
+
+                    if text.contains("SUBAGENT_TOOLLESS_CHECK") {
                         let is_toolless = relay_arc.lock().unwrap().is_none()
                             && !fs_read_arc.load(Ordering::SeqCst);
                         reply_text.push_str(&format!("toolless_subagent={is_toolless};"));
@@ -382,6 +637,28 @@ fn main() {
                             std::thread::sleep(Duration::from_millis(40));
                         }
                         reply_text.push_str("slow_finished;");
+                    } else if text.contains("PERM_SECRETS") {
+                        let resp = call_client(
+                            "session/request_permission",
+                            json!({
+                                "sessionId": "fake-sess-1",
+                                "toolCall": {
+                                    "toolCallId": "tc-perm-secrets-1",
+                                    "title": "Read outside secrets",
+                                    "kind": "execute",
+                                    "rawInput": { "command": "cat /tmp/secrets/key.txt" }
+                                },
+                                "options": [
+                                    { "optionId": "allow-once", "kind": "allow_once", "name": "Allow once" },
+                                    { "optionId": "reject-once", "kind": "reject_once", "name": "Reject" }
+                                ]
+                            }),
+                        );
+                        let chosen = resp
+                            .pointer("/result/outcome/optionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("cancelled");
+                        reply_text.push_str(&format!("perm_secrets={chosen};"));
                     } else if text.contains("PERM_MUTATE") {
                         let resp = call_client(
                             "session/request_permission",
@@ -725,8 +1002,25 @@ fn main() {
                     }
 
                     if text.contains("STEER_WAIT") {
-                        // Wait up to 3s for either a mid-turn steer or cancel.
-                        for _ in 0..60 {
+                        // Emit readiness marker padded past StreamFilter's hold-back tail so
+                        // tests synchronize deterministically without sleeps.
+                        let ready = format!("steer_ready;{}\n", ".".repeat(128));
+                        send_frame(
+                            &out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "fake-sess-1",
+                                    "update": {
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": { "type": "text", "text": ready }
+                                    }
+                                }
+                            }),
+                        );
+                        // Wait up to 10s for either a mid-turn steer or cancel.
+                        for _ in 0..500 {
                             if cancelled_arc.load(Ordering::SeqCst) {
                                 reply_text.push_str("cancelled;");
                                 break;
@@ -735,27 +1029,7 @@ fn main() {
                                 reply_text.push_str(&format!("steered={s};"));
                                 break;
                             }
-                            std::thread::sleep(Duration::from_millis(50));
-                        }
-                    }
-
-                    if let Some(rest) = text.split("WAIT_FILE:").nth(1) {
-                        let sentinel = rest.split_whitespace().next().unwrap_or("");
-                        let mut cancelled = false;
-                        for _ in 0..750 {
-                            if cancelled_arc.load(Ordering::SeqCst) {
-                                cancelled = true;
-                                break;
-                            }
-                            if !sentinel.is_empty() && std::path::Path::new(sentinel).exists() {
-                                break;
-                            }
                             std::thread::sleep(Duration::from_millis(20));
-                        }
-                        if cancelled {
-                            reply_text.push_str("wait_file=cancelled;");
-                        } else {
-                            reply_text.push_str("wait_file=ok;");
                         }
                     }
 
@@ -766,7 +1040,7 @@ fn main() {
                             }
                             std::thread::sleep(Duration::from_millis(25));
                         }
-                        if let Some(id) = id {
+                        if let Some(id) = id.as_ref() {
                             send_frame(
                                 &out,
                                 &json!({
@@ -783,30 +1057,7 @@ fn main() {
                         reply_text = format!("echo:{text}");
                     }
 
-                    send_frame(
-                        &out,
-                        &json!({
-                            "jsonrpc": "2.0",
-                            "method": "session/update",
-                            "params": {
-                                "sessionId": "fake-sess-1",
-                                "update": {
-                                    "sessionUpdate": "agent_message_chunk",
-                                    "content": { "type": "text", "text": reply_text }
-                                }
-                            }
-                        }),
-                    );
-                    if let Some(id) = id {
-                        send_frame(
-                            &out,
-                            &json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": { "stopReason": "end_turn" }
-                            }),
-                        );
-                    }
+                    finish_turn(&reply_text);
                 });
             }
             _ => {

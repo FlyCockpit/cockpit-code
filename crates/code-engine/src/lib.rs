@@ -141,6 +141,76 @@ pub struct SessionOptions {
     /// Optional external harness runtime (provided by `code-harness`).
     pub harness_host: Option<Arc<dyn harness_api::ExternalHarnessHost>>,
 }
+struct ChildrenEpoch {
+    token: CancellationToken,
+    next_id: u64,
+    linked: HashMap<u64, CancellationToken>,
+}
+
+impl ChildrenEpoch {
+    fn new() -> Self {
+        Self {
+            token: CancellationToken::new(),
+            next_id: 0,
+            linked: HashMap::new(),
+        }
+    }
+}
+
+/// Synchronous RAII handle removing a linked child cancellation token from its
+/// [`ChildrenEpoch`] when the child run or startup scope ends (zero spawned tasks).
+pub(crate) struct EpochLinkGuard {
+    epoch: Arc<Mutex<ChildrenEpoch>>,
+    id: u64,
+}
+
+impl Drop for EpochLinkGuard {
+    fn drop(&mut self) {
+        self.epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .linked
+            .remove(&self.id);
+    }
+}
+
+/// Handle to one child-admission epoch, supporting synchronous child-token
+/// derivation and zero-task RAII linking for tokens with an independent parent.
+#[derive(Clone)]
+pub(crate) struct ChildEpochHandle(Arc<Mutex<ChildrenEpoch>>);
+
+impl ChildEpochHandle {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .token
+            .is_cancelled()
+    }
+    pub(crate) fn child_token(&self) -> CancellationToken {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .token
+            .child_token()
+    }
+    #[must_use]
+    pub(crate) fn link(&self, cancel: &CancellationToken) -> Option<EpochLinkGuard> {
+        let mut ep = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if ep.token.is_cancelled() {
+            cancel.cancel();
+            return None;
+        }
+        ep.next_id = ep.next_id.wrapping_add(1);
+        let id = ep.next_id;
+        ep.linked.insert(id, cancel.clone());
+        Some(EpochLinkGuard {
+            epoch: Arc::clone(&self.0),
+            id,
+        })
+    }
+}
+
 pub(crate) struct Control {
     skill_pending: Mutex<std::collections::BTreeMap<String, Vec<skill_commands::PendingSkills>>>,
     skill_results: Mutex<std::collections::BTreeMap<String, Vec<schema::SkillSuggestion>>>,
@@ -198,6 +268,10 @@ pub(crate) struct Control {
     ledger_store: approval_ledger::Store,
     scheduler: Arc<scheduler::Scheduler>,
     health_cancel: CancellationToken,
+    /// Shared child-admission epoch inherited/linked by every newly admitted child
+    /// run; rotated and cancelled synchronously on indeterminate-steer cascades
+    /// and shutdown so in-flight admissions cannot escape and zero tasks leak.
+    children_cancel: Mutex<Arc<Mutex<ChildrenEpoch>>>,
     heartbeat_notify: Arc<tokio::sync::Notify>,
     heartbeat_backoff: Mutex<HashMap<String, chrono::DateTime<chrono::Utc>>>,
     fork_busy: Mutex<std::collections::BTreeSet<String>>,
@@ -532,6 +606,65 @@ impl Control {
     }
     pub(crate) fn heartbeat_epoch(&self) -> u64 {
         self.journal.lock().unwrap().goal_generation()
+    }
+    pub(crate) fn current_children_cancel(&self) -> ChildEpochHandle {
+        ChildEpochHandle(Arc::clone(
+            &self
+                .children_cancel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        ))
+    }
+    pub(crate) fn cancel_children_epoch(&self) {
+        let old = {
+            let mut guard = self
+                .children_cancel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *guard, Arc::new(Mutex::new(ChildrenEpoch::new())))
+        };
+        let mut ep = old.lock().unwrap_or_else(|e| e.into_inner());
+        ep.token.cancel();
+        for (_, tok) in ep.linked.drain() {
+            tok.cancel();
+        }
+    }
+    /// Shared child-admission protocol for every native and external child start
+    /// or continuation: captures the current `children_cancel` epoch BEFORE
+    /// checking `has_indeterminate_steers()`, ensuring a concurrent indeterminate-
+    /// steer cascade either cancels the captured epoch synchronously or is already visible.
+    pub(crate) fn admit_child_epoch(
+        &self,
+        caller_cancel: Option<&CancellationToken>,
+    ) -> Result<ChildEpochHandle, EngineError> {
+        let epoch = self.current_children_cancel();
+        if caller_cancel.is_some_and(CancellationToken::is_cancelled)
+            || epoch.is_cancelled()
+            || self.has_indeterminate_steers()
+        {
+            return Err(EngineError::cancelled());
+        }
+        Ok(epoch)
+    }
+    pub(crate) fn commit_with_transition_guarded(
+        &self,
+        agent: &str,
+        mut event: HistoryEvent,
+        words: Option<String>,
+        transition: Option<RootSteerTransition>,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<EventEnvelope, EngineError> {
+        if let HistoryEvent::User { text, .. } = &mut event {
+            text.push_str(&self.context_tag(agent, text));
+        }
+        let result = {
+            let mut journal = self.journal.lock().unwrap();
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(EngineError::cancelled());
+            }
+            journal.append_with_meta(agent, event, words, transition)
+        };
+        self.committed(agent, result)
     }
     fn commit(&self, agent: &str, event: HistoryEvent) -> Result<EventEnvelope, EngineError> {
         self.commit_typed(agent, event, None)
@@ -1083,6 +1216,7 @@ impl Session {
             ledger_store: approval_ledger::Store::new(&store.directories().data, &cwd),
             scheduler: Arc::new(scheduler::Scheduler::reporting(agent_status(weak.clone()))),
             health_cancel: CancellationToken::new(),
+            children_cancel: Mutex::new(Arc::new(Mutex::new(ChildrenEpoch::new()))),
             heartbeat_notify: Arc::new(tokio::sync::Notify::new()),
             heartbeat_backoff: Mutex::default(),
             fork_busy: Mutex::default(),
@@ -1111,6 +1245,7 @@ impl Session {
             control.refuse_ledger_requests();
         }
         control.restore_interrupted()?;
+        control.restore_pending_root_steers();
         control.restore_scopes()?;
         control.start_subscription_watch()?;
         let gate = permissions::session_gate(control.clone(), config.clone(), custom_gate);
@@ -1729,10 +1864,18 @@ impl Session {
             && (coordinator.closing
                 || coordinator.active.is_some()
                 || self.control.compaction_queued()
+                || self.control.has_indeterminate_steers()
                 || coordinator.mail_suspended
                 || self.control.journal.lock().unwrap().root_mail_suspended
                 || self.mail_dialog_open()
                 || !self.control.root_mail_pending())
+        {
+            return front_rx;
+        }
+        if matches!(&action, Action::IdleCompact)
+            && (coordinator.closing
+                || coordinator.active.is_some()
+                || self.control.has_indeterminate_steers())
         {
             return front_rx;
         }
@@ -1919,6 +2062,7 @@ async fn shutdown_tree(
     coordinator: Arc<Mutex<Coordinator>>,
 ) -> Result<(), EngineError> {
     control.health_cancel.cancel();
+    control.cancel_children_epoch();
     control.cancel_tree(&coordinator);
     loop {
         let notified = control.changed.notified();

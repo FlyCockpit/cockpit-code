@@ -30,6 +30,7 @@ pub enum Action {
     Guidance,
     Decisions(String),
     Ledger(String),
+    Steer(String),
     Subagents(String),
     Goal(String),
 }
@@ -128,45 +129,6 @@ impl AcpSession {
         this
     }
 
-    fn decisions_command(&self, command: &str) -> Result<Value, code_engine::schema::EngineError> {
-        let mut words = command
-            .splitn(3, char::is_whitespace)
-            .filter(|s| !s.is_empty());
-        let action = words.next().unwrap_or("list");
-        if action == "list" {
-            return self
-                .session
-                .search_decisions(json!({"status":"open","limit":100}));
-        }
-        if action == "search" {
-            return self.session.search_decisions(json!({"action":"search","query":command.strip_prefix("search").unwrap_or("").trim(),"status":"any","limit":100}));
-        }
-        let id = words
-            .next()
-            .ok_or_else(|| code_engine::schema::EngineError::bad("decision id required"))?;
-        let text = words
-            .next()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let review = match action {
-            "keep" => code_engine::DecisionReview::Keep,
-            "change" => code_engine::DecisionReview::Change {
-                steering: text.ok_or_else(|| {
-                    code_engine::schema::EngineError::bad("change requires steering")
-                })?,
-            },
-            "discuss" => code_engine::DecisionReview::Discuss { question: text },
-            _ => {
-                return Err(code_engine::schema::EngineError::bad(
-                    "use /decisions list|search|keep|change|discuss",
-                ));
-            }
-        };
-        let fork_id = self.session.review_decision(id, review)?;
-        Ok(json!({"id":id,"forkId":fork_id,"openCount":self.session.decision_open_count()}))
-    }
-
     // ---- prompts ---------------------------------------------------------
 
     /// Start a prompt. A prompt that arrives mid-turn goes to the engine
@@ -215,10 +177,23 @@ impl AcpSession {
             return;
         }
         if let Action::Decisions(command) = &action {
-            match self.decisions_command(command) {
+            match mapping::decisions_command(&self.session, command) {
                 Ok(value) => {
                     self.message(&serde_json::to_string_pretty(&value).unwrap());
                     self.out.respond(&id,json!({"stopReason":"end_turn","_meta":{"cockpit-code":{"openDecisions":self.session.open_decisions(),"decisionOpenCount":self.session.decision_open_count()}}}));
+                }
+                Err(e) => self.out.fail(&id, RpcError::params(e.message)),
+            }
+            return;
+        }
+        if let Action::Steer(command) = &action {
+            match mapping::steer_command(&self.session, command) {
+                Ok((value, text)) => {
+                    self.message(&text);
+                    self.out.respond(
+                        &id,
+                        json!({"stopReason":"end_turn","_meta":{"cockpit-code":value}}),
+                    );
                 }
                 Err(e) => self.out.fail(&id, RpcError::params(e.message)),
             }
@@ -298,6 +273,7 @@ impl AcpSession {
             Action::Compact(focus) => self.session.compact(focus),
             Action::Decisions(_) => unreachable!("local decisions command handled before queuing"),
             Action::Ledger(_) => unreachable!("local ledger command handled before queuing"),
+            Action::Steer(_) => unreachable!("local steer command handled before queuing"),
             Action::Subagents(_) => unreachable!("local subagents command handled before queuing"),
             Action::Guidance => {
                 self.message(&self.session.guidance_report());
@@ -1529,6 +1505,23 @@ impl AcpSession {
             EngineEvent::QueuedMessageDelivered { message } if message.agent == "root" => {
                 self.delivered(message.id)
             }
+            EngineEvent::IndeterminateSteer { steer } => {
+                if let Some(qid) = steer.queue_id {
+                    let mut st = self.state.lock().unwrap();
+                    if let Some(i) = st.engine_queued.iter().position(|(q, _)| *q == qid) {
+                        let (_, req_id) = st.engine_queued.remove(i);
+                        self.out
+                            .fail(&req_id, RpcError::internal(steer.reason.clone()));
+                    }
+                }
+                self.message(&mapping::format_indeterminate_steer(&steer));
+            }
+            EngineEvent::IndeterminateSteerResolved {
+                steer_id,
+                resolution,
+            } => self.message(&mapping::format_indeterminate_steer_resolved(
+                &steer_id, resolution,
+            )),
             EngineEvent::PartialCompletion { native_reason, .. }
                 if native_reason == "interrupted" =>
             {

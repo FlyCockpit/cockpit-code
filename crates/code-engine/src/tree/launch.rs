@@ -200,16 +200,18 @@ pub(super) async fn start_child(
             background,
             reasoning_effort: None,
         };
-        let run = {
+        let children_epoch = state.control.admit_child_epoch(Some(cancel))?;
+        let (run, epoch_link) = {
             let mut j = state.control.journal.lock().unwrap();
-            if cancel.is_cancelled() {
+            if cancel.is_cancelled() || children_epoch.is_cancelled() {
                 return Err(EngineError::cancelled());
             }
             check_capacity(&j, &state.agent_id, snapshot)?;
             let scope = crate::scopes::task_scope(&j, &state.agent_id, &id, &cwd, args)?;
             // Create and publish `AgentRun` atomically inside the admission journal lock so
-            // a concurrent `stop_subtree` can never see the child without its runtime handle.
+            // a concurrent `stop_subtree` or indeterminate-steer cascade can never miss it.
             let run = AgentRun::new(state.agent_id.clone(), cancel);
+            let epoch_link = children_epoch.link(&run.cancel);
             j.register(agent.clone())?;
             let append_res: Result<(EventEnvelope, EventEnvelope), EngineError> = (|| {
                 let env1 = j.append(
@@ -246,7 +248,7 @@ pub(super) async fn start_child(
             state
                 .control
                 .emit(EngineEvent::Committed { envelope: env2 });
-            run
+            (run, epoch_link)
         };
         let mut reservation = AgentReservation {
             control: &state.control,
@@ -272,6 +274,7 @@ pub(super) async fn start_child(
             ChildLaunch {
                 input: ChildInput::Task,
                 run: Some(run),
+                epoch_link,
                 prompt: full_prompt,
                 agent,
                 execution,
@@ -358,9 +361,16 @@ pub(super) async fn start_child(
         background,
         reasoning_effort: effort.clone(),
     };
+    let children_epoch = state.control.admit_child_epoch(Some(cancel))?;
+    let child_run = AgentRun::new(state.agent_id.clone(), cancel);
+    let epoch_link = children_epoch.link(&child_run.cancel);
+    let cancel = &child_run.cancel;
     // Reserve under one journal lock, so simultaneous siblings cannot exceed either cap.
     {
         let mut j = state.control.journal.lock().unwrap();
+        if cancel.is_cancelled() || children_epoch.is_cancelled() {
+            return Err(EngineError::cancelled());
+        }
         check_capacity(&j, &state.agent_id, snapshot)?;
         let scope = crate::scopes::task_scope(&j, &state.agent_id, &id, &cwd, args)?;
         j.register(agent.clone())?;
@@ -437,7 +447,8 @@ pub(super) async fn start_child(
             idle_seconds: None,
             context_decision: None,
             input: ChildInput::Task,
-            run: None,
+            run: Some(child_run.clone()),
+            epoch_link,
         },
         cancel,
     )
@@ -646,6 +657,7 @@ pub(super) async fn continue_child(
         }
     }
     contract.validate()?;
+    let children_epoch = state.control.admit_child_epoch(Some(cancel))?;
     let run = AgentRun::new(
         if from_mail {
             super::MAIL_OWNER.into()
@@ -654,6 +666,7 @@ pub(super) async fn continue_child(
         },
         cancel,
     );
+    let epoch_link = children_epoch.link(&run.cancel);
     let mut reservation = AgentReservation {
         control: &state.control,
         id: id.into(),
@@ -665,7 +678,7 @@ pub(super) async fn continue_child(
         // Serialize all continuation flips with mail readiness and edits/unqueues.
         // This keeps the runtime snapshot current until the journal status check.
         let mut mail = state.control.queue.lock().unwrap();
-        if cancel.is_cancelled() {
+        if cancel.is_cancelled() || children_epoch.is_cancelled() {
             return Err(EngineError::cancelled());
         }
         if from_mail && !mail.has_mail(id, true) {
@@ -857,6 +870,7 @@ pub(super) async fn continue_child(
             checkpoint,
             store,
             run: Some(run),
+            epoch_link,
             idle_seconds: Some(idle),
             context_decision: Some((if fresh { "fresh" } else { "resume" }.into(), reason)),
             input: if from_mail {
@@ -1101,6 +1115,7 @@ enum ChildInput {
 }
 struct ChildLaunch {
     run: Option<Arc<AgentRun>>,
+    epoch_link: Option<crate::EpochLinkGuard>,
     context_decision: Option<(String, String)>,
     input: ChildInput,
     prompt: String,
@@ -1117,6 +1132,7 @@ async fn launch_child(
 ) -> Result<String, EngineError> {
     let ChildLaunch {
         run: reserved_run,
+        epoch_link,
         input,
         prompt,
         agent,
@@ -1270,6 +1286,7 @@ async fn launch_child(
         let role_label = format!("native subagent '{}'", agent.agent);
         let stable_prompt = agent.stable_prompt.clone();
         let task = tokio::spawn(async move {
+            let _epoch_link = epoch_link;
             let delivery = if mail {
                 child_state.deliver_mail(&token)
             } else {
@@ -1533,6 +1550,7 @@ async fn launch_child(
         .scheduler
         .register(id.clone(), id.clone(), target, scheduler_parent);
     let task = tokio::spawn(async move {
+        let _epoch_link = epoch_link;
         let skills_guard = crate::skill_commands::RunGuard::new(control.clone(), run_id.clone());
         let (tx, mut rx) = mpsc::unbounded_channel();
         let relay_control = control.clone();
@@ -1861,6 +1879,7 @@ mod tests {
                     ChildLaunch {
                         input: ChildInput::Task,
                         run: None,
+                        epoch_link: None,
                         prompt: "task".into(),
                         agent,
                         execution,

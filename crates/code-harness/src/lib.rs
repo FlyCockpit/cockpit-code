@@ -90,6 +90,38 @@ impl HarnessSession {
         }
     }
 
+    pub fn supports_confirmed_live_steer(&self) -> bool {
+        match &self.inner {
+            SessionDriver::Acp(s) => s.supports_confirmed_live_steer(),
+            SessionDriver::Codex(s) => s.supports_confirmed_live_steer(),
+        }
+    }
+
+    pub fn live_steer_readiness(&self) -> code_engine::harness_api::LiveSteerReadiness {
+        match &self.inner {
+            SessionDriver::Acp(s) => s.live_steer_readiness(),
+            SessionDriver::Codex(s) => s.live_steer_readiness(),
+        }
+    }
+
+    pub async fn wait_live_steer_ready(&self) {
+        match &self.inner {
+            SessionDriver::Acp(s) => s.wait_live_steer_ready().await,
+            SessionDriver::Codex(s) => s.wait_live_steer_ready().await,
+        }
+    }
+
+    pub async fn steer_live(
+        &self,
+        text: &str,
+        steer_id: &str,
+    ) -> code_engine::harness_api::LiveSteerOutcome {
+        match &self.inner {
+            SessionDriver::Acp(s) => s.steer_live(text, steer_id).await,
+            SessionDriver::Codex(s) => s.steer_live(text, steer_id).await,
+        }
+    }
+
     pub fn clear_queued_steers(&self) {
         match &self.inner {
             SessionDriver::Acp(s) => s.clear_queued_steers(),

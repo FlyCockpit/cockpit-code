@@ -387,7 +387,14 @@ impl Control {
 
         let admission: Result<Option<(EventEnvelope, AgentRecord, AgentExecution)>, EngineError> =
             (|| {
+                // Uniform child-admission protocol inside the `admission` block so
+                // `has_queue_items` fallback runs cleanly if admission fails closed,
+                // while preserving `queue -> journal` lock order.
+                let children_epoch_cancel = self.admit_child_epoch(None)?;
                 let mut j = self.journal.lock().unwrap();
+                if children_epoch_cancel.is_cancelled() {
+                    return Err(EngineError::cancelled());
+                }
                 if j.settings.exclusive.is_some() {
                     return Err(EngineError::bad(
                         "external harnesses cannot run follow-up turns in exclusive mode",
@@ -500,7 +507,7 @@ impl Control {
                         return Err(err);
                     }
                 };
-                let run = AgentRun::new(parent_id.clone(), &CancellationToken::new());
+                let run = AgentRun::new(parent_id.clone(), &children_epoch_cancel.child_token());
                 let finished = CancellationToken::new();
                 let task_handle = tokio::spawn(Arc::clone(self).run_external_turn_task(
                     agent_id.to_owned(),

@@ -109,8 +109,10 @@ impl Session {
                     self.control.work_waits(coordinator.goal_waits),
                 )
             };
-            let cancelled =
-                cancelled || (inactive && self.control.journal.lock().unwrap().root_mail_suspended);
+            let cancelled = cancelled
+                || (inactive
+                    && (self.control.journal.lock().unwrap().root_mail_suspended
+                        || self.control.has_indeterminate_steers()));
             if cancelled
                 || (inactive
                     && !self.control.mail_pending()

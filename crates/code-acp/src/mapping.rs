@@ -625,6 +625,131 @@ pub fn native_safety_models(
     out
 }
 
+/// Parse and execute the `/decisions` local ACP command.
+pub fn decisions_command(
+    session: &code_engine::Session,
+    command: &str,
+) -> Result<Value, code_engine::schema::EngineError> {
+    let mut words = command
+        .splitn(3, char::is_whitespace)
+        .filter(|s| !s.is_empty());
+    let action = words.next().unwrap_or("list");
+    if action == "list" {
+        return session.search_decisions(json!({"status":"open","limit":100}));
+    }
+    if action == "search" {
+        return session.search_decisions(json!({
+            "action": "search",
+            "query": command.strip_prefix("search").unwrap_or("").trim(),
+            "status": "any",
+            "limit": 100
+        }));
+    }
+    let id = words
+        .next()
+        .ok_or_else(|| code_engine::schema::EngineError::bad("decision id required"))?;
+    let text = words
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let review = match action {
+        "keep" => code_engine::DecisionReview::Keep,
+        "change" => code_engine::DecisionReview::Change {
+            steering: text
+                .ok_or_else(|| code_engine::schema::EngineError::bad("change requires steering"))?,
+        },
+        "discuss" => code_engine::DecisionReview::Discuss { question: text },
+        _ => {
+            return Err(code_engine::schema::EngineError::bad(
+                "use /decisions list|search|keep|change|discuss",
+            ));
+        }
+    };
+    let fork_id = session.review_decision(id, review)?;
+    Ok(json!({"id":id,"forkId":fork_id,"openCount":session.decision_open_count()}))
+}
+
+/// Parse and execute the `/steer` local ACP command for inspecting or resolving
+/// indeterminate external-harness live mid-turn steers.
+pub fn steer_command(
+    session: &code_engine::Session,
+    command: &str,
+) -> Result<(Value, String), code_engine::schema::EngineError> {
+    let mut words = command.split_whitespace();
+    let action = words.next().unwrap_or("list");
+    let id = words.next().unwrap_or("");
+    match action {
+        "list" | "status" => {
+            let pending = session.indeterminate_steers();
+            let text = if pending.is_empty() {
+                "No indeterminate mid-turn steers pending.\n".into()
+            } else {
+                let mut out = String::from("Indeterminate mid-turn steers awaiting resolution:\n");
+                for s in &pending {
+                    let short = s.steer_id.get(..8).unwrap_or(&s.steer_id);
+                    out.push_str(&format!(
+                        "- {short} [{}]: {} ({})\n",
+                        s.harness,
+                        clip(&s.text, 120),
+                        s.reason
+                    ));
+                }
+                out.push_str("Use `/steer resend [id]` or `/steer dismiss [id]`.\n");
+                out
+            };
+            Ok((json!({"indeterminateSteers": pending}), text))
+        }
+        "resend" => {
+            let qid = session.resolve_indeterminate_steer(
+                id,
+                code_engine::schema::IndeterminateSteerResolution::Resend,
+            )?;
+            let pending = session.indeterminate_steers();
+            Ok((
+                json!({"resolved": "resend", "queueId": qid, "indeterminateSteers": pending}),
+                "Indeterminate steer queued to resend.\n".into(),
+            ))
+        }
+        "dismiss" => {
+            session.resolve_indeterminate_steer(
+                id,
+                code_engine::schema::IndeterminateSteerResolution::Dismiss,
+            )?;
+            let pending = session.indeterminate_steers();
+            Ok((
+                json!({"resolved": "dismiss", "indeterminateSteers": pending}),
+                "Indeterminate steer dismissed.\n".into(),
+            ))
+        }
+        _ => Err(code_engine::schema::EngineError::bad(
+            "use /steer [list|resend|dismiss] [id]",
+        )),
+    }
+}
+
+/// Format a user-visible ACP markdown notice for an indeterminate live steer.
+pub fn format_indeterminate_steer(steer: &code_engine::schema::IndeterminateSteer) -> String {
+    let short = steer.steer_id.get(..8).unwrap_or(&steer.steer_id);
+    format!(
+        "\n\n⚠ Indeterminate mid-turn steer ({short}) for {}: {} — use `/steer resend` or `/steer dismiss`.\n\n",
+        steer.harness, steer.reason
+    )
+}
+
+/// Format a user-visible ACP markdown notice for a resolved indeterminate steer.
+pub fn format_indeterminate_steer_resolved(
+    steer_id: &str,
+    resolution: code_engine::schema::IndeterminateSteerResolution,
+) -> String {
+    let short = steer_id.get(..8).unwrap_or(steer_id);
+    let label = match resolution {
+        code_engine::schema::IndeterminateSteerResolution::Resend => "resent",
+        code_engine::schema::IndeterminateSteerResolution::Dismiss => "dismissed",
+    };
+    format!("\n\n_[indeterminate steer ({short}) {label}]_\n\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

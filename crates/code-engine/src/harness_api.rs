@@ -128,6 +128,43 @@ pub enum ExternalHarnessSteerResult {
     Idle,
 }
 
+/// Pre-dispatch readiness of an active external harness root turn for confirmed
+/// live mid-turn steering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveSteerReadiness {
+    /// Handle supports confirmed live steering and the active turn is ready to
+    /// accept a steer RPC right now.
+    Ready,
+    /// Active turn is still initializing (e.g. Codex `turn/start` has not yet
+    /// returned an authoritative `turn.id`); caller should await
+    /// [`ExternalHarnessHandle::wait_live_steer_ready`] with zero wire bytes sent.
+    TurnStarting,
+    /// Handle does not support confirmed live mid-turn steering (or latched off).
+    Unsupported,
+    /// Handle is idle, draining, cancelled, or closed (zero wire bytes sent).
+    Unavailable,
+}
+
+/// Structured outcome of a confirmed live mid-turn steer attempt (`_session/steering`
+/// or `turn/steer`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LiveSteerOutcome {
+    /// Harness synchronously acknowledged mid-turn steer delivery.
+    Accepted,
+    /// Zero wire bytes were written because the turn is still starting.
+    TurnStarting,
+    /// Zero remote execution is guaranteed (pre-dispatch idle/draining/cancelled/
+    /// unsupported, explicit `{"accepted": false}`, or JSON-RPC `-32600`/`-32601`/`-32602`).
+    DefiniteRefusal {
+        reason: String,
+        latch_session_off: bool,
+    },
+    /// Wire bytes may have reached the harness or the error is ambiguous (timeout,
+    /// transport EOF/closed, `-32603`, or unknown server error). Caller must fail
+    /// closed, cancel root + all children, retire the handle, and never auto-replay.
+    Indeterminate { reason: String },
+}
+
 /// Parameters required to start one external harness child session.
 #[derive(Clone)]
 pub struct ExternalHarnessLaunchParams {
@@ -351,6 +388,31 @@ pub trait ExternalHarnessHandle: Send + Sync {
 
     async fn steer(&self, text: &str) -> Result<ExternalHarnessSteerResult, String>;
 
+    /// Whether this live harness session supports confirmed synchronous mid-turn
+    /// steering (`_session/steering` or Codex `turn/steer`).
+    fn supports_confirmed_live_steer(&self) -> bool {
+        false
+    }
+
+    /// Inspect current pre-dispatch readiness for confirmed live steering without
+    /// writing any wire bytes.
+    fn live_steer_readiness(&self) -> LiveSteerReadiness {
+        LiveSteerReadiness::Unsupported
+    }
+
+    /// Wait deterministically (via `Notify`, zero polling/sleeps) until
+    /// [`Self::live_steer_readiness`] transitions out of [`LiveSteerReadiness::TurnStarting`].
+    async fn wait_live_steer_ready(&self) {}
+
+    /// Attempt confirmed live mid-turn steering with an idempotency key `steer_id`.
+    /// Never falls back to an internal end-of-turn queue.
+    async fn steer_live(&self, _text: &str, _steer_id: &str) -> LiveSteerOutcome {
+        LiveSteerOutcome::DefiniteRefusal {
+            reason: "harness does not support confirmed mid-turn steering".into(),
+            latch_session_off: true,
+        }
+    }
+
     /// Clear any queued end-of-turn steers (used when entering drain mode).
     fn clear_queued_steers(&self) {}
 
@@ -448,6 +510,7 @@ struct TurnQueueState {
     active: bool,
     closed: bool,
     drain_after_turn: bool,
+    live_steer_disabled: bool,
     turn_cancel: Option<CancellationToken>,
     turn_heartbeat_epoch: Option<u64>,
     pending_interrupt: Option<QueuedHarnessMessage>,
@@ -527,6 +590,7 @@ impl ExternalHarnessEntry {
                 active: false,
                 closed: false,
                 drain_after_turn: false,
+                live_steer_disabled: false,
                 turn_cancel: None,
                 turn_heartbeat_epoch: None,
                 pending_interrupt: None,
@@ -570,6 +634,24 @@ impl ExternalHarnessEntry {
     pub(crate) fn is_draining(&self) -> bool {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.drain_after_turn && !st.closed
+    }
+
+    pub(crate) fn is_live_steer_disabled(&self) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.live_steer_disabled
+    }
+
+    pub(crate) fn latch_live_steer_disabled(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.live_steer_disabled = true;
+    }
+
+    /// Synchronously cancel this entry's active per-turn token (if any).
+    pub(crate) fn cancel_active_turn(&self) {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tok) = &st.turn_cancel {
+            tok.cancel();
+        }
     }
 
     pub(crate) fn has_pending_heartbeat(&self) -> bool {
@@ -801,6 +883,7 @@ impl ExternalHarnessRegistry {
                 active: true,
                 closed: false,
                 drain_after_turn: false,
+                live_steer_disabled: false,
                 turn_cancel: None,
                 turn_heartbeat_epoch: None,
                 pending_interrupt: None,
@@ -931,15 +1014,37 @@ impl ExternalHarnessRegistry {
     }
 
     pub(crate) fn cancel_all(&self) {
-        let handles: Vec<_> = self
+        let entries: Vec<_> = self.entries.lock().unwrap().values().cloned().collect();
+        for entry in &entries {
+            entry.cancel_active_turn();
+        }
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            for entry in entries {
+                let handle = entry.handle();
+                rt.spawn(async move {
+                    handle.cancel_turn().await;
+                });
+            }
+        }
+    }
+
+    /// Synchronously cancel active turn tokens for all non-root external
+    /// harness children and send each one `cancel_turn()`.
+    pub(crate) fn cancel_all_children(&self) {
+        let entries: Vec<_> = self
             .entries
             .lock()
             .unwrap()
-            .values()
-            .map(|e| e.handle())
+            .iter()
+            .filter(|(id, _)| id.as_str() != "root")
+            .map(|(_, e)| Arc::clone(e))
             .collect();
+        for entry in &entries {
+            entry.cancel_active_turn();
+        }
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            for handle in handles {
+            for entry in entries {
+                let handle = entry.handle();
                 rt.spawn(async move {
                     handle.cancel_turn().await;
                 });

@@ -729,6 +729,9 @@ pub(crate) async fn drive(
             return Ok(result);
         }
         Action::Queued => {
+            if cancel.is_cancelled() {
+                return Err(EngineError::cancelled());
+            }
             if !state.deliver_queue(true)? {
                 return Ok(COMPACTING.into());
             }

@@ -1011,6 +1011,7 @@ impl Control {
                     Skip,
                 }
                 let outcome = {
+                    let q = self.queue.lock().unwrap();
                     let mut j = self.journal.lock().unwrap();
                     if self.health_cancel.is_cancelled()
                         || j.read_only
@@ -1018,7 +1019,12 @@ impl Control {
                         || !j.heartbeat_is_live(&hb.id)
                     {
                         RootOutcome::Skip
-                    } else if j.root_mail_suspended || j.has_pending_heartbeat_mail("root") {
+                    } else if j.root_mail_suspended
+                        || j.has_pending_heartbeat_mail("root")
+                        || !j
+                            .indeterminate_steers(|sid| q.is_steer_in_flight(sid))
+                            .is_empty()
+                    {
                         match j.append(
                             "root",
                             HistoryEvent::HeartbeatUpserted {
@@ -1138,6 +1144,9 @@ impl Control {
                             .as_ref()
                             .is_some_and(|e| e.has_pending_heartbeat())
                         || (ext_entry.is_none() && j.has_pending_heartbeat_mail(&hb.agent_id))
+                        || !j
+                            .indeterminate_steers(|sid| q.is_steer_in_flight(sid))
+                            .is_empty()
                     {
                         let agent = if j.agents.contains_key(&hb.agent_id) {
                             hb.agent_id.clone()

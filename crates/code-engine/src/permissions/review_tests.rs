@@ -1426,3 +1426,66 @@ async fn a_subagents_review_sees_what_the_user_typed_to_root() {
     let before = crate::sessions::Journal::fork(&store, &id, Some(point)).unwrap();
     assert!(before.user_words().is_empty());
 }
+
+#[tokio::test]
+async fn stale_safe_verdict_with_empty_one_time_rechecks_after_inflight_root_steer() {
+    let script = r#"if grep -q "never edit notes.txt" "$1"; then printf '%s\n' '{"type":"text","delta":"{\"verdict\":\"unsafe\",\"reason\":\"blocked by steer\",\"hint\":\"\"}"}' '{"type":"done","stopReason":"end_turn"}'; exit 0; fi; touch "$2/rev1-entered"; while [ ! -f "$2/rev1-release" ]; do sleep 0.01; done"#;
+    let s = Reviewed::new(Setup {
+        script,
+        ..Default::default()
+    });
+    let control = s.session.control.clone();
+    let gate = s.gate.clone();
+    let entered = s.temp.path().join("rev1-entered");
+    let release = s.temp.path().join("rev1-release");
+    // Call `gate.authorize(...)` directly (bypassing `revise_operation`) so review #1
+    // runs inside `SessionGate::decide()` itself and its stale `Safe` verdict with empty
+    // `one_time` directly exercises `if self.stamp() != stamp { Ok(Decided::Again) }`.
+    let call = crate::schema::ToolCall {
+        id: "tc-stale-safe".into(),
+        name: "shell".into(),
+        arguments: json!({"command": "touch notes.txt"}),
+        complete: true,
+    };
+    let op = PreparedOperation::metadata(call, s.root.clone(), None);
+
+    let task = tokio::spawn(async move { gate.authorize(&op, &CancellationToken::new()).await });
+    let dl = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !entered.exists() {
+        assert!(
+            tokio::time::Instant::now() < dl,
+            "timed out waiting for review #1 to enter"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // While review #1 is in flight inside `decide()` (before it returns a stale `Safe`
+    // verdict with empty `one_time`), admit a pre-dispatch root live steer restriction!
+    control
+        .commit_typed(
+            "root",
+            HistoryEvent::RootSteer {
+                steer_id: "steer-stale-safe".into(),
+                status: crate::schema::RootSteerStatus::Dispatched,
+                text: "never edit notes.txt".into(),
+                harness: "claude".into(),
+                reason: None,
+            },
+            Some("never edit notes.txt".into()),
+        )
+        .unwrap();
+    control.user_spoke();
+    std::fs::write(&release, "go").unwrap();
+
+    let decision = task.await.unwrap();
+    assert!(
+        decision.is_err(),
+        "stale Safe verdict with empty one_time must recheck inside decide() via Decided::Again and deny; got: {decision:?}"
+    );
+    assert_eq!(
+        s.reviews(),
+        2,
+        "gate must reject stale Safe verdict (Decided::Again) and re-run review #2"
+    );
+    s.session.shutdown().await.unwrap();
+}

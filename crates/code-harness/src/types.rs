@@ -121,6 +121,14 @@ pub enum SteerMode {
     EndOfTurnQueue,
 }
 
+impl SteerMode {
+    /// Only protocols with a confirmed synchronous steer RPC (`_session/steering`
+    /// or `turn/steer`) are admitted to external-root live mid-turn steering.
+    pub fn supports_confirmed_live_steer(self) -> bool {
+        matches!(self, Self::AcpSteering | Self::CodexTurnSteer)
+    }
+}
+
 /// Outcome of a steer request on a harness session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -185,6 +193,10 @@ impl HarnessCapabilities {
 
     pub fn steer_mode(&self) -> SteerMode {
         self.steer_mode
+    }
+
+    pub fn supports_confirmed_live_steer(&self) -> bool {
+        self.steer_mode.supports_confirmed_live_steer()
     }
 
     pub fn supports_http_mcp(&self) -> bool {

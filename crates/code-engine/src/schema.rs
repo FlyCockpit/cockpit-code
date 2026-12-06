@@ -171,6 +171,18 @@ pub enum HistoryEvent {
     },
     /// The user spoke where no user message delivers it; see the envelope.
     UserSpoke,
+    /// Durable lifecycle record for a root external-harness live mid-turn steer
+    /// (idempotency key, pre-dispatch durability, and explicit indeterminate state).
+    RootSteer {
+        steer_id: String,
+        status: RootSteerStatus,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        text: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        harness: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     Assistant {
         text: String,
         reasoning: Vec<ReasoningBlock>,
@@ -605,6 +617,10 @@ pub struct EventEnvelope {
     /// What the user typed, where this event delivers it (see `user_words`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub words: Option<String>,
+    /// Atomic root-steer ledger transition persisted on the exact same JSONL
+    /// line as `event` so crash recovery applies both or neither.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_steer_transition: Option<Box<RootSteerTransition>>,
     #[serde(flatten)]
     pub event: HistoryEvent,
 }
@@ -768,6 +784,52 @@ pub(crate) fn drop_media(
         }
     }
 }
+/// Durable delivery state of an external-harness root live mid-turn steer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RootSteerStatus {
+    Dispatched,
+    Accepted,
+    Refused,
+    Indeterminate,
+    ResolvedResend,
+    ResolvedDismiss,
+    Delivered,
+}
+
+/// Atomic root-steer ledger state transition embedded on an [`EventEnvelope`]
+/// (e.g. marking a steer `Accepted`/`Delivered` alongside `HistoryEvent::User`,
+/// or superseding a prior steer ID alongside a fresh `RootSteer::Dispatched`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RootSteerTransition {
+    pub steer_id: String,
+    pub status: RootSteerStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// User resolution for an indeterminate external-harness live mid-turn steer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndeterminateSteerResolution {
+    Resend,
+    Dismiss,
+}
+
+/// An external-harness root live steer whose remote delivery could not be
+/// confirmed and requires explicit user resolution (`Resend` or `Dismiss`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndeterminateSteer {
+    pub steer_id: String,
+    pub text: String,
+    pub harness: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_id: Option<u64>,
+}
+
 /// The single reducer used by live commits, resume, snapshots and fork.
 pub fn reduce(history: &mut Vec<HistoryEvent>, event: &HistoryEvent) {
     match event {
@@ -781,6 +843,7 @@ pub fn reduce(history: &mut Vec<HistoryEvent>, event: &HistoryEvent) {
         | HistoryEvent::SettingChange { .. }
         | HistoryEvent::SettingNoticed { .. }
         | HistoryEvent::UserSpoke
+        | HistoryEvent::RootSteer { .. }
         | HistoryEvent::ApprovalLedger { .. }
         | HistoryEvent::UserQueueUpserted { .. }
         | HistoryEvent::UserInboxAdded { .. }
@@ -959,6 +1022,13 @@ pub enum EngineEvent {
     },
     QueuedMessageDelivered {
         message: crate::QueuedMessage,
+    },
+    IndeterminateSteer {
+        steer: IndeterminateSteer,
+    },
+    IndeterminateSteerResolved {
+        steer_id: String,
+        resolution: IndeterminateSteerResolution,
     },
     MovedToBackground {
         call_id: String,

@@ -104,6 +104,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "harnesses",
         "external harnesses: enable/disable, probe status, /harnesses add <id>",
     ),
+    (
+        "steer",
+        "inspect or resolve indeterminate mid-turn steers: /steer [resend|dismiss] [id]",
+    ),
     ("answer", "reply to pending questions and decisions"),
     (
         "ledger",
@@ -4540,6 +4544,7 @@ impl App {
             "terminal" | "terminals" => self.term_toggle(),
             "mcp" => self.open_mcp(None),
             "harnesses" | "harness" => self.harnesses_command(arg.trim()),
+            "steer" => self.steer_command(arg.trim()),
             "answer" => {
                 let mut any = false;
                 for p in &mut self.prompts {
