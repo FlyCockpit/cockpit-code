@@ -5,9 +5,16 @@ mod directories;
 pub use directories::Directories;
 pub mod discovery;
 pub mod goal;
+pub mod harnesses;
+pub use harnesses::{
+    HarnessKind, HarnessOverride, HarnessesConfig, McpSharingConfig, ResolvedHarnessConfig,
+};
 mod helper_models;
 mod login;
 pub use login::{AuthKind, CredentialStoreKind, LoginRef, ProviderAuth};
+mod mcp;
+use mcp::load_mcp;
+pub use mcp::{Mcp, McpTimeouts, ResolvedMcp, Transport};
 mod skills;
 pub use skills::{SkillSelectorConfig, SkillsConfig};
 pub mod lsp;
@@ -196,6 +203,10 @@ pub struct Config {
     pub steer_min_wait_secs: u64,
     /// Web tool provider. `apiKey` is expanded (`${VAR}`) at call time only.
     pub web: WebConfig,
+    /// Per-harness settings for external coding-agent harnesses driven by cockpit-code.
+    harnesses: HarnessesConfig,
+    /// Global switch for sharing MCP connections with child harnesses.
+    mcp_sharing: McpSharingConfig,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -292,6 +303,8 @@ impl Default for Config {
             steer_background_secs: 60,
             steer_min_wait_secs: 15,
             web: WebConfig::default(),
+            harnesses: HarnessesConfig::default(),
+            mcp_sharing: McpSharingConfig::default(),
         }
     }
 }
@@ -379,6 +392,18 @@ impl Config {
     pub fn reviewer_guidance(&self) -> Option<&str> {
         self.permissions.resolved_reviewer_guidance.as_deref()
     }
+    pub fn harnesses(&self) -> &HarnessesConfig {
+        &self.harnesses
+    }
+    pub fn harnesses_mut(&mut self) -> &mut HarnessesConfig {
+        &mut self.harnesses
+    }
+    pub fn mcp_sharing(&self) -> &McpSharingConfig {
+        &self.mcp_sharing
+    }
+    pub fn mcp_sharing_mut(&mut self) -> &mut McpSharingConfig {
+        &mut self.mcp_sharing
+    }
     /// The limits `config.json` must respect beyond its schema.
     fn validate(&self) -> Result<()> {
         if self.lsp.after_write_ms == 0 {
@@ -407,6 +432,7 @@ impl Config {
         validate_web(&self.web)?;
         self.helper_models.validate()?;
         self.assets.validate()?;
+        self.harnesses.validate()?;
         if self.generate.max_output_bytes == 0 {
             return Err(ConfigError::Invalid(
                 "generate.maxOutputBytes must be positive".into(),
@@ -817,17 +843,6 @@ pub struct ResolvedCommand {
     /// Credential values substituted from environment references, for diagnostic redaction.
     pub redaction_values: Vec<String>,
 }
-#[derive(Clone)]
-pub struct ResolvedMcp {
-    pub transport: Transport,
-    pub command: Option<String>,
-    pub args: Vec<String>,
-    pub env: BTreeMap<String, String>,
-    pub url: Option<String>,
-    pub headers: BTreeMap<String, String>,
-    pub timeouts: McpTimeouts,
-}
-// No Debug implementation: expanded URLs, env and headers must never enter debug logs.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Provider {
@@ -1267,53 +1282,6 @@ pub fn subagent_eligible(
         && !toggles
             .disabled_models
             .contains(&format!("{provider_id}/{model_id}"))
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Transport {
-    Stdio,
-    Http,
-    Sse,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct McpTimeouts {
-    pub startup_secs: u64,
-    pub call_secs: u64,
-}
-impl Default for McpTimeouts {
-    fn default() -> Self {
-        Self {
-            startup_secs: startup_timeout(),
-            call_secs: first_timeout(),
-        }
-    }
-}
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Mcp {
-    pub transport: Transport,
-    pub command: Option<String>,
-    #[serde(default)]
-    pub args: Vec<String>,
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
-    pub url: Option<String>,
-    #[serde(default)]
-    pub headers: BTreeMap<String, String>,
-    #[serde(default)]
-    pub enabled_by_default: bool,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub timeouts: McpTimeouts,
-    #[serde(skip)]
-    resolved: Option<ResolvedMcp>,
-}
-impl Mcp {
-    pub fn connection(&self) -> Option<&ResolvedMcp> {
-        self.resolved.as_ref()
-    }
 }
 
 pub fn expand(s: &str) -> Result<String> {
@@ -1767,19 +1735,6 @@ impl Default for EditConfig {
     }
 }
 
-fn load_mcp(path: &Path) -> Result<Mcp> {
-    let mut m: Mcp = parse(path)?;
-    m.resolved = Some(ResolvedMcp {
-        transport: m.transport.clone(),
-        command: m.command.as_deref().map(expand).transpose()?,
-        args: m.args.clone(),
-        url: m.url.as_deref().map(expand).transpose()?,
-        headers: expand_map(&m.headers)?,
-        env: expand_map(&m.env)?,
-        timeouts: m.timeouts.clone(),
-    });
-    Ok(m)
-}
 /// Credentials only come from the environment: `web.apiKey` must be exactly
 /// one `${VAR}` reference. The error names the field, never the value.
 fn validate_web(web: &WebConfig) -> Result<()> {

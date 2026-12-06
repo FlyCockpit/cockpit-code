@@ -1,0 +1,1071 @@
+//! Live ACP v1 client session: fail-closed handshake, bounded inbound/outbound/event
+//! queues, race-free steering & AGY steer draining, atomic cancellation across
+//! queued prompts, immediate token revocation on EOF, and non-blocking teardown.
+
+use crate::{
+    acp_client::parse::{
+        ParsedSessionUpdate, parse_initialize_result, parse_new_session_result,
+        parse_permission_request, parse_session_update,
+    },
+    client_fs::ClientFsHandler,
+    permission::PermissionBridge,
+    process::HarnessProcess,
+    relay::{RelayRevoker, acp_mcp_server_entry},
+    spec::{LaunchPlan, client_capabilities_for, preferred_ask_mode, session_new_meta_for},
+    types::{
+        HarnessCapabilities, HarnessError, HarnessEvent, MAX_UNTRUSTED_TEXT_BYTES, NotGatedAction,
+        RelayConnectionInfo, RelayToken, Result, SteerMode, SteerOutcome, TurnOutcome,
+        clip_untrusted_text, redact_token,
+    },
+};
+use code_acp::{
+    codec::{CLIENT_MAX_FRAME_BYTES, LineReader},
+    rpc::{METHOD_NOT_FOUND, Out, RpcError},
+};
+use code_config::HarnessKind;
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::AsyncWriteExt,
+    sync::{Mutex as AsyncMutex, Semaphore, mpsc},
+    task::{JoinHandle, JoinSet},
+};
+use tokio_util::sync::CancellationToken;
+
+const MAX_INBOUND_QUEUE: usize = 64;
+const MAX_OUTBOUND_QUEUE: usize = 64;
+const MAX_OUTBOUND_QUEUED_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CONCURRENT_CALLBACKS: usize = 16;
+const MAX_TURN_NOT_GATED: usize = 256;
+const AGY_STEER_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct TurnState {
+    active: bool,
+    queued_steers: VecDeque<String>,
+    cancel: Option<CancellationToken>,
+    cancel_sent: bool,
+    agy_steers: VecDeque<JoinHandle<Result<()>>>,
+    agy_dispatched: bool,
+}
+
+struct AbortHandlesOnDrop(VecDeque<JoinHandle<Result<()>>>);
+
+impl Drop for AbortHandlesOnDrop {
+    fn drop(&mut self) {
+        for h in self.0.drain(..) {
+            h.abort();
+        }
+    }
+}
+
+/// Active external harness session speaking ACP v1 over stdio.
+pub struct AcpSession {
+    kind: HarnessKind,
+    session_id: String,
+    capabilities: HarnessCapabilities,
+    out: Arc<Out>,
+    process: Arc<AsyncMutex<Option<HarnessProcess>>>,
+    stderr_fallback: Arc<Mutex<String>>,
+    events_tx: mpsc::Sender<HarnessEvent>,
+    turn_state: Arc<Mutex<TurnState>>,
+    turn_not_gated: Arc<Mutex<Vec<NotGatedAction>>>,
+    turn_text: Arc<Mutex<String>>,
+    prompt_lock: AsyncMutex<()>,
+    reader_task: Option<JoinHandle<()>>,
+    writer_task: Option<JoinHandle<()>>,
+    session_cancel: CancellationToken,
+    secret: Option<RelayToken>,
+    revoker: Option<RelayRevoker>,
+}
+
+impl AcpSession {
+    /// Spawn the harness process, perform ACP `initialize` + `session/new`,
+    /// and enforce ask-everything mode (failing closed if it cannot be set).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect(
+        plan: &LaunchPlan,
+        cwd: &Path,
+        relay: Option<&RelayConnectionInfo>,
+        revoker: Option<RelayRevoker>,
+        extra_env: &[(&str, &str)],
+        startup_timeout: Duration,
+        bridge: Arc<PermissionBridge>,
+        client_fs: Arc<ClientFsHandler>,
+        events_tx: mpsc::Sender<HarnessEvent>,
+    ) -> Result<(Self, HarnessCapabilities)> {
+        let kind = plan.kind();
+        let secret = relay.map(|r| r.token().clone());
+        let (process, io) = HarnessProcess::spawn(plan, cwd, extra_env, secret.clone())?;
+        let (stdin_std, stdout) = io.into_parts();
+        let mut stdin = tokio::process::ChildStdin::from_std(stdin_std).map_err(|e| {
+            HarnessError::Startup(format!("failed to register async ACP stdin pipe: {e}"))
+        })?;
+        let process = Arc::new(AsyncMutex::new(Some(process)));
+        let stderr_fallback = Arc::new(Mutex::new(String::new()));
+
+        let (write_tx, mut write_rx) = mpsc::channel::<String>(MAX_OUTBOUND_QUEUE);
+        let (out_raw, out_budget) = Out::new_bounded(
+            write_tx,
+            1,
+            CLIENT_MAX_FRAME_BYTES,
+            MAX_OUTBOUND_QUEUED_BYTES,
+        );
+        let out = Arc::new(out_raw);
+        let session_cancel = CancellationToken::new();
+        let turn_state = Arc::new(Mutex::new(TurnState::default()));
+        let turn_not_gated = Arc::new(Mutex::new(Vec::new()));
+        let turn_text = Arc::new(Mutex::new(String::new()));
+
+        let out_for_writer = Arc::clone(&out);
+        let cancel_for_writer = session_cancel.clone();
+        let revoker_for_writer = revoker.clone();
+        let writer_task = tokio::spawn(async move {
+            loop {
+                if out_for_writer.is_closed() || cancel_for_writer.is_cancelled() {
+                    break;
+                }
+                let line = tokio::select! {
+                    biased;
+                    _ = cancel_for_writer.cancelled() => break,
+                    _ = out_for_writer.wait_closed() => break,
+                    next = write_rx.recv() => match next {
+                        Some(l) => l,
+                        None => break,
+                    },
+                };
+                let len = line.len();
+                out_budget.release(len);
+                if line.is_empty() || out_for_writer.is_closed() || cancel_for_writer.is_cancelled()
+                {
+                    break;
+                }
+                let write_ok = tokio::select! {
+                    biased;
+                    _ = cancel_for_writer.cancelled() => false,
+                    _ = out_for_writer.wait_closed() => false,
+                    res = async {
+                        stdin.write_all(line.as_bytes()).await?;
+                        stdin.write_all(b"\n").await?;
+                        stdin.flush().await
+                    } => res.is_ok(),
+                };
+                if !write_ok {
+                    break;
+                }
+            }
+            drop(stdin);
+            if let Some(rev) = revoker_for_writer {
+                rev.revoke();
+            }
+            cancel_for_writer.cancel();
+            out_for_writer.close();
+        });
+
+        let (frame_tx, mut frame_rx) =
+            mpsc::channel::<std::result::Result<Value, String>>(MAX_INBOUND_QUEUE);
+        std::thread::Builder::new()
+            .name(format!("acp-reader-{kind}"))
+            .spawn(move || {
+                let mut reader = LineReader::with_client_limits(stdout);
+                loop {
+                    match reader.read_frame() {
+                        Ok(Some(raw)) => match serde_json::from_str::<Value>(&raw) {
+                            Ok(val) if val.is_object() => {
+                                if frame_tx.blocking_send(Ok(val)).is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                let _ = frame_tx
+                                    .blocking_send(Err(format!("invalid JSON frame: {err}")));
+                                break;
+                            }
+                        },
+                        Ok(None) => break,
+                        Err(err) => {
+                            let _ = frame_tx.blocking_send(Err(err.to_string()));
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|e| {
+                HarnessError::Startup(format!("failed to start ACP reader thread: {e}"))
+            })?;
+
+        let reader_ctx = ReaderContext {
+            kind,
+            out: Arc::clone(&out),
+            bridge: Arc::clone(&bridge),
+            client_fs: Arc::clone(&client_fs),
+            events_tx: events_tx.clone(),
+            turn_state: Arc::clone(&turn_state),
+            turn_not_gated: Arc::clone(&turn_not_gated),
+            turn_text: Arc::clone(&turn_text),
+            session_cancel: session_cancel.clone(),
+            secret: secret.clone(),
+            callbacks_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CALLBACKS)),
+        };
+        let revoker_for_eof = revoker.clone();
+        let process_for_eof = Arc::clone(&process);
+        let stderr_for_eof = Arc::clone(&stderr_fallback);
+        let reader_task = tokio::spawn(async move {
+            let mut callbacks: JoinSet<()> = JoinSet::new();
+            loop {
+                while callbacks.try_join_next().is_some() {}
+                let item = tokio::select! {
+                    biased;
+                    _ = reader_ctx.session_cancel.cancelled() => break,
+                    _ = reader_ctx.out.wait_closed() => break,
+                    next = frame_rx.recv() => match next {
+                        Some(v) => v,
+                        None => break,
+                    },
+                };
+                match item {
+                    Ok(frame) => dispatch_inbound(&reader_ctx, frame, &mut callbacks),
+                    Err(msg) => {
+                        let clean = redact_token(&msg, reader_ctx.secret.as_ref());
+                        let _ = reader_ctx
+                            .events_tx
+                            .try_send(HarnessEvent::Error { message: clean });
+                        break;
+                    }
+                }
+            }
+            if let Some(rev) = revoker_for_eof {
+                rev.revoke();
+            }
+            reader_ctx.session_cancel.cancel();
+            reader_ctx.out.close();
+            // Terminate the child process group immediately on terminal transport
+            // closure so blocked stdout/stdin pipes cannot linger while the session
+            // object remains alive. Hold the mutex across teardown + fallback store
+            // so `stderr_tail()` sees either the live process or the final tail.
+            {
+                let mut proc_guard = process_for_eof.lock().await;
+                if let Some(mut proc) = proc_guard.take() {
+                    let tail = tokio::task::spawn_blocking(move || {
+                        let _ = proc.shutdown();
+                        proc.stderr_tail()
+                    })
+                    .await
+                    .unwrap_or_default();
+                    if !tail.is_empty() {
+                        *stderr_for_eof.lock().unwrap_or_else(|e| e.into_inner()) = tail;
+                    }
+                }
+            }
+            let drain = async { while callbacks.join_next().await.is_some() {} };
+            if tokio::time::timeout(Duration::from_secs(2), drain)
+                .await
+                .is_err()
+            {
+                callbacks.abort_all();
+                while callbacks.join_next().await.is_some() {}
+            }
+        });
+
+        let mut session = Self {
+            kind,
+            session_id: String::new(),
+            capabilities: HarnessCapabilities::new(
+                kind,
+                kind.as_str().to_owned(),
+                None,
+                SteerMode::EndOfTurnQueue,
+                false,
+                true,
+                client_fs.allow_write(),
+            ),
+            out,
+            process,
+            stderr_fallback,
+            events_tx,
+            turn_state,
+            turn_not_gated,
+            turn_text,
+            prompt_lock: AsyncMutex::new(()),
+            reader_task: Some(reader_task),
+            writer_task: Some(writer_task),
+            session_cancel,
+            secret,
+            revoker,
+        };
+
+        let handshake = tokio::time::timeout(startup_timeout, session.handshake(cwd, relay)).await;
+        match handshake {
+            Ok(Ok(caps)) => Ok((session, caps)),
+            Ok(Err(err)) => {
+                let stderr = session.stderr_tail().await;
+                session.shutdown().await;
+                Err(append_stderr(err, &stderr))
+            }
+            Err(_) => {
+                let stderr = session.stderr_tail().await;
+                session.shutdown().await;
+                Err(append_stderr(
+                    HarnessError::Timeout(format!(
+                        "{kind} ACP handshake exceeded {}s",
+                        startup_timeout.as_secs()
+                    )),
+                    &stderr,
+                ))
+            }
+        }
+    }
+
+    async fn handshake(
+        &mut self,
+        cwd: &Path,
+        relay: Option<&RelayConnectionInfo>,
+    ) -> Result<HarnessCapabilities> {
+        let init_params = json!({
+            "protocolVersion": 1,
+            "clientCapabilities": client_capabilities_for(self.kind),
+            "clientInfo": {
+                "name": "cockpit-code",
+                "version": env!("CARGO_PKG_VERSION"),
+            }
+        });
+        let init_res = self
+            .out
+            .request("initialize", init_params)
+            .await
+            .map_err(|e| {
+                HarnessError::Startup(format!(
+                    "ACP initialize failed: {}",
+                    redact_token(&e.message, self.secret.as_ref())
+                ))
+            })?;
+        let init_info = parse_initialize_result(self.kind, &init_res);
+        self.capabilities = init_info.capabilities().clone();
+
+        let mut mcp_servers = Vec::new();
+        if let Some(info) = relay
+            && init_info.should_send_http_mcp(self.kind)
+        {
+            mcp_servers.push(acp_mcp_server_entry(info));
+        }
+
+        let mut new_params = json!({
+            "cwd": cwd.to_string_lossy(),
+            "mcpServers": mcp_servers,
+        });
+        if let Some(meta) = session_new_meta_for(self.kind) {
+            new_params["_meta"] = meta;
+        }
+        let new_res = self
+            .out
+            .request("session/new", new_params)
+            .await
+            .map_err(|e| {
+                HarnessError::Startup(format!(
+                    "ACP session/new failed: {}",
+                    redact_token(&e.message, self.secret.as_ref())
+                ))
+            })?;
+        let sess_info = parse_new_session_result(&new_res).ok_or_else(|| {
+            HarnessError::Protocol("ACP session/new response missing sessionId".into())
+        })?;
+        self.session_id = sess_info.session_id().to_owned();
+
+        // Fail-closed ask-mode enforcement: if a strict ask mode is required and
+        // the session is not already in it, `session/set_mode` MUST succeed.
+        if let Some(ask_mode) = preferred_ask_mode(self.kind)
+            && sess_info.current_mode() != Some(ask_mode)
+        {
+            self.out
+                .request(
+                    "session/set_mode",
+                    json!({
+                        "sessionId": self.session_id,
+                        "modeId": ask_mode,
+                    }),
+                )
+                .await
+                .map_err(|e| {
+                    HarnessError::Startup(format!(
+                        "failed to enforce ask mode '{ask_mode}' for {}: {}",
+                        self.kind,
+                        redact_token(&e.message, self.secret.as_ref())
+                    ))
+                })?;
+        }
+        Ok(self.capabilities.clone())
+    }
+
+    pub fn kind(&self) -> HarnessKind {
+        self.kind
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn is_turn_active(&self) -> bool {
+        self.turn_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+    }
+
+    pub async fn stderr_tail(&self) -> String {
+        if let Some(proc) = self.process.lock().await.as_ref() {
+            return proc.stderr_tail();
+        }
+        self.stderr_fallback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Execute one prompt turn (plus any queued end-of-turn steers) under a
+    /// single operation cancellation token and outer RAII drop guard.
+    pub async fn prompt(&self, text: &str, cancel: &CancellationToken) -> Result<TurnOutcome> {
+        let _guard = self.prompt_lock.lock().await;
+        if cancel.is_cancelled() || self.session_cancel.is_cancelled() || self.out.is_closed() {
+            return Err(HarnessError::Cancelled);
+        }
+
+        // Single cancellation token covers the entire prompt + queued-steer + AGY-drain cycle.
+        let op_cancel = cancel.child_token();
+        {
+            let mut st = self.turn_state.lock().unwrap_or_else(|e| e.into_inner());
+            st.active = true;
+            st.cancel = Some(op_cancel.clone());
+            st.cancel_sent = false;
+            st.queued_steers.clear();
+            for h in st.agy_steers.drain(..) {
+                h.abort();
+            }
+            st.agy_dispatched = false;
+        }
+
+        struct PromptDropGuard<'a> {
+            turn_state: &'a Mutex<TurnState>,
+            op_cancel: CancellationToken,
+            session_cancel: &'a CancellationToken,
+            out: &'a Out,
+            revoker: Option<&'a RelayRevoker>,
+            session_id: &'a str,
+            completed: bool,
+        }
+        impl Drop for PromptDropGuard<'_> {
+            fn drop(&mut self) {
+                self.op_cancel.cancel();
+                {
+                    let mut st = self.turn_state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.active = false;
+                    st.cancel = None;
+                    st.cancel_sent = false;
+                    st.queued_steers.clear();
+                    for h in st.agy_steers.drain(..) {
+                        h.abort();
+                    }
+                    st.agy_dispatched = false;
+                }
+                if !self.completed {
+                    if !self.session_id.is_empty() {
+                        let _ = self
+                            .out
+                            .try_notify("session/cancel", json!({ "sessionId": self.session_id }));
+                    }
+                    if let Some(rev) = self.revoker {
+                        rev.revoke();
+                    }
+                    self.session_cancel.cancel();
+                    self.out.close();
+                    self.out.send_stop_sentinel();
+                }
+            }
+        }
+        let mut prompt_guard = PromptDropGuard {
+            turn_state: &self.turn_state,
+            op_cancel: op_cancel.clone(),
+            session_cancel: &self.session_cancel,
+            out: &self.out,
+            revoker: self.revoker.as_ref(),
+            session_id: &self.session_id,
+            completed: false,
+        };
+
+        let mut combined_text = String::new();
+        let mut combined_not_gated = Vec::new();
+        let mut current = text.to_owned();
+
+        loop {
+            if self.session_cancel.is_cancelled() || self.out.is_closed() {
+                return Err(HarnessError::Cancelled);
+            }
+            if op_cancel.is_cancelled() {
+                // Only keep the session reusable when no concurrent AGY prompt
+                // was dispatched; otherwise fail closed so unconfirmed remote
+                // work cannot keep a live relay token or session.
+                let safe_to_reuse = {
+                    let mut st = self.turn_state.lock().unwrap_or_else(|e| e.into_inner());
+                    if !st.agy_dispatched && st.agy_steers.is_empty() {
+                        st.active = false;
+                        st.cancel = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if safe_to_reuse {
+                    prompt_guard.completed = true;
+                }
+                return Err(HarnessError::Cancelled);
+            }
+            let stop_reason = self.run_single_prompt(&current, &op_cancel).await?;
+
+            // Unified loop: drain any in-flight `agy` concurrent steer handles under
+            // cancellation-safe ownership (`AbortHandlesOnDrop`), then atomically
+            // recheck BOTH `agy_steers` and `queued_steers` under `turn_state` before
+            // snapshotting final output or becoming idle.
+            let next_steer: Option<String> = loop {
+                let mut batch = AbortHandlesOnDrop({
+                    let mut st = self.turn_state.lock().unwrap_or_else(|e| e.into_inner());
+                    std::mem::take(&mut st.agy_steers)
+                });
+                while let Some(handle) = batch.0.front_mut() {
+                    let awaited = tokio::select! {
+                        biased;
+                        _ = op_cancel.cancelled() => {
+                            self.send_cancel_once();
+                            return Err(HarnessError::Cancelled);
+                        }
+                        _ = self.session_cancel.cancelled() => {
+                            self.send_cancel_once();
+                            return Err(HarnessError::Cancelled);
+                        }
+                        res = tokio::time::timeout(AGY_STEER_DRAIN_TIMEOUT, handle) => {
+                            match res {
+                                Ok(joined) => joined,
+                                Err(_) => {
+                                    self.send_cancel_once();
+                                    let _ = self.events_tx.try_send(HarnessEvent::Error {
+                                        message: "agy mid-turn steer timed out during drain".into(),
+                                    });
+                                    return Err(HarnessError::Timeout(
+                                        "agy mid-turn steer timed out during drain".into(),
+                                    ));
+                                }
+                            }
+                        }
+                    };
+                    let _ = batch.0.pop_front();
+                    if let Ok(Err(err)) = awaited {
+                        let _ = self.events_tx.try_send(HarnessEvent::Error {
+                            message: err.to_string(),
+                        });
+                    }
+                }
+                drop(batch);
+
+                // Atomically check both queues under `turn_state` BEFORE snapshotting
+                // or marking the turn idle.
+                let mut st = self.turn_state.lock().unwrap_or_else(|e| e.into_inner());
+                let stop = stop_reason == "cancelled"
+                    || op_cancel.is_cancelled()
+                    || self.session_cancel.is_cancelled();
+                if stop {
+                    let had_unconfirmed_agy = st.agy_dispatched || !st.agy_steers.is_empty();
+                    st.queued_steers.clear();
+                    for h in st.agy_steers.drain(..) {
+                        h.abort();
+                    }
+                    st.active = false;
+                    st.cancel = None;
+                    st.cancel_sent = false;
+                    if had_unconfirmed_agy {
+                        return Err(HarnessError::Cancelled);
+                    }
+                    break None;
+                }
+                if !st.agy_steers.is_empty() {
+                    continue;
+                }
+                st.agy_dispatched = false;
+                if let Some(next_text) = st.queued_steers.pop_front() {
+                    st.cancel_sent = false;
+                    break Some(next_text);
+                }
+                st.active = false;
+                st.cancel = None;
+                st.cancel_sent = false;
+                break None;
+            };
+
+            // Snapshot text & ungated actions AFTER all concurrent AGY steers settle
+            // and queues have been checked atomically.
+            let chunk_text =
+                std::mem::take(&mut *self.turn_text.lock().unwrap_or_else(|e| e.into_inner()));
+            if !chunk_text.is_empty() {
+                if !combined_text.is_empty() {
+                    combined_text.push('\n');
+                }
+                combined_text.push_str(&chunk_text);
+            }
+            let chunk_ng = std::mem::take(
+                &mut *self
+                    .turn_not_gated
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            combined_not_gated.extend(chunk_ng);
+
+            if let Some(steer_text) = next_steer {
+                current = steer_text;
+                continue;
+            }
+            op_cancel.cancel();
+            prompt_guard.completed = true;
+            return Ok(TurnOutcome::new(
+                stop_reason,
+                combined_text,
+                combined_not_gated,
+            ));
+        }
+    }
+
+    async fn run_single_prompt(&self, text: &str, op_cancel: &CancellationToken) -> Result<String> {
+        {
+            self.turn_text
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.turn_not_gated
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
+        let params = json!({
+            "sessionId": self.session_id,
+            "prompt": [{ "type": "text", "text": text }],
+        });
+        let req_fut = self.out.request("session/prompt", params);
+        tokio::pin!(req_fut);
+
+        let reply = tokio::select! {
+            biased;
+            res = &mut req_fut => res,
+            _ = op_cancel.cancelled() => {
+                self.send_cancel_once();
+                match tokio::time::timeout(Duration::from_secs(5), &mut req_fut).await {
+                    Ok(res) => res,
+                    Err(_) => return Err(HarnessError::Cancelled),
+                }
+            }
+            _ = self.session_cancel.cancelled() => {
+                self.send_cancel_once();
+                return Err(HarnessError::Cancelled);
+            }
+        };
+
+        let res = reply.map_err(|e| {
+            if op_cancel.is_cancelled() || self.session_cancel.is_cancelled() {
+                HarnessError::Cancelled
+            } else {
+                HarnessError::Protocol(format!(
+                    "ACP session/prompt error {}: {}",
+                    e.code,
+                    redact_token(&e.message, self.secret.as_ref())
+                ))
+            }
+        })?;
+        let stop_reason = res
+            .get("stopReason")
+            .or_else(|| res.get("stop_reason"))
+            .and_then(Value::as_str)
+            .unwrap_or("end_turn")
+            .to_owned();
+        let _ = self.events_tx.try_send(HarnessEvent::TurnCompleted {
+            stop_reason: stop_reason.clone(),
+        });
+        Ok(stop_reason)
+    }
+
+    /// Steer the active turn atomically under `turn_state`.
+    pub async fn steer(&self, text: &str) -> Result<SteerOutcome> {
+        match self.capabilities.steer_mode() {
+            SteerMode::AcpSteering => {
+                if !self.is_turn_active() {
+                    return Ok(SteerOutcome::Idle);
+                }
+                let res = self
+                    .out
+                    .request(
+                        "_session/steering",
+                        json!({
+                            "sessionId": self.session_id,
+                            "prompt": [{ "type": "text", "text": text }],
+                            "idleBehavior": "promptRequired",
+                        }),
+                    )
+                    .await;
+                if res.is_ok() {
+                    return Ok(SteerOutcome::InjectedMidTurn);
+                }
+                let mut st = self.turn_state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.active {
+                    st.queued_steers.push_back(text.to_owned());
+                    Ok(SteerOutcome::QueuedForEndOfTurn)
+                } else {
+                    Ok(SteerOutcome::Idle)
+                }
+            }
+            SteerMode::AcpConcurrentPrompt => {
+                let mut st = self.turn_state.lock().unwrap_or_else(|e| e.into_inner());
+                if !st.active
+                    || st.cancel_sent
+                    || self.session_cancel.is_cancelled()
+                    || st
+                        .cancel
+                        .as_ref()
+                        .is_some_and(CancellationToken::is_cancelled)
+                {
+                    return Ok(SteerOutcome::Idle);
+                }
+                let out = Arc::clone(&self.out);
+                let session_id = self.session_id.clone();
+                let owned = text.to_owned();
+                let secret = self.secret.clone();
+                let handle = tokio::spawn(async move {
+                    out.request(
+                        "session/prompt",
+                        json!({
+                            "sessionId": session_id,
+                            "prompt": [{ "type": "text", "text": owned }],
+                        }),
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| {
+                        HarnessError::Protocol(format!(
+                            "agy mid-turn steer failed: {}",
+                            redact_token(&e.message, secret.as_ref())
+                        ))
+                    })
+                });
+                st.agy_dispatched = true;
+                st.agy_steers.push_back(handle);
+                Ok(SteerOutcome::InjectedMidTurn)
+            }
+            SteerMode::EndOfTurnQueue | SteerMode::CodexTurnSteer => {
+                let mut st = self.turn_state.lock().unwrap_or_else(|e| e.into_inner());
+                if !st.active {
+                    return Ok(SteerOutcome::Idle);
+                }
+                st.queued_steers.push_back(text.to_owned());
+                Ok(SteerOutcome::QueuedForEndOfTurn)
+            }
+        }
+    }
+
+    /// Cancel the currently running turn and drop any stale queued steers.
+    pub fn cancel_turn(&self) {
+        let should_send = {
+            let mut st = self.turn_state.lock().unwrap_or_else(|e| e.into_inner());
+            st.queued_steers.clear();
+            for h in st.agy_steers.drain(..) {
+                h.abort();
+            }
+            if let Some(tok) = st.cancel.as_ref() {
+                tok.cancel();
+            }
+            if st.active && !st.cancel_sent {
+                st.cancel_sent = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_send {
+            self.send_cancel_notification();
+        }
+    }
+
+    /// Interrupt the current turn (cancel it and clear stale queued steers),
+    /// then run `text` as a fresh turn.
+    pub async fn interrupt_and_send(
+        &self,
+        text: &str,
+        cancel: &CancellationToken,
+    ) -> Result<TurnOutcome> {
+        self.cancel_turn();
+        self.prompt(text, cancel).await
+    }
+
+    fn send_cancel_once(&self) {
+        let should_send = {
+            let mut st = self.turn_state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.cancel_sent {
+                st.cancel_sent = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_send {
+            self.send_cancel_notification();
+        }
+    }
+
+    fn send_cancel_notification(&self) {
+        if !self.session_id.is_empty() {
+            self.out
+                .notify("session/cancel", json!({ "sessionId": self.session_id }));
+        }
+    }
+
+    /// Revoke relay token, cancel callbacks, close stdio, and terminate process group
+    /// without blocking Tokio async worker threads.
+    pub async fn shutdown(mut self) {
+        if let Some(rev) = self.revoker.take() {
+            rev.revoke();
+        }
+        self.session_cancel.cancel();
+        self.cancel_turn();
+        self.out.send_stop_sentinel();
+        self.out.close();
+        if let Some(handle) = self.writer_task.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        }
+        if let Some(mut proc) = self.process.lock().await.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = proc.shutdown();
+            })
+            .await;
+        }
+        if let Some(handle) = self.reader_task.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(7), handle).await;
+        }
+    }
+}
+
+impl Drop for AcpSession {
+    fn drop(&mut self) {
+        if let Some(rev) = self.revoker.take() {
+            rev.revoke();
+        }
+        self.session_cancel.cancel();
+        self.out.close();
+        self.out.send_stop_sentinel();
+    }
+}
+
+struct ReaderContext {
+    kind: HarnessKind,
+    out: Arc<Out>,
+    bridge: Arc<PermissionBridge>,
+    client_fs: Arc<ClientFsHandler>,
+    events_tx: mpsc::Sender<HarnessEvent>,
+    turn_state: Arc<Mutex<TurnState>>,
+    turn_not_gated: Arc<Mutex<Vec<NotGatedAction>>>,
+    turn_text: Arc<Mutex<String>>,
+    session_cancel: CancellationToken,
+    secret: Option<RelayToken>,
+    callbacks_sem: Arc<Semaphore>,
+}
+
+fn dispatch_inbound(ctx: &ReaderContext, frame: Value, callbacks: &mut JoinSet<()>) {
+    let has_method = frame.get("method").and_then(Value::as_str).is_some();
+    let has_id = frame.get("id").is_some_and(|v| !v.is_null());
+
+    if !has_method && has_id {
+        ctx.out.on_response(&frame);
+        return;
+    }
+
+    let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = frame.get("params").cloned().unwrap_or(Value::Null);
+
+    if has_id {
+        let id = frame["id"].clone();
+        if method == "session/request_permission"
+            && let Some(tc_id) = params
+                .get("toolCall")
+                .or_else(|| params.get("tool_call"))
+                .and_then(|tc| tc.get("toolCallId").or_else(|| tc.get("tool_call_id")))
+                .and_then(Value::as_str)
+        {
+            ctx.bridge.mark_gated(tc_id);
+        }
+
+        let Ok(permit) = ctx.callbacks_sem.clone().try_acquire_owned() else {
+            ctx.out.fail(
+                &id,
+                RpcError::internal("too many concurrent client callbacks"),
+            );
+            return;
+        };
+        let out = Arc::clone(&ctx.out);
+        let bridge = Arc::clone(&ctx.bridge);
+        let client_fs = Arc::clone(&ctx.client_fs);
+        let kind = ctx.kind;
+        let cancel = ctx
+            .turn_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel
+            .clone()
+            .unwrap_or_else(|| ctx.session_cancel.clone());
+        let session_cancel = ctx.session_cancel.clone();
+        let method_owned = method.to_owned();
+        callbacks.spawn(async move {
+            let _permit = permit;
+            let combined = cancel.child_token();
+            let combined_for_watch = combined.clone();
+            let watch = tokio::spawn(async move {
+                session_cancel.cancelled().await;
+                combined_for_watch.cancel();
+            });
+            handle_server_request(
+                kind,
+                &method_owned,
+                &id,
+                &params,
+                &out,
+                &bridge,
+                &client_fs,
+                &combined,
+            )
+            .await;
+            watch.abort();
+        });
+        return;
+    }
+
+    if method == "session/update" {
+        match parse_session_update(&params, |id| ctx.bridge.is_gated(id)) {
+            ParsedSessionUpdate::TextDelta(text) => {
+                {
+                    let mut buf = ctx.turn_text.lock().unwrap_or_else(|e| e.into_inner());
+                    if buf.len() < MAX_UNTRUSTED_TEXT_BYTES {
+                        buf.push_str(&text);
+                        if buf.len() > MAX_UNTRUSTED_TEXT_BYTES {
+                            *buf = clip_untrusted_text(&buf, MAX_UNTRUSTED_TEXT_BYTES);
+                        }
+                    }
+                }
+                let _ = ctx.events_tx.try_send(HarnessEvent::TextDelta { text });
+            }
+            ParsedSessionUpdate::ThinkingDelta(text) => {
+                let _ = ctx.events_tx.try_send(HarnessEvent::ThinkingDelta { text });
+            }
+            ParsedSessionUpdate::ToolCall(tc) => {
+                if let Some(not_gated) = ctx.bridge.observe_tool_call(
+                    tc.tool_call_id(),
+                    tc.title(),
+                    tc.kind(),
+                    tc.status(),
+                ) {
+                    let mut list = ctx.turn_not_gated.lock().unwrap_or_else(|e| e.into_inner());
+                    if list.len() < MAX_TURN_NOT_GATED {
+                        list.push(not_gated.clone());
+                    }
+                    let _ = ctx.events_tx.try_send(HarnessEvent::NotGated(not_gated));
+                }
+                let _ = ctx.events_tx.try_send(HarnessEvent::ToolCall(tc));
+            }
+            ParsedSessionUpdate::ModeChanged(mode) => {
+                let _ = ctx.events_tx.try_send(HarnessEvent::ModeChanged { mode });
+            }
+            ParsedSessionUpdate::Notice(message) => {
+                let _ = ctx.events_tx.try_send(HarnessEvent::Notice { message });
+            }
+            ParsedSessionUpdate::Ignored => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_server_request(
+    kind: HarnessKind,
+    method: &str,
+    id: &Value,
+    params: &Value,
+    out: &Arc<Out>,
+    bridge: &Arc<PermissionBridge>,
+    client_fs: &Arc<ClientFsHandler>,
+    cancel: &CancellationToken,
+) {
+    match method {
+        "session/request_permission" => {
+            let Some(parsed) = parse_permission_request(kind, params) else {
+                out.fail(
+                    id,
+                    RpcError::params("invalid session/request_permission params"),
+                );
+                return;
+            };
+            let decision = bridge.decide(parsed.request(), cancel).await;
+            let outcome = match PermissionBridge::pick_acp_option(&decision, parsed.options()) {
+                Some(option_id) => json!({ "outcome": "selected", "optionId": option_id }),
+                None => json!({ "outcome": "cancelled" }),
+            };
+            out.respond(id, json!({ "outcome": outcome }));
+        }
+        "fs/read_text_file" => {
+            let Some(path) = params.get("path").and_then(Value::as_str) else {
+                out.fail(id, RpcError::params("fs/read_text_file missing path"));
+                return;
+            };
+            let line = params
+                .get("line")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            let limit = params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            match client_fs.read_text_file(path, line, limit, cancel).await {
+                Ok(content) => out.respond(id, json!({ "content": content })),
+                Err(err) => out.fail(id, RpcError::new(-32001, err.to_string())),
+            }
+        }
+        "fs/write_text_file" => {
+            let (Some(path), Some(content)) = (
+                params.get("path").and_then(Value::as_str),
+                params.get("content").and_then(Value::as_str),
+            ) else {
+                out.fail(
+                    id,
+                    RpcError::params("fs/write_text_file missing path or content"),
+                );
+                return;
+            };
+            match client_fs.write_text_file(path, content, cancel).await {
+                Ok(()) => out.respond(id, json!({})),
+                Err(err) => out.fail(id, RpcError::new(-32001, err.to_string())),
+            }
+        }
+        _ => out.fail(
+            id,
+            RpcError::new(
+                METHOD_NOT_FOUND,
+                format!("unsupported client method: {method}"),
+            ),
+        ),
+    }
+}
+
+fn append_stderr(err: HarnessError, stderr: &str) -> HarnessError {
+    let trimmed = stderr.trim();
+    if trimmed.is_empty() {
+        return err;
+    }
+    match err {
+        HarnessError::Startup(msg) => HarnessError::Startup(format!("{msg} (stderr: {trimmed})")),
+        HarnessError::Timeout(msg) => HarnessError::Timeout(format!("{msg} (stderr: {trimmed})")),
+        other => other,
+    }
+}

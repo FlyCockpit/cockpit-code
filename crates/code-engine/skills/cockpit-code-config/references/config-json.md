@@ -1,6 +1,6 @@
 # config.json
 
-Every key is optional. Unknown keys are ignored, except inside `tools` and `helperModels`, where they are errors. A syntax error in `config.json` stops cockpit-code from starting (provider and MCP files fail individually instead), so validate with `cockpit-code doctor` after editing.
+Every key is optional. Unknown keys are ignored, except inside `tools`, `helperModels` and `harnesses`, where they are errors. A syntax error in `config.json` stops cockpit-code from starting (provider and MCP files fail individually instead), so validate with `cockpit-code doctor` after editing.
 
 ```json
 {
@@ -72,6 +72,8 @@ Every key is optional. Unknown keys are ignored, except inside `tools` and `help
 | `goal.noProgressTurns`, `goal.repeatedGapRounds` | `3`, `3` | Pause a stuck goal. |
 | `goal.reviewPanel`, `goal.maxReviewRounds` | `true`, `3` | Review of a root goal. |
 | `goal.usageResume.max`, `goal.usageResume.backoffSecs` | `3`, `30` | Retries after a usage limit; `max` 0 turns them off. |
+| `harnesses.<name>.enabled`, `harnesses.<name>.path`, `harnesses.<name>.adapterPath`, `harnesses.<name>.autoDownloadAdapter`, `harnesses.<name>.npxFallback`, `harnesses.<name>.startupTimeoutSecs` | all built-in harnesses enabled; timeout `60` | Per-harness settings for `agy`, `claude`, `codex`, `grok`, `opencode`. `enabled: false` stops cockpit-code and child harnesses from starting that harness. `path` overrides the harness binary; `adapterPath` overrides the ACP adapter binary (`claude-agent-acp`); `autoDownloadAdapter` controls first-use SHA-256-verified binary download (`null` asks, `true` allows, `false` disables); `npxFallback` allows `npx` when Node is installed; `startupTimeoutSecs` is 5–300. |
+| `mcpSharing.enabled` | `true` | Share cockpit-code's MCP connections with child harnesses via the per-session loopback relay (individual servers in `mcps/<name>.json` also have `"share": true\|false`). |
 
 ## Autonomous goal policy
 

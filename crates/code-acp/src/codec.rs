@@ -6,8 +6,11 @@
 
 use std::io::{self, Read};
 
-/// Exact UTF-8 byte cap for one ACP JSON-RPC frame, LF excluded.
+/// Exact UTF-8 byte cap for one ACP JSON-RPC frame on the server, LF excluded.
 pub const MAX_FRAME_BYTES: usize = 2_097_152;
+/// Larger inbound UTF-8 byte cap for the ACP/Codex client side (16 MiB), so
+/// large tool outputs, diffs, and skill catalogs from external harnesses fit.
+pub const CLIENT_MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrameError {
@@ -52,14 +55,33 @@ pub struct LineReader<R> {
     inner: R,
     pending: Vec<u8>,
     closed: bool,
+    max_frame_bytes: usize,
+    strip_trailing_cr: bool,
 }
 
 impl<R: Read> LineReader<R> {
     pub fn new(inner: R) -> Self {
+        Self::with_options(inner, MAX_FRAME_BYTES, false)
+    }
+
+    /// Client-side reader with a larger frame cap and tolerance for CRLF line endings.
+    pub fn with_client_limits(inner: R) -> Self {
+        Self::with_options(inner, CLIENT_MAX_FRAME_BYTES, true)
+    }
+
+    /// Reader with an explicit per-frame byte cap (strict LF framing).
+    pub fn with_max_bytes(inner: R, max_frame_bytes: usize) -> Self {
+        Self::with_options(inner, max_frame_bytes, false)
+    }
+
+    /// Reader with explicit byte cap and optional trailing-CR stripping before LF.
+    pub fn with_options(inner: R, max_frame_bytes: usize, strip_trailing_cr: bool) -> Self {
         Self {
             inner,
             pending: Vec::new(),
             closed: false,
+            max_frame_bytes,
+            strip_trailing_cr,
         }
     }
 
@@ -89,7 +111,9 @@ impl<R: Read> LineReader<R> {
                     return Err(FrameError::Io(err.to_string()));
                 }
             }
-            if self.pending.len() > MAX_FRAME_BYTES && !self.pending.contains(&b'\n') {
+            if self.pending.len() > self.max_frame_bytes + usize::from(self.strip_trailing_cr)
+                && !self.pending.contains(&b'\n')
+            {
                 let json_bytes = self.pending.len();
                 self.pending.clear();
                 self.closed = true;
@@ -104,6 +128,9 @@ impl<R: Read> LineReader<R> {
         };
         let mut line: Vec<u8> = self.pending.drain(..=newline_at).collect();
         line.pop();
+        if self.strip_trailing_cr && line.last() == Some(&b'\r') {
+            line.pop();
+        }
         let json = String::from_utf8(line).map_err(|_| FrameError::InvalidUtf8)?;
         if looks_like_content_length(&json) {
             return Err(FrameError::ContentLengthFraming);
@@ -111,7 +138,7 @@ impl<R: Read> LineReader<R> {
         if json.contains('\r') {
             return Err(FrameError::CarriageReturnFraming);
         }
-        if json.len() > MAX_FRAME_BYTES {
+        if json.len() > self.max_frame_bytes {
             return Err(FrameError::OverLimit {
                 json_bytes: json.len(),
             });
@@ -123,7 +150,12 @@ impl<R: Read> LineReader<R> {
 
 /// Outbound check: one JSON-RPC 2.0 object that fits the cap with no line break.
 pub fn prepare_outbound(json: &str) -> Result<(), FrameError> {
-    if json.len() > MAX_FRAME_BYTES {
+    prepare_outbound_with_limit(json, MAX_FRAME_BYTES)
+}
+
+/// Outbound check with an explicit byte cap.
+pub fn prepare_outbound_with_limit(json: &str, max_bytes: usize) -> Result<(), FrameError> {
+    if json.len() > max_bytes {
         return Err(FrameError::OverLimit {
             json_bytes: json.len(),
         });

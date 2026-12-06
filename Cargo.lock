@@ -643,6 +643,7 @@ dependencies = [
  "code-acp",
  "code-config",
  "code-engine",
+ "code-harness",
  "code-login",
  "code-tui",
  "reqwest",
@@ -724,6 +725,30 @@ dependencies = [
  "url",
  "uuid",
  "webpki-root-certs",
+]
+
+[[package]]
+name = "code-harness"
+version = "1.0.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "code-acp",
+ "code-config",
+ "code-engine",
+ "flate2",
+ "getrandom 0.3.4",
+ "libc",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "url",
+ "uuid",
 ]
 
 [[package]]

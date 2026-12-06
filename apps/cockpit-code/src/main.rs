@@ -1,6 +1,7 @@
 mod doctor;
 mod init;
 mod login;
+mod mcp_cli;
 use clap::{Parser, Subcommand};
 use code_config::{ConfigStore, Directories, PermissionMode, ProviderType, ThinkingMode};
 use code_engine::{
@@ -113,6 +114,11 @@ enum Commands {
     },
     /// Serve the Agent Client Protocol (v1) on stdio, for editors such as Zed.
     Acp,
+    /// Access cockpit-code's shared MCP relay from a child harness (`list`, `describe`, `call`, `script`, `terminal`, `user-script`, `agents`).
+    Mcp {
+        #[command(subcommand)]
+        command: mcp_cli::McpCommand,
+    },
     /// View journaled guidance selections and reasons without inference.
     Guidance {
         /// Session id or unique id prefix.
@@ -201,6 +207,9 @@ async fn run(_drained: &mut bool) -> Result<(), Box<dyn std::error::Error>> {
         }
         Some(Commands::Logout { target }) => {
             return login::logout(target, args.json, Directories::resolve()?).await;
+        }
+        Some(Commands::Mcp { command }) => {
+            return mcp_cli::run(command, args.json).await;
         }
         _ => {}
     }

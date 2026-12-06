@@ -1,0 +1,41 @@
+[package]
+name = "code-harness"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "External coding-agent harness drivers (ACP client, Codex app-server client), adapter manager, and loopback MCP relay"
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+code-config = { path = "../code-config" }
+code-engine = { path = "../code-engine" }
+code-acp = { path = "../code-acp" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+async-trait = "0.1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
+sha2 = "0.11"
+base64 = "0.23"
+getrandom = "0.3"
+libc = "0.2"
+url = "2"
+flate2 = "1"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[[bin]]
+name = "fake-acp-agent"
+path = "test-bins/fake_acp_agent.rs"
+
+[[bin]]
+name = "fake-codex-app-server"
+path = "test-bins/fake_codex_app_server.rs"

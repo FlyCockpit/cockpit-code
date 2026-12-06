@@ -1,0 +1,615 @@
+//! Permission bridge between external harnesses (ACP `session/request_permission`
+//! and Codex `item/*/requestApproval` + `mcpServer/elicitation/request`) and
+//! cockpit-code's unified permission gate across all four modes, plus tracking
+//! of actions that executed without asking ("not gated").
+
+use crate::types::{NotGatedAction, clip_untrusted_text};
+use async_trait::async_trait;
+use code_config::{HarnessKind, PermissionMode};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::Mutex,
+};
+use tokio_util::sync::CancellationToken;
+
+const MAX_SUMMARY_BYTES: usize = 8 * 1024;
+const MAX_TRACKED_TOOL_CALLS: usize = 4096;
+
+/// High-level category of a harness action requesting permission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessActionKind {
+    Read,
+    Edit,
+    Execute,
+    Search,
+    Fetch,
+    Mcp,
+    Permissions,
+    Other,
+}
+
+impl HarnessActionKind {
+    pub fn from_acp_kind(raw: Option<&str>) -> Self {
+        match raw.unwrap_or("").to_ascii_lowercase().as_str() {
+            "read" => Self::Read,
+            "edit" | "write" | "delete" | "move" => Self::Edit,
+            "execute" | "shell" | "command" => Self::Execute,
+            "search" => Self::Search,
+            "fetch" => Self::Fetch,
+            "mcp" => Self::Mcp,
+            "permissions" => Self::Permissions,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// One ACP permission option presented by the harness.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcpPermissionOption {
+    option_id: String,
+    kind: String,
+    name: String,
+}
+
+impl AcpPermissionOption {
+    pub fn new(option_id: String, kind: String, name: String) -> Self {
+        Self {
+            option_id,
+            kind,
+            name,
+        }
+    }
+
+    pub fn option_id(&self) -> &str {
+        &self.option_id
+    }
+
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// Normalized action request forwarded to cockpit-code's permission gate.
+#[derive(Clone, Debug)]
+pub struct HarnessActionRequest {
+    harness: HarnessKind,
+    tool_call_id: String,
+    kind: HarnessActionKind,
+    title: String,
+    command: Option<String>,
+    paths: Vec<String>,
+    raw_input: Option<Value>,
+}
+
+impl HarnessActionRequest {
+    pub fn new(
+        harness: HarnessKind,
+        tool_call_id: impl Into<String>,
+        kind: HarnessActionKind,
+        title: impl Into<String>,
+    ) -> Self {
+        Self {
+            harness,
+            tool_call_id: tool_call_id.into(),
+            kind,
+            title: clip_untrusted_text(&title.into(), MAX_SUMMARY_BYTES),
+            command: None,
+            paths: Vec::new(),
+            raw_input: None,
+        }
+    }
+
+    pub fn with_command(mut self, command: Option<String>) -> Self {
+        self.command = command.map(|c| clip_untrusted_text(&c, MAX_SUMMARY_BYTES));
+        self
+    }
+
+    pub fn with_paths(mut self, paths: Vec<String>) -> Self {
+        self.paths = paths;
+        self
+    }
+
+    pub fn with_raw_input(mut self, raw_input: Option<Value>) -> Self {
+        self.raw_input = raw_input;
+        self
+    }
+
+    pub fn harness(&self) -> HarnessKind {
+        self.harness
+    }
+
+    pub fn tool_call_id(&self) -> &str {
+        &self.tool_call_id
+    }
+
+    pub fn kind(&self) -> HarnessActionKind {
+        self.kind
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub fn command(&self) -> Option<&str> {
+        self.command.as_deref()
+    }
+
+    pub fn paths(&self) -> &[String] {
+        &self.paths
+    }
+
+    pub fn raw_input(&self) -> Option<&Value> {
+        self.raw_input.as_ref()
+    }
+}
+
+/// Safety reviewer verdict for an external harness action in `auto`/`unattended`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SafetyVerdict {
+    Safe,
+    Unsure(String),
+    Unsafe(String),
+}
+
+/// Final gate decision returned to the harness driver.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GateDecision {
+    AllowOnce,
+    AllowAlways,
+    Reject(String),
+    Cancel,
+}
+
+impl GateDecision {
+    pub fn is_allowed(&self) -> bool {
+        matches!(self, Self::AllowOnce | Self::AllowAlways)
+    }
+}
+
+/// Engine-supplied permission backend evaluated under the session's active mode.
+#[async_trait]
+pub trait HarnessGate: Send + Sync {
+    /// Current permission mode of the owning cockpit-code session.
+    fn mode(&self) -> PermissionMode;
+
+    /// Whether this action requires explicit human/policy approval even in `yolo`
+    /// (for example, protected credential paths or outside-workspace writes).
+    fn requires_protected_approval(&self, _req: &HarnessActionRequest) -> Option<String> {
+        None
+    }
+
+    /// Ask the safety sidecar in `auto` / `unattended` mode.
+    async fn review_action(
+        &self,
+        req: &HarnessActionRequest,
+        cancel: &CancellationToken,
+    ) -> SafetyVerdict;
+
+    /// Ask the human user in `manual` or when `auto` is unsure.
+    async fn ask_user(
+        &self,
+        req: &HarnessActionRequest,
+        reason: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> GateDecision;
+}
+
+/// Bridges harness approval prompts through [`HarnessGate`] according to mode policy:
+/// - `manual`: always asks the user.
+/// - `auto`: runs safety review; safe -> allow, unsafe -> reject, unsure -> ask user.
+/// - `unattended`: runs safety review; safe -> allow, unsure/unsafe -> reject (never blocks on human).
+/// - `yolo`: allows unless protected policy triggers, in which case asks (or denies if unattended).
+pub struct PermissionBridge {
+    gate: std::sync::Arc<dyn HarnessGate>,
+    tracker: NotGatedTracker,
+}
+
+impl PermissionBridge {
+    pub fn new(gate: std::sync::Arc<dyn HarnessGate>) -> Self {
+        Self {
+            gate,
+            tracker: NotGatedTracker::new(),
+        }
+    }
+
+    /// Mark `tool_call_id` as gated synchronously before spawning async handlers
+    /// so concurrent tool-call notifications cannot falsely flag it as ungated.
+    pub fn mark_gated(&self, tool_call_id: &str) {
+        self.tracker.mark_gated(tool_call_id);
+    }
+
+    pub fn is_gated(&self, tool_call_id: &str) -> bool {
+        self.tracker.is_gated(tool_call_id)
+    }
+
+    pub fn observe_tool_call(
+        &self,
+        tool_call_id: &str,
+        title: &str,
+        kind: &str,
+        status: &str,
+    ) -> Option<NotGatedAction> {
+        self.tracker
+            .observe_tool_call(tool_call_id, title, kind, status)
+    }
+
+    /// Evaluate a normalized harness action request under the active permission mode.
+    /// Races policy evaluation against `cancel` and rechecks cancellation before
+    /// returning any allowing decision so a late approval after cancel is never granted.
+    pub async fn decide(
+        &self,
+        req: &HarnessActionRequest,
+        cancel: &CancellationToken,
+    ) -> GateDecision {
+        self.tracker.mark_gated(req.tool_call_id());
+        if cancel.is_cancelled() {
+            return GateDecision::Cancel;
+        }
+        let decision = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => GateDecision::Cancel,
+            res = self.evaluate_mode(req, cancel) => res,
+        };
+        if cancel.is_cancelled() && decision.is_allowed() {
+            GateDecision::Cancel
+        } else {
+            decision
+        }
+    }
+
+    async fn evaluate_mode(
+        &self,
+        req: &HarnessActionRequest,
+        cancel: &CancellationToken,
+    ) -> GateDecision {
+        let mode = self.gate.mode();
+        if let Some(reason) = self.gate.requires_protected_approval(req) {
+            return match mode {
+                PermissionMode::Unattended => GateDecision::Reject(reason),
+                _ => self.gate.ask_user(req, Some(&reason), cancel).await,
+            };
+        }
+        match mode {
+            PermissionMode::Yolo => GateDecision::AllowOnce,
+            PermissionMode::Manual => self.gate.ask_user(req, None, cancel).await,
+            PermissionMode::Auto => match self.gate.review_action(req, cancel).await {
+                SafetyVerdict::Safe => GateDecision::AllowOnce,
+                SafetyVerdict::Unsafe(reason) => GateDecision::Reject(reason),
+                SafetyVerdict::Unsure(reason) => {
+                    self.gate.ask_user(req, Some(&reason), cancel).await
+                }
+            },
+            PermissionMode::Unattended => match self.gate.review_action(req, cancel).await {
+                SafetyVerdict::Safe => GateDecision::AllowOnce,
+                SafetyVerdict::Unsure(reason) | SafetyVerdict::Unsafe(reason) => {
+                    GateDecision::Reject(reason)
+                }
+            },
+        }
+    }
+
+    /// Map a [`GateDecision`] to the best matching ACP `optionId` (or `None` -> cancelled).
+    ///
+    /// Never grants `allow_always` to the harness so cockpit-code remains the
+    /// sole authority on subsequent actions; if `allow_once` is unavailable,
+    /// returns `None` (`cancelled`) instead of escalating to permanent approval.
+    pub fn pick_acp_option(
+        decision: &GateDecision,
+        options: &[AcpPermissionOption],
+    ) -> Option<String> {
+        let find_kind = |target: &str| {
+            options
+                .iter()
+                .find(|o| o.kind().eq_ignore_ascii_case(target))
+                .map(|o| o.option_id().to_owned())
+        };
+        match decision {
+            // Never escalate to `allow_always` inside the child harness.
+            GateDecision::AllowOnce | GateDecision::AllowAlways => find_kind("allow_once"),
+            GateDecision::Reject(_) => {
+                find_kind("reject_once").or_else(|| find_kind("reject_always"))
+            }
+            GateDecision::Cancel => None,
+        }
+    }
+}
+
+/// Bounded FIFO set keeping memory capped under unbounded harness tool streams.
+#[derive(Default)]
+struct BoundedIdSet {
+    set: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl BoundedIdSet {
+    fn insert(&mut self, id: String) -> bool {
+        if !self.set.insert(id.clone()) {
+            return false;
+        }
+        self.order.push_back(id);
+        while self.order.len() > MAX_TRACKED_TOOL_CALLS {
+            if let Some(evicted) = self.order.pop_front() {
+                self.set.remove(&evicted);
+            }
+        }
+        true
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.set.contains(id)
+    }
+}
+
+/// Tracks which harness `tool_call_id`s asked permission through cockpit-code's
+/// gate so any action observed in `tool_call` updates without a prior gate
+/// request is explicitly surfaced as `"not gated"`.
+#[derive(Default)]
+pub struct NotGatedTracker {
+    gated_ids: Mutex<BoundedIdSet>,
+    reported_not_gated: Mutex<BoundedIdSet>,
+}
+
+impl NotGatedTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn mark_gated(&self, tool_call_id: &str) {
+        if !tool_call_id.is_empty() {
+            self.gated_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(tool_call_id.to_owned());
+        }
+    }
+
+    pub fn is_gated(&self, tool_call_id: &str) -> bool {
+        self.gated_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(tool_call_id)
+    }
+
+    /// Observe a tool call update; if it started/completed without asking our
+    /// gate, returns a [`NotGatedAction`] once per `tool_call_id`.
+    pub fn observe_tool_call(
+        &self,
+        tool_call_id: &str,
+        title: &str,
+        kind: &str,
+        status: &str,
+    ) -> Option<NotGatedAction> {
+        if tool_call_id.is_empty() {
+            return None;
+        }
+        // Only flag once execution is actually running or finished (not while still
+        // pending a permission prompt that may arrive right after the initial update).
+        let executed = matches!(
+            status.to_ascii_lowercase().as_str(),
+            "in_progress" | "completed" | "failed" | "running" | "done"
+        );
+        if !executed || self.is_gated(tool_call_id) {
+            return None;
+        }
+        let mut reported = self
+            .reported_not_gated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !reported.insert(tool_call_id.to_owned()) {
+            return None;
+        }
+        Some(NotGatedAction::new(
+            tool_call_id.to_owned(),
+            clip_untrusted_text(title, MAX_SUMMARY_BYTES),
+            kind.to_owned(),
+            "executed by harness without requesting cockpit-code approval".into(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct MockGate {
+        mode: PermissionMode,
+        verdict: SafetyVerdict,
+        user_decision: GateDecision,
+        protected: Option<String>,
+        asked: AtomicUsize,
+        reviewed: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl HarnessGate for MockGate {
+        fn mode(&self) -> PermissionMode {
+            self.mode
+        }
+        fn requires_protected_approval(&self, _req: &HarnessActionRequest) -> Option<String> {
+            self.protected.clone()
+        }
+        async fn review_action(
+            &self,
+            _req: &HarnessActionRequest,
+            _cancel: &CancellationToken,
+        ) -> SafetyVerdict {
+            self.reviewed.fetch_add(1, Ordering::SeqCst);
+            self.verdict.clone()
+        }
+        async fn ask_user(
+            &self,
+            _req: &HarnessActionRequest,
+            _reason: Option<&str>,
+            _cancel: &CancellationToken,
+        ) -> GateDecision {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            self.user_decision.clone()
+        }
+    }
+
+    fn sample_req() -> HarnessActionRequest {
+        HarnessActionRequest::new(
+            HarnessKind::Claude,
+            "tc-1",
+            HarnessActionKind::Execute,
+            "Run ls",
+        )
+    }
+
+    #[tokio::test]
+    async fn mode_matrix_matches_owner_policy() {
+        let cancel = CancellationToken::new();
+
+        // Manual asks user, does not call safety reviewer.
+        let manual_gate = Arc::new(MockGate {
+            mode: PermissionMode::Manual,
+            verdict: SafetyVerdict::Safe,
+            user_decision: GateDecision::AllowOnce,
+            protected: None,
+            asked: AtomicUsize::new(0),
+            reviewed: AtomicUsize::new(0),
+        });
+        let bridge = PermissionBridge::new(manual_gate.clone());
+        assert_eq!(
+            bridge.decide(&sample_req(), &cancel).await,
+            GateDecision::AllowOnce
+        );
+        assert_eq!(manual_gate.asked.load(Ordering::SeqCst), 1);
+        assert_eq!(manual_gate.reviewed.load(Ordering::SeqCst), 0);
+
+        // Auto + unsure asks user.
+        let auto_unsure = Arc::new(MockGate {
+            mode: PermissionMode::Auto,
+            verdict: SafetyVerdict::Unsure("needs review".into()),
+            user_decision: GateDecision::Reject("nope".into()),
+            protected: None,
+            asked: AtomicUsize::new(0),
+            reviewed: AtomicUsize::new(0),
+        });
+        let bridge = PermissionBridge::new(auto_unsure.clone());
+        assert_eq!(
+            bridge.decide(&sample_req(), &cancel).await,
+            GateDecision::Reject("nope".into())
+        );
+        assert_eq!(auto_unsure.reviewed.load(Ordering::SeqCst), 1);
+        assert_eq!(auto_unsure.asked.load(Ordering::SeqCst), 1);
+
+        // Unattended + unsure denies without asking user.
+        let unattended_unsure = Arc::new(MockGate {
+            mode: PermissionMode::Unattended,
+            verdict: SafetyVerdict::Unsure("unsure".into()),
+            user_decision: GateDecision::AllowOnce,
+            protected: None,
+            asked: AtomicUsize::new(0),
+            reviewed: AtomicUsize::new(0),
+        });
+        let bridge = PermissionBridge::new(unattended_unsure.clone());
+        assert_eq!(
+            bridge.decide(&sample_req(), &cancel).await,
+            GateDecision::Reject("unsure".into())
+        );
+        assert_eq!(unattended_unsure.asked.load(Ordering::SeqCst), 0);
+
+        // Yolo allows without asking or reviewing, unless protected.
+        let yolo = Arc::new(MockGate {
+            mode: PermissionMode::Yolo,
+            verdict: SafetyVerdict::Unsafe("bad".into()),
+            user_decision: GateDecision::Reject("denied".into()),
+            protected: None,
+            asked: AtomicUsize::new(0),
+            reviewed: AtomicUsize::new(0),
+        });
+        let bridge = PermissionBridge::new(yolo.clone());
+        assert_eq!(
+            bridge.decide(&sample_req(), &cancel).await,
+            GateDecision::AllowOnce
+        );
+        assert_eq!(yolo.asked.load(Ordering::SeqCst), 0);
+        assert_eq!(yolo.reviewed.load(Ordering::SeqCst), 0);
+
+        // Protected path asks even in yolo.
+        let yolo_protected = Arc::new(MockGate {
+            mode: PermissionMode::Yolo,
+            verdict: SafetyVerdict::Safe,
+            user_decision: GateDecision::Reject("cred file".into()),
+            protected: Some("credential path".into()),
+            asked: AtomicUsize::new(0),
+            reviewed: AtomicUsize::new(0),
+        });
+        let bridge = PermissionBridge::new(yolo_protected.clone());
+        assert_eq!(
+            bridge.decide(&sample_req(), &cancel).await,
+            GateDecision::Reject("cred file".into())
+        );
+        assert_eq!(yolo_protected.asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn not_gated_tracker_flags_only_ungated_executions_once() {
+        let tracker = NotGatedTracker::new();
+        tracker.mark_gated("tc-gated");
+        assert!(
+            tracker
+                .observe_tool_call("tc-gated", "Read a", "read", "completed")
+                .is_none()
+        );
+        // Pending call is not flagged yet.
+        assert!(
+            tracker
+                .observe_tool_call("tc-raw", "Read b", "read", "pending")
+                .is_none()
+        );
+        // Running/completed ungated call is flagged once.
+        let flagged = tracker
+            .observe_tool_call("tc-raw", "Read b", "read", "completed")
+            .expect("should flag ungated call");
+        assert_eq!(flagged.tool_call_id(), "tc-raw");
+        assert!(
+            tracker
+                .observe_tool_call("tc-raw", "Read b", "read", "completed")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn acp_option_picker_prefers_allow_once_over_allow_always() {
+        let opts = vec![
+            AcpPermissionOption::new("opt-always".into(), "allow_always".into(), "Always".into()),
+            AcpPermissionOption::new("opt-once".into(), "allow_once".into(), "Once".into()),
+            AcpPermissionOption::new("opt-rej".into(), "reject_once".into(), "Reject".into()),
+        ];
+        assert_eq!(
+            PermissionBridge::pick_acp_option(&GateDecision::AllowAlways, &opts).as_deref(),
+            Some("opt-once")
+        );
+        assert_eq!(
+            PermissionBridge::pick_acp_option(&GateDecision::Reject("no".into()), &opts).as_deref(),
+            Some("opt-rej")
+        );
+        assert_eq!(
+            PermissionBridge::pick_acp_option(&GateDecision::Cancel, &opts),
+            None
+        );
+        // Never fall back to allow_always when allow_once is absent.
+        let always_only = vec![AcpPermissionOption::new(
+            "opt-always".into(),
+            "allow_always".into(),
+            "Always".into(),
+        )];
+        assert_eq!(
+            PermissionBridge::pick_acp_option(&GateDecision::AllowOnce, &always_only),
+            None
+        );
+    }
+}

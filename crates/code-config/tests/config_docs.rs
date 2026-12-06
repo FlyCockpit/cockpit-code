@@ -1,6 +1,6 @@
 //! The config skill's `config-json.md` has an entry for every `config.json` key, and
 //! none for a key that does not exist.
-use code_config::{Config, lsp::LspServerOverride};
+use code_config::{Config, HarnessOverride, lsp::LspServerOverride};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -30,6 +30,9 @@ fn every_config_key_has_an_entry_in_the_config_skill() {
     config
         .lsp
         .insert("<name>".into(), LspServerOverride::default());
+    config
+        .harnesses_mut()
+        .set_override("<name>", HarnessOverride::default());
     let mut expected = BTreeSet::new();
     keys(&serde_json::to_value(&config).unwrap(), "", &mut expected);
 

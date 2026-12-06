@@ -10,11 +10,11 @@
 //! surface only. Payloads are built as JSON and, in debug builds, checked
 //! against the schema types on the way out.
 
-mod codec;
+pub mod codec;
 mod ledger;
 mod mapping;
 mod replay;
-mod rpc;
+pub mod rpc;
 mod server;
 mod session;
 mod skill_suggestion;

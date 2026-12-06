@@ -1,0 +1,500 @@
+//! Deterministic fake ACP v1 agent binary used by scripted integration & Boat E2E tests.
+//!
+//! Scenarios are triggered via prompt directives (e.g. `PERM`, `FS_READ:<p>`,
+//! `FS_WRITE:<p>`, `MCP_RELAY`, `UNGATED`, `STEER_WAIT`, `LARGE_FRAME`, `VENDOR_EXT`).
+//! Behavior flags are configured via env:
+//! - `FAKE_ACP_FLAVOR=agy|claude|grok|opencode` (adjusts advertised capabilities)
+
+use serde_json::{Value, json};
+use std::{
+    env,
+    io::{self, BufRead, Read, Write},
+    net::TcpStream,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+struct RelayTarget {
+    url: String,
+    auth: String,
+}
+
+fn send_frame(out: &Arc<Mutex<io::Stdout>>, value: &Value) {
+    let mut guard = out.lock().unwrap();
+    let _ = writeln!(guard, "{value}");
+    let _ = guard.flush();
+}
+
+fn main() {
+    let flavor = env::var("FAKE_ACP_FLAVOR").unwrap_or_else(|_| "claude".into());
+    let stdout = Arc::new(Mutex::new(io::stdout()));
+    let relay: Arc<Mutex<Option<RelayTarget>>> = Arc::new(Mutex::new(None));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let steered: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let next_req_id = Arc::new(std::sync::atomic::AtomicU64::new(100));
+    let pending_replies: Arc<
+        Mutex<std::collections::HashMap<u64, std::sync::mpsc::Sender<Value>>>,
+    > = Arc::new(Mutex::new(std::collections::HashMap::new()));
+
+    let stdin = io::stdin();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+
+        // Resolve response to a server-initiated client request (permission / fs).
+        if frame.get("method").is_none()
+            && let Some(id) = frame.get("id").and_then(Value::as_u64)
+        {
+            if let Some(tx) = pending_replies.lock().unwrap().remove(&id) {
+                let _ = tx.send(frame);
+            }
+            continue;
+        }
+
+        let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = frame.get("id").cloned();
+        let params = frame.get("params").cloned().unwrap_or(Value::Null);
+
+        match method {
+            "initialize" => {
+                let mut caps = json!({
+                    "loadSession": true,
+                    "promptCapabilities": { "embeddedContext": true, "image": false }
+                });
+                let mut meta = json!({});
+                match flavor.as_str() {
+                    "agy" => {
+                        // Intentionally omit mcpCapabilities (matches real agy quirk).
+                        caps["load_session"] = json!(true);
+                    }
+                    "claude" => {
+                        caps["mcpCapabilities"] = json!({ "http": true, "sse": true });
+                        meta["steering"] = json!({ "supported": true });
+                    }
+                    "grok" => {
+                        caps["mcpCapabilities"] = json!({ "http": true, "sse": true });
+                    }
+                    _ => {
+                        caps["mcpCapabilities"] = json!({ "http": true, "sse": false });
+                    }
+                }
+                if let Some(id) = id {
+                    send_frame(
+                        &stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentCapabilities": caps,
+                                "agentInfo": { "name": format!("fake-{flavor}"), "version": "1.0.0" },
+                                "_meta": meta,
+                            }
+                        }),
+                    );
+                }
+            }
+            "session/new" => {
+                if let Some(servers) = params.get("mcpServers").and_then(Value::as_array)
+                    && let Some(first) = servers.first()
+                {
+                    let url = first
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let auth = first
+                        .get("headers")
+                        .and_then(Value::as_array)
+                        .and_then(|hs| hs.iter().find(|h| h["name"] == "Authorization"))
+                        .and_then(|h| h["value"].as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    if !url.is_empty() {
+                        *relay.lock().unwrap() = Some(RelayTarget { url, auth });
+                    }
+                }
+                if flavor == "grok" {
+                    // Emit vendor extension notification to verify permissive decoding.
+                    send_frame(
+                        &stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "method": "_x.ai/session/setup",
+                            "params": { "phase": "ready" }
+                        }),
+                    );
+                }
+                if let Some(id) = id {
+                    send_frame(
+                        &stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "sessionId": "fake-sess-1",
+                                "modes": {
+                                    "currentModeId": "default",
+                                    "availableModes": [
+                                        { "id": "default", "name": "Default" },
+                                        { "id": "ask", "name": "Ask" }
+                                    ]
+                                }
+                            }
+                        }),
+                    );
+                }
+            }
+            "session/set_mode" => {
+                if let Some(id) = id {
+                    send_frame(
+                        &stdout,
+                        &json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    );
+                }
+            }
+            "session/cancel" => {
+                cancelled.store(true, Ordering::SeqCst);
+            }
+            "_session/steering" => {
+                let text = extract_prompt_text(&params);
+                steered.lock().unwrap().push(text);
+                if let Some(id) = id {
+                    send_frame(
+                        &stdout,
+                        &json!({ "jsonrpc": "2.0", "id": id, "result": { "accepted": true } }),
+                    );
+                }
+            }
+            "session/prompt" => {
+                let text = extract_prompt_text(&params);
+                // If already inside a waiting turn and this is `agy` concurrent prompt steer:
+                if flavor == "agy" && text.starts_with("STEER:") {
+                    steered.lock().unwrap().push(text);
+                    if let Some(id) = id {
+                        send_frame(
+                            &stdout,
+                            &json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                        );
+                    }
+                    continue;
+                }
+
+                cancelled.store(false, Ordering::SeqCst);
+                let out = Arc::clone(&stdout);
+                let relay_arc = Arc::clone(&relay);
+                let cancelled_arc = Arc::clone(&cancelled);
+                let steered_arc = Arc::clone(&steered);
+                let next_id = Arc::clone(&next_req_id);
+                let pending = Arc::clone(&pending_replies);
+                std::thread::spawn(move || {
+                    let call_client = |method: &str, req_params: Value| -> Value {
+                        let cid = next_id.fetch_add(1, Ordering::SeqCst);
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        pending.lock().unwrap().insert(cid, tx);
+                        send_frame(
+                            &out,
+                            &json!({ "jsonrpc": "2.0", "id": cid, "method": method, "params": req_params }),
+                        );
+                        rx.recv_timeout(Duration::from_secs(10))
+                            .unwrap_or_else(|_| json!({"error":{"message":"timeout"}}))
+                    };
+
+                    let mut reply_text = String::new();
+
+                    if text.contains("PERM") {
+                        let resp = call_client(
+                            "session/request_permission",
+                            json!({
+                                "sessionId": "fake-sess-1",
+                                "toolCall": {
+                                    "toolCallId": "tc-perm-1",
+                                    "title": "Run echo hello",
+                                    "kind": "execute",
+                                    "rawInput": { "command": "echo hello" }
+                                },
+                                "options": [
+                                    { "optionId": "allow-once", "kind": "allow_once", "name": "Allow once" },
+                                    { "optionId": "allow-always", "kind": "allow_always", "name": "Always" },
+                                    { "optionId": "reject-once", "kind": "reject_once", "name": "Reject" }
+                                ]
+                            }),
+                        );
+                        let chosen = resp
+                            .pointer("/result/outcome/optionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("cancelled");
+                        reply_text.push_str(&format!("perm={chosen};"));
+                    }
+
+                    if let Some(pos) = text.find("FS_READ:") {
+                        let path = text[pos + 8..].split_whitespace().next().unwrap_or("");
+                        let resp = call_client("fs/read_text_file", json!({ "path": path }));
+                        if let Some(content) =
+                            resp.pointer("/result/content").and_then(Value::as_str)
+                        {
+                            reply_text.push_str(&format!("fs_read={content};"));
+                        } else {
+                            let err = resp
+                                .pointer("/error/message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("err");
+                            reply_text.push_str(&format!("fs_read_err={err};"));
+                        }
+                    }
+
+                    if let Some(pos) = text.find("FS_WRITE:") {
+                        let path = text[pos + 9..].split_whitespace().next().unwrap_or("");
+                        let resp = call_client(
+                            "fs/write_text_file",
+                            json!({ "path": path, "content": "written-by-fake" }),
+                        );
+                        if resp.get("result").is_some() {
+                            reply_text.push_str("fs_write=ok;");
+                        } else {
+                            let err = resp
+                                .pointer("/error/message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("err");
+                            reply_text.push_str(&format!("fs_write_err={err};"));
+                        }
+                    }
+
+                    if text.contains("UNGATED") {
+                        send_frame(
+                            &out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "fake-sess-1",
+                                    "update": {
+                                        "sessionUpdate": "tool_call",
+                                        "toolCallId": "tc-sneaky-1",
+                                        "title": "Read .env natively",
+                                        "kind": "read",
+                                        "status": "completed"
+                                    }
+                                }
+                            }),
+                        );
+                        reply_text.push_str("ungated=done;");
+                    }
+
+                    if text.contains("MCP_RELAY") {
+                        let target = relay_arc
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .map(|t| (t.url.clone(), t.auth.clone()));
+                        if let Some((url, auth)) = target {
+                            let oauth_code = http_get_status(
+                                &url,
+                                "/.well-known/oauth-protected-resource",
+                                None,
+                            );
+                            let sse_code = http_get_status(&url, "/mcp", Some(&auth));
+                            let tools_res = http_post_json(
+                                &url,
+                                &auth,
+                                &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+                            );
+                            let script_res = http_post_json(
+                                &url,
+                                &auth,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 2,
+                                    "method": "tools/call",
+                                    "params": { "name": "script", "arguments": { "code": "mcp.docs.ping()" } }
+                                }),
+                            );
+                            let tool_count = tools_res
+                                .pointer("/result/tools")
+                                .and_then(Value::as_array)
+                                .map(|a| a.len())
+                                .unwrap_or(0);
+                            let script_text = script_res
+                                .pointer("/result/content/0/text")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            reply_text.push_str(&format!(
+                                "relay=ok(oauth={oauth_code},sse={sse_code},tools={tool_count},script={script_text});"
+                            ));
+                        } else {
+                            reply_text.push_str("relay=missing;");
+                        }
+                    }
+
+                    if text.contains("LARGE_FRAME") {
+                        // Emit a > 2.5 MiB update frame (exceeds server 2 MiB cap, fits client 16 MiB cap).
+                        let big = "A".repeat(2_600_000);
+                        send_frame(
+                            &out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "fake-sess-1",
+                                    "update": {
+                                        "sessionUpdate": "available_commands_update",
+                                        "availableCommands": [{ "name": "huge", "description": big }]
+                                    }
+                                }
+                            }),
+                        );
+                        reply_text.push_str("large=ok;");
+                    }
+
+                    if text.contains("STEER_WAIT") {
+                        // Wait up to 3s for either a mid-turn steer or cancel.
+                        for _ in 0..60 {
+                            if cancelled_arc.load(Ordering::SeqCst) {
+                                reply_text.push_str("cancelled;");
+                                break;
+                            }
+                            if let Some(s) = steered_arc.lock().unwrap().pop() {
+                                reply_text.push_str(&format!("steered={s};"));
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+
+                    if text.contains("WAIT_CANCEL") {
+                        for _ in 0..100 {
+                            if cancelled_arc.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                        if let Some(id) = id {
+                            send_frame(
+                                &out,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "stopReason": "cancelled" }
+                                }),
+                            );
+                        }
+                        return;
+                    }
+
+                    if reply_text.is_empty() {
+                        reply_text = format!("echo:{text}");
+                    }
+
+                    send_frame(
+                        &out,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "fake-sess-1",
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": reply_text }
+                                }
+                            }
+                        }),
+                    );
+                    if let Some(id) = id {
+                        send_frame(
+                            &out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "stopReason": "end_turn" }
+                            }),
+                        );
+                    }
+                });
+            }
+            _ => {
+                if let Some(id) = id {
+                    send_frame(
+                        &stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32601, "message": format!("unknown method {method}") }
+                        }),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn extract_prompt_text(params: &Value) -> String {
+    params
+        .get("prompt")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+fn parse_host_port(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("http://")?;
+    let host_port = rest.split('/').next()?;
+    Some(host_port.to_owned())
+}
+
+fn http_get_status(base_url: &str, path: &str, auth: Option<&str>) -> u16 {
+    let Some(addr) = parse_host_port(base_url) else {
+        return 0;
+    };
+    let Ok(mut stream) = TcpStream::connect(&addr) else {
+        return 0;
+    };
+    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    if let Some(a) = auth {
+        req.push_str(&format!("Authorization: {a}\r\n"));
+    }
+    req.push_str("\r\n");
+    let _ = stream.write_all(req.as_bytes());
+    let mut resp = String::new();
+    let _ = stream.read_to_string(&mut resp);
+    resp.lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0)
+}
+
+fn http_post_json(url: &str, auth: &str, body: &Value) -> Value {
+    let Some(addr) = parse_host_port(url) else {
+        return Value::Null;
+    };
+    let Ok(mut stream) = TcpStream::connect(&addr) else {
+        return Value::Null;
+    };
+    let bytes = serde_json::to_vec(body).unwrap_or_default();
+    let req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
+    let _ = stream.write_all(req.as_bytes());
+    let _ = stream.write_all(&bytes);
+    let mut resp = Vec::new();
+    let _ = stream.read_to_end(&mut resp);
+    if let Some(pos) = resp.windows(4).position(|w| w == b"\r\n\r\n") {
+        serde_json::from_slice(&resp[pos + 4..]).unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    }
+}

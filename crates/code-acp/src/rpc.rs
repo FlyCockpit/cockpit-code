@@ -7,13 +7,13 @@
 //! Cockpit's daemon attention states are not needed: the engine owns the
 //! approval and question records.
 
-use crate::codec::prepare_outbound;
+use crate::codec::{MAX_FRAME_BYTES, prepare_outbound_with_limit};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use tokio::sync::{mpsc, oneshot};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 /// Live outbound requests at once (Cockpit `ACP_OUTBOUND_PERMISSION_MAX_ENTRIES_V1`).
 pub const MAX_OUTBOUND: usize = 64;
@@ -53,11 +53,38 @@ impl RpcError {
 
 pub type Reply = Result<Value, RpcError>;
 
+enum OutSender {
+    Unbounded(mpsc::UnboundedSender<String>),
+    Bounded {
+        tx: mpsc::Sender<String>,
+        queued_bytes: Arc<AtomicUsize>,
+        max_queued_bytes: usize,
+    },
+}
+
 pub struct Out {
-    tx: mpsc::UnboundedSender<String>,
+    tx: OutSender,
     pending: Mutex<HashMap<u64, oneshot::Sender<Reply>>>,
     next: AtomicU64,
     closed: AtomicBool,
+    closed_notify: Notify,
+    max_outbound_bytes: usize,
+}
+
+/// Decrements the outbound byte budget when a frame leaves the bounded writer queue.
+#[derive(Clone)]
+pub struct OutboundBudget {
+    queued_bytes: Arc<AtomicUsize>,
+}
+
+impl OutboundBudget {
+    pub fn release(&self, frame_bytes: usize) {
+        self.queued_bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(frame_bytes))
+            })
+            .ok();
+    }
 }
 
 /// Removes an outbound request when its wait ends.
@@ -73,26 +100,134 @@ impl Drop for Registered<'_> {
 
 impl Out {
     pub fn new(tx: mpsc::UnboundedSender<String>) -> Self {
+        Self::new_with_options(tx, 0, MAX_FRAME_BYTES)
+    }
+
+    /// Client-side writer starting request IDs at `start_id` with an explicit byte cap.
+    pub fn new_with_options(
+        tx: mpsc::UnboundedSender<String>,
+        start_id: u64,
+        max_outbound_bytes: usize,
+    ) -> Self {
         Self {
-            tx,
+            tx: OutSender::Unbounded(tx),
             pending: Mutex::new(HashMap::new()),
-            next: AtomicU64::new(0),
+            next: AtomicU64::new(start_id),
             closed: AtomicBool::new(false),
+            closed_notify: Notify::new(),
+            max_outbound_bytes,
+        }
+    }
+
+    /// Client-side writer backed by a bounded message AND byte-budgeted queue so
+    /// a stalled child that stops reading stdin cannot exhaust host memory.
+    pub fn new_bounded(
+        tx: mpsc::Sender<String>,
+        start_id: u64,
+        max_outbound_bytes: usize,
+        max_queued_bytes: usize,
+    ) -> (Self, OutboundBudget) {
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
+        let budget = OutboundBudget {
+            queued_bytes: Arc::clone(&queued_bytes),
+        };
+        let out = Self {
+            tx: OutSender::Bounded {
+                tx,
+                queued_bytes,
+                max_queued_bytes,
+            },
+            pending: Mutex::new(HashMap::new()),
+            next: AtomicU64::new(start_id),
+            closed: AtomicBool::new(false),
+            closed_notify: Notify::new(),
+            max_outbound_bytes,
+        };
+        (out, budget)
+    }
+
+    /// Whether the outbound connection has been closed (explicitly or via
+    /// queue/byte-budget exhaustion).
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Completes once [`Out::close`] has been called (immediately if already closed).
+    pub async fn wait_closed(&self) {
+        loop {
+            let notified = self.closed_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.closed.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
         }
     }
 
     fn write(&self, value: Value) -> Result<(), RpcError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(RpcError::closed());
+        }
         let text = value.to_string();
-        prepare_outbound(&text).map_err(|e| {
+        prepare_outbound_with_limit(&text, self.max_outbound_bytes).map_err(|e| {
             eprintln!("acp: dropped outbound frame: {e}");
             RpcError::internal(format!("invalid outbound frame: {e}"))
         })?;
-        self.tx.send(text).map_err(|_| RpcError::closed())
+        match &self.tx {
+            OutSender::Unbounded(tx) => tx.send(text).map_err(|_| RpcError::closed()),
+            OutSender::Bounded {
+                tx,
+                queued_bytes,
+                max_queued_bytes,
+            } => {
+                let len = text.len();
+                let reserved =
+                    queued_bytes.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        let next = cur.checked_add(len)?;
+                        (next <= *max_queued_bytes).then_some(next)
+                    });
+                if reserved.is_err() {
+                    self.close();
+                    return Err(RpcError::internal("outbound writer byte budget exhausted"));
+                }
+                if let Err(err) = tx.try_send(text) {
+                    queued_bytes
+                        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                            Some(cur.saturating_sub(len))
+                        })
+                        .ok();
+                    self.close();
+                    return Err(match err {
+                        mpsc::error::TrySendError::Full(_) => {
+                            RpcError::internal("outbound writer queue full")
+                        }
+                        mpsc::error::TrySendError::Closed(_) => RpcError::closed(),
+                    });
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Unchecked send; `run` uses an empty string as the writer's stop sentinel.
-    pub fn raw_send(&self, frame: String) -> Result<(), ()> {
-        self.tx.send(frame).map_err(|_| ())
+    pub(crate) fn raw_send(&self, frame: String) -> Result<(), ()> {
+        match &self.tx {
+            OutSender::Unbounded(tx) => tx.send(frame).map_err(|_| ()),
+            OutSender::Bounded { tx, .. } => tx.try_send(frame).map_err(|_| ()),
+        }
+    }
+
+    /// Enqueue the empty-string stop sentinel so the writer thread exits cleanly.
+    pub fn send_stop_sentinel(&self) {
+        match &self.tx {
+            OutSender::Unbounded(tx) => {
+                let _ = tx.send(String::new());
+            }
+            OutSender::Bounded { tx, .. } => {
+                let _ = tx.try_send(String::new());
+            }
+        }
     }
 
     pub fn respond(&self, id: &Value, result: Value) {
@@ -116,6 +251,16 @@ impl Out {
 
     pub fn notify(&self, method: &str, params: Value) {
         let _ = self.write(json!({"jsonrpc": "2.0", "method": method, "params": params}));
+    }
+
+    /// Send a JSON-RPC notification without a `params` field (e.g. Codex `initialized`).
+    pub fn notify_empty(&self, method: &str) -> Result<(), RpcError> {
+        self.write(json!({"jsonrpc": "2.0", "method": method}))
+    }
+
+    /// Send a JSON-RPC notification and surface channel/frame errors to the caller.
+    pub fn try_notify(&self, method: &str, params: Value) -> Result<(), RpcError> {
+        self.write(json!({"jsonrpc": "2.0", "method": method, "params": params}))
     }
 
     /// One `session/update` notification.
@@ -163,7 +308,7 @@ impl Out {
         let Some(tx) = self.pending.lock().unwrap().remove(&id) else {
             return;
         };
-        let reply = match frame.get("error") {
+        let reply = match frame.get("error").filter(|v| !v.is_null()) {
             Some(error) => Err(RpcError {
                 code: error["code"].as_i64().unwrap_or(INTERNAL),
                 message: error["message"].as_str().unwrap_or("error").to_string(),
@@ -174,13 +319,16 @@ impl Out {
         let _ = tx.send(reply);
     }
 
-    /// The peer is gone: fail every pending request and refuse new ones.
+    /// The peer is gone: fail every pending request, refuse all future writes,
+    /// and wake any `wait_closed` listeners.
     pub fn close(&self) {
         let mut pending = self.pending.lock().unwrap();
         self.closed.store(true, Ordering::Release);
         for (_, tx) in pending.drain() {
             let _ = tx.send(Err(RpcError::closed()));
         }
+        drop(pending);
+        self.closed_notify.notify_waiters();
     }
 }
 
@@ -282,5 +430,30 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.message, "ACP connection closed");
         assert!(out.pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bounded_exhaustion_closes_out_rejects_future_writes_and_wakes_waiters() {
+        let (tx, _rx) = mpsc::channel(4);
+        let (out, _budget) = Out::new_bounded(tx, 1, 1024, 128);
+        let out = Arc::new(out);
+        let waiter_out = Arc::clone(&out);
+        let waiter = tokio::spawn(async move {
+            waiter_out.wait_closed().await;
+        });
+
+        let err = out
+            .try_notify("big", json!({"data": "x".repeat(200)}))
+            .unwrap_err();
+        assert!(err.message.contains("exhausted"));
+        assert!(out.is_closed());
+        timeout(DEADLINE, waiter)
+            .await
+            .expect("wait_closed must wake on exhaustion")
+            .unwrap();
+
+        // Subsequent smaller notifications must also be rejected once closed.
+        let after = out.try_notify("tiny", json!({})).unwrap_err();
+        assert_eq!(after.message, "ACP connection closed");
     }
 }
