@@ -1462,6 +1462,9 @@ impl Engine {
     }
     // ---- queued messages ---------------------------------------
 
+    pub fn active_root_harness_name(&self) -> Option<String> {
+        self.session.active_root_harness_name()
+    }
     pub fn queue_effect(&self, agent: &str, class: QueueClass) -> String {
         self.queue_effect_for(agent, class, false)
     }
@@ -1469,6 +1472,12 @@ impl Engine {
         self.queue_effect_for(agent, class, true)
     }
     fn queue_effect_for(&self, agent: &str, class: QueueClass, retry: bool) -> String {
+        if agent == "root"
+            && class != QueueClass::Interrupt
+            && let Some(harness) = self.active_root_harness_name()
+        {
+            return format!("{harness} cannot take input mid-turn; sent when the turn ends");
+        }
         let agents = self.session.agents();
         let child = agents
             .iter()

@@ -43,6 +43,8 @@ pub struct ModelInfo {
     pub subagent_capable: bool,
     /// Text output only, or text plus media: usable as the chat model.
     pub chat_capable: bool,
+    /// Model backed by an external coding harness (`<harness>/<model>`).
+    pub is_harness: bool,
     /// Billed by subscription (`billing: subscription`).
     pub subscription: bool,
     /// A command model with `history: latest`: context is known only when
@@ -317,6 +319,7 @@ pub(super) fn build_with_harnesses(
             provider_enabled: provider.enabled,
             subagent_capable: code_config::subagent_eligible(pid, mid, provider, m, &toggles),
             chat_capable: text_only || m.capabilities.output.contains(&Modality::Text),
+            is_harness: false,
             subscription: matches!(m.billing, Billing::Subscription),
             context_unknown: provider.latest_history_only(m),
         });
@@ -413,7 +416,8 @@ pub(super) fn build_with_harnesses(
                 cost: None,
                 provider_enabled: true,
                 subagent_capable: true,
-                chat_capable: false,
+                chat_capable: true,
+                is_harness: true,
                 subscription: true,
                 context_unknown: true,
             });

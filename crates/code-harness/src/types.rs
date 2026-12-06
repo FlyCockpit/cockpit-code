@@ -357,6 +357,8 @@ pub struct HarnessLaunchRequest {
     relay: Option<RelayConnectionInfo>,
     startup_timeout_secs: Option<u64>,
     model: Option<String>,
+    effort: Option<String>,
+    toolless: bool,
 }
 
 impl HarnessLaunchRequest {
@@ -371,6 +373,8 @@ impl HarnessLaunchRequest {
             relay: None,
             startup_timeout_secs: None,
             model: None,
+            effort: None,
+            toolless: false,
         }
     }
 
@@ -389,6 +393,20 @@ impl HarnessLaunchRequest {
         self
     }
 
+    pub fn with_effort(mut self, effort: Option<String>) -> Self {
+        self.effort = effort;
+        self
+    }
+
+    pub fn with_toolless(mut self, toolless: bool) -> Self {
+        self.toolless = toolless;
+        self
+    }
+
+    pub fn is_toolless(&self) -> bool {
+        self.toolless
+    }
+
     pub fn harness_name(&self) -> &str {
         &self.harness
     }
@@ -399,6 +417,10 @@ impl HarnessLaunchRequest {
 
     pub fn model(&self) -> Option<&str> {
         self.model.as_deref()
+    }
+
+    pub fn effort(&self) -> Option<&str> {
+        self.effort.as_deref()
     }
 
     pub fn cwd(&self) -> &PathBuf {

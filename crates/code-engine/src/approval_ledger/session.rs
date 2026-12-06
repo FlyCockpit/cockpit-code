@@ -421,6 +421,38 @@ impl Ledger {
     pub fn next(&self) -> Option<&UserWords> {
         self.waiting.first()
     }
+    /// Collect the newest unread user messages in chronological order within
+    /// `max_bytes`, truncating an oversized single message and reporting whether
+    /// any content or older unread messages were omitted.
+    pub fn unread_tail_bounded(
+        &self,
+        max_bytes: usize,
+        format: impl Fn(&UserWords) -> String,
+    ) -> (Vec<String>, bool) {
+        let mut kept = Vec::new();
+        let mut total = 0usize;
+        let mut truncated = false;
+        for words in self.waiting.iter().rev() {
+            let formatted = format(words);
+            if kept.is_empty() && formatted.len() > max_bytes {
+                let mut end = max_bytes;
+                while end > 0 && !formatted.is_char_boundary(end) {
+                    end -= 1;
+                }
+                kept.push(format!("{}…", &formatted[..end]));
+                truncated = true;
+                break;
+            }
+            if total + formatted.len() > max_bytes {
+                truncated = true;
+                break;
+            }
+            total += formatted.len();
+            kept.push(formatted);
+        }
+        kept.reverse();
+        (kept, truncated)
+    }
     pub fn changes(&self) -> u64 {
         self.version
     }

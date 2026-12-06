@@ -6,6 +6,34 @@ use queue::JobWait;
 use serde_json::{Value, json};
 use std::{collections::HashMap, future::Future, pin::Pin, time::Duration};
 
+/// Active turn commit barriers for external harness agents (`"root"` and children).
+#[derive(Default)]
+pub(crate) struct TurnBarrierRegistry(Mutex<HashMap<String, Arc<CommitBarrier>>>);
+
+impl TurnBarrierRegistry {
+    pub(crate) fn set(&self, id: &str, barrier: Option<Arc<CommitBarrier>>) {
+        let mut map = self.0.lock().unwrap();
+        match barrier {
+            Some(b) => {
+                map.insert(id.to_owned(), b);
+            }
+            None => {
+                map.remove(id);
+            }
+        }
+    }
+
+    pub(crate) fn get(&self, id: &str) -> Option<Arc<CommitBarrier>> {
+        self.0.lock().unwrap().get(id).cloned()
+    }
+
+    pub(crate) fn revoke_and_clear(&self, id: &str) {
+        if let Some(b) = self.0.lock().unwrap().remove(id) {
+            b.revoke();
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Runtime {
     pub agents: Mutex<HashMap<String, Arc<AgentRun>>>,
@@ -461,7 +489,7 @@ pub(crate) fn execute<'a>(
                 }
                 let after = state.control.journal.lock().unwrap().sequence_number();
                 let msg_text = field(args, "text")?.to_owned();
-                if state.control.external_harnesses.get(&to).is_some() {
+                if to != "root" && state.control.external_harnesses.get(&to).is_some() {
                     if args["awaitReply"] == true {
                         return Err(EngineError::bad(
                             "awaitReply is not supported when messaging external harness children",
@@ -865,7 +893,9 @@ pub(crate) async fn resume_mail_child(
 mod batch;
 mod control;
 pub(crate) mod harness;
+pub(crate) mod harness_aux;
 pub(crate) mod harness_probe;
+pub(crate) mod harness_root;
 mod harness_script;
 mod harness_turn;
 mod launch;

@@ -37,6 +37,7 @@ impl InitInfo {
 pub fn parse_initialize_result(
     harness_name: &str,
     kind: Option<HarnessKind>,
+    read_text_file: bool,
     write_text_file: bool,
     mid_turn_steer_override: Option<bool>,
     result: &Value,
@@ -103,7 +104,7 @@ pub fn parse_initialize_result(
         agent_version,
         steer_mode,
         raw_http_mcp || send_http_mcp_without_capability(kind),
-        true,
+        read_text_file,
         write_text_file,
     );
     InitInfo {
@@ -117,6 +118,7 @@ pub fn parse_initialize_result_for_plan(plan: &LaunchPlan, result: &Value) -> In
     parse_initialize_result(
         plan.name(),
         plan.kind(),
+        plan.read_text_file(),
         plan.write_text_file(),
         plan.mid_turn_steer_override(),
         result,
@@ -144,6 +146,7 @@ pub struct NewSessionInfo {
     current_model: Option<String>,
     available_models: Vec<DiscoveredAcpModel>,
     model_config_option_id: Option<String>,
+    effort_config_option_id: Option<String>,
     available_efforts: Vec<String>,
     default_effort: Option<String>,
 }
@@ -171,6 +174,10 @@ impl NewSessionInfo {
 
     pub fn model_config_option_id(&self) -> Option<&str> {
         self.model_config_option_id.as_deref()
+    }
+
+    pub fn effort_config_option_id(&self) -> Option<&str> {
+        self.effort_config_option_id.as_deref()
     }
 
     pub fn available_efforts(&self) -> &[String] {
@@ -303,6 +310,7 @@ pub fn parse_new_session_result(result: &Value) -> Option<NewSessionInfo> {
     }
 
     let mut model_config_option_id = None;
+    let mut effort_config_option_id = None;
     let mut available_efforts = Vec::new();
     let mut default_effort = None;
 
@@ -345,6 +353,9 @@ pub fn parse_new_session_result(result: &Value) -> Option<NewSessionInfo> {
                 opt_id.to_ascii_lowercase().as_str(),
                 "thought_level" | "reasoning_effort" | "effort"
             ) {
+                if !opt_id.is_empty() && effort_config_option_id.is_none() {
+                    effort_config_option_id = Some(opt_id.to_owned());
+                }
                 if default_effort.is_none()
                     && let Some(cv) = cur_val
                 {
@@ -410,6 +421,7 @@ pub fn parse_new_session_result(result: &Value) -> Option<NewSessionInfo> {
         current_model,
         available_models,
         model_config_option_id,
+        effort_config_option_id,
         available_efforts,
         default_effort,
     })
@@ -872,12 +884,14 @@ mod tests {
             "agentInfo": { "name": "Antigravity ACP Server", "version": "1.5.25" },
             "agentCapabilities": { "loadSession": true, "load_session": true }
         });
-        let info = parse_initialize_result("agy", Some(HarnessKind::Agy), false, None, &agy_init);
+        let info =
+            parse_initialize_result("agy", Some(HarnessKind::Agy), true, false, None, &agy_init);
         assert!(info.should_send_http_mcp(Some(HarnessKind::Agy)));
         assert_eq!(
             info.capabilities().steer_mode(),
             SteerMode::AcpConcurrentPrompt
         );
+        assert!(info.capabilities().supports_client_fs_read());
         assert!(!info.capabilities().supports_client_fs_write());
 
         let claude_init = json!({
@@ -889,12 +903,14 @@ mod tests {
         let info = parse_initialize_result(
             "claude",
             Some(HarnessKind::Claude),
+            false,
             true,
             None,
             &claude_init,
         );
         assert!(info.should_send_http_mcp(Some(HarnessKind::Claude)));
         assert_eq!(info.capabilities().steer_mode(), SteerMode::AcpSteering);
+        assert!(!info.capabilities().supports_client_fs_read());
         assert!(info.capabilities().supports_client_fs_write());
     }
 

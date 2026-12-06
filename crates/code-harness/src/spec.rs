@@ -64,6 +64,9 @@ pub const SCRUBBED_PREFIXES: &[&str] = &["COCKPIT_CODE_MCP_"];
 /// OpenCode strict ask-everything config override injected via env.
 pub const OPENCODE_ASK_ALL_CONFIG: &str = r#"{"permission":"ask"}"#;
 
+/// OpenCode deny-all config override injected for isolated tool-less auxiliary sessions.
+pub const OPENCODE_DENY_ALL_CONFIG: &str = r#"{"permission":"deny"}"#;
+
 /// Resolved command, arguments, and environment to spawn one harness process.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaunchPlan {
@@ -76,9 +79,12 @@ pub struct LaunchPlan {
     env_remove: Vec<String>,
     env_remove_prefixes: Vec<String>,
     write_text_file: bool,
+    read_text_file: bool,
     mid_turn_steer_override: Option<bool>,
     ask_permission_option: Option<String>,
     model: Option<String>,
+    effort: Option<String>,
+    toolless: bool,
 }
 
 impl LaunchPlan {
@@ -98,9 +104,12 @@ impl LaunchPlan {
             env_remove: Vec::new(),
             env_remove_prefixes: SCRUBBED_PREFIXES.iter().map(|s| (*s).to_owned()).collect(),
             write_text_file: advertise_fs_write(kind),
+            read_text_file: true,
             mid_turn_steer_override: None,
             ask_permission_option: None,
             model: None,
+            effort: None,
+            toolless: false,
         }
     }
 
@@ -123,10 +132,18 @@ impl LaunchPlan {
             env_remove: removed,
             env_remove_prefixes: SCRUBBED_PREFIXES.iter().map(|s| (*s).to_owned()).collect(),
             write_text_file: false,
+            read_text_file: true,
             mid_turn_steer_override: None,
             ask_permission_option: None,
             model: None,
+            effort: None,
+            toolless: false,
         }
+    }
+
+    pub fn with_extra_args(mut self, extra: impl IntoIterator<Item = String>) -> Self {
+        self.args.extend(extra);
+        self
     }
 
     pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
@@ -152,6 +169,29 @@ impl LaunchPlan {
     pub fn with_write_text_file(mut self, allow: bool) -> Self {
         self.write_text_file = allow;
         self
+    }
+
+    pub fn with_read_text_file(mut self, allow: bool) -> Self {
+        self.read_text_file = allow;
+        self
+    }
+
+    pub fn with_effort(mut self, effort: Option<String>) -> Self {
+        self.effort = effort;
+        self
+    }
+
+    pub fn with_toolless(mut self, toolless: bool) -> Self {
+        self.toolless = toolless;
+        self
+    }
+
+    pub fn effort(&self) -> Option<&str> {
+        self.effort.as_deref()
+    }
+
+    pub fn is_toolless(&self) -> bool {
+        self.toolless
     }
 
     pub fn with_mid_turn_steer_override(mut self, steer: Option<bool>) -> Self {
@@ -203,6 +243,10 @@ impl LaunchPlan {
 
     pub fn write_text_file(&self) -> bool {
         self.write_text_file
+    }
+
+    pub fn read_text_file(&self) -> bool {
+        self.read_text_file
     }
 
     pub fn mid_turn_steer_override(&self) -> Option<bool> {
@@ -263,9 +307,14 @@ pub fn client_capabilities_for(kind: HarnessKind) -> Value {
 
 /// ACP `clientCapabilities` JSON for any launch plan (built-in or custom).
 pub fn client_capabilities_with_write(write_text_file: bool) -> Value {
+    client_capabilities_with_fs(true, write_text_file)
+}
+
+/// ACP `clientCapabilities` JSON with explicit `readTextFile` and `writeTextFile` flags.
+pub fn client_capabilities_with_fs(read_text_file: bool, write_text_file: bool) -> Value {
     json!({
         "fs": {
-            "readTextFile": true,
+            "readTextFile": read_text_file,
             "writeTextFile": write_text_file,
         },
         "terminal": false,
@@ -275,7 +324,26 @@ pub fn client_capabilities_with_write(write_text_file: bool) -> Value {
 /// Optional `_meta` object attached to ACP `session/new` to enforce strictest ask
 /// settings where the harness supports it.
 pub fn session_new_meta_for(kind: Option<HarnessKind>) -> Option<Value> {
+    session_new_meta_with_toolless(kind, false)
+}
+
+/// Optional `_meta` object attached to ACP `session/new`, additionally stripping
+/// built-in tools when `toolless` is true.
+pub fn session_new_meta_with_toolless(kind: Option<HarnessKind>, toolless: bool) -> Option<Value> {
     match kind {
+        Some(HarnessKind::Claude) if toolless => Some(json!({
+            "claudeCode": {
+                "options": {
+                    "settingSources": [],
+                    "allowDangerouslySkipPermissions": false,
+                    "tools": [],
+                    "disallowedTools": [
+                        "Bash", "Edit", "Write", "Read", "Glob", "Grep",
+                        "WebFetch", "WebSearch", "NotebookEdit", "Agent", "Task"
+                    ]
+                }
+            }
+        })),
         Some(HarnessKind::Claude) => Some(json!({
             "claudeCode": {
                 "options": {
@@ -286,6 +354,16 @@ pub fn session_new_meta_for(kind: Option<HarnessKind>) -> Option<Value> {
         })),
         _ => None,
     }
+}
+
+/// Whether a harness supports verified native-tool isolation for tool-less
+/// auxiliary sessions (safety review, compaction handoffs, native subagent
+/// fallback). Unsupported harnesses fail closed for tool-less launches.
+pub const fn supports_toolless_isolation(kind: Option<HarnessKind>) -> bool {
+    matches!(
+        kind,
+        Some(HarnessKind::Claude | HarnessKind::Codex | HarnessKind::Opencode | HarnessKind::Agy)
+    )
 }
 
 /// Preferred ACP `session/set_mode` target to keep the harness in ask-everything mode.

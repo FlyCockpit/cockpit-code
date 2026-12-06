@@ -124,8 +124,8 @@ impl Control {
     /// A new message: writes it now where that cannot hold up anyone's model call,
     /// otherwise the first review that needs it does.
     pub(crate) fn user_spoke(self: &Arc<Self>) {
-        let id = crate::exclusive::safety(&self.journal.lock().unwrap().settings);
         let store = self.config.lock().unwrap().clone();
+        let id = self.effective_native_safety_model_id(&store);
         if super::safety_model(&store, id.as_deref()).is_ok_and(|m| self.reads_alone(&m)) {
             self.read_user_words(true);
         }
@@ -276,7 +276,7 @@ impl Control {
         cancel: &CancellationToken,
     ) -> Result<Outcome, EngineError> {
         let store = self.config.lock().unwrap().clone();
-        let id = crate::exclusive::safety(&self.journal.lock().unwrap().settings);
+        let id = self.effective_native_safety_model_id(&store);
         // Without a model nothing was tried: the message waits, and the reviews
         // that need it fail as without a model.
         let Ok(model) = super::safety_model(&store, id.as_deref()) else {
@@ -467,7 +467,7 @@ impl Control {
                 return Ok(());
             }
             let store = self.config.lock().unwrap().clone();
-            let id = crate::exclusive::safety(&self.journal.lock().unwrap().settings);
+            let id = self.effective_native_safety_model_id(&store);
             if let Err(e) = super::safety_model(&store, id.as_deref()) {
                 return Err(EngineError::bad(e.to_string()));
             }

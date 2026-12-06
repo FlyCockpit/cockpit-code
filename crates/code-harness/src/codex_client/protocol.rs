@@ -25,13 +25,40 @@ pub fn thread_start_params(
     cwd: &Path,
     relay: Option<&RelayConnectionInfo>,
     model: Option<&str>,
+    toolless: bool,
 ) -> Value {
     let mut params = Map::new();
     params.insert("cwd".into(), json!(cwd.to_string_lossy()));
     if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
         params.insert("model".into(), json!(m));
     }
-    if let Some(info) = relay {
+    if toolless {
+        params.insert("ephemeral".into(), json!(true));
+        params.insert("approvalPolicy".into(), json!("untrusted"));
+        params.insert("approvalsReviewer".into(), json!("user"));
+        params.insert("sandbox".into(), json!("read-only"));
+        params.insert(
+            "developerInstructions".into(),
+            json!(
+                "You are running in a tool-less text-only auxiliary session. You have no tools. Do not run commands, read or write files, search the web, or call MCP servers. Answer directly in plain text."
+            ),
+        );
+        let mut cfg = Map::new();
+        cfg.insert("mcp_servers".into(), json!({}));
+        cfg.insert("web_search".into(), json!("disabled"));
+        cfg.insert(
+            "features".into(),
+            json!({
+                "shell_tool": false,
+                "unified_exec": false,
+                "view_image": false,
+                "sleep_tool": false,
+                "apps": false,
+                "web_search_request": false,
+            }),
+        );
+        params.insert("config".into(), Value::Object(cfg));
+    } else if let Some(info) = relay {
         let mut cfg = Map::new();
         let (key, val) = codex_mcp_server_config(info);
         cfg.insert(key, val);
@@ -42,14 +69,28 @@ pub fn thread_start_params(
 
 /// Strictest ask-everything turn configuration: `approvalPolicy: "untrusted"`
 /// and `approvalsReviewer: "user"` so cockpit-code is always the judge.
-pub fn turn_start_params(thread_id: &str, text: &str) -> Value {
-    json!({
-        "threadId": thread_id,
-        "input": [{ "type": "text", "text": text }],
-        "approvalPolicy": "untrusted",
-        "approvalsReviewer": "user",
-        "sandboxPolicy": { "type": "workspaceWrite" },
-    })
+/// Tool-less auxiliary sessions force `sandboxPolicy: { "type": "readOnly" }`.
+pub fn turn_start_params(
+    thread_id: &str,
+    text: &str,
+    toolless: bool,
+    effort: Option<&str>,
+) -> Value {
+    let sandbox = if toolless {
+        json!({ "type": "readOnly", "networkAccess": false })
+    } else {
+        json!({ "type": "workspaceWrite" })
+    };
+    let mut params = Map::new();
+    params.insert("threadId".into(), json!(thread_id));
+    params.insert("input".into(), json!([{ "type": "text", "text": text }]));
+    params.insert("approvalPolicy".into(), json!("untrusted"));
+    params.insert("approvalsReviewer".into(), json!("user"));
+    params.insert("sandboxPolicy".into(), sandbox);
+    if let Some(e) = effort.filter(|s| !s.trim().is_empty()) {
+        params.insert("effort".into(), json!(e));
+    }
+    Value::Object(params)
 }
 
 pub fn turn_steer_params(thread_id: &str, expected_turn_id: &str, text: &str) -> Value {
@@ -145,7 +186,7 @@ pub fn parse_notification(
                 .get("turn")
                 .and_then(|t| t.get("status"))
                 .and_then(Value::as_str)
-                .unwrap_or("completed")
+                .unwrap_or("")
                 .to_owned();
             CodexNotification::TurnCompleted { turn_id, status }
         }

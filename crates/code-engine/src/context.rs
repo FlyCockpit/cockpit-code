@@ -62,6 +62,9 @@ impl ClientPrompt {
     pub fn mode(&self) -> ClientPromptMode {
         self.mode
     }
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
     fn appended(&self) -> Option<&str> {
         (self.mode == ClientPromptMode::Append).then_some(self.text.as_str())
     }

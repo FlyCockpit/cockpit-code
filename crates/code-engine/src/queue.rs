@@ -312,6 +312,27 @@ impl Queue {
                 && (next_turn || e.mail_from.is_some() || e.message.class != QueueClass::NextTurn)
         })
     }
+    pub(crate) fn peek_heartbeat_mail(&self, agent: &str) -> Option<(u64, String, String, u64)> {
+        self.entries.iter().find_map(|e| {
+            if e.message.agent == agent
+                && e.mail_from.is_some()
+                && let Some((ref hb_id, goal_gen)) = e.heartbeat_meta
+            {
+                Some((
+                    e.message.id,
+                    e.message.text.clone(),
+                    hb_id.clone(),
+                    goal_gen,
+                ))
+            } else {
+                None
+            }
+        })
+    }
+    pub(crate) fn remove_mail_by_id(&mut self, id: u64) {
+        self.entries
+            .retain(|e| !(e.message.id == id && e.mail_from.is_some()));
+    }
     pub(crate) fn has_heartbeat_mail(&self, agent: &str) -> bool {
         self.entries
             .iter()
@@ -337,6 +358,9 @@ impl Queue {
         self.entries
             .iter()
             .any(|e| e.message.agent == agent && e.message.class == QueueClass::Interrupt)
+    }
+    pub(crate) fn has_root_interrupt(&self) -> bool {
+        self.has_interrupt("root")
     }
     fn steering_since(&self, agent: &str) -> Option<Instant> {
         self.entries
@@ -505,6 +529,12 @@ impl Session {
             }));
     }
 
+    pub fn active_root_harness_name(&self) -> Option<String> {
+        self.control
+            .active_root_harness_model()
+            .map(|(harness, _)| harness)
+    }
+
     pub fn queue_message(
         &self,
         agent: &str,
@@ -518,13 +548,27 @@ impl Session {
         agent: &str,
         text: impl Into<String>,
         attachments: Vec<Attachment>,
-        class: QueueClass,
+        mut class: QueueClass,
     ) -> Result<u64, EngineError> {
         self.control.check_owner()?;
         let agent = self.resolve_agent_id(agent)?;
         let agent = agent.as_str();
-        if self.coordinator.lock().unwrap().closing {
+        let (closing, root_active) = {
+            let c = self.coordinator.lock().unwrap();
+            (c.closing, c.active.is_some())
+        };
+        if closing {
             return Err(EngineError::bad("session is closing"));
+        }
+        let external_root_harness = if agent == "root" {
+            self.control.active_root_harness_model().map(|(h, _)| h)
+        } else {
+            None
+        };
+        // External-harness main agents do not steer mid-turn: queue user messages
+        // for delivery as the next turn (Interrupt still cancels and replaces).
+        if external_root_harness.is_some() && class == QueueClass::Steer {
+            class = QueueClass::NextTurn;
         }
         if agent == "root" && class == QueueClass::Interrupt {
             self.control.pause_goal("user")?;
@@ -572,6 +616,18 @@ impl Session {
         }
         self.control.resume_for_mail(Some(agent));
         self.control.queue_changed();
+        if let Some(harness_name) = external_root_harness
+            && root_active
+            && class != QueueClass::Interrupt
+        {
+            self.control.emit(EngineEvent::AgentMessage {
+                from: "harness".into(),
+                to: "root".into(),
+                text: format!("queued: {harness_name} cannot take input mid-turn"),
+                breadcrumb: self.control.breadcrumb("root"),
+            });
+        }
+        self.control.changed.notify_waiters();
         self.wake_queue_turn();
         Ok(id)
     }
@@ -582,6 +638,13 @@ impl Session {
         let agent = self
             .resolve_agent_id(agent)
             .unwrap_or_else(|_| agent.into());
+        if agent == "root" && self.control.active_root_harness_model().is_some() {
+            return if default == QueueClass::Steer {
+                QueueClass::NextTurn
+            } else {
+                default
+            };
+        }
         if default == QueueClass::NextTurn
             && (self.control.foreground_tasks(&agent)
                 || (agent == "root" && self.job_wait().is_some()))
@@ -614,8 +677,17 @@ impl Session {
     }
     pub fn reclassify(&self, id: u64, class: QueueClass) -> Result<(), EngineError> {
         self.control.check_owner()?;
+        let external_root_harness = self.control.active_root_harness_model().map(|(h, _)| h);
         let mut queue = self.control.queue.lock().unwrap();
         let agent = queue.reclassify(id, class, |agent| {
+            if agent == "root"
+                && class == QueueClass::Steer
+                && let Some(ref harness) = external_root_harness
+            {
+                return Err(EngineError::bad(format!(
+                    "{harness} cannot take input mid-turn; use next turn or interrupt"
+                )));
+            }
             if let Some(target) = self.control.journal.lock().unwrap().agents.get(agent) {
                 refuse_stopped(agent, &target.status)?;
             }
@@ -631,6 +703,7 @@ impl Session {
         }
         self.control.resume_for_mail(Some(&agent));
         self.control.queue_changed();
+        self.control.changed.notify_waiters();
         self.wake_queue_turn();
         Ok(())
     }
@@ -745,7 +818,61 @@ impl Control {
             let control = self.clone();
             let cancel = work.cancel.child_token();
             work.tasks.push(tokio::spawn(async move {
-                let result = resume(id.clone(), cancel.clone()).await;
+                let is_external_role = {
+                    let j = control.journal.lock().unwrap();
+                    j.agents.get(&id).is_some_and(|a| {
+                        !matches!(a.agent.as_str(), "build" | "plan" | "explore" | "root")
+                    })
+                };
+                let result = if control.external_harnesses.get_entry(&id).is_some()
+                    || is_external_role
+                {
+                    let mut ext_res = Ok(());
+                    let mut delivered_any = false;
+                    loop {
+                        // Extract owned snapshot BEFORE acquiring/calling anything else so
+                        // the queue mutex guard is never held across delivery or removal.
+                        let next_hb = control.queue.lock().unwrap().peek_heartbeat_mail(&id);
+                        let Some((entry_id, text, hb_id, goal_gen)) = next_hb else {
+                            break;
+                        };
+                        match control.deliver_external_harness_heartbeat(&id, text, hb_id, goal_gen)
+                        {
+                            Ok(true) => {
+                                control.queue.lock().unwrap().remove_mail_by_id(entry_id);
+                                delivered_any = true;
+                            }
+                            Ok(false) => {
+                                control.queue.lock().unwrap().remove_mail_by_id(entry_id);
+                                ext_res = Err(EngineError::bad(format!(
+                                    "external harness child {id} is no longer active"
+                                )));
+                                break;
+                            }
+                            Err(err) => {
+                                if !err.retryable && err.kind != ErrorKind::Unavailable {
+                                    control.queue.lock().unwrap().remove_mail_by_id(entry_id);
+                                }
+                                ext_res = Err(err);
+                                break;
+                            }
+                        }
+                    }
+                    // If non-heartbeat entries remain in the native mail queue for an
+                    // external harness child without progress, refuse them permanently
+                    // rather than spinning in a zero-delay `resume_for_mail` loop.
+                    if ext_res.is_ok()
+                        && !delivered_any
+                        && control.queue.lock().unwrap().has_mail(&id, true)
+                    {
+                        ext_res = Err(EngineError::bad(format!(
+                            "external harness child {id} cannot consume queued native mail"
+                        )));
+                    }
+                    ext_res
+                } else {
+                    resume(id.clone(), cancel.clone()).await
+                };
                 #[cfg(test)]
                 control.mail_pause(&id, "attempted").await;
                 let refusal = result

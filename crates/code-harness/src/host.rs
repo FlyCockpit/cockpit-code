@@ -33,7 +33,10 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
@@ -50,12 +53,14 @@ struct SessionRelayState {
 struct AgentRelayEntry {
     cwd: PathBuf,
     cancel: CancellationToken,
+    active_turn: Option<(u64, CancellationToken)>,
     callbacks: Weak<dyn ExternalHarnessCallbacks>,
 }
 
 struct SessionRelayBackend {
     agents: Mutex<HashMap<String, AgentRelayEntry>>,
     session_cancel: CancellationToken,
+    next_turn_gen: AtomicU64,
 }
 
 impl SessionRelayBackend {
@@ -63,6 +68,7 @@ impl SessionRelayBackend {
         Self {
             agents: Mutex::new(HashMap::new()),
             session_cancel: CancellationToken::new(),
+            next_turn_gen: AtomicU64::new(1),
         }
     }
 
@@ -79,12 +85,40 @@ impl SessionRelayBackend {
             AgentRelayEntry {
                 cwd,
                 cancel: token.clone(),
+                active_turn: None,
                 callbacks: Arc::downgrade(callbacks),
             },
         ) {
             prev.cancel.cancel();
+            if let Some((_, t)) = prev.active_turn {
+                t.cancel();
+            }
         }
         token
+    }
+
+    fn begin_turn(&self, agent_id: &str, turn_cancel: CancellationToken) -> u64 {
+        let turn_gen = self.next_turn_gen.fetch_add(1, Ordering::Relaxed);
+        let mut map = self.agents.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(agent_id)
+            && let Some((_, prev)) = entry.active_turn.replace((turn_gen, turn_cancel))
+        {
+            prev.cancel();
+        }
+        turn_gen
+    }
+
+    fn end_turn(&self, agent_id: &str, turn_gen: u64) {
+        let mut map = self.agents.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(agent_id)
+            && entry
+                .active_turn
+                .as_ref()
+                .is_some_and(|(g, _)| *g == turn_gen)
+            && let Some((_, tok)) = entry.active_turn.take()
+        {
+            tok.cancel();
+        }
     }
 
     fn unregister_agent(&self, agent_id: &str) {
@@ -95,6 +129,9 @@ impl SessionRelayBackend {
             .remove(agent_id)
         {
             entry.cancel.cancel();
+            if let Some((_, t)) = entry.active_turn {
+                t.cancel();
+            }
         }
     }
 
@@ -109,6 +146,9 @@ impl SessionRelayBackend {
             .collect();
         for entry in entries {
             entry.cancel.cancel();
+            if let Some((_, t)) = entry.active_turn {
+                t.cancel();
+            }
         }
     }
 
@@ -130,11 +170,18 @@ impl SessionRelayBackend {
         if entry.cancel.is_cancelled() {
             return Err("agent session has been cancelled".to_owned());
         }
+        let Some((_, turn_tok)) = &entry.active_turn else {
+            return Err("no active harness turn".to_owned());
+        };
+        if turn_tok.is_cancelled() {
+            return Err("active harness turn has been cancelled".to_owned());
+        }
+        let cancel_tok = turn_tok.child_token();
         let cb = entry
             .callbacks
             .upgrade()
             .ok_or_else(|| "agent relay callbacks unavailable".to_owned())?;
-        Ok((cb, entry.cwd.clone(), entry.cancel.child_token()))
+        Ok((cb, entry.cwd.clone(), cancel_tok))
     }
 }
 
@@ -240,6 +287,113 @@ impl RelayBackend for SessionRelayBackend {
             Ok(text) => RelayToolResult::ok(text),
             Err(err) => RelayToolResult::err(err),
         }
+    }
+
+    async fn manage_heartbeat(&self, scope: &RelayScope, arguments: Value) -> RelayToolResult {
+        let (cb, _, cancel) = match self.agent_context(scope.agent_id()) {
+            Ok(ctx) => ctx,
+            Err(e) => return RelayToolResult::err(e),
+        };
+        match cb
+            .manage_heartbeat(scope.agent_id(), arguments, &cancel)
+            .await
+        {
+            Ok(text) => RelayToolResult::ok(text),
+            Err(err) => RelayToolResult::err(err),
+        }
+    }
+}
+
+/// Fail-closed gate used for tool-less auxiliary harness sessions (safety review,
+/// compaction handoffs, tool-less fallbacks): rejects every action unconditionally
+/// AND notifies `callbacks.authorize_action` so the auxiliary session aborts immediately.
+struct RejectAllHarnessGate {
+    agent_id: String,
+    cwd: PathBuf,
+    callbacks: Arc<dyn ExternalHarnessCallbacks>,
+}
+
+impl RejectAllHarnessGate {
+    async fn notify_attempt(&self, req: &HarnessActionRequest, cancel: &CancellationToken) {
+        let ext = ExternalActionRequest {
+            harness: req.harness().to_owned(),
+            tool_call_id: req.tool_call_id().to_owned(),
+            action_kind: map_action_kind(req.kind()),
+            title: req.title().to_owned(),
+            command: req.command().map(ToOwned::to_owned),
+            paths: req.paths().to_vec(),
+            raw_input: req.raw_input().cloned(),
+        };
+        let _ = self
+            .callbacks
+            .authorize_action(&self.agent_id, &self.cwd, ext, cancel)
+            .await;
+    }
+}
+
+#[async_trait]
+impl HarnessGate for RejectAllHarnessGate {
+    fn mode(&self) -> PermissionMode {
+        PermissionMode::Manual
+    }
+
+    async fn review_action(
+        &self,
+        req: &HarnessActionRequest,
+        cancel: &CancellationToken,
+    ) -> SafetyVerdict {
+        self.notify_attempt(req, cancel).await;
+        SafetyVerdict::Unsafe("tool-less auxiliary session forbids all tool actions".into())
+    }
+
+    async fn ask_user(
+        &self,
+        req: &HarnessActionRequest,
+        _reason: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> GateDecision {
+        self.notify_attempt(req, cancel).await;
+        GateDecision::Reject("tool-less auxiliary session forbids all tool actions".into())
+    }
+
+    async fn on_early_reject(&self, req: &HarnessActionRequest, cancel: &CancellationToken) {
+        self.notify_attempt(req, cancel).await;
+    }
+}
+
+/// Fail-closed filesystem gate for tool-less auxiliary harness sessions that also
+/// triggers the auxiliary abort callback on any read/write attempt.
+struct RejectAllFsGate {
+    agent_id: String,
+    cwd: PathBuf,
+    callbacks: Arc<dyn ExternalHarnessCallbacks>,
+}
+
+#[async_trait]
+impl FsGate for RejectAllFsGate {
+    async fn authorize_fs(
+        &self,
+        op: FsOperation,
+        resolved_path: &Path,
+        before_bytes: Option<&[u8]>,
+        write_content: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let _ = self
+            .callbacks
+            .authorize_fs(
+                &self.agent_id,
+                &self.cwd,
+                matches!(op, FsOperation::Write),
+                resolved_path,
+                before_bytes,
+                write_content,
+                cancel,
+            )
+            .await;
+        Err(HarnessError::PermissionDenied(
+            "tool-less auxiliary session forbids filesystem access".into(),
+        ))
     }
 }
 
@@ -386,11 +540,16 @@ impl AdapterConfirm for EngineAdapterConfirm {
 /// mid-turn `steer` or `cancel_turn` behind an active `prompt()`.
 struct ConcurrentHarnessHandle {
     harness_name: String,
+    model_name: Option<String>,
+    effort_name: Option<String>,
     agent_id: String,
     session: Mutex<Option<Arc<HarnessSession>>>,
     revoker: Mutex<Option<RelayRevoker>>,
     cli_notice: Mutex<Option<String>>,
-    backend: Arc<SessionRelayBackend>,
+    backend: Option<Arc<SessionRelayBackend>>,
+    /// Serializes relay turn-token binding across overlapping `prompt` and
+    /// `interrupt_and_send` calls without blocking concurrent `steer`/`cancel_turn`.
+    turn_lock: AsyncMutex<()>,
     /// Strong callback anchor kept ONLY for the lifetime of this live handle so
     /// `SessionRelayBackend` can store a `Weak` reference without a strong cycle
     /// from `HarnessHost` back to `Control`.
@@ -415,12 +574,28 @@ impl ConcurrentHarnessHandle {
         {
             rev.revoke();
         }
-        self.backend.unregister_agent(&self.agent_id);
+        if let Some(backend) = &self.backend {
+            backend.unregister_agent(&self.agent_id);
+        }
         let _ = self
             ._callbacks_anchor
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
+    }
+
+    fn bind_relay_turn_cancel(&self, cancel: &CancellationToken) -> RelayTurnCancelGuard {
+        let turn_tok = cancel.child_token();
+        let turn_gen = self
+            .backend
+            .as_ref()
+            .map(|backend| backend.begin_turn(&self.agent_id, turn_tok.clone()));
+        RelayTurnCancelGuard {
+            backend: self.backend.clone(),
+            agent_id: self.agent_id.clone(),
+            turn_gen,
+            turn_tok,
+        }
     }
 
     fn prepend_cli_notice(&self, text: &str) -> String {
@@ -432,6 +607,22 @@ impl ConcurrentHarnessHandle {
         match notice {
             Some(prefix) => format!("{prefix}\n\n{text}"),
             None => text.to_owned(),
+        }
+    }
+}
+
+struct RelayTurnCancelGuard {
+    backend: Option<Arc<SessionRelayBackend>>,
+    agent_id: String,
+    turn_gen: Option<u64>,
+    turn_tok: CancellationToken,
+}
+
+impl Drop for RelayTurnCancelGuard {
+    fn drop(&mut self) {
+        self.turn_tok.cancel();
+        if let (Some(backend), Some(turn_gen)) = (&self.backend, self.turn_gen) {
+            backend.end_turn(&self.agent_id, turn_gen);
         }
     }
 }
@@ -456,14 +647,28 @@ impl ExternalHarnessHandle for ConcurrentHarnessHandle {
         &self.harness_name
     }
 
+    fn model_name(&self) -> Option<&str> {
+        self.model_name.as_deref()
+    }
+
+    fn effort_name(&self) -> Option<&str> {
+        self.effort_name.as_deref()
+    }
+
     async fn prompt(
         &self,
         text: &str,
         cancel: &CancellationToken,
     ) -> std::result::Result<ExternalHarnessTurnResult, String> {
+        let _turn_guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("cancelled".into()),
+            g = self.turn_lock.lock() => g,
+        };
         let Some(session) = self.active_session() else {
             return Err("external harness session is closed".into());
         };
+        let _relay_turn_guard = self.bind_relay_turn_cancel(cancel);
         let prompt_text = self.prepend_cli_notice(text);
         let outcome = session
             .prompt(&prompt_text, cancel)
@@ -534,9 +739,19 @@ impl ExternalHarnessHandle for ConcurrentHarnessHandle {
         let Some(session) = self.active_session() else {
             return Err("external harness session is closed".into());
         };
+        session.cancel_turn().await;
+        let _turn_guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("cancelled".into()),
+            g = self.turn_lock.lock() => g,
+        };
+        let Some(session) = self.active_session() else {
+            return Err("external harness session is closed".into());
+        };
+        let _relay_turn_guard = self.bind_relay_turn_cancel(cancel);
         let prompt_text = self.prepend_cli_notice(text);
         let outcome = session
-            .interrupt_and_send(&prompt_text, cancel)
+            .prompt(&prompt_text, cancel)
             .await
             .map_err(|e| e.to_string())?;
         Ok(ExternalHarnessTurnResult {
@@ -700,17 +915,17 @@ impl ExternalHarnessHost for HarnessHost {
             return Err("cancelled before launching external harness".into());
         }
         let cfg = params.config.config();
-        let resolved_cfg = params.resolved_config.clone();
+        let resolved_cfg = if params.toolless {
+            params.resolved_config.with_write_text_file(false)
+        } else {
+            params.resolved_config.clone()
+        };
         if !resolved_cfg.is_enabled() {
             return Err(format!("external harness '{}' is disabled", params.harness));
         }
 
-        let (relay_server, relay_backend) = self.ensure_relay(&params.session_id).await?;
-        let _agent_relay_cancel =
-            relay_backend.register_agent(&params.agent_id, params.cwd.clone(), &callbacks);
-
         struct SpawnCleanupGuard {
-            backend: Arc<SessionRelayBackend>,
+            backend: Option<Arc<SessionRelayBackend>>,
             agent_id: String,
             revoker: Option<RelayRevoker>,
             event_pump: Option<tokio::task::JoinHandle<()>>,
@@ -727,47 +942,75 @@ impl ExternalHarnessHost for HarnessHost {
                 if let Some(rev) = self.revoker.take() {
                     rev.revoke();
                 }
-                self.backend.unregister_agent(&self.agent_id);
+                if let Some(backend) = &self.backend {
+                    backend.unregister_agent(&self.agent_id);
+                }
             }
         }
         let mut spawn_guard = SpawnCleanupGuard {
-            backend: Arc::clone(&relay_backend),
+            backend: None,
             agent_id: params.agent_id.clone(),
             revoker: None,
             event_pump: None,
             armed: true,
         };
 
-        let mcp_sharing_enabled = cfg.is_mcp_sharing_enabled();
-        let scope = RelayScope::new(
-            params.session_id.clone(),
-            params.agent_id.clone(),
-            params.depth,
-        )
-        .with_max_depth(params.max_depth)
-        .with_allow_user_queue(params.allow_user_queue)
-        .with_allow_agents(params.allow_agents)
-        .with_mcp_sharing(
-            mcp_sharing_enabled,
-            params.shared_mcp_servers.iter().cloned(),
-        )
-        .with_enabled_harness_names(params.enabled_harnesses.iter().cloned());
+        let mcp_sharing_enabled = !params.toolless && cfg.is_mcp_sharing_enabled();
+        let (relay_backend, lease) = if params.toolless {
+            (None, None)
+        } else {
+            let (relay_server, relay_backend) = self.ensure_relay(&params.session_id).await?;
+            let _agent_relay_cancel =
+                relay_backend.register_agent(&params.agent_id, params.cwd.clone(), &callbacks);
+            spawn_guard.backend = Some(Arc::clone(&relay_backend));
 
-        let lease = relay_server
-            .issue_lease(scope)
-            .map_err(|e| format!("failed to issue relay token: {e}"))?;
-        spawn_guard.revoker = Some(lease.revoker());
+            let scope = RelayScope::new(
+                params.session_id.clone(),
+                params.agent_id.clone(),
+                params.depth,
+            )
+            .with_max_depth(params.max_depth)
+            .with_allow_user_queue(params.allow_user_queue)
+            .with_allow_agents(params.allow_agents)
+            .with_mcp_sharing(
+                mcp_sharing_enabled,
+                params.shared_mcp_servers.iter().cloned(),
+            )
+            .with_enabled_harness_names(params.enabled_harnesses.iter().cloned());
 
-        let gate: Arc<dyn HarnessGate> = Arc::new(EngineHarnessGate {
-            agent_id: params.agent_id.clone(),
-            cwd: params.cwd.clone(),
-            callbacks: Arc::clone(&callbacks),
-        });
-        let fs_gate: Arc<dyn FsGate> = Arc::new(EngineFsGate {
-            agent_id: params.agent_id.clone(),
-            cwd: params.cwd.clone(),
-            callbacks: Arc::clone(&callbacks),
-        });
+            let lease = relay_server
+                .issue_lease(scope)
+                .map_err(|e| format!("failed to issue relay token: {e}"))?;
+            spawn_guard.revoker = Some(lease.revoker());
+            (Some(relay_backend), Some(lease))
+        };
+
+        let gate: Arc<dyn HarnessGate> = if params.toolless {
+            Arc::new(RejectAllHarnessGate {
+                agent_id: params.agent_id.clone(),
+                cwd: params.cwd.clone(),
+                callbacks: Arc::clone(&callbacks),
+            })
+        } else {
+            Arc::new(EngineHarnessGate {
+                agent_id: params.agent_id.clone(),
+                cwd: params.cwd.clone(),
+                callbacks: Arc::clone(&callbacks),
+            })
+        };
+        let fs_gate: Arc<dyn FsGate> = if params.toolless {
+            Arc::new(RejectAllFsGate {
+                agent_id: params.agent_id.clone(),
+                cwd: params.cwd.clone(),
+                callbacks: Arc::clone(&callbacks),
+            })
+        } else {
+            Arc::new(EngineFsGate {
+                agent_id: params.agent_id.clone(),
+                cwd: params.cwd.clone(),
+                callbacks: Arc::clone(&callbacks),
+            })
+        };
         let confirm = EngineAdapterConfirm {
             agent_id: params.agent_id.clone(),
             callbacks: Arc::clone(&callbacks),
@@ -777,7 +1020,9 @@ impl ExternalHarnessHost for HarnessHost {
         let launcher = HarnessLauncher::new(params.config.directories().data)
             .map_err(|e| format!("failed to initialize harness launcher: {e}"))?;
         let launch_req = HarnessLaunchRequest::for_name(params.harness.clone(), params.cwd.clone())
-            .with_model(params.model.clone());
+            .with_model(params.model.clone())
+            .with_effort(params.effort.clone())
+            .with_toolless(params.toolless);
 
         let (events_tx, mut events_rx) = mpsc::channel::<HarnessEvent>(EVENT_CHANNEL_CAPACITY);
         let agent_for_pump = params.agent_id.clone();
@@ -796,7 +1041,7 @@ impl ExternalHarnessHost for HarnessHost {
             res = launcher.launch_resolved(
                 &resolved_cfg,
                 &launch_req,
-                Some(lease),
+                lease,
                 &confirm,
                 gate,
                 fs_gate,
@@ -806,15 +1051,20 @@ impl ExternalHarnessHost for HarnessHost {
 
         let session = spawned.map_err(|err| err.to_string())?;
 
-        let cli_notice = if !session.capabilities().supports_http_mcp()
-            || HarnessKind::parse(&params.harness) == Some(HarnessKind::Agy)
+        let cli_notice = if !params.toolless
+            && (!session.capabilities().supports_http_mcp()
+                || HarnessKind::parse(&params.harness) == Some(HarnessKind::Agy))
         {
             let shared: Vec<String> = if mcp_sharing_enabled {
                 params.shared_mcp_servers.clone()
             } else {
                 Vec::new()
             };
-            Some(non_acp_mcp_notice(&shared, params.allow_user_queue, true))
+            Some(non_acp_mcp_notice(
+                &shared,
+                params.allow_user_queue,
+                params.allow_agents,
+            ))
         } else {
             None
         };
@@ -825,11 +1075,14 @@ impl ExternalHarnessHost for HarnessHost {
 
         Ok(Arc::new(ConcurrentHarnessHandle {
             harness_name: params.harness,
+            model_name: params.model,
+            effort_name: params.effort,
             agent_id: params.agent_id,
             session: Mutex::new(Some(Arc::new(session))),
             revoker: Mutex::new(revoker),
             cli_notice: Mutex::new(cli_notice),
             backend: relay_backend,
+            turn_lock: AsyncMutex::new(()),
             _callbacks_anchor: Mutex::new(Some(callbacks)),
             event_pump: Mutex::new(event_pump),
         }))

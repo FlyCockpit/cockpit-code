@@ -60,6 +60,9 @@ pub fn non_acp_mcp_notice(
         );
     }
     lines.push(
+        "  - `cockpit-code mcp heartbeat --args '<JSON>'` — set, list, or stop scheduled check-ins in cockpit-code".into(),
+    );
+    lines.push(
         "All calls pass cockpit-code's permission gate; credentials never leave cockpit-code."
             .into(),
     );

@@ -1020,7 +1020,11 @@ mod tests {
 
         // 1. Malformed JSON frame
         let bad_script = tmp.path().join("bad_json.sh");
-        fs::write(&bad_script, "#!/bin/sh\necho 'NOT VALID JSON {{'\n").unwrap();
+        fs::write(
+            &bad_script,
+            "#!/bin/sh\nIFS= read -r _line\necho 'NOT VALID JSON {{'\n",
+        )
+        .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1050,7 +1054,7 @@ mod tests {
         let huge_script = tmp.path().join("huge_frame.sh");
         fs::write(
             &huge_script,
-            "#!/bin/sh\nprintf '{\"x\":\"'\nhead -c 17000000 /dev/zero | tr '\\0' 'A'\nprintf '\"}\\n'\n",
+            "#!/bin/sh\nIFS= read -r _line\nprintf '{\"x\":\"'\nhead -c 17000000 /dev/zero | tr '\\0' 'A'\nprintf '\"}\\n'\n",
         )
         .unwrap();
         #[cfg(unix)]

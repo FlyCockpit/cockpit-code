@@ -220,15 +220,19 @@ impl Control {
 
     /// Whether a model ID (`<harness>/<model>`) refers to a known external harness.
     pub(crate) fn is_harness_model_id(&self, model_id: &str) -> bool {
-        let Some((prefix, _)) = model_id.split_once('/') else {
+        let Some((prefix, model)) = model_id.split_once('/') else {
             return false;
         };
-        let store = self.config.lock().unwrap();
-        // Native configured providers take precedence if an explicit provider has the same ID.
-        if store.provider(prefix).is_some() {
+        let harness = prefix.trim().to_ascii_lowercase();
+        if harness.is_empty() || model.trim().is_empty() {
             return false;
         }
-        store.config().resolve_harness_by_name(prefix).is_some()
+        let store = self.config.lock().unwrap();
+        // Native configured providers take precedence if an explicit provider has the same ID.
+        if store.provider(&harness).is_some() {
+            return false;
+        }
+        store.config().resolve_harness_by_name(&harness).is_some()
     }
 
     /// Load persistent capability cache into memory once (synchronously, zero network/spawn).
@@ -409,16 +413,25 @@ impl Control {
     /// - Active children finish their current turn, then shut down cleanly.
     /// - Any dropped queued user-queue deliveries fall back immediately.
     pub(crate) fn drain_disabled_harnesses(self: &Arc<Self>, harness_filter: Option<&str>) {
-        let (idle_handles, draining_ids, fallback_ids) =
+        let (idle_entries, draining_ids, fallback_ids) =
             self.external_harnesses.mark_draining(harness_filter);
         for agent_id in fallback_ids {
             self.fallback_pending_user_queue_deliveries(&agent_id);
         }
-        if !idle_handles.is_empty()
+        for (agent_id, _) in &idle_entries {
+            if agent_id != "root" {
+                self.end_agent_heartbeats(
+                    agent_id,
+                    crate::schema::HeartbeatStatus::Ended,
+                    "agent not resumable",
+                );
+            }
+        }
+        if !idle_entries.is_empty()
             && let Ok(rt) = tokio::runtime::Handle::try_current()
         {
             rt.spawn(async move {
-                for handle in idle_handles {
+                for (_, handle) in idle_entries {
                     handle.shutdown().await;
                 }
             });

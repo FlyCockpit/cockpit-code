@@ -51,6 +51,18 @@ pub fn unresolved(store: &ConfigStore, id: &str, role: Role) -> Option<Problem> 
             )));
         }
         None => {
+            let norm_harness = provider_id.trim().to_ascii_lowercase();
+            if matches!(role, Role::Chat)
+                && !norm_harness.is_empty()
+                && !model.trim().is_empty()
+                && store.provider(&norm_harness).is_none()
+                && store
+                    .config()
+                    .resolve_harness_by_name(&norm_harness)
+                    .is_some_and(|h| h.is_enabled())
+            {
+                return None;
+            }
             return Some(Problem::Broken(format!(
                 "provider {provider_id} is not configured (no {file})"
             )));
@@ -141,7 +153,22 @@ pub fn check(store: &ConfigStore) -> Findings {
     let discovers = store
         .providers()
         .any(|(_, provider)| provider.enabled && provider.discovery().is_some());
-    if !has_chat_model && !discovers {
+    let has_harness_default = store
+        .config()
+        .default_model
+        .as_deref()
+        .and_then(|id| id.split_once('/'))
+        .is_some_and(|(h, m)| {
+            let norm = h.trim().to_ascii_lowercase();
+            !norm.is_empty()
+                && !m.trim().is_empty()
+                && store.provider(&norm).is_none()
+                && store
+                    .config()
+                    .resolve_harness_by_name(&norm)
+                    .is_some_and(|cfg| cfg.is_enabled())
+        });
+    if !has_chat_model && !discovers && !has_harness_default {
         findings.errors.push(if store.errors().is_empty() {
             "no usable model: no enabled provider defines a model a session can use; run `cockpit-code init --provider <template> --default-model <provider>/<model>`".into()
         } else {

@@ -95,10 +95,17 @@ impl App {
             Ok(QueueOutcome::Held(_)) => {
                 // The box follows its newest message.
                 self.queue_scroll = usize::MAX;
-                self.hint(format!(
-                    "queued · {} · {effect} · enter again escalates",
-                    class.label()
-                ));
+                if agent == "root"
+                    && class != QueueClass::Interrupt
+                    && let Some(harness) = self.engine.active_root_harness_name()
+                {
+                    self.hint(format!("queued: {harness} cannot take input mid-turn"));
+                } else {
+                    self.hint(format!(
+                        "queued · {} · {effect} · enter again escalates",
+                        class.label()
+                    ));
+                }
             }
             Err(e) => {
                 self.composer.set_wire(&text);
@@ -115,7 +122,15 @@ impl App {
         let Some(last) = self.queue_items().pop() else {
             return false;
         };
-        match last.class.escalated() {
+        let next = if last.agent == "root"
+            && last.class == QueueClass::NextTurn
+            && self.engine.active_root_harness_name().is_some()
+        {
+            Some(QueueClass::Interrupt)
+        } else {
+            last.class.escalated()
+        };
+        match next {
             Some(class) => self.set_class(last.id, class),
             None => self.hint(format!(
                 "already interrupt · {}",

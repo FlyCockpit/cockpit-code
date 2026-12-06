@@ -152,6 +152,11 @@ impl Control {
         class: code_config::QueueClass,
         source_queue_item_id: Option<String>,
     ) -> Result<bool, EngineError> {
+        // `"root"` is driven by the root session turn loop and mailbox, never by
+        // child external-harness steering/resume.
+        if agent_id == "root" {
+            return Ok(false);
+        }
         let Some(entry) = self.external_harnesses.get_entry(agent_id) else {
             return Ok(false);
         };
@@ -193,6 +198,7 @@ impl Control {
         let msg = crate::harness_api::QueuedHarnessMessage {
             text: wire_text,
             source_queue_item_id,
+            heartbeat_meta: None,
         };
 
         if class == code_config::QueueClass::Interrupt {
@@ -265,7 +271,11 @@ impl Control {
         Ok(true)
     }
 
-    fn check_external_idle_capacity(&self, j: &Journal, parent: &str) -> Result<(), EngineError> {
+    pub(crate) fn check_external_idle_capacity(
+        &self,
+        j: &Journal,
+        parent: &str,
+    ) -> Result<(), EngineError> {
         if j.finalizing
             .iter()
             .any(|ancestor| ancestor == parent || crate::agents::descendant(j, ancestor, parent))
@@ -303,6 +313,61 @@ impl Control {
             return Err(EngineError::unavailable("maxTotalAgents reached"));
         }
         Ok(())
+    }
+
+    /// Deliver a generation-checked heartbeat check-in to a live external harness
+    /// child without polluting the native `j.mailbox` (which external children
+    /// never drain). Stale heartbeats whose ID ended or whose goal generation
+    /// changed are dropped silently before committing or starting a turn.
+    pub(crate) fn deliver_external_harness_heartbeat(
+        self: &Arc<Self>,
+        agent_id: &str,
+        text: String,
+        heartbeat_id: String,
+        goal_gen: u64,
+    ) -> Result<bool, EngineError> {
+        if agent_id == "root" {
+            return Ok(false);
+        }
+        let Some(entry) = self.external_harnesses.get_entry(agent_id) else {
+            return Ok(false);
+        };
+        let harness_name = entry.handle().harness_name().to_owned();
+        {
+            let j = self.journal.lock().unwrap();
+            let hb_valid = !j.has_pending_heartbeat_end(&heartbeat_id)
+                && j.heartbeat(&heartbeat_id).is_some_and(|h| {
+                    !matches!(
+                        h.status,
+                        crate::schema::HeartbeatStatus::Stopped
+                            | crate::schema::HeartbeatStatus::Cancelled
+                            | crate::schema::HeartbeatStatus::Ended
+                    )
+                });
+            if j.settings.exclusive.is_some() || !hb_valid || j.goal_generation() != goal_gen {
+                return Ok(true);
+            }
+            if entry.is_closed()
+                || entry.is_draining()
+                || !self.is_harness_enabled_with_journal(&j, &harness_name)
+            {
+                return Err(EngineError::bad(format!(
+                    "external harness '{harness_name}' is disabled or draining and cannot accept heartbeats"
+                )));
+            }
+        }
+        let msg = crate::harness_api::QueuedHarnessMessage {
+            text,
+            source_queue_item_id: None,
+            heartbeat_meta: Some((heartbeat_id, goal_gen)),
+        };
+        match entry.enqueue_next_turn_if_active(msg) {
+            Ok(()) => Ok(true),
+            Err(idle_msg) => {
+                self.resume_idle_external_harness(agent_id, entry, vec![idle_msg])?;
+                Ok(true)
+            }
+        }
     }
 
     /// Admit an idle follow-up turn for a live external harness child through the
@@ -574,16 +639,91 @@ impl Control {
         let mut entry_guard = EntryDeactivateGuard {
             entry: Arc::clone(&entry),
             on_unwind: Some(move || {
+                unwind_control
+                    .harness_turn_barriers
+                    .revoke_and_clear(&unwind_id);
                 unwind_control.fallback_pending_user_queue_deliveries(&unwind_id);
             }),
         };
 
         let mut current = initial;
-        let final_res: Result<(crate::harness_api::ExternalHarnessTurnResult, String), String> = loop {
+        let mut last_completed: Option<(crate::harness_api::ExternalHarnessTurnResult, String)> =
+            None;
+        let final_res: Result<
+            Option<(crate::harness_api::ExternalHarnessTurnResult, String)>,
+            String,
+        > = loop {
+            let prompt_text = if let Some((ref hb_id, expected_gen)) = current.heartbeat_meta {
+                let live_check = {
+                    let mut j = self.journal.lock().unwrap();
+                    let hb_valid = !j.has_pending_heartbeat_end(hb_id)
+                        && j.heartbeat(hb_id).is_some_and(|h| {
+                            !matches!(
+                                h.status,
+                                crate::schema::HeartbeatStatus::Stopped
+                                    | crate::schema::HeartbeatStatus::Cancelled
+                                    | crate::schema::HeartbeatStatus::Ended
+                            )
+                        });
+                    let still_live = !self.health_cancel.is_cancelled()
+                        && j.settings.exclusive.is_none()
+                        && hb_valid
+                        && j.goal_generation() == expected_gen;
+                    if still_live {
+                        let env = j.append(
+                            &id,
+                            HistoryEvent::Message {
+                                from: "jobs".into(),
+                                to: id.clone(),
+                                text: current.text.clone(),
+                            },
+                        );
+                        // External children do not drain the native mailbox; clear it
+                        // immediately so recurring heartbeats never coalesce forever.
+                        if let Some(mb) = j.mailbox.get_mut(&id) {
+                            mb.clear();
+                        }
+                        Some(env)
+                    } else {
+                        None
+                    }
+                };
+                match live_check {
+                    Some(Ok(env)) => {
+                        self.emit(EngineEvent::Committed { envelope: env });
+                        self.emit(EngineEvent::AgentMessage {
+                            from: "jobs".into(),
+                            to: id.clone(),
+                            text: current.text.clone(),
+                            breadcrumb: self.breadcrumb(&id),
+                        });
+                        format!("[message from jobs]\n{}", current.text)
+                    }
+                    Some(Err(err)) => break Err(err.message),
+                    None => {
+                        if let Some((next_msg, _)) = entry.take_next_while_running() {
+                            current = next_msg;
+                            continue;
+                        }
+                        break Ok(last_completed);
+                    }
+                }
+            } else {
+                current.text.clone()
+            };
+
             let turn_cancel = run.cancel.child_token();
-            entry.set_active_turn_cancel(Some(turn_cancel.clone()));
-            let turn_res = entry.handle().prompt(&current.text, &turn_cancel).await;
-            entry.set_active_turn_cancel(None);
+            let turn_epoch = self.heartbeat_epoch();
+            let turn_barrier = Arc::new(crate::tools::CommitBarrier::linked(Arc::clone(
+                &run.barrier,
+            )));
+            self.harness_turn_barriers
+                .set(&id, Some(Arc::clone(&turn_barrier)));
+            entry.set_active_turn_context(Some(turn_cancel.clone()), Some(turn_epoch));
+            let turn_res = entry.handle().prompt(&prompt_text, &turn_cancel).await;
+            turn_barrier.revoke();
+            self.harness_turn_barriers.revoke_and_clear(&id);
+            entry.set_active_turn_context(None, None);
 
             // Losslessly reconcile any buffered `[not gated]` actions (including
             // synthetic overflow records) on error/cancel paths where `TurnOutcome`
@@ -597,7 +737,7 @@ impl Control {
                 break match turn_res {
                     Ok(outcome) => {
                         let text = self.commit_external_turn_outcome(&id, &entry, &outcome);
-                        Ok((outcome, text))
+                        Ok(Some((outcome, text)))
                     }
                     Err(err) => Err(err),
                 };
@@ -614,7 +754,10 @@ impl Control {
                         if !outcome.not_gated.is_empty()
                             || (!outcome.text.is_empty() && norm == NormalizedTurnStatus::Done)
                         {
-                            let _ = self.commit_external_turn_outcome(&id, &entry, &outcome);
+                            let text = self.commit_external_turn_outcome(&id, &entry, &outcome);
+                            if norm == NormalizedTurnStatus::Done {
+                                last_completed = Some((outcome, text));
+                            }
                         }
                         if norm == NormalizedTurnStatus::Done {
                             acked_current = true;
@@ -637,10 +780,11 @@ impl Control {
                             if let Some(ref item_id) = current.source_queue_item_id {
                                 self.ack_user_queue_delivery(&id, item_id);
                             }
+                            last_completed = Some((outcome, text));
                             current = next_msg;
                             continue;
                         }
-                        break Ok((outcome, text));
+                        break Ok(Some((outcome, text)));
                     }
                     Err(err) => break Err(err),
                 }
@@ -655,14 +799,14 @@ impl Control {
                     {
                         self.ack_user_queue_delivery(&id, item_id);
                     }
-                    Ok((outcome, text))
+                    Ok(Some((outcome, text)))
                 }
                 Err(err) => Err(err),
             };
         };
 
         let (status, result_val, report_text) = match final_res {
-            Ok((outcome, text)) => {
+            Ok(Some((outcome, text))) => {
                 let norm = normalize_external_stop_reason(&outcome.stop_reason);
                 let st = if run.cancel.is_cancelled() || norm == NormalizedTurnStatus::Cancelled {
                     "killed"
@@ -707,6 +851,22 @@ impl Control {
                     Ok(val)
                 };
                 (st.to_owned(), res, text)
+            }
+            Ok(None) => {
+                let st = if run.cancel.is_cancelled() {
+                    "killed"
+                } else {
+                    "done"
+                };
+                let val = json!({
+                    "agentId": id,
+                    "id": crate::ids::short(&id),
+                    "status": st,
+                    "stopReason": "stale_heartbeat_dropped",
+                    "report": "",
+                    "notGatedCount": 0,
+                });
+                (st.to_owned(), Ok(val), String::new())
             }
             Err(err) => {
                 let st = if run.cancel.is_cancelled() {
@@ -764,13 +924,40 @@ impl Control {
                 if let Some(dead) = self.external_harnesses.take(&id) {
                     dead.shutdown().await;
                 }
+                self.end_agent_heartbeats(
+                    &id,
+                    crate::schema::HeartbeatStatus::Ended,
+                    "agent not resumable",
+                );
                 self.fallback_pending_user_queue_deliveries(&id);
-            } else if !outcome.arrived.is_empty()
-                && let Err(err) = self.resume_idle_external_harness(&id, entry, outcome.arrived)
-            {
-                self.emit_for(&id, EngineEvent::Error { error: err });
+            } else if !outcome.arrived.is_empty() {
+                let arrived_heartbeats: Vec<(String, String, u64)> = outcome
+                    .arrived
+                    .iter()
+                    .filter_map(|m| {
+                        m.heartbeat_meta
+                            .as_ref()
+                            .map(|(hb_id, goal_gen)| (m.text.clone(), hb_id.clone(), *goal_gen))
+                    })
+                    .collect();
+                if let Err(err) = self.resume_idle_external_harness(&id, entry, outcome.arrived) {
+                    if (err.kind == crate::schema::ErrorKind::Unavailable || err.retryable)
+                        && !arrived_heartbeats.is_empty()
+                    {
+                        let mut q = self.queue.lock().unwrap();
+                        for (text, hb_id, goal_gen) in arrived_heartbeats {
+                            q.push_heartbeat_mail(&id, text, hb_id, goal_gen);
+                        }
+                        q.request_continuation(&id);
+                    } else {
+                        self.emit_for(&id, EngineEvent::Error { error: err });
+                    }
+                }
             }
         }
+        // Wake any deferred native or external child continuations/heartbeats that
+        // were waiting on the concurrency slot freed by this external child.
+        self.resume_for_mail(None);
     }
     pub(crate) fn emit_for(&self, id: &str, event: EngineEvent) {
         if id == "root"

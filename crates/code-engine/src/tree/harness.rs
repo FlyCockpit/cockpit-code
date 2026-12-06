@@ -80,6 +80,9 @@ pub(crate) struct EngineHarnessCallbacks {
     session_cwd: PathBuf,
     not_gated_dedup: Arc<Mutex<NotGatedDedup>>,
     native_launcher: NativeChildSpawner,
+    /// Immutable `(harness_name, full_model_id)` captured when spawning `"root"`
+    /// so usage emitted during a mid-turn `/model` switch is never misattributed.
+    root_identity: Option<(String, String)>,
 }
 
 impl EngineHarnessCallbacks {
@@ -90,6 +93,7 @@ impl EngineHarnessCallbacks {
         session_cwd: PathBuf,
         not_gated_dedup: Arc<Mutex<NotGatedDedup>>,
         native_launcher: NativeChildSpawner,
+        root_identity: Option<(String, String)>,
     ) -> Arc<Self> {
         Arc::new(Self {
             control,
@@ -98,10 +102,11 @@ impl EngineHarnessCallbacks {
             session_cwd,
             not_gated_dedup,
             native_launcher,
+            root_identity,
         })
     }
 
-    fn shared_mcp_servers(&self) -> BTreeSet<String> {
+    pub(super) fn shared_mcp_servers(&self) -> BTreeSet<String> {
         let store = self.config.lock().unwrap().clone();
         if !store.config().is_mcp_sharing_enabled() {
             return BTreeSet::new();
@@ -927,11 +932,52 @@ impl EngineHarnessCallbacks {
                         context_state: crate::context::BoundaryState::default(),
                         active_model: None,
                         model_cache: crate::ModelCache::default(),
-                        heartbeat_epoch: 0,
+                        heartbeat_epoch: self.control.heartbeat_epoch(),
                     };
-                    (self.native_launcher)(synthetic, child_args, task_call_id, cancel.clone())
-                        .await
-                        .map_err(|e| e.to_string())
+                    let is_background = child_args
+                        .get("background")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if !is_background {
+                        (self.native_launcher)(synthetic, child_args, task_call_id, cancel.clone())
+                            .await
+                            .map_err(|e| e.to_string())
+                    } else {
+                        if cancel.is_cancelled() {
+                            return Err("cancelled".into());
+                        }
+                        // Background children must outlive the external parent's normal
+                        // turn completion (when `RelayTurnCancelGuard` drops and cancels
+                        // the turn-scoped relay token), while still cascading explicit
+                        // parent subtree cancellation and failing closed if cancelled
+                        // before admission returns.
+                        let bg_cancel = if caller_agent_id != "root" {
+                            self.control
+                                .runtime
+                                .agents
+                                .lock()
+                                .unwrap()
+                                .get(caller_agent_id)
+                                .map(|r| r.cancel.child_token())
+                                .unwrap_or_default()
+                        } else {
+                            CancellationToken::new()
+                        };
+                        let launch_fut = (self.native_launcher)(
+                            synthetic,
+                            child_args,
+                            task_call_id,
+                            bg_cancel.clone(),
+                        );
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {
+                                bg_cancel.cancel();
+                                Err("cancelled".into())
+                            }
+                            res = launch_fut => res.map_err(|e| e.to_string()),
+                        }
+                    }
                 }
             }
             other => Err(format!("unknown agents action '{other}'")),
@@ -1073,56 +1119,86 @@ impl EngineHarnessCallbacks {
                 let (session_id, provider, model) = {
                     let j = self.control.journal.lock().unwrap();
                     let sid = j.header.id.clone();
-                    let agent = j.agents.get(agent_id);
-                    let prov = agent
-                        .map(|a| a.agent.clone())
-                        .unwrap_or_else(|| "harness".into());
-                    let mdl = agent
-                        .and_then(|a| a.model.clone())
-                        .unwrap_or_else(|| format!("harness/{prov}"));
-                    (sid, prov, mdl)
+                    if agent_id == "root" {
+                        if let Some((prov, mdl)) = &self.root_identity {
+                            (sid, prov.clone(), mdl.clone())
+                        } else {
+                            let root_model = j.settings.model.clone().or_else(|| {
+                                self.config.lock().unwrap().config().default_model.clone()
+                            });
+                            let prov = self
+                                .control
+                                .external_harnesses
+                                .get("root")
+                                .map(|h| h.harness_name().to_owned())
+                                .or_else(|| {
+                                    root_model
+                                        .as_deref()
+                                        .and_then(|m| m.split_once('/').map(|(p, _)| p.to_owned()))
+                                })
+                                .unwrap_or_else(|| "harness".into());
+                            let mdl = root_model.unwrap_or_else(|| format!("{prov}/default"));
+                            (sid, prov, mdl)
+                        }
+                    } else {
+                        let agent = j.agents.get(agent_id);
+                        let prov = agent
+                            .map(|a| a.agent.clone())
+                            .unwrap_or_else(|| "harness".into());
+                        let mdl = agent
+                            .and_then(|a| a.model.clone())
+                            .unwrap_or_else(|| format!("harness/{prov}"));
+                        (sid, prov, mdl)
+                    }
                 };
-                self.control.emit_for(
-                    agent_id,
-                    EngineEvent::Usage {
-                        usage: crate::schema::UsageRecord {
-                            call_id: format!("ext-usage-{}", Uuid::new_v4()),
-                            session_id,
-                            agent_id: agent_id.to_owned(),
-                            provider,
-                            endpoint: "harness".into(),
-                            attempt: 1,
-                            input_estimate: None,
-                            model,
-                            kind: "agent".into(),
-                            tokens: crate::schema::Tokens {
-                                input_tokens: Some(input_tokens),
-                                output_tokens: Some(output_tokens),
-                                cache_read_tokens: None,
-                                cache_write_tokens: None,
-                                reasoning_tokens: None,
-                            },
-                            cost_usd,
-                            partial: false,
-                            context_used,
-                            context_window,
-                            quota: None,
-                        },
+                let usage = crate::schema::UsageRecord {
+                    call_id: format!("ext-usage-{}", Uuid::new_v4()),
+                    session_id,
+                    agent_id: agent_id.to_owned(),
+                    provider,
+                    endpoint: "harness".into(),
+                    attempt: 1,
+                    input_estimate: None,
+                    model,
+                    kind: "agent".into(),
+                    tokens: crate::schema::Tokens {
+                        input_tokens: Some(input_tokens),
+                        output_tokens: Some(output_tokens),
+                        cache_read_tokens: None,
+                        cache_write_tokens: None,
+                        reasoning_tokens: None,
                     },
-                );
-            }
-            ExternalHarnessEvent::Notice { message } => {
+                    cost_usd,
+                    partial: false,
+                    context_used,
+                    context_window,
+                    quota: None,
+                };
                 let _ = self.control.commit(
                     agent_id,
-                    HistoryEvent::Assistant {
-                        text: format!("[harness notice] {message}"),
-                        reasoning: vec![],
-                        tool_calls: vec![],
-                        replay: None,
-                        status: crate::schema::CompletionStatus::EndTurn,
-                        native_reason: "notice".into(),
+                    HistoryEvent::Usage {
+                        usage: usage.clone(),
                     },
                 );
+                self.control
+                    .emit_for(agent_id, EngineEvent::Usage { usage });
+            }
+            ExternalHarnessEvent::Notice { message } => {
+                let text = format!("[harness notice] {message}");
+                let _ = self.control.commit(
+                    agent_id,
+                    HistoryEvent::Message {
+                        from: "harness".into(),
+                        to: agent_id.to_owned(),
+                        text: text.clone(),
+                    },
+                );
+                self.control.emit(EngineEvent::AgentMessage {
+                    from: "harness".into(),
+                    to: agent_id.to_owned(),
+                    text,
+                    breadcrumb: self.control.breadcrumb(agent_id),
+                });
             }
             ExternalHarnessEvent::Error { message } => {
                 self.control.emit_for(
@@ -1136,6 +1212,36 @@ impl EngineHarnessCallbacks {
                 self.control.emit_for(agent_id, EngineEvent::ReplyEnd);
             }
         }
+    }
+    fn handle_manage_heartbeat(
+        &self,
+        agent_id: &str,
+        arguments: Value,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<String, String> {
+        let Some((turn_cancel, epoch)) = self
+            .control
+            .external_harnesses
+            .get_entry(agent_id)
+            .and_then(|e| e.active_turn_heartbeat_context())
+        else {
+            return Err("heartbeat tool requires an active harness turn".into());
+        };
+        let Some(barrier) = self.control.harness_turn_barriers.get(agent_id) else {
+            return Err("heartbeat tool requires an active harness turn".into());
+        };
+        if cancel.is_cancelled() || turn_cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        crate::mail::heartbeat::execute(
+            &self.control,
+            agent_id,
+            epoch,
+            &arguments,
+            &turn_cancel,
+            &barrier,
+        )
+        .map_err(|e| e.message)
     }
 }
 
@@ -1256,6 +1362,15 @@ impl ExternalHarnessCallbacks for EngineHarnessCallbacks {
     ) -> std::result::Result<String, String> {
         self.handle_manage_agents(caller_agent_id, arguments, cancel)
             .await
+    }
+
+    async fn manage_heartbeat(
+        &self,
+        agent_id: &str,
+        arguments: Value,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<String, String> {
+        self.handle_manage_heartbeat(agent_id, arguments, cancel)
     }
 
     async fn confirm_adapter_download(
@@ -1676,12 +1791,14 @@ async fn start_external_harness_core(
         session_cwd,
         Arc::clone(&not_gated_dedup),
         native_launcher,
+        None,
     );
     let shared_servers: Vec<String> = callbacks.shared_mcp_servers().into_iter().collect();
     let launch_params = ExternalHarnessLaunchParams {
         harness: normalized_harness.clone(),
         resolved_config: resolved_cfg,
         model: requested_model,
+        effort: None,
         session_id: control.harness_session_key(),
         agent_id: id.clone(),
         cwd,
@@ -1690,6 +1807,7 @@ async fn start_external_harness_core(
         allow_user_queue: control.user_terminals_enabled(),
         allow_agents: true,
         allow_client_fs: true,
+        toolless: false,
         enabled_harnesses: control.enabled_harness_names(),
         config: store_snapshot,
         shared_mcp_servers: shared_servers,
@@ -1735,6 +1853,7 @@ async fn start_external_harness_core(
             *run.result.lock().unwrap() = Some(Err(EngineError::bad(err.clone())));
             run.done.notify_waiters();
             control.changed.notify_waiters();
+            control.resume_for_mail(None);
             return Err(EngineError::bad(err));
         }
     };

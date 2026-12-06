@@ -278,6 +278,12 @@ pub trait HarnessGate: Send + Sync {
         reason: Option<&str>,
         cancel: &CancellationToken,
     ) -> GateDecision;
+
+    /// Optional notification hook invoked when `PermissionBridge::decide` rejects
+    /// an action early (e.g., oversized command) before mode evaluation. Default
+    /// is a no-op so normal permission modes keep `asked == 0, reviewed == 0`;
+    /// tool-less gates override this to abort the auxiliary session immediately.
+    async fn on_early_reject(&self, _req: &HarnessActionRequest, _cancel: &CancellationToken) {}
 }
 
 /// Bridges harness approval prompts through [`HarnessGate`] according to mode policy:
@@ -332,6 +338,7 @@ impl PermissionBridge {
             return GateDecision::Cancel;
         }
         if req.is_command_oversized() {
+            self.gate.on_early_reject(req, cancel).await;
             return GateDecision::Reject(format!(
                 "command exceeds maximum authorization size ({MAX_COMMAND_AUTH_BYTES} bytes)"
             ));

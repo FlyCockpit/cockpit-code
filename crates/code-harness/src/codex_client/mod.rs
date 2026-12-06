@@ -77,6 +77,8 @@ pub struct CodexSession {
     revoker: Option<RelayRevoker>,
     bridge: Arc<PermissionBridge>,
     draining: std::sync::atomic::AtomicBool,
+    toolless: bool,
+    effort: Option<String>,
 }
 
 enum ApprovalDecisionCheck {
@@ -521,6 +523,8 @@ impl CodexSession {
             revoker,
             bridge,
             draining: std::sync::atomic::AtomicBool::new(false),
+            toolless: plan.is_toolless(),
+            effort: plan.effort().map(ToOwned::to_owned),
         };
 
         let hs = tokio::time::timeout(startup_timeout, session.handshake(cwd, relay, plan.model()))
@@ -584,7 +588,10 @@ impl CodexSession {
 
         let thread_res = self
             .out
-            .request("thread/start", thread_start_params(cwd, relay, model))
+            .request(
+                "thread/start",
+                thread_start_params(cwd, relay, model, self.toolless),
+            )
             .await
             .map_err(|e| {
                 HarnessError::Startup(format!(
@@ -686,9 +693,10 @@ impl CodexSession {
         };
 
         let tid_str = self.thread_id();
-        let start_fut = self
-            .out
-            .request("turn/start", turn_start_params(&tid_str, text));
+        let start_fut = self.out.request(
+            "turn/start",
+            turn_start_params(&tid_str, text, self.toolless, self.effort.as_deref()),
+        );
         let start_res = tokio::select! {
             biased;
             _ = turn_cancel.cancelled() => {

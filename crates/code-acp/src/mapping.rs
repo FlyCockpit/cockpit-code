@@ -549,6 +549,82 @@ pub fn answer_summary(a: &QuestionAnswer) -> String {
     parts.join(", ")
 }
 
+pub const MODES: [(code_config::PermissionMode, &str, &str, &str); 4] = [
+    (
+        code_config::PermissionMode::Manual,
+        "manual",
+        "Manual",
+        "Ask before shell commands, scripts and outside-cwd access",
+    ),
+    (
+        code_config::PermissionMode::Auto,
+        "auto",
+        "Auto",
+        "The safety model approves; unsafe calls ask you",
+    ),
+    (
+        code_config::PermissionMode::Unattended,
+        "unattended",
+        "Unattended",
+        "The safety model decides; unsafe calls are rejected",
+    ),
+    (
+        code_config::PermissionMode::Yolo,
+        "yolo",
+        "Yolo",
+        "Run everything without asking",
+    ),
+];
+
+pub fn mode_id(mode: code_config::PermissionMode) -> &'static str {
+    MODES
+        .iter()
+        .find(|m| m.0 == mode)
+        .map(|m| m.1)
+        .unwrap_or("manual")
+}
+
+pub fn parse_mode(id: &str) -> Option<code_config::PermissionMode> {
+    MODES.iter().find(|m| m.1 == id).map(|m| m.0)
+}
+
+/// ACP stop reason for an engine `TurnEnd`.
+pub fn stop_reason(engine: &str) -> &'static str {
+    match engine {
+        "max_tokens" => "max_tokens",
+        "refusal" | "content_filter" => "refusal",
+        "cancelled" => "cancelled",
+        _ => "end_turn",
+    }
+}
+
+/// Native text-in/text-out models eligible for `"safety_model"` (excludes
+/// external harnesses, which cannot be selected via `set_safety_model`).
+pub fn native_safety_models(
+    store: &code_config::ConfigStore,
+    exclusive: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (pid, provider, mid, m) in store.models() {
+        if !provider.enabled {
+            continue;
+        }
+        let id = format!("{pid}/{mid}");
+        let text_in = m.capabilities.input.contains(&code_config::Modality::Text);
+        let text_out = m.capabilities.output.contains(&code_config::Modality::Text);
+        if !text_in || !text_out || exclusive.is_some_and(|e| e != id) {
+            continue;
+        }
+        let label = format!(
+            "{} · {}",
+            provider.label.clone().unwrap_or_else(|| pid.clone()),
+            m.label.clone().unwrap_or_else(|| mid.clone())
+        );
+        out.push((id, label));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

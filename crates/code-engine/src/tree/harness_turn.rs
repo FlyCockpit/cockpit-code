@@ -38,6 +38,7 @@ impl Drop for ExternalReservationGuard {
             self.control
                 .fallback_pending_user_queue_deliveries(&self.id);
         }
+        self.control.resume_for_mail(None);
     }
 }
 
@@ -66,6 +67,7 @@ pub(super) async fn spawn_and_await_external_turn(
     let initial = QueuedHarnessMessage {
         text: prompt,
         source_queue_item_id: None,
+        heartbeat_meta: None,
     };
     let task_handle = tokio::spawn(Arc::clone(&control).run_external_turn_task(
         id.clone(),

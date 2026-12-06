@@ -473,8 +473,8 @@ async fn engine_relay_tools_script_user_queue_acp_exclusion_and_token_expiry() {
     let (text, _, _) = run_turn_collect(&session, session.send(&prompt), None).await;
 
     assert!(
-        text.contains("relay_tools=agents,script,terminal,user_script;"),
-        "interactive frontend must expose all 4 relay tools, got: {text}"
+        text.contains("relay_tools=agents,heartbeat,script,terminal,user_script;"),
+        "interactive frontend must expose all 5 relay tools, got: {text}"
     );
     assert!(
         text.contains("relay_call(script)=false:") && text.contains("hello-from-workspace"),
@@ -563,7 +563,7 @@ async fn engine_relay_tools_script_user_queue_acp_exclusion_and_token_expiry() {
     let (acp_text, _, _) =
         run_turn_collect(&acp_session, acp_session.send(&acp_prompt), None).await;
     assert!(
-        acp_text.contains("relay_tools=agents,script;"),
+        acp_text.contains("relay_tools=agents,heartbeat,script;"),
         "ACP/headless relay must omit terminal and user_script, got: {acp_text}"
     );
     assert!(

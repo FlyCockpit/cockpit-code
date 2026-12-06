@@ -1,7 +1,7 @@
 //! Periodic and one-shot agent heartbeats (`heartbeat` tool), scheduler,
 //! privacy-safe status summaries, and TUI/relay management APIs.
 use crate::{
-    Control, Session, State,
+    Control, Session,
     schema::*,
     session_tools, sessions,
     tools::{CommitBarrier, ToolDefinition},
@@ -129,19 +129,20 @@ fn heartbeat_summary(hb: &HeartbeatRecord) -> Value {
 }
 
 pub(crate) fn execute(
-    state: &State,
-    call: &ToolCall,
+    control: &Arc<Control>,
+    agent_id: &str,
+    heartbeat_epoch: u64,
+    args: &Value,
     cancel: &CancellationToken,
     barrier: &CommitBarrier,
 ) -> Result<String, EngineError> {
-    let args = &call.arguments;
     let action = args["action"]
         .as_str()
         .ok_or_else(|| EngineError::bad("heartbeat requires action: set, list, or stop"))?;
     match action {
-        "set" => execute_set(state, args, cancel, barrier),
-        "list" => execute_list(state, args),
-        "stop" => execute_stop(state, args, cancel, barrier),
+        "set" => execute_set(control, agent_id, heartbeat_epoch, args, cancel, barrier),
+        "list" => execute_list(control, agent_id, args),
+        "stop" => execute_stop(control, agent_id, args, cancel, barrier),
         other => Err(EngineError::bad(format!(
             "unknown heartbeat action: {other} (expected set, list, or stop)"
         ))),
@@ -149,12 +150,14 @@ pub(crate) fn execute(
 }
 
 fn execute_set(
-    state: &State,
+    control: &Arc<Control>,
+    agent_id: &str,
+    heartbeat_epoch: u64,
     args: &Value,
     cancel: &CancellationToken,
     barrier: &CommitBarrier,
 ) -> Result<String, EngineError> {
-    if cancel.is_cancelled() || state.control.health_cancel.is_cancelled() {
+    if cancel.is_cancelled() || control.health_cancel.is_cancelled() {
         return Err(EngineError::bad("turn was cancelled"));
     }
     let interval_secs = args["intervalSecs"]
@@ -208,20 +211,20 @@ fn execute_set(
 
     let committed = barrier
         .commit(|| -> anyhow::Result<(EventEnvelope, HeartbeatRecord, usize)> {
-            if cancel.is_cancelled() || state.control.health_cancel.is_cancelled() {
+            if cancel.is_cancelled() || control.health_cancel.is_cancelled() {
                 anyhow::bail!("turn was cancelled");
             }
-            let mut j = state.control.journal.lock().unwrap();
+            let mut j = control.journal.lock().unwrap();
             if j.read_only || j.is_closed() {
                 anyhow::bail!("session is closed or read-only");
             }
-            if state.heartbeat_epoch != j.goal_generation() {
+            if heartbeat_epoch != j.goal_generation() {
                 anyhow::bail!("goal finished; cannot schedule new heartbeats");
             }
-            if state.agent_id != "root" && j.finalizing.contains(&state.agent_id) {
+            if agent_id != "root" && j.finalizing.contains(agent_id) {
                 anyhow::bail!("agent is finalizing and cannot schedule new heartbeats");
             }
-            if j.active_heartbeat_count_for(&state.agent_id) >= MAX_ACTIVE_PER_AGENT {
+            if j.active_heartbeat_count_for(agent_id) >= MAX_ACTIVE_PER_AGENT {
                 anyhow::bail!(
                     "agent already has the maximum of {MAX_ACTIVE_PER_AGENT} active heartbeats; stop one first"
                 );
@@ -233,8 +236,8 @@ fn execute_set(
             }
             let hb = HeartbeatRecord {
                 id: format!("hb-{}", Uuid::new_v4()),
-                agent_id: state.agent_id.clone(),
-                breadcrumb: session_tools::breadcrumb(&j.agents, &state.agent_id),
+                agent_id: agent_id.to_owned(),
+                breadcrumb: session_tools::breadcrumb(&j.agents, agent_id),
                 label,
                 interval_secs,
                 max_duration_secs,
@@ -267,27 +270,31 @@ fn execute_set(
         .map_err(|e| EngineError::bad(e.to_string()))?;
 
     let (envelope, hb, active_count) = committed;
-    state.control.emit(EngineEvent::Committed { envelope });
-    state.control.emit(EngineEvent::HeartbeatChanged {
+    control.emit(EngineEvent::Committed { envelope });
+    control.emit(EngineEvent::HeartbeatChanged {
         heartbeat: Box::new(hb.clone()),
         active_count,
     });
-    state.control.heartbeat_notify.notify_waiters();
-    state.control.changed.notify_waiters();
+    control.heartbeat_notify.notify_waiters();
+    control.changed.notify_waiters();
     Ok(heartbeat_summary(&hb).to_string())
 }
 
-fn execute_list(state: &State, args: &Value) -> Result<String, EngineError> {
+fn execute_list(
+    control: &Arc<Control>,
+    agent_id: &str,
+    args: &Value,
+) -> Result<String, EngineError> {
     let filter = match args.get("status") {
         None | Some(Value::Null) => "active",
         Some(Value::String(s)) if matches!(s.as_str(), "active" | "all") => s.as_str(),
         _ => return Err(EngineError::bad("status must be 'active' or 'all'")),
     };
-    let j = state.control.journal.lock().unwrap();
+    let j = control.journal.lock().unwrap();
     let items: Vec<Value> = j
         .heartbeats()
         .into_iter()
-        .filter(|hb| can_manage(&j, &state.agent_id, &hb.agent_id))
+        .filter(|hb| can_manage(&j, agent_id, &hb.agent_id))
         .filter(|hb| filter == "all" || j.heartbeat_is_live(&hb.id))
         .map(|hb| heartbeat_summary(&j.effective_heartbeat(&hb)))
         .collect();
@@ -295,12 +302,13 @@ fn execute_list(state: &State, args: &Value) -> Result<String, EngineError> {
 }
 
 fn execute_stop(
-    state: &State,
+    control: &Arc<Control>,
+    agent_id: &str,
     args: &Value,
     cancel: &CancellationToken,
     barrier: &CommitBarrier,
 ) -> Result<String, EngineError> {
-    if cancel.is_cancelled() || state.control.health_cancel.is_cancelled() {
+    if cancel.is_cancelled() || control.health_cancel.is_cancelled() {
         return Err(EngineError::bad("turn was cancelled"));
     }
     let id = args["id"]
@@ -310,18 +318,18 @@ fn execute_stop(
     let (envelope_opt, hb, active, already_ended) = barrier
         .commit(
             || -> anyhow::Result<(Option<EventEnvelope>, HeartbeatRecord, usize, bool)> {
-                if cancel.is_cancelled() || state.control.health_cancel.is_cancelled() {
+                if cancel.is_cancelled() || control.health_cancel.is_cancelled() {
                     anyhow::bail!("turn was cancelled");
                 }
-                let mut q = state.control.queue.lock().unwrap();
-                let mut j = state.control.journal.lock().unwrap();
+                let mut q = control.queue.lock().unwrap();
+                let mut j = control.journal.lock().unwrap();
                 if j.read_only || j.is_closed() {
                     anyhow::bail!("session is closed or read-only");
                 }
                 let Some(mut hb) = j.heartbeat(id) else {
                     anyhow::bail!("heartbeat not found: {id}");
                 };
-                if !can_manage(&j, &state.agent_id, &hb.agent_id) {
+                if !can_manage(&j, agent_id, &hb.agent_id) {
                     anyhow::bail!("cannot stop a heartbeat owned by an agent outside your subtree");
                 }
                 if !j.heartbeat_is_live(&hb.id) {
@@ -353,14 +361,14 @@ fn execute_stop(
         )
         .map_err(|e| EngineError::bad(e.to_string()))?;
     if let Some(envelope) = envelope_opt {
-        state.control.emit(EngineEvent::Committed { envelope });
-        state.control.emit(EngineEvent::HeartbeatChanged {
+        control.emit(EngineEvent::Committed { envelope });
+        control.emit(EngineEvent::HeartbeatChanged {
             heartbeat: Box::new(hb.clone()),
             active_count: active,
         });
-        state.control.queue_changed();
-        state.control.heartbeat_notify.notify_waiters();
-        state.control.changed.notify_waiters();
+        control.queue_changed();
+        control.heartbeat_notify.notify_waiters();
+        control.changed.notify_waiters();
     }
     let mut out = heartbeat_summary(&hb);
     if already_ended && let Some(map) = out.as_object_mut() {
@@ -885,6 +893,7 @@ impl Control {
             // 1. Check non-root owner liveness/resumability BEFORE coalescing or expiry
             //    so stopped/killed/finalizing/refused children never stick in coalescing.
             if hb.agent_id != "root" {
+                let has_ext_entry = self.external_harnesses.get_entry(&hb.agent_id).is_some();
                 let dead_reason = {
                     let q = self.queue.lock().unwrap();
                     let j = self.journal.lock().unwrap();
@@ -901,11 +910,24 @@ impl Control {
                                 "roadblocked" => {
                                     Some((HeartbeatStatus::Ended, "agent roadblocked"))
                                 }
-                                "done" | "failed"
-                                    if !j.executions.contains_key(&hb.agent_id)
-                                        || !q.has_resume() =>
-                                {
-                                    Some((HeartbeatStatus::Ended, "agent not resumable"))
+                                "done" | "failed" => {
+                                    let is_external_role = !matches!(
+                                        agent.agent.as_str(),
+                                        "build" | "plan" | "explore" | "root"
+                                    );
+                                    if is_external_role {
+                                        if !has_ext_entry {
+                                            Some((HeartbeatStatus::Ended, "agent not resumable"))
+                                        } else {
+                                            None
+                                        }
+                                    } else if !j.executions.contains_key(&hb.agent_id)
+                                        || !q.has_resume()
+                                    {
+                                        Some((HeartbeatStatus::Ended, "agent not resumable"))
+                                    } else {
+                                        None
+                                    }
                                 }
                                 _ => None,
                             },
@@ -1081,6 +1103,13 @@ impl Control {
                         hb: Box<HeartbeatRecord>,
                         active: usize,
                     },
+                    FiredExternal {
+                        hb_env: Box<EventEnvelope>,
+                        hb: Box<HeartbeatRecord>,
+                        active: usize,
+                        text: String,
+                        goal_gen: u64,
+                    },
                     Coalesced {
                         hb_env: Box<EventEnvelope>,
                         hb: Box<HeartbeatRecord>,
@@ -1090,6 +1119,7 @@ impl Control {
                     WriteFailed,
                     Skip,
                 }
+                let ext_entry = self.external_harnesses.get_entry(&hb.agent_id);
                 let outcome = {
                     let mut q = self.queue.lock().unwrap();
                     let mut j = self.journal.lock().unwrap();
@@ -1104,7 +1134,10 @@ impl Control {
                     } else if q.refusal(&hb.agent_id).is_some() {
                         ChildOutcome::EndAgent(HeartbeatStatus::Ended, "agent not resumable")
                     } else if q.has_heartbeat_mail(&hb.agent_id)
-                        || j.has_pending_heartbeat_mail(&hb.agent_id)
+                        || ext_entry
+                            .as_ref()
+                            .is_some_and(|e| e.has_pending_heartbeat())
+                        || (ext_entry.is_none() && j.has_pending_heartbeat_mail(&hb.agent_id))
                     {
                         let agent = if j.agents.contains_key(&hb.agent_id) {
                             hb.agent_id.clone()
@@ -1124,6 +1157,71 @@ impl Control {
                             },
                             Err(_) => ChildOutcome::WriteFailed,
                         }
+                    } else if let Some(entry) = ext_entry {
+                        let harness_name = entry.handle().harness_name().to_owned();
+                        let parent_id = j
+                            .agents
+                            .get(&hb.agent_id)
+                            .and_then(|a| a.parent_id.clone())
+                            .unwrap_or_else(|| "root".into());
+                        let capacity_outcome = if !entry.is_active() {
+                            match self.check_external_idle_capacity(&j, &parent_id) {
+                                Ok(()) => None,
+                                Err(e)
+                                    if e.kind == crate::schema::ErrorKind::Unavailable
+                                        || e.retryable =>
+                                {
+                                    // Transient capacity full: defer without advancing `fired_count`
+                                    // or marking a final (`count: 1` / `Expired`) record terminal.
+                                    Some(ChildOutcome::WriteFailed)
+                                }
+                                Err(_) => {
+                                    // Permanent refusal (e.g. maxDescendants exhausted or finalizing):
+                                    // end heartbeat without recording a false fire.
+                                    Some(ChildOutcome::EndAgent(
+                                        HeartbeatStatus::Ended,
+                                        "agent not resumable",
+                                    ))
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        if entry.is_closed()
+                            || entry.is_draining()
+                            || j.settings.exclusive.is_some()
+                            || !self.is_harness_enabled_with_journal(&j, &harness_name)
+                        {
+                            ChildOutcome::EndAgent(HeartbeatStatus::Ended, "agent not resumable")
+                        } else if let Some(cap_out) = capacity_outcome {
+                            cap_out
+                        } else {
+                            let agent = if j.agents.contains_key(&hb.agent_id) {
+                                hb.agent_id.clone()
+                            } else {
+                                "root".into()
+                            };
+                            let goal_gen = j.goal_generation();
+                            match j.append(
+                                &agent,
+                                HistoryEvent::HeartbeatUpserted {
+                                    heartbeat: Box::new(next_hb.clone()),
+                                },
+                            ) {
+                                Ok(hb_env) => ChildOutcome::FiredExternal {
+                                    hb_env: Box::new(hb_env),
+                                    hb: Box::new(next_hb),
+                                    active: j.active_heartbeat_count(),
+                                    text,
+                                    goal_gen,
+                                },
+                                Err(_) => ChildOutcome::WriteFailed,
+                            }
+                        }
+                    } else if j.agents.get(&hb.agent_id).is_some_and(|a| {
+                        !matches!(a.agent.as_str(), "build" | "plan" | "explore" | "root")
+                    }) {
+                        ChildOutcome::EndAgent(HeartbeatStatus::Ended, "agent not resumable")
                     } else {
                         let status = j.agents.get(&hb.agent_id).map(|a| a.status.as_str());
                         let has_exec = j.executions.contains_key(&hb.agent_id);
@@ -1184,6 +1282,53 @@ impl Control {
                             active_count: active,
                         });
                         self.resume_for_mail(Some(&target));
+                        self.queue_changed();
+                        self.changed.notify_waiters();
+                    }
+                    ChildOutcome::FiredExternal {
+                        hb_env,
+                        hb,
+                        active,
+                        text,
+                        goal_gen,
+                    } => {
+                        self.heartbeat_backoff.lock().unwrap().remove(&hb.id);
+                        let target = hb.agent_id.clone();
+                        let hb_id = hb.id.clone();
+                        self.emit(EngineEvent::Committed { envelope: *hb_env });
+                        self.emit(EngineEvent::HeartbeatChanged {
+                            heartbeat: hb,
+                            active_count: active,
+                        });
+                        match self.deliver_external_harness_heartbeat(
+                            &target,
+                            text.clone(),
+                            hb_id.clone(),
+                            goal_gen,
+                        ) {
+                            Ok(true) => {}
+                            Err(err)
+                                if err.kind == crate::schema::ErrorKind::Unavailable
+                                    || err.retryable =>
+                            {
+                                // Transient capacity race after `next_hb` was persisted:
+                                // retain this admitted firing in the mail queue so
+                                // `resume_for_mail` delivers it as soon as a slot opens,
+                                // even if `next_hb` already reached `Completed`/`Expired`.
+                                let mut q = self.queue.lock().unwrap();
+                                q.push_heartbeat_mail(&target, text, hb_id, goal_gen);
+                                q.request_continuation(&target);
+                                drop(q);
+                                self.resume_for_mail(Some(&target));
+                            }
+                            _ => {
+                                self.end_agent_heartbeats(
+                                    &target,
+                                    HeartbeatStatus::Ended,
+                                    "agent not resumable",
+                                );
+                            }
+                        }
                         self.queue_changed();
                         self.changed.notify_waiters();
                     }

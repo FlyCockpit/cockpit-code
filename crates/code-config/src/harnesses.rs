@@ -265,6 +265,13 @@ impl ResolvedHarnessConfig {
         copy.enabled = enabled;
         copy
     }
+
+    /// Return a copy with an explicit `write_text_file` client-fs toggle.
+    pub fn with_write_text_file(&self, write_text_file: bool) -> Self {
+        let mut copy = self.clone();
+        copy.write_text_file = write_text_file;
+        copy
+    }
 }
 
 /// Global switch and per-harness entries in `config.json` under `harnesses`.

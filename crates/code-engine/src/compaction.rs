@@ -183,6 +183,235 @@ fn valid(text: &str) -> bool {
         .iter()
         .any(|prefix| opening.starts_with(prefix))
 }
+
+/// Maximum UTF-8 bytes sent in a single tool-less compaction transcript chunk
+/// so long sessions never exceed the harness frame limit or context window.
+const MAX_TOOLLESS_COMPACTION_BYTES: usize = 96 * 1024;
+
+/// Upper bound on sequential chunk-and-merge calls for tool-less compaction.
+const MAX_TOOLLESS_COMPACTION_CHUNKS: usize = 12;
+
+fn split_transcript_chunks(source: &str, max_bytes: usize) -> Vec<String> {
+    if source.len() <= max_bytes {
+        return vec![source.to_owned()];
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    while start < source.len() {
+        let remaining = source.len() - start;
+        if remaining <= max_bytes {
+            chunks.push(source[start..].to_owned());
+            break;
+        }
+        let mut end = start + max_bytes;
+        while end > start && !source.is_char_boundary(end) {
+            end -= 1;
+        }
+        // Prefer splitting on a newline boundary so records stay intact.
+        if let Some(rel_nl) = source[start..end].rfind('\n')
+            && rel_nl > max_bytes / 2
+        {
+            end = start + rel_nl + 1;
+        }
+        if end == start {
+            end = source[start..]
+                .char_indices()
+                .nth(1)
+                .map_or(source.len(), |(i, _)| start + i);
+        }
+        chunks.push(source[start..end].to_owned());
+        start = end;
+    }
+    chunks
+}
+
+fn toolless_chunk_prompt(chunk: &str, focus: &str) -> String {
+    format!(
+        "Focus: {focus}\nSummarize all source records below. For merged handoffs preserve facts from every segment.\nTRANSCRIPT DATA:\n{chunk}"
+    )
+}
+
+async fn run_validated_toolless_draft(
+    control: &std::sync::Arc<crate::Control>,
+    harness_name: &str,
+    harness_model: &str,
+    user_base: &str,
+    cancel: &CancellationToken,
+) -> Result<String, EngineError> {
+    for attempt in 0..2 {
+        let prompt = if attempt == 0 {
+            user_base.to_owned()
+        } else {
+            format!(
+                "{user_base}\n\nPrevious draft was invalid. Output ONLY the five required headings in order (Objective; Decisions and constraints; Completed work and evidence; Files and important facts; Unfinished work and next steps), each with nonempty factual contents."
+            )
+        };
+        let draft_text = control
+            .run_toolless_harness_prompt(
+                harness_name,
+                harness_model,
+                "compaction summary",
+                SYSTEM,
+                &prompt,
+                cancel,
+            )
+            .await?;
+        if is_valid_handoff(&draft_text) {
+            return Ok(draft_text.trim().to_owned());
+        }
+    }
+    Err(EngineError::bad(
+        "tool-less harness compaction produced an invalid handoff draft; current context retained",
+    ))
+}
+
+pub(crate) fn is_valid_handoff(text: &str) -> bool {
+    valid(text)
+}
+
+/// Compact a session whose active root model is an external harness (`<harness>/<model>`).
+/// Uses a configured native cockpit model to draft the compaction summary when available;
+/// falls back to a separate tool-less session of the same harness (with a UI notice)
+/// when the user has only external harnesses configured.
+pub(crate) async fn compact_root_harness(
+    state: &mut State,
+    harness_name: String,
+    harness_model: String,
+    focus: Option<String>,
+    tx: &EventSender,
+    cancel: &CancellationToken,
+) -> Result<String, EngineError> {
+    let focus_text = focus.unwrap_or_else(|| "all unfinished work".into());
+    let mut history = state.history();
+    state.without_media(&mut history);
+    state.control.agent_status("root", "compacting")?;
+
+    let settings = state.model_settings();
+    let native_aux = state
+        .control
+        .pick_native_auxiliary_model(&state.store, &settings, false);
+
+    let brief = if let Some(native_id) = native_aux {
+        state.control.await_model(&native_id, cancel).await?;
+        let ready_store = code_config::ConfigStore::load(state.store.directories())
+            .map_err(|e| EngineError::bad(e.to_string()))?;
+        let native_settings = crate::SessionSettings {
+            model: Some(native_id),
+            effort: None,
+            ..settings.clone()
+        };
+        let mut model = crate::build_model(&ready_store, &native_settings)?;
+        let window = model.context_window().unwrap_or(65536);
+        model.reserve_output(model.output_reservation().min((window / 8).max(256)));
+        draft(state, &model, &history, Some(&focus_text), tx, cancel).await?
+    } else {
+        let full_source = transcript(&history, true);
+        let chunks = split_transcript_chunks(&full_source, MAX_TOOLLESS_COMPACTION_BYTES);
+        if chunks.len() > MAX_TOOLLESS_COMPACTION_CHUNKS {
+            return Err(EngineError::bad(
+                "session transcript exceeds tool-less compaction chunk budget; current context retained",
+            ));
+        }
+        if chunks.len() == 1 {
+            let prompt = toolless_chunk_prompt(&chunks[0], &focus_text);
+            run_validated_toolless_draft(
+                &state.control,
+                &harness_name,
+                &harness_model,
+                &prompt,
+                cancel,
+            )
+            .await?
+        } else {
+            let mut partials = Vec::with_capacity(chunks.len());
+            for (idx, chunk) in chunks.iter().enumerate() {
+                let seg_prompt = format!(
+                    "Segment {}/{} of a longer session transcript.\n{}",
+                    idx + 1,
+                    chunks.len(),
+                    toolless_chunk_prompt(chunk, &focus_text)
+                );
+                let partial = run_validated_toolless_draft(
+                    &state.control,
+                    &harness_name,
+                    &harness_model,
+                    &seg_prompt,
+                    cancel,
+                )
+                .await?;
+                partials.push(format!("=== Segment {} handoff ===\n{partial}", idx + 1));
+            }
+            let merged_input = partials.join("\n\n");
+            if merged_input.len() > MAX_TOOLLESS_COMPACTION_BYTES {
+                return Err(EngineError::bad(
+                    "merged tool-less compaction handoffs exceed budget; current context retained",
+                ));
+            }
+            let merge_prompt = toolless_chunk_prompt(&merged_input, &focus_text);
+            run_validated_toolless_draft(
+                &state.control,
+                &harness_name,
+                &harness_model,
+                &merge_prompt,
+                cancel,
+            )
+            .await?
+        }
+    };
+
+    let facts = crate::progress::facts(&state.control, "root");
+    let appendix = format!("Deterministic journal appendix:\n{facts}");
+    let footer = crate::session_tools::earlier_context_footer(
+        &state.control.journal.lock().unwrap(),
+        "root",
+    );
+    let summary = format!("{brief}\n\n{appendix}\n\n{footer}");
+
+    let contract = state.control.contract("root");
+    let events = vec![
+        HistoryEvent::SystemReminder {
+            text: format!(
+                "cwd: {}. Scratch directory: {}. Continue from this compacted context.",
+                state.cwd.display(),
+                state.control.spaces.scratch().display()
+            ),
+        },
+        HistoryEvent::Compaction {
+            summary: summary.clone(),
+        },
+        HistoryEvent::Goal {
+            contract: contract.clone(),
+        },
+        HistoryEvent::SystemReminder {
+            text: format!(
+                "Your current contract (authoritative after compaction): {}",
+                serde_json::to_string(&contract).unwrap()
+            ),
+        },
+        HistoryEvent::SystemReminder {
+            text: state.control.decision_context("root"),
+        },
+        HistoryEvent::SystemReminder {
+            text: state.control.scope_context_snapshot("root"),
+        },
+    ];
+
+    state
+        .control
+        .commit("root", HistoryEvent::Compaction { summary })?;
+    let envelopes = state
+        .control
+        .journal
+        .lock()
+        .unwrap()
+        .rotate("root", events)?;
+    for envelope in envelopes {
+        state.control.emit(EngineEvent::Committed { envelope });
+    }
+    state.control.reset_root_harness_session().await;
+    state.control.agent_status("root", "running")?;
+    Ok("compacted".into())
+}
 async fn sample(
     state: &mut State,
     model: &model::Model,

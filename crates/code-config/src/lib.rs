@@ -393,6 +393,10 @@ impl Config {
     pub fn reviewer_guidance(&self) -> Option<&str> {
         self.permissions.resolved_reviewer_guidance.as_deref()
     }
+    /// The configured automatic safety model (`permissions.autoModel`), if set.
+    pub fn auto_safety_model(&self) -> Option<&str> {
+        self.permissions.auto_model.as_deref()
+    }
     /// Resolve effective settings for one built-in external harness.
     pub fn resolve_harness(&self, kind: HarnessKind) -> ResolvedHarnessConfig {
         self.harnesses.resolve(kind)

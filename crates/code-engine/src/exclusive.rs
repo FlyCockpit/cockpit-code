@@ -147,6 +147,9 @@ impl Session {
             }
             self.control.settings_batch(changes)
         })?;
+        if exclusive.is_some() {
+            self.control.drain_disabled_harnesses(None);
+        }
         self.control
             .mcp
             .set_enabled(&enabled_mcps(&self.settings(), &snapshot));

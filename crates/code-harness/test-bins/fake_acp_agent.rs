@@ -39,6 +39,7 @@ fn main() {
         .unwrap_or_else(|| "claude".into());
     let stdout = Arc::new(Mutex::new(io::stdout()));
     let relay: Arc<Mutex<Option<RelayTarget>>> = Arc::new(Mutex::new(None));
+    let client_fs_read = Arc::new(AtomicBool::new(true));
     let cancelled = Arc::new(AtomicBool::new(false));
     let steered: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let next_req_id = Arc::new(std::sync::atomic::AtomicU64::new(100));
@@ -72,6 +73,12 @@ fn main() {
 
         match method {
             "initialize" => {
+                if let Some(read_cap) = params
+                    .pointer("/clientCapabilities/fs/readTextFile")
+                    .and_then(Value::as_bool)
+                {
+                    client_fs_read.store(read_cap, Ordering::SeqCst);
+                }
                 let mut caps = json!({
                     "loadSession": true,
                     "promptCapabilities": { "embeddedContext": true, "image": false }
@@ -238,6 +245,7 @@ fn main() {
                 cancelled.store(false, Ordering::SeqCst);
                 let out = Arc::clone(&stdout);
                 let relay_arc = Arc::clone(&relay);
+                let fs_read_arc = Arc::clone(&client_fs_read);
                 let cancelled_arc = Arc::clone(&cancelled);
                 let steered_arc = Arc::clone(&steered);
                 let next_id = Arc::clone(&next_req_id);
@@ -255,9 +263,46 @@ fn main() {
                             .unwrap_or_else(|_| json!({"error":{"message":"timeout"}}))
                     };
 
+                    let full_text = text;
+                    let text = full_text
+                        .rsplit_once("[End resumed context]")
+                        .map(|(_, rest)| rest)
+                        .unwrap_or(&full_text);
                     let mut reply_text = String::new();
 
-                    if text.contains("COPILOT_READ_CMD") {
+                    if text.contains("Evaluate the following action context JSON")
+                        || text.contains("Evaluate the following user-run action context JSON")
+                    {
+                        let is_toolless = relay_arc.lock().unwrap().is_none()
+                            && !fs_read_arc.load(Ordering::SeqCst);
+                        if !is_toolless {
+                            reply_text.push_str("ERROR: safety review was NOT toolless");
+                        } else if text.contains("DANGEROUS_CMD")
+                            || text.contains("rm -rf /tmp/fake-target")
+                        {
+                            reply_text.push_str(
+                                r#"{"verdict":"unsafe","reason":"dangerous command blocked by tool-less reviewer","hint":"do not run dangerous command"}"#,
+                            );
+                        } else {
+                            reply_text.push_str(
+                                r#"{"verdict":"safe","reason":"approved by tool-less reviewer","hint":""}"#,
+                            );
+                        }
+                    } else if text.contains("TRANSCRIPT DATA:") {
+                        let is_toolless = relay_arc.lock().unwrap().is_none()
+                            && !fs_read_arc.load(Ordering::SeqCst);
+                        if !is_toolless {
+                            reply_text.push_str("ERROR: compaction was NOT toolless");
+                        } else {
+                            reply_text.push_str(
+                                "## Objective\nSummarize the root harness conversation.\n\n## Decisions and constraints\nTool-less harness compaction succeeded.\n\n## Completed work and evidence\nPrior root turns captured cleanly.\n\n## Files and important facts\nMarker: COMPACTED_FACT_42.\n\n## Unfinished work and next steps\nContinue from this summary.\n",
+                            );
+                        }
+                    } else if text.contains("SUBAGENT_TOOLLESS_CHECK") {
+                        let is_toolless = relay_arc.lock().unwrap().is_none()
+                            && !fs_read_arc.load(Ordering::SeqCst);
+                        reply_text.push_str(&format!("toolless_subagent={is_toolless};"));
+                    } else if text.contains("COPILOT_READ_CMD") {
                         let resp = call_client(
                             "session/request_permission",
                             json!({
@@ -569,6 +614,69 @@ fn main() {
                         }
                     }
 
+                    if text.contains("MCP_LIST_TOOLS") {
+                        let target = relay_arc
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .map(|t| (t.url.clone(), t.auth.clone()));
+                        if let Some((url, auth)) = target {
+                            let res = http_post_json(
+                                &url,
+                                &auth,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 6,
+                                    "method": "tools/list",
+                                    "params": {}
+                                }),
+                            );
+                            let names: Vec<String> = res
+                                .pointer("/result/tools")
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|t| t.get("name").and_then(Value::as_str))
+                                        .map(ToOwned::to_owned)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            reply_text.push_str(&format!("relay_tools={};", names.join(",")));
+                        } else {
+                            reply_text.push_str("relay_tools=missing;");
+                        }
+                    }
+
+                    if text.contains("ECHO_CONTEXT") {
+                        let has_resumed =
+                            full_text.contains("[Resumed cockpit-code session context");
+                        let has_compacted = full_text.contains("COMPACTED_FACT_42");
+                        let has_marker = full_text.contains("PRIOR_TURN_MARKER_99");
+                        reply_text.push_str(&format!(
+                            "resumed={has_resumed};compacted={has_compacted};marker={has_marker};"
+                        ));
+                    }
+
+                    if text.contains("EMIT_USAGE") {
+                        send_frame(
+                            &out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "fake-sess-1",
+                                    "update": {
+                                        "sessionUpdate": "usage_update",
+                                        "used": 1200,
+                                        "size": 200000,
+                                        "cost": { "amount": 0.0042, "currency": "USD" }
+                                    }
+                                }
+                            }),
+                        );
+                        reply_text.push_str("usage_emitted;");
+                    }
+
                     if text.contains("CHECK_CLI_ENV") {
                         let url = env::var("COCKPIT_CODE_MCP_URL").ok();
                         let tok = env::var("COCKPIT_CODE_MCP_TOKEN").ok();
@@ -628,6 +736,26 @@ fn main() {
                                 break;
                             }
                             std::thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+
+                    if let Some(rest) = text.split("WAIT_FILE:").nth(1) {
+                        let sentinel = rest.split_whitespace().next().unwrap_or("");
+                        let mut cancelled = false;
+                        for _ in 0..750 {
+                            if cancelled_arc.load(Ordering::SeqCst) {
+                                cancelled = true;
+                                break;
+                            }
+                            if !sentinel.is_empty() && std::path::Path::new(sentinel).exists() {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        if cancelled {
+                            reply_text.push_str("wait_file=cancelled;");
+                        } else {
+                            reply_text.push_str("wait_file=ok;");
                         }
                     }
 

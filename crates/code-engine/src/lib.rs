@@ -226,6 +226,7 @@ pub(crate) struct Control {
     harness_host: Mutex<Option<Arc<dyn harness_api::ExternalHarnessHost>>>,
     harness_instance_id: String,
     pub(crate) external_harnesses: harness_api::ExternalHarnessRegistry,
+    pub(crate) harness_turn_barriers: tree::TurnBarrierRegistry,
     pub(crate) harness_probes: Mutex<tree::harness_probe::HarnessProbeState>,
 }
 /// Why an approval ends when the session switches to unattended.
@@ -1099,6 +1100,7 @@ impl Session {
             harness_host: Mutex::default(),
             harness_instance_id: Uuid::new_v4().to_string(),
             external_harnesses: harness_api::ExternalHarnessRegistry::default(),
+            harness_turn_barriers: tree::TurnBarrierRegistry::default(),
             harness_probes: Mutex::default(),
         });
         control.watch_reviewer_guidance(&cwd)?;
@@ -1336,9 +1338,11 @@ impl Session {
         }
         let snapshot = self.config.lock().unwrap().clone();
         let settings = self.settings();
-        // Synchronous constructors/settings may select a model while its
-        // provider is loading. Every inference boundary awaits readiness.
-        if !discovery::pending_model(&snapshot, &id) {
+        if self.control.is_harness_model_id(&id) {
+            self.control.validate_harness_model_selection(&id)?;
+        } else if !discovery::pending_model(&snapshot, &id) {
+            // Synchronous constructors/settings may select a model while its
+            // provider is loading. Every inference boundary awaits readiness.
             build_model(
                 &snapshot,
                 &SessionSettings {
@@ -1348,25 +1352,60 @@ impl Session {
                 },
             )?;
         }
+        let mut switched = false;
         self.control.choose_model(switch, || {
             self.control.settings_batch(vec![
                 ("model".into(), serde_json::json!(id)),
                 ("effort".into(), serde_json::Value::Null),
-            ])
-        })
+            ])?;
+            switched = true;
+            Ok(())
+        })?;
+        if switched {
+            let active = self.settings();
+            if let Some(active_model) = active
+                .model
+                .as_deref()
+                .or(snapshot.config().default_model.as_deref())
+            {
+                self.control
+                    .shutdown_root_harness_if_mismatch(active_model, active.effort.as_deref());
+            }
+        }
+        Ok(())
     }
     pub fn set_effort(&self, effort: Option<String>) -> Result<(), EngineError> {
         let snapshot = self.config.lock().unwrap().clone();
         let mut settings = self.settings();
-        settings.effort = effort.clone();
         let id = settings
             .model
             .as_ref()
-            .or(snapshot.config().default_model.as_ref());
-        if !id.is_some_and(|id| discovery::pending_model(&snapshot, id)) {
-            build_model(&snapshot, &settings)?;
+            .or(snapshot.config().default_model.as_ref())
+            .cloned();
+        let (harness_id, normalized_effort) = if let Some(ref id) = id
+            && self.control.is_harness_model_id(id)
+        {
+            self.control
+                .validate_harness_effort(id, effort.as_deref())?;
+            let trimmed = effort.map(|e| e.trim().to_owned());
+            (Some(id.clone()), trimmed)
+        } else {
+            settings.effort = effort.clone();
+            if !id
+                .as_deref()
+                .is_some_and(|id| discovery::pending_model(&snapshot, id))
+            {
+                build_model(&snapshot, &settings)?;
+            }
+            (None, effort)
+        };
+        self.control
+            .setting("effort", serde_json::json!(normalized_effort))?;
+        if let Some(hid) = harness_id {
+            self.control
+                .shutdown_root_harness_if_mismatch(&hid, normalized_effort.as_deref());
         }
-        self.control.setting("effort", serde_json::json!(effort))
+        Ok(())
     }
     /// Select the safety reviewer for every agent and script in this session.
     /// This host API is intentionally absent from model-facing tools.
@@ -1431,7 +1470,9 @@ impl Session {
         self.control.settings_batch(vec![
             ("disabledModels".into(), serde_json::json!(models)),
             ("disabledProviders".into(), serde_json::json!(providers)),
-        ])
+        ])?;
+        self.control.drain_root_harness_if_disallowed();
+        Ok(())
     }
     pub fn update_agent(&self, mut agent: sessions::AgentRecord) -> Result<(), EngineError> {
         agent.agent_id = self.resolve_agent_id(&agent.agent_id)?;
@@ -2914,7 +2955,7 @@ impl State {
         }
         Ok(())
     }
-    fn drain_mailbox(&self) -> Result<(), EngineError> {
+    pub(crate) fn drain_mailbox(&self) -> Result<(), EngineError> {
         self.drain_local_commands()?;
         self.deliver_queue(false)?;
         self.deliver_settings()?;
@@ -3294,6 +3335,56 @@ async fn run(
         state.drain_mailbox()?;
     }
     state.reload()?;
+    if state.agent_id == "root"
+        && let Some((harness_name, harness_model)) = state.control.active_root_harness_model()
+    {
+        // Drain any pending root mailbox items (e.g. heartbeats or child reports)
+        // before running the external root turn so they are consumed cleanly and do
+        // not trigger a spurious follow-up `"Continue."` mail turn.
+        state.drain_mailbox()?;
+        // Create a fresh per-call event relay inside `native_launcher` instead of
+        // capturing the root turn's `tx`, so keeping `EngineHarnessCallbacks` alive
+        // across root turns never blocks `Session::launch`'s `relay.await` on `TurnEnd`.
+        let native_launcher: tree::harness::NativeChildSpawner =
+            Arc::new(move |child_state, child_args, call_id, child_cancel| {
+                Box::pin(async move {
+                    let (child_tx, mut child_rx) = mpsc::unbounded_channel();
+                    let emit_ctrl = child_state.control.clone();
+                    let fwd = tokio::spawn(async move {
+                        while let Some(ev) = child_rx.recv().await {
+                            emit_ctrl.emit(ev);
+                        }
+                    });
+                    let call = ToolCall {
+                        id: call_id,
+                        name: "task".into(),
+                        arguments: child_args,
+                        complete: true,
+                    };
+                    let res = tree::execute(
+                        &child_state,
+                        &call,
+                        &child_cancel,
+                        Arc::new(CommitBarrier::default()),
+                        &child_tx,
+                        None,
+                    )
+                    .await;
+                    drop(child_tx);
+                    let _ = fwd.await;
+                    res
+                })
+            });
+        return tree::harness_root::run_root_harness_turn(
+            state,
+            harness_name,
+            harness_model,
+            native_launcher,
+            cancel,
+            barrier,
+        )
+        .await;
+    }
     state.await_model(cancel).await?;
     state.start_skill_selection(cancel)?;
     if state.agent_id == "root"
@@ -4449,7 +4540,14 @@ fn execute_inner<'a>(
             "terminal" => user_terminal::execute(state, &call, &cancel).await,
             "user_script" => user_terminal::script::execute(state, &call, &cancel).await,
             "user_queue" => user_terminal::queue::execute_queue(state, &call, &cancel).await,
-            "heartbeat" => mail::heartbeat::execute(state, &call, &cancel, &barrier),
+            "heartbeat" => mail::heartbeat::execute(
+                &state.control,
+                &state.agent_id,
+                state.heartbeat_epoch,
+                &call.arguments,
+                &cancel,
+                &barrier,
+            ),
             "skill" => skill_commands::read(state, &call.arguments, &cancel, barrier.clone(), tx).await,
             "script" => script::execute(state, &call, &cancel, barrier.clone(), tx).await,
             "history"=>{
@@ -4615,6 +4713,19 @@ async fn compact(
 ) -> Result<String, EngineError> {
     state.control.check_owner()?;
     state.reload()?;
+    if state.agent_id == "root"
+        && let Some((harness_name, harness_model)) = state.control.active_root_harness_model()
+    {
+        return compaction::compact_root_harness(
+            state,
+            harness_name,
+            harness_model,
+            focus,
+            tx,
+            cancel,
+        )
+        .await;
+    }
     state.await_model(cancel).await?;
     state.pair_interrupted_calls()?;
     // The user's messages wait for a turn that answers them; mail it takes gets one after.

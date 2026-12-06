@@ -89,6 +89,15 @@ pub enum McpCommand {
         #[arg(long, value_name = "PATH", conflicts_with = "args")]
         args_file: Option<PathBuf>,
     },
+    /// Schedule, list, or stop periodic/one-shot heartbeats in cockpit-code.
+    Heartbeat {
+        /// JSON object of arguments for the `heartbeat` relay tool.
+        #[arg(long, value_name = "JSON")]
+        args: Option<String>,
+        /// Read JSON arguments from a file (or pipe JSON on stdin if omitted).
+        #[arg(long, value_name = "PATH", conflicts_with = "args")]
+        args_file: Option<PathBuf>,
+    },
 }
 
 pub async fn run(command: &McpCommand, as_json: bool) -> Result<(), Box<dyn std::error::Error>> {
@@ -184,6 +193,11 @@ pub async fn run(command: &McpCommand, as_json: bool) -> Result<(), Box<dyn std:
         McpCommand::Agents { args, args_file } => {
             let parsed = read_json_args(args.as_deref(), args_file.as_deref())?;
             let (text, is_error) = client.call_relay_tool("agents", parsed).await?;
+            print_tool_outcome(&text, is_error, as_json)
+        }
+        McpCommand::Heartbeat { args, args_file } => {
+            let parsed = read_json_args(args.as_deref(), args_file.as_deref())?;
+            let (text, is_error) = client.call_relay_tool("heartbeat", parsed).await?;
             print_tool_outcome(&text, is_error, as_json)
         }
     }

@@ -863,6 +863,12 @@ impl Journal {
     pub(crate) fn unread_words(&self) -> Option<&crate::user_words::UserWords> {
         self.ledger.next()
     }
+    /// Bounded newest unread user messages (in chronological order) not yet written
+    /// into the approval ledger, plus whether any content was omitted.
+    pub(crate) fn unread_user_words_bounded(&self, max_bytes: usize) -> (Vec<String>, bool) {
+        self.ledger
+            .unread_tail_bounded(max_bytes, |w| self.shown_words(w))
+    }
     pub(crate) fn shown_message_words(&self, message: &str) -> Option<String> {
         self.words(message).map(|words| self.shown_words(words))
     }
@@ -2899,7 +2905,7 @@ impl Journal {
                     q.discussing = false;
                 }
             }
-            HistoryEvent::Message { from, to, text } if to == agent => {
+            HistoryEvent::Message { from, to, text } if to == agent && from != "harness" => {
                 self.message_sequences
                     .insert((to.clone(), from.clone()), self.sequence);
                 self.mailbox

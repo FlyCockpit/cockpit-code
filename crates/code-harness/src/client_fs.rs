@@ -113,7 +113,9 @@ pub struct ClientFsHandler {
     session_root: PathBuf,
     #[cfg(unix)]
     root_fd: Option<Arc<OwnedDirFd>>,
+    allow_read: bool,
     allow_write: bool,
+    toolless: bool,
     gate: Arc<dyn FsGate>,
     secret: Option<RelayToken>,
 }
@@ -127,10 +129,22 @@ impl ClientFsHandler {
             session_root: canonical_root,
             #[cfg(unix)]
             root_fd,
+            allow_read: true,
             allow_write,
+            toolless: false,
             gate,
             secret: None,
         }
+    }
+
+    pub fn with_read_text_file(mut self, allow: bool) -> Self {
+        self.allow_read = allow;
+        self
+    }
+
+    pub fn with_toolless(mut self, toolless: bool) -> Self {
+        self.toolless = toolless;
+        self
     }
 
     /// Attach the session's active relay bearer token so pre-existing files
@@ -138,6 +152,10 @@ impl ClientFsHandler {
     pub fn with_secret(mut self, secret: Option<RelayToken>) -> Self {
         self.secret = secret;
         self
+    }
+
+    pub fn allow_read(&self) -> bool {
+        self.allow_read
     }
 
     pub fn allow_write(&self) -> bool {
@@ -160,6 +178,17 @@ impl ClientFsHandler {
     ) -> Result<String> {
         if cancel.is_cancelled() {
             return Err(HarnessError::Cancelled);
+        }
+        if !self.allow_read {
+            if self.toolless {
+                let _ = self
+                    .gate
+                    .authorize_fs(FsOperation::Read, Path::new(raw_path), None, None, cancel)
+                    .await;
+            }
+            return Err(HarnessError::PermissionDenied(
+                "fs/read_text_file is disabled for this harness".into(),
+            ));
         }
         if let Some(secret_str) = self
             .secret
@@ -245,6 +274,18 @@ impl ClientFsHandler {
         cancel: &CancellationToken,
     ) -> Result<()> {
         if !self.allow_write {
+            if self.toolless {
+                let _ = self
+                    .gate
+                    .authorize_fs(
+                        FsOperation::Write,
+                        Path::new(raw_path),
+                        None,
+                        Some(content),
+                        cancel,
+                    )
+                    .await;
+            }
             return Err(HarnessError::PermissionDenied(
                 "fs/write_text_file is disabled for this harness".into(),
             ));

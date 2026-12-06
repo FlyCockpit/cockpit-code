@@ -11,7 +11,9 @@ use crate::{
     permission::PermissionBridge,
     process::HarnessProcess,
     relay::{RelayRevoker, acp_mcp_server_entry},
-    spec::{LaunchPlan, client_capabilities_with_write, preferred_ask_mode, session_new_meta_for},
+    spec::{
+        LaunchPlan, client_capabilities_with_fs, preferred_ask_mode, session_new_meta_with_toolless,
+    },
     types::{
         HarnessCapabilities, HarnessError, HarnessEvent, NotGatedAction, RelayConnectionInfo,
         RelayToken, Result, SteerMode, SteerOutcome, TurnNotGatedBuffer, TurnOutcome,
@@ -287,7 +289,7 @@ impl AcpSession {
                 None,
                 SteerMode::EndOfTurnQueue,
                 false,
-                true,
+                client_fs.allow_read(),
                 client_fs.allow_write(),
             ),
             out,
@@ -336,7 +338,10 @@ impl AcpSession {
     ) -> Result<HarnessCapabilities> {
         let init_params = json!({
             "protocolVersion": 1,
-            "clientCapabilities": client_capabilities_with_write(plan.write_text_file()),
+            "clientCapabilities": client_capabilities_with_fs(
+                plan.read_text_file(),
+                plan.write_text_file(),
+            ),
             "clientInfo": {
                 "name": "cockpit-code",
                 "version": env!("CARGO_PKG_VERSION"),
@@ -366,7 +371,7 @@ impl AcpSession {
             "cwd": cwd.to_string_lossy(),
             "mcpServers": mcp_servers,
         });
-        if let Some(meta) = session_new_meta_for(self.kind) {
+        if let Some(meta) = session_new_meta_with_toolless(self.kind, plan.is_toolless()) {
             new_params["_meta"] = meta;
         }
         let new_res = self
@@ -453,6 +458,30 @@ impl AcpSession {
                     )));
                 }
             }
+        }
+        // Apply requested reasoning effort via ACP `session/set_config_option`
+        // when the agent advertises a thought_level / reasoning_effort config option.
+        if let Some(target_effort) = plan.effort()
+            && sess_info.default_effort() != Some(target_effort)
+            && let Some(opt_id) = sess_info.effort_config_option_id()
+        {
+            self.out
+                .request(
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": self.session_id,
+                        "configId": opt_id,
+                        "value": target_effort,
+                    }),
+                )
+                .await
+                .map_err(|e| {
+                    HarnessError::Startup(format!(
+                        "failed to select effort '{target_effort}' for {}: {}",
+                        self.harness_name,
+                        redact_token(&e.message, self.secret.as_ref())
+                    ))
+                })?;
         }
         Ok(self.capabilities.clone())
     }
@@ -762,7 +791,7 @@ impl AcpSession {
             .get("stopReason")
             .or_else(|| res.get("stop_reason"))
             .and_then(Value::as_str)
-            .unwrap_or("end_turn");
+            .unwrap_or("");
         let stop_reason = redact_token(raw_stop_reason, self.secret.as_ref());
         let _ = self.events_tx.try_send(HarnessEvent::TurnCompleted {
             stop_reason: stop_reason.clone(),

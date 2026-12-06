@@ -363,6 +363,11 @@ impl Picker {
             return self.mark_safety();
         }
         if let Some(m) = self.current() {
+            if self.heading.is_some() && m.is_harness {
+                self.message =
+                    Some("external harnesses cannot be selected in exclusive mode".into());
+                return Action::None;
+            }
             if !m.chat_capable {
                 self.message =
                     Some("media-output models are reachable only through generate".into());
@@ -935,7 +940,10 @@ impl Picker {
 
 /// A text model, as a safety model must be.
 fn safety_capable(m: &ModelInfo) -> bool {
-    m.chat_capable && m.input.iter().any(|i| i == "text") && m.output.iter().all(|o| o == "text")
+    !m.is_harness
+        && m.chat_capable
+        && m.input.iter().any(|i| i == "text")
+        && m.output.iter().all(|o| o == "text")
 }
 fn bench(m: &ModelInfo, key: &str) -> Option<f64> {
     m.benchmarks.iter().find(|(k, _)| k == key).map(|(_, v)| *v)
@@ -1004,6 +1012,7 @@ mod tests {
             provider_enabled: true,
             subagent_capable: true,
             chat_capable: true,
+            is_harness: false,
             subscription: false,
             context_unknown: false,
         }
@@ -1037,6 +1046,7 @@ mod tests {
         assert!(matches!(picker.handle_key(ctrl_d), Action::SetDefaultSafety(id) if id == "a/m"));
         let media = ModelInfo {
             chat_capable: false,
+            is_harness: false,
             ..model("a", "m")
         };
         let off = ModelInfo {

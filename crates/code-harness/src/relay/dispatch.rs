@@ -126,6 +126,10 @@ pub trait RelayBackend: Send + Sync {
     async fn queue_user_script(&self, scope: &RelayScope, arguments: Value) -> RelayToolResult;
 
     async fn manage_agents(&self, scope: &RelayScope, arguments: Value) -> RelayToolResult;
+
+    async fn manage_heartbeat(&self, _scope: &RelayScope, _arguments: Value) -> RelayToolResult {
+        RelayToolResult::err("heartbeat tool is not supported by this relay backend")
+    }
 }
 
 /// Dispatch one authenticated JSON-RPC 2.0 frame.
@@ -251,8 +255,8 @@ fn tool_definitions(scope: &RelayScope) -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["start", "list", "show", "status", "message", "steer", "stop"] },
-                    "harness": { "type": "string", "description": "Optional external harness: agy, claude, codex, grok, opencode." },
-                    "agent": { "type": "string", "description": "Native subagent role (build, plan, explore) or external harness name (agy, claude, codex, grok, opencode)." },
+                    "harness": { "type": "string", "description": "Optional external harness: agy, claude, codex, copilot, grok, opencode, or a custom harness name." },
+                    "agent": { "type": "string", "description": "Native subagent role (build, plan, explore) or external harness name (agy, claude, codex, copilot, grok, opencode, or custom)." },
                     "prompt": { "type": "string" },
                     "text": { "type": "string", "description": "Message text for message/steer actions." },
                     "title": { "type": "string" },
@@ -267,6 +271,25 @@ fn tool_definitions(scope: &RelayScope) -> Vec<Value> {
             }
         }));
     }
+
+    tools.push(json!({
+        "name": "heartbeat",
+        "description": "Schedule, list, or stop periodic/one-shot check-ins (`set`, `list`, `stop`) for this agent in cockpit-code. `set` requires `intervalSecs` (300..=86400) and `maxDurationSecs` (>= intervalSecs, <= 604800), with optional `count` (>= 1) and `label`.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["set", "list", "stop"] },
+                "id": { "type": "string", "description": "Heartbeat id (required for stop)." },
+                "status": { "type": "string", "enum": ["active", "all"], "description": "Filter for list; defaults to active." },
+                "intervalSecs": { "type": "integer", "minimum": 300, "maximum": 86400 },
+                "maxDurationSecs": { "type": "integer", "minimum": 300, "maximum": 604800 },
+                "count": { "type": "integer", "minimum": 1, "maximum": 1000 },
+                "label": { "type": "string" }
+            },
+            "required": ["action"],
+            "additionalProperties": false
+        }
+    }));
 
     tools
 }
@@ -316,6 +339,7 @@ async fn handle_tool_call(
             }
             backend.manage_agents(scope, args).await
         }
+        "heartbeat" => backend.manage_heartbeat(scope, args).await,
         other => RelayToolResult::err(format!("unknown relay tool '{other}'")),
     }
 }

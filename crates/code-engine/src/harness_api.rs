@@ -134,6 +134,7 @@ pub struct ExternalHarnessLaunchParams {
     pub harness: String,
     pub resolved_config: ResolvedHarnessConfig,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub session_id: String,
     pub agent_id: String,
     pub cwd: PathBuf,
@@ -142,6 +143,10 @@ pub struct ExternalHarnessLaunchParams {
     pub allow_user_queue: bool,
     pub allow_agents: bool,
     pub allow_client_fs: bool,
+    /// When `true`, launches an isolated tool-less auxiliary session:
+    /// no MCP relay, no client-fs capabilities, and fail-closed rejection of
+    /// every permission or filesystem request.
+    pub toolless: bool,
     pub enabled_harnesses: Vec<String>,
     pub config: ConfigStore,
     pub shared_mcp_servers: Vec<String>,
@@ -295,6 +300,15 @@ pub trait ExternalHarnessCallbacks: Send + Sync {
         cancel: &CancellationToken,
     ) -> Result<String, String>;
 
+    async fn manage_heartbeat(
+        &self,
+        _agent_id: &str,
+        _arguments: Value,
+        _cancel: &CancellationToken,
+    ) -> Result<String, String> {
+        Err("heartbeat tool is not configured for this harness session".into())
+    }
+
     async fn confirm_adapter_download(
         &self,
         agent_id: &str,
@@ -316,6 +330,14 @@ pub trait ExternalHarnessCallbacks: Send + Sync {
 #[async_trait]
 pub trait ExternalHarnessHandle: Send + Sync {
     fn harness_name(&self) -> &str;
+
+    fn model_name(&self) -> Option<&str> {
+        None
+    }
+
+    fn effort_name(&self) -> Option<&str> {
+        None
+    }
 
     fn kind(&self) -> Option<HarnessKind> {
         HarnessKind::parse(self.harness_name())
@@ -417,6 +439,9 @@ pub trait ExternalHarnessHost: Send + Sync {
 pub(crate) struct QueuedHarnessMessage {
     pub(crate) text: String,
     pub(crate) source_queue_item_id: Option<String>,
+    /// Optional `(heartbeat_id, goal_generation)` validated under the journal
+    /// lock immediately before starting a heartbeat check-in turn.
+    pub(crate) heartbeat_meta: Option<(String, u64)>,
 }
 
 struct TurnQueueState {
@@ -424,6 +449,7 @@ struct TurnQueueState {
     closed: bool,
     drain_after_turn: bool,
     turn_cancel: Option<CancellationToken>,
+    turn_heartbeat_epoch: Option<u64>,
     pending_interrupt: Option<QueuedHarnessMessage>,
     next_turn: std::collections::VecDeque<QueuedHarnessMessage>,
 }
@@ -502,6 +528,7 @@ impl ExternalHarnessEntry {
                 closed: false,
                 drain_after_turn: false,
                 turn_cancel: None,
+                turn_heartbeat_epoch: None,
                 pending_interrupt: None,
                 next_turn: std::collections::VecDeque::new(),
             }),
@@ -543,6 +570,15 @@ impl ExternalHarnessEntry {
     pub(crate) fn is_draining(&self) -> bool {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.drain_after_turn && !st.closed
+    }
+
+    pub(crate) fn has_pending_heartbeat(&self) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.next_turn.iter().any(|m| m.heartbeat_meta.is_some())
+            || st
+                .pending_interrupt
+                .as_ref()
+                .is_some_and(|m| m.heartbeat_meta.is_some())
     }
 
     /// Mark this entry to shut down as soon as its current turn completes (or
@@ -590,10 +626,13 @@ impl ExternalHarnessEntry {
         BatchAdmission::Claimed(first)
     }
 
-    /// Bind or clear the cancellation token for the single currently executing
-    /// `handle.prompt(...)` call. If an interrupt or close arrived before binding,
-    /// cancels the token immediately so no interrupt signal is missed.
-    pub(crate) fn set_active_turn_cancel(&self, cancel: Option<CancellationToken>) {
+    /// Bind or clear the per-turn cancellation token and goal heartbeat epoch
+    /// for relay tool calls executed during the active turn.
+    pub(crate) fn set_active_turn_context(
+        &self,
+        cancel: Option<CancellationToken>,
+        heartbeat_epoch: Option<u64>,
+    ) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref tok) = cancel
             && (st.closed || st.pending_interrupt.is_some())
@@ -601,6 +640,17 @@ impl ExternalHarnessEntry {
             tok.cancel();
         }
         st.turn_cancel = cancel;
+        st.turn_heartbeat_epoch = heartbeat_epoch;
+    }
+
+    /// Return the active turn's `(cancel, heartbeat_epoch)` for relay
+    /// `heartbeat` calls, or `None` if no turn is currently active.
+    pub(crate) fn active_turn_heartbeat_context(&self) -> Option<(CancellationToken, u64)> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.active || st.closed {
+            return None;
+        }
+        Some((st.turn_cancel.clone()?, st.turn_heartbeat_epoch?))
     }
 
     /// Install an interrupt replacement message if a turn runner is currently
@@ -706,11 +756,15 @@ impl ExternalHarnessEntry {
     }
 }
 
+/// An idle external harness handle paired with its agent ID for shutdown draining.
+pub(crate) type IdleHarnessEntry = (String, Arc<dyn ExternalHarnessHandle>);
+
 /// Encapsulated per-session registry of live external harness handles.
 #[derive(Default)]
 pub(crate) struct ExternalHarnessRegistry {
     entries: std::sync::Mutex<std::collections::HashMap<String, Arc<ExternalHarnessEntry>>>,
     relay_used: std::sync::atomic::AtomicBool,
+    auxiliary_notices: std::sync::Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl ExternalHarnessRegistry {
@@ -728,6 +782,13 @@ impl ExternalHarnessRegistry {
             .store(false, std::sync::atomic::Ordering::Release);
     }
 
+    pub(crate) fn mark_auxiliary_notice(&self, key: &str) -> bool {
+        self.auxiliary_notices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.to_owned())
+    }
+
     pub(crate) fn register_active(
         &self,
         id: String,
@@ -741,6 +802,7 @@ impl ExternalHarnessRegistry {
                 closed: false,
                 drain_after_turn: false,
                 turn_cancel: None,
+                turn_heartbeat_epoch: None,
                 pending_interrupt: None,
                 next_turn: std::collections::VecDeque::new(),
             }),
@@ -780,6 +842,24 @@ impl ExternalHarnessRegistry {
         })
     }
 
+    /// Atomically remove `id` ONLY if the slot still holds `expected` (`Arc::ptr_eq`),
+    /// preventing a stale mismatch/disable drain from removing a concurrently
+    /// registered newer handle.
+    pub(crate) fn take_if_entry(
+        &self,
+        id: &str,
+        expected: &Arc<ExternalHarnessEntry>,
+    ) -> Option<Arc<dyn ExternalHarnessHandle>> {
+        let mut map = self.entries.lock().unwrap();
+        if !map.get(id).is_some_and(|e| Arc::ptr_eq(e, expected)) {
+            return None;
+        }
+        map.remove(id).map(|e| {
+            let _ = e.close();
+            e.handle()
+        })
+    }
+
     pub(crate) fn has_any(&self) -> bool {
         !self.entries.lock().unwrap().is_empty()
     }
@@ -813,15 +893,11 @@ impl ExternalHarnessRegistry {
     /// Mark all live children for `harness_filter` (`None` = all harnesses) to
     /// drain after their current turn; idle children are removed immediately so
     /// the caller can shut them down asynchronously.
-    /// Returns `(idle_handles_to_shutdown, draining_agent_ids, fallback_agent_ids)`.
+    /// Returns `(idle_entries_to_shutdown, draining_agent_ids, fallback_agent_ids)`.
     pub(crate) fn mark_draining(
         &self,
         harness_filter: Option<&str>,
-    ) -> (
-        Vec<Arc<dyn ExternalHarnessHandle>>,
-        Vec<String>,
-        Vec<String>,
-    ) {
+    ) -> (Vec<IdleHarnessEntry>, Vec<String>, Vec<String>) {
         let filter_norm = harness_filter.map(|s| s.trim().to_ascii_lowercase());
         let mut map = self.entries.lock().unwrap();
         let mut idle_ids = Vec::new();
@@ -845,13 +921,13 @@ impl ExternalHarnessRegistry {
             }
         }
 
-        let mut idle_handles = Vec::with_capacity(idle_ids.len());
+        let mut idle_entries = Vec::with_capacity(idle_ids.len());
         for id in idle_ids {
             if let Some(entry) = map.remove(&id) {
-                idle_handles.push(entry.handle());
+                idle_entries.push((id, entry.handle()));
             }
         }
-        (idle_handles, draining_ids, fallback_ids)
+        (idle_entries, draining_ids, fallback_ids)
     }
 
     pub(crate) fn cancel_all(&self) {

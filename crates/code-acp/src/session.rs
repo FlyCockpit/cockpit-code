@@ -89,53 +89,8 @@ pub struct AcpSession {
     stop: tokio::sync::Notify,
 }
 
-pub const MODES: [(PermissionMode, &str, &str, &str); 4] = [
-    (
-        PermissionMode::Manual,
-        "manual",
-        "Manual",
-        "Ask before shell commands, scripts and outside-cwd access",
-    ),
-    (
-        PermissionMode::Auto,
-        "auto",
-        "Auto",
-        "The safety model approves; unsafe calls ask you",
-    ),
-    (
-        PermissionMode::Unattended,
-        "unattended",
-        "Unattended",
-        "The safety model decides; unsafe calls are rejected",
-    ),
-    (
-        PermissionMode::Yolo,
-        "yolo",
-        "Yolo",
-        "Run everything without asking",
-    ),
-];
-
-pub fn mode_id(mode: PermissionMode) -> &'static str {
-    MODES
-        .iter()
-        .find(|m| m.0 == mode)
-        .map(|m| m.1)
-        .unwrap_or("manual")
-}
-pub fn parse_mode(id: &str) -> Option<PermissionMode> {
-    MODES.iter().find(|m| m.1 == id).map(|m| m.0)
-}
-
-/// ACP stop reason for an engine `TurnEnd`.
-fn stop_reason(engine: &str) -> &'static str {
-    match engine {
-        "max_tokens" => "max_tokens",
-        "refusal" | "content_filter" => "refusal",
-        "cancelled" => "cancelled",
-        _ => "end_turn",
-    }
-}
+use crate::mapping::stop_reason;
+pub use crate::mapping::{MODES, mode_id, parse_mode};
 
 impl AcpSession {
     /// Wrap an opened session and start its event loop. `materialized` is
@@ -625,13 +580,43 @@ impl AcpSession {
             );
             out.push((id, label));
         }
+        if exclusive.is_none() {
+            let cfg = self.session.configuration();
+            for (id, harness, info) in self.session.harness_models() {
+                if cfg.provider(&harness).is_some() {
+                    continue;
+                }
+                let label = format!("{harness} (harness) · {}", info.name);
+                out.push((id, label));
+            }
+        }
         out
     }
 
+    fn safety_models(&self) -> Vec<(String, String)> {
+        let cfg = self.session.configuration();
+        match self.session.exclusive() {
+            Some(ex) => match ex.safety_model() {
+                Some(sm) => crate::mapping::native_safety_models(&cfg, Some(sm)),
+                None => Vec::new(),
+            },
+            None => crate::mapping::native_safety_models(&cfg, None),
+        }
+    }
+
     fn efforts(&self, model: Option<&str>) -> Vec<String> {
-        model
-            .and_then(|id| self.store.model(id))
-            .map(|(_, m)| m.reasoning.efforts.clone())
+        let Some(id) = model else {
+            return Vec::new();
+        };
+        let cfg = self.session.configuration();
+        if let Some((_, m)) = cfg.model(id) {
+            return m.reasoning.efforts.clone();
+        }
+        self.session
+            .harness_models()
+            .into_iter()
+            .find(|(hid, _, _)| hid == id)
+            .map(|(_, _, info)| info.efforts)
             .unwrap_or_default()
     }
 
@@ -742,8 +727,8 @@ impl AcpSession {
             ));
         }
         let safety = self.safety().unwrap_or_default();
-        let listed = models.iter().any(|(id, _)| *id == safety);
-        let unlisted = (!listed).then_some((
+        let safety_models = self.safety_models();
+        let unlisted = (!safety_models.iter().any(|(id, _)| *id == safety)).then_some((
             safety.as_str(),
             if safety.is_empty() {
                 "(none)"
@@ -751,13 +736,22 @@ impl AcpSession {
                 "(not available)"
             },
         ));
+        let safety_opts: Vec<Value> = unlisted
+            .into_iter()
+            .map(|(v, n)| json!({"value": v, "name": n}))
+            .chain(
+                safety_models
+                    .iter()
+                    .map(|(id, name)| json!({"value": id, "name": name})),
+            )
+            .collect();
         options.push(select(
             "safety_model",
             "Safety model",
             "Reviews tool calls in auto and unattended modes, for the whole tree",
             None,
             &safety,
-            model_options(unlisted),
+            safety_opts,
         ));
         Value::Array(options)
     }
@@ -785,14 +779,18 @@ impl AcpSession {
                 .map_err(|e| RpcError::params(e.message));
         }
         let materialized = self.state.lock().unwrap().materialized;
-        let known = |v: &str| self.models().iter().any(|(id, _)| id == v);
+        let known_model = |v: &str| self.models().iter().any(|(id, _)| id == v);
+        let known_safety = |v: &str| self.safety_models().iter().any(|(id, _)| id == v);
         match id {
             "mode" => {
                 let mode = parse_mode(value).ok_or_else(|| RpcError::params("unknown mode"))?;
                 return self.set_mode(mode);
             }
-            "model" | "safety_model" if !known(value) => {
+            "model" if !known_model(value) => {
                 return Err(RpcError::params(format!("unknown model {value}")));
+            }
+            "safety_model" if !known_safety(value) => {
+                return Err(RpcError::params(format!("unknown safety model {value}")));
             }
             "effort"
                 if value != "default"

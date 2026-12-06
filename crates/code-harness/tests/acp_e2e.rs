@@ -244,7 +244,7 @@ async fn acp_agy_disables_write_text_file_and_still_gets_http_mcp_relay() {
     );
     assert!(
         outcome.text().contains(
-            "relay=ok(oauth=404,sse=405,tools=4,script=script(child-agy):mcp.docs.ping());"
+            "relay=ok(oauth=404,sse=405,tools=5,script=script(child-agy):mcp.docs.ping());"
         ),
         "{}",
         outcome.text()

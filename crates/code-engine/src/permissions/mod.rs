@@ -33,6 +33,7 @@ use std::{
 };
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
+use user_run::attach_unread_user_messages;
 
 pub(crate) fn session_gate(
     control: Arc<Control>,
@@ -973,7 +974,25 @@ impl SessionGate {
     ) -> Result<(serde_json::Value, Stamp)> {
         let store = self.config.lock().unwrap().clone();
         let id = id.ok_or_else(|| anyhow::anyhow!("safety model unavailable"))?;
-        validate_model(&store, id)?;
+        let resolved_for_ledger = match self.harness_safety_fallback(&store, Some(id)) {
+            Some(Err(_)) => None,
+            Some(Ok(native_id)) => Some(native_id),
+            None if self.control.is_harness_model_id(id) => {
+                // Mid-review `/model` switch away from a harness: prefer any
+                // native safety model if now available, else still review via
+                // the selected harness without failing `validate_model`.
+                self.control.effective_native_safety_model_id(&store)
+            }
+            None => Some(id.to_owned()),
+        };
+        let Some(native_id) = resolved_for_ledger else {
+            self.control.refresh_ledger_levels();
+            let j = self.control.journal.lock().unwrap();
+            let mut ctx = self.review_context(op, &j)?;
+            attach_unread_user_messages(&mut ctx, &j);
+            return Ok((ctx, j.approval_stamp()));
+        };
+        validate_model(&store, &native_id)?;
         loop {
             // The reading first: what it read when the time ran out counts.
             tokio::select! {
@@ -1006,8 +1025,9 @@ impl SessionGate {
                     Some((text, "harness", Some(true)))
                 }
                 HistoryEvent::User { text, .. } => Some((text, "parent", Some(false))),
-                // What it sent another agent is no message to it.
-                HistoryEvent::Message { text, from, to } if to == agent => {
+                // What it sent another agent is no message to it; internal harness
+                // UI notices (`from == "harness"`) must not overwrite user context.
+                HistoryEvent::Message { text, from, to } if to == agent && from != "harness" => {
                     Some((text, from.as_str(), (from == "user").then_some(true)))
                 }
                 _ => None,
@@ -1100,6 +1120,15 @@ impl SessionGate {
     ) -> (Review, Stamp, Arc<Clock>) {
         let safety = || crate::exclusive::safety(&self.control.journal.lock().unwrap().settings);
         let mut id = safety();
+        {
+            let snapshot = self.config.lock().unwrap().clone();
+            if let Some(fallback) = self.harness_safety_fallback(&snapshot, id.as_deref()) {
+                match fallback {
+                    Ok(native_id) => id = Some(native_id),
+                    Err((h, m)) => id = Some(format!("{h}/{m}")),
+                }
+            }
+        }
         let started = std::time::Instant::now();
         let review =
             |id: &Option<String>, phase: &str, verdict: Option<String>, reason: Option<String>| {
@@ -1121,7 +1150,12 @@ impl SessionGate {
         let clock = self.review_clock();
         while let Some(missing) = id.clone() {
             let snapshot = self.config.lock().unwrap().clone();
-            if validate_model(&snapshot, &missing).is_ok() {
+            if validate_model(&snapshot, &missing).is_ok()
+                || matches!(
+                    self.harness_safety_fallback(&snapshot, Some(&missing)),
+                    Some(Err(_))
+                )
+            {
                 break;
             }
             if crate::discovery::pending_model(&snapshot, &missing) {
@@ -1213,7 +1247,28 @@ impl SessionGate {
         started: &(dyn Fn() + Sync),
     ) -> Result<SafetyVerdict> {
         let snapshot = self.config.lock().unwrap().clone();
-        let model = safety_model(&snapshot, id)?;
+        let (toolless_harness, resolved_native_id) = match self
+            .harness_safety_fallback(&snapshot, id)
+        {
+            Some(Err(pair)) => (Some(pair), None),
+            Some(Ok(native_id)) => (None, Some(native_id)),
+            None if id.is_some_and(|m| self.control.is_harness_model_id(m)) => {
+                if let Some(native_id) = self.control.effective_native_safety_model_id(&snapshot) {
+                    (None, Some(native_id))
+                } else if let Some(pair) = id.and_then(|m| self.control.parse_harness_model_id(m)) {
+                    (Some(pair), None)
+                } else {
+                    (None, None)
+                }
+            }
+            None => (None, None),
+        };
+        let model = if toolless_harness.is_none() {
+            let eff_id = resolved_native_id.as_deref().or(id);
+            Some(safety_model(&snapshot, eff_id)?)
+        } else {
+            None
+        };
         let safety_only = self
             .final_checks
             .lock()
@@ -1260,25 +1315,57 @@ impl SessionGate {
             ));
         }
         let stop = cancel.child_token();
-        let check = crate::reviewer::check(
-            &self.libraries,
-            &self.control,
-            &model,
-            &op.cwd,
-            &system,
-            context,
-            &op.agent_id,
-            safety_only,
-            clock,
-            started,
-            &stop,
-        );
-        let verdict = bounded(check, cancel, &stop, clock).await??;
+        let verdict = if let Some((harness_name, harness_model)) = toolless_harness {
+            started();
+            let verdicts_schema = if safety_only {
+                "\"safe\"|\"unsafe\""
+            } else {
+                "\"safe\"|\"unsafe\"|\"improve\""
+            };
+            let one_time_field = if once {
+                ", \"oneTime\": [\"<id_from_approvalLedger.oneTimePermissions>\", ...] (use [] if none consumed)"
+            } else {
+                ""
+            };
+            let user_prompt = format!(
+                "Evaluate the following action context JSON and respond with ONLY a single standalone JSON object (no surrounding prose) containing {{\"verdict\": {verdicts_schema}, \"reason\": \"...\", \"hint\": \"...\"{one_time_field}}}. Enforce every restriction, prohibition, or grant in both `approvalLedger` and `unreadUserMessages` (if `unreadUserMessagesTruncated` is true, earlier user restrictions were omitted, so be conservative and mark risky actions `unsafe`).\n\n{}",
+                serde_json::to_string_pretty(&context)?
+            );
+            let check = self.control.run_toolless_harness_prompt(
+                &harness_name,
+                &harness_model,
+                "safety review",
+                &system,
+                &user_prompt,
+                &stop,
+            );
+            let reply = bounded(check, cancel, &stop, clock).await??;
+            crate::tree::harness_aux::extract_json_object(&reply)?
+        } else {
+            let model = model.expect("native safety model checked above");
+            let check = crate::reviewer::check(
+                &self.libraries,
+                &self.control,
+                &model,
+                &op.cwd,
+                &system,
+                context,
+                &op.agent_id,
+                safety_only,
+                clock,
+                started,
+                &stop,
+            );
+            bounded(check, cancel, &stop, clock).await??
+        };
         let verdict: SafetyVerdict = serde_json::from_value(verdict)
             .ok()
             .filter(|v: &SafetyVerdict| {
-                // Only a verdict that allows must say what it rests on.
-                !once || v.one_time.is_some() || matches!(v.verdict, Verdict::Unsafe)
+                // Enforce `safety_only` in code (not only via prompting) so a
+                // tool-less fallback cannot smuggle `improve` into a final check.
+                (!safety_only || !matches!(v.verdict, Verdict::Improve))
+                    // Only a verdict that allows must say what it rests on.
+                    && (!once || v.one_time.is_some() || matches!(v.verdict, Verdict::Unsafe))
             })
             .ok_or_else(|| anyhow::anyhow!("reviewer returned invalid verdict"))?;
         let approval_id = uuid::Uuid::new_v4().to_string();

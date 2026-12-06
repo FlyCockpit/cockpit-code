@@ -94,3 +94,14 @@ At session startup, Cockpit Code loads cached probe records from `CACHE/harnesse
 - `codex` is probed via `codex app-server --stdio` `initialize` + `model/list`.
 - Sending the first message waits up to ~5 seconds ONLY if the session needs a harness (main model is a harness or harness subagents are enabled); after ~5 seconds it proceeds with what is known/cached and updates `/model` and tool descriptions as probes finish.
 - Run `/harnesses refresh` or `cockpit-code harnesses probe --refresh` to force a fresh check.
+
+## Using an external harness as the main agent
+
+Select any enabled harness model (`<harness>/<model>`, e.g. `agy/gemini-4-neon-high`, `claude/claude-opus-4-6`, `codex/gpt-6.2-sol`) via `/model`, `--model <harness>/<model>`, or `defaultModel` in `config.json`:
+
+- The harness becomes the root agent of the session over ACP v1 (or Codex `app-server`).
+- Cockpit-native tools (`script`, `agents`, `heartbeat`, shared MCP servers, and in interactive frontends `terminal` and `user_script`) are exposed to it over the loopback MCP relay (`cockpit-code-mcp`, or `cockpit-code mcp` CLI for non-ACP harnesses). `terminal` and `user_script` follow all `code-uscript` availability rules and are never offered in headless `-p` or ACP server mode.
+- Permission requests route through Cockpit Code's permission gate under each harness's strictest ask setting; any action that bypasses the gate is recorded and shown as `[not gated]`.
+- User messages sent while an external-harness main agent is running do not steer mid-turn: they are queued and delivered as the next turn with a UI note (`queued: <harness> cannot take input mid-turn`), while `Interrupt` cancels the active turn and sends the replacement next.
+- Transcript events, `[not gated]` records, and usage from the harness are journaled and restored on `--resume`.
+- Auxiliary work (safety reviewer, `/compact` summaries, and native `build`/`plan`/`explore` subagents) uses a configured Cockpit Code model when available; if you have only external harnesses configured, Cockpit Code runs it in a separate tool-less session of the same harness (no MCP relay, no filesystem capabilities, fail-closed gate) and shows a UI note.

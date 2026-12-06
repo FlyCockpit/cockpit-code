@@ -299,11 +299,36 @@ impl HarnessLauncher {
         fs_gate: Arc<dyn FsGate>,
         events_tx: mpsc::Sender<HarnessEvent>,
     ) -> Result<HarnessSession> {
-        let effective_plan = if let Some(m) = request.model() {
-            plan.clone().with_model(Some(m.to_owned()))
-        } else {
-            plan.clone()
-        };
+        let mut effective_plan = plan.clone();
+        if let Some(m) = request.model() {
+            effective_plan = effective_plan.with_model(Some(m.to_owned()));
+        }
+        if let Some(e) = request.effort() {
+            effective_plan = effective_plan.with_effort(Some(e.to_owned()));
+        }
+        if request.is_toolless() {
+            if !crate::spec::supports_toolless_isolation(effective_plan.kind()) {
+                return Err(HarnessError::PermissionDenied(format!(
+                    "harness '{}' does not support verified tool-less auxiliary isolation; configure a native cockpit auxiliary model",
+                    effective_plan.name()
+                )));
+            }
+            effective_plan = effective_plan
+                .with_toolless(true)
+                .with_read_text_file(false)
+                .with_write_text_file(false);
+            if effective_plan.kind() == Some(HarnessKind::Opencode) {
+                effective_plan = effective_plan.with_env(
+                    "OPENCODE_CONFIG_CONTENT",
+                    crate::spec::OPENCODE_DENY_ALL_CONFIG,
+                );
+            } else if effective_plan.kind() == Some(HarnessKind::Agy) {
+                effective_plan = effective_plan.with_extra_args([
+                    "--sandbox".into(),
+                    "--include-default-customizations=false".into(),
+                ]);
+            }
+        }
         let bridge = Arc::new(PermissionBridge::new(gate));
         let relay_info = relay_lease
             .as_ref()
@@ -320,6 +345,8 @@ impl HarnessLauncher {
                         effective_plan.write_text_file(),
                         fs_gate,
                     )
+                    .with_read_text_file(effective_plan.read_text_file())
+                    .with_toolless(effective_plan.is_toolless())
                     .with_secret(relay_info.map(|r| r.token().clone())),
                 );
                 // `agy` does not consume ACP `mcpServers`; provide the loopback

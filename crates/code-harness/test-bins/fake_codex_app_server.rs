@@ -318,6 +318,42 @@ fn main() {
                         }
                     }
 
+                    if text.contains("MCP_HEARTBEAT") {
+                        let target = relay_arc
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .map(|t| (t.url.clone(), t.auth.clone()));
+                        if let Some((url, auth)) = target {
+                            let res = http_post_json(
+                                &url,
+                                &auth,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 2,
+                                    "method": "tools/call",
+                                    "params": {
+                                        "name": "heartbeat",
+                                        "arguments": {
+                                            "action": "set",
+                                            "intervalSecs": 300,
+                                            "maxDurationSecs": 3600,
+                                            "count": 1,
+                                            "label": "codex-root-hb"
+                                        }
+                                    }
+                                }),
+                            );
+                            let txt = res
+                                .pointer("/result/content/0/text")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            out_text.push_str(&format!("hb={txt};"));
+                        } else {
+                            out_text.push_str("hb=missing;");
+                        }
+                    }
+
                     if text.contains("STEER_WAIT") {
                         // Pad past StreamFilter's rolling secret-redaction hold-back tail so
                         // clients observe the readiness marker immediately mid-turn.

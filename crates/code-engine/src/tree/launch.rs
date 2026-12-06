@@ -74,21 +74,22 @@ pub(super) async fn start_child(
     {
         return Err(EngineError::bad("task model is locked by exclusive mode"));
     }
-    let model_id = match args.get("model") {
+    let parent_model = settings
+        .exclusive
+        .as_ref()
+        .map(|ex| ex.model.clone())
+        .or(settings.model.clone())
+        .or_else(|| state.store.config().default_model.clone());
+    let from_harness_parent = parent_model
+        .as_deref()
+        .is_some_and(|m| state.control.is_harness_model_id(m));
+    let mut model_id = match args.get("model") {
         Some(Value::String(id)) => id.clone(),
-        None => settings
-            .exclusive
-            .as_ref()
-            .map(|ex| ex.model.clone())
-            .or(settings.model.clone())
-            .as_ref()
-            .cloned()
-            .or_else(|| state.store.config().default_model.clone())
-            .ok_or_else(|| {
-                EngineError::bad(
-                    "parent has no current model; pass an explicit subagent-eligible model",
-                )
-            })?,
+        None => parent_model.ok_or_else(|| {
+            EngineError::bad(
+                "parent has no current model; pass an explicit subagent-eligible model",
+            )
+        })?,
         _ => return Err(EngineError::bad("model must be a provider/model string")),
     };
     let prompt = field(args, "prompt")?.to_owned();
@@ -110,12 +111,6 @@ pub(super) async fn start_child(
         layer.validate()?;
         policy.push(layer);
     }
-    if !crate::subtree::permits(&policy, &model_id) {
-        return Err(EngineError::bad(format!(
-            "model {model_id} is disallowed by subtree policy; allowed models: {}",
-            allowed_models(state, &policy).join(", ")
-        )));
-    }
     let max_descendants = match args.get("maxDescendants") {
         Some(value) => {
             let cap = value
@@ -130,6 +125,165 @@ pub(super) async fn start_child(
         return Err(EngineError::bad("context must be fresh or fork"));
     }
     let background = args["background"] == true;
+    let ready_store = code_config::ConfigStore::load(state.store.directories())
+        .map_err(|e| EngineError::bad(e.to_string()))?;
+    let snapshot = &ready_store;
+    // When an external harness parent starts a native subagent (`build`/`plan`/`explore`)
+    // without passing an explicit native model: prefer a configured native cockpit model
+    // permitted by `policy`; if the user has ONLY external harnesses, run through a separate
+    // tool-less session of the same harness with full capacity/scope/tree registration.
+    let mut toolless_fallback: Option<(String, String)> = None;
+    if inherited_model && state.control.is_harness_model_id(&model_id) {
+        if let Some(native_id) = state.control.pick_native_auxiliary_model_with_policy(
+            snapshot,
+            &settings,
+            true,
+            Some(&policy),
+        ) {
+            model_id = native_id;
+        } else if let Some(pair) = state.control.parse_harness_model_id(&model_id) {
+            toolless_fallback = Some(pair);
+        }
+    }
+    if !crate::subtree::permits(&policy, &model_id) {
+        return Err(EngineError::bad(format!(
+            "model {model_id} is disallowed by subtree policy; allowed models: {}",
+            allowed_models(state, &policy).join(", ")
+        )));
+    }
+    if toolless_fallback.is_some() {
+        state.control.validate_harness_model_selection(&model_id)?;
+        let has_unsupported_contract = [
+            "acceptance",
+            "findings",
+            "rejection",
+            "nonGoals",
+            "assumedScope",
+        ]
+        .iter()
+        .any(|k| !args[k].is_null())
+            || args["review"].as_bool().unwrap_or(false)
+            || (!args["review"].is_null() && !args["review"].is_boolean());
+        if has_unsupported_contract {
+            return Err(EngineError::bad(
+                "tool-less harness subagent fallback does not support structured goal contracts or completion review; configure a native cockpit model for contract-checked subagents",
+            ));
+        }
+        let id = format!("{role}-{}", Uuid::new_v4());
+        let agent = AgentRecord {
+            agent_id: id.clone(),
+            parent_id: Some(state.agent_id.clone()),
+            agent: role.into(),
+            model: Some(model_id.clone()),
+            status: "running".into(),
+            created_at: sessions::now(),
+            stable_prompt: stable_prompt.into(),
+        };
+        let execution = AgentExecution {
+            title,
+            spawning_context: state
+                .control
+                .journal
+                .lock()
+                .unwrap()
+                .contexts
+                .get(&state.agent_id)
+                .copied(),
+            max_descendants,
+            model_policy: policy,
+            launch_id: Uuid::new_v4().to_string(),
+            original_task: prompt.clone(),
+            agent_id: id.clone(),
+            cwd: cwd.clone(),
+            remaining_depth: child_remaining,
+            task: prompt.clone(),
+            background,
+            reasoning_effort: None,
+        };
+        let run = {
+            let mut j = state.control.journal.lock().unwrap();
+            if cancel.is_cancelled() {
+                return Err(EngineError::cancelled());
+            }
+            check_capacity(&j, &state.agent_id, snapshot)?;
+            let scope = crate::scopes::task_scope(&j, &state.agent_id, &id, &cwd, args)?;
+            // Create and publish `AgentRun` atomically inside the admission journal lock so
+            // a concurrent `stop_subtree` can never see the child without its runtime handle.
+            let run = AgentRun::new(state.agent_id.clone(), cancel);
+            j.register(agent.clone())?;
+            let append_res: Result<(EventEnvelope, EventEnvelope), EngineError> = (|| {
+                let env1 = j.append(
+                    &id,
+                    HistoryEvent::AgentStarted {
+                        agent: agent.clone(),
+                        execution: execution.clone(),
+                        task_call_id: Some(task_call_id.into()),
+                    },
+                )?;
+                let env2 = j.append(&id, HistoryEvent::AgentScope { scope })?;
+                Ok((env1, env2))
+            })();
+            let (env1, env2) = match append_res {
+                Ok(envs) => envs,
+                Err(err) => {
+                    let mut failed = agent.clone();
+                    failed.status = "failed".into();
+                    let _ = j.update_agent(failed);
+                    return Err(err);
+                }
+            };
+            state
+                .control
+                .runtime
+                .agents
+                .lock()
+                .unwrap()
+                .insert(id.clone(), Arc::clone(&run));
+            drop(j);
+            state
+                .control
+                .emit(EngineEvent::Committed { envelope: env1 });
+            state
+                .control
+                .emit(EngineEvent::Committed { envelope: env2 });
+            run
+        };
+        let mut reservation = AgentReservation {
+            control: &state.control,
+            id: id.clone(),
+            armed: true,
+            restore_status: None,
+            run: Some(Arc::clone(&run)),
+        };
+        state.control.emit(EngineEvent::AgentStarted {
+            agent: agent.clone(),
+            execution: execution.clone(),
+            breadcrumb: state.control.breadcrumb(&id),
+            task_call_id: Some(task_call_id.into()),
+        });
+        let full_prompt = if context == "fork" {
+            format_toolless_fork_context(&state.history(), &prompt)
+        } else {
+            prompt
+        };
+        reservation.armed = false;
+        return launch_child(
+            state,
+            ChildLaunch {
+                input: ChildInput::Task,
+                run: Some(run),
+                prompt: full_prompt,
+                agent,
+                execution,
+                checkpoint: None,
+                store: snapshot.clone(),
+                idle_seconds: None,
+                context_decision: None,
+            },
+            cancel,
+        )
+        .await;
+    }
     state.control.await_model(&model_id, cancel).await?;
     let ready_store = code_config::ConfigStore::load(state.store.directories())
         .map_err(|e| EngineError::bad(e.to_string()))?;
@@ -153,6 +307,7 @@ pub(super) async fn start_child(
     }
     let effort = match args.get("reasoningEffort") {
         Some(Value::String(effort)) => Some(effort.clone()),
+        None if from_harness_parent => None,
         None => state.model()?.effort.clone(),
         _ => return Err(EngineError::bad("reasoningEffort must be a string")),
     };
@@ -412,6 +567,35 @@ pub(super) async fn continue_child(
     }
     let id = field(args, "continue")?;
     let prompt = field(args, "prompt")?.to_owned();
+    if !from_mail {
+        let is_toolless_child = state
+            .control
+            .journal
+            .lock()
+            .unwrap()
+            .agents
+            .get(id)
+            .and_then(|a| a.model.as_deref())
+            .is_some_and(|m| state.control.parse_harness_model_id(m).is_some());
+        if is_toolless_child {
+            let has_unsupported_contract = [
+                "acceptance",
+                "findings",
+                "rejection",
+                "nonGoals",
+                "assumedScope",
+            ]
+            .iter()
+            .any(|k| !args[k].is_null())
+                || args["review"].as_bool().unwrap_or(false)
+                || (!args["review"].is_null() && !args["review"].is_boolean());
+            if has_unsupported_contract {
+                return Err(EngineError::bad(
+                    "tool-less harness subagent fallback does not support structured goal contracts or completion review; configure a native cockpit model for contract-checked subagents",
+                ));
+            }
+        }
+    }
     let store = code_config::ConfigStore::load(state.store.directories())
         .map_err(|e| EngineError::bad(e.to_string()))?;
     let mut contract = state.control.contract(id);
@@ -750,6 +934,167 @@ fn seed_cold_context(
     }
     Ok(())
 }
+fn clip_toolless_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
+}
+
+fn format_toolless_fork_context(history: &[HistoryEvent], prompt: &str) -> String {
+    const MAX_FORK_ENTRY_BYTES: usize = 3072;
+    const MAX_FORK_TOTAL_BYTES: usize = 24 * 1024;
+    let mut fork_lines = Vec::new();
+    let mut total_bytes = 0usize;
+    for ev in history.iter().rev() {
+        let line = match ev {
+            HistoryEvent::Compaction { summary } if !summary.trim().is_empty() => Some(format!(
+                "Compacted summary: {}",
+                clip_toolless_utf8(summary, MAX_FORK_ENTRY_BYTES * 2)
+            )),
+            HistoryEvent::User { text, .. } if !text.trim().is_empty() => Some(format!(
+                "User: {}",
+                clip_toolless_utf8(text, MAX_FORK_ENTRY_BYTES)
+            )),
+            HistoryEvent::Assistant {
+                text,
+                native_reason,
+                ..
+            } if native_reason != "notice" && !text.trim().is_empty() => Some(format!(
+                "Assistant: {}",
+                clip_toolless_utf8(text, MAX_FORK_ENTRY_BYTES)
+            )),
+            HistoryEvent::AgentReport { report, .. } if !report.trim().is_empty() => Some(format!(
+                "Subagent report: {}",
+                clip_toolless_utf8(report, MAX_FORK_ENTRY_BYTES)
+            )),
+            _ => None,
+        };
+        if let Some(entry) = line {
+            if total_bytes + entry.len() > MAX_FORK_TOTAL_BYTES && !fork_lines.is_empty() {
+                break;
+            }
+            total_bytes += entry.len() + 2;
+            fork_lines.push(entry);
+            if fork_lines.len() >= 12 {
+                break;
+            }
+        }
+    }
+    fork_lines.reverse();
+    if fork_lines.is_empty() {
+        prompt.to_owned()
+    } else {
+        format!(
+            "[Forked parent context]\n{}\n[End forked context]\n\n{prompt}",
+            fork_lines.join("\n\n")
+        )
+    }
+}
+
+fn build_toolless_child_prompt(history: &[HistoryEvent]) -> String {
+    const MAX_ENTRY_BYTES: usize = 3072;
+    const MAX_PRIOR_BYTES: usize = 24 * 1024;
+    let split = history
+        .iter()
+        .rposition(|e| {
+            matches!(e, HistoryEvent::Compaction { .. })
+                || matches!(
+                    e,
+                    HistoryEvent::Assistant { native_reason, .. } if native_reason != "notice"
+                )
+        })
+        .map_or(0, |i| i + 1);
+    let prior = &history[..split];
+    let current = &history[split..];
+
+    let mut current_parts = Vec::new();
+    for ev in current {
+        match ev {
+            HistoryEvent::User { text, .. } if !text.trim().is_empty() => {
+                current_parts.push(text.clone());
+            }
+            HistoryEvent::SystemReminder { text } if !text.trim().is_empty() => {
+                current_parts.push(text.clone());
+            }
+            _ => {}
+        }
+    }
+    let current_text = if current_parts.is_empty() {
+        "Continue.".to_owned()
+    } else {
+        current_parts.join("\n\n")
+    };
+
+    if prior.is_empty() {
+        return current_text;
+    }
+
+    let compaction_idx = prior
+        .iter()
+        .rposition(|e| matches!(e, HistoryEvent::Compaction { .. }));
+    let mut compaction_section: Option<String> = None;
+    let recent_start = match compaction_idx {
+        Some(idx) => {
+            if let HistoryEvent::Compaction { summary } = &prior[idx] {
+                compaction_section = Some(format!("Compacted summary:\n{summary}"));
+            }
+            idx + 1
+        }
+        None => 0,
+    };
+    let mut recent = Vec::new();
+    for ev in &prior[recent_start..] {
+        match ev {
+            HistoryEvent::User { text, .. } if !text.trim().is_empty() => {
+                recent.push(format!(
+                    "User: {}",
+                    clip_toolless_utf8(text, MAX_ENTRY_BYTES)
+                ));
+            }
+            HistoryEvent::Assistant {
+                text,
+                native_reason,
+                ..
+            } if native_reason != "notice" && !text.trim().is_empty() => {
+                recent.push(format!(
+                    "Assistant: {}",
+                    clip_toolless_utf8(text, MAX_ENTRY_BYTES)
+                ));
+            }
+            HistoryEvent::SystemReminder { text } if !text.trim().is_empty() => {
+                recent.push(clip_toolless_utf8(text, MAX_ENTRY_BYTES));
+            }
+            _ => {}
+        }
+    }
+    let mut kept = Vec::new();
+    let mut total = 0usize;
+    for entry in recent.into_iter().rev() {
+        if total + entry.len() > MAX_PRIOR_BYTES && !kept.is_empty() {
+            break;
+        }
+        total += entry.len() + 2;
+        kept.push(entry);
+    }
+    kept.reverse();
+    if let Some(summary) = compaction_section {
+        kept.insert(0, summary);
+    }
+    if kept.is_empty() {
+        current_text
+    } else {
+        format!(
+            "[Prior subagent history]\n{}\n[End prior history]\n\n{current_text}",
+            kept.join("\n\n")
+        )
+    }
+}
+
 enum ChildInput {
     Task,
     Mail(String),
@@ -873,6 +1218,275 @@ async fn launch_child(
         model_cache: Arc::default(),
         heartbeat_epoch: control.heartbeat_epoch(),
     };
+    // Route harness-backed tool-less native subagent fallback (both initial
+    // starts and follow-up continuations / mail wakeups) through the same tracked
+    // child lifecycle without invoking native `build_model`.
+    if let Some((harness_name, harness_model)) = child_state
+        .model_override
+        .as_deref()
+        .and_then(|m| state.control.parse_harness_model_id(m))
+    {
+        let full_id = format!("{harness_name}/{harness_model}");
+        state.control.validate_harness_model_selection(&full_id)?;
+        if token.is_cancelled() {
+            return Err(EngineError::cancelled());
+        }
+        let job = if background && !mail {
+            Some(state.control.start_job(
+                &state.agent_id,
+                "task",
+                prompt.clone(),
+                Some(id.clone()),
+                token.clone(),
+                barrier.clone(),
+            )?)
+        } else {
+            None
+        };
+        let finished = CancellationToken::new();
+        if !mail {
+            state.tools.launched_run(finished.clone());
+        }
+        state
+            .control
+            .runtime
+            .agents
+            .lock()
+            .unwrap()
+            .entry(id.clone())
+            .or_insert_with(|| child.clone());
+        let job_id = job.as_ref().map(|j| j.id.clone());
+        child_state.job_id = job_id.clone();
+        control
+            .journal
+            .lock()
+            .unwrap()
+            .activities
+            .insert(id.clone(), (Uuid::new_v4().to_string(), None));
+
+        let result_context = context_decision.clone();
+        let run_handle = child.clone();
+        let run_id = id.clone();
+        let role_label = format!("native subagent '{}'", agent.agent);
+        let stable_prompt = agent.stable_prompt.clone();
+        let task = tokio::spawn(async move {
+            let delivery = if mail {
+                child_state.deliver_mail(&token)
+            } else {
+                Ok(true)
+            };
+            if let ChildInput::Mail(previous_status) = &input
+                && !matches!(delivery, Ok(true))
+                && !token.is_cancelled()
+            {
+                // Empty input and failed delivery preserve the previous report; a
+                // delivery failure is permanent until an explicit user action.
+                if let Err(error) = &delivery {
+                    control.refuse_mail(&run_id, error);
+                }
+                let status = control
+                    .finish_agent_status(&run_id, previous_status, &token)
+                    .unwrap_or_else(|_| previous_status.clone());
+                if status != "killed" {
+                    control.journal.lock().unwrap().activities.remove(&run_id);
+                    *run_handle.result.lock().unwrap() =
+                        Some(Ok(json!({"agentId": run_id, "status": status})));
+                    finished.cancel();
+                    control.resume_for_mail(None);
+                    run_handle.done.notify_waiters();
+                    control.changed.notify_waiters();
+                    return;
+                }
+            }
+            let mut result: Result<String, EngineError> = match delivery {
+                Ok(_) if token.is_cancelled() => Err(EngineError::cancelled()),
+                Ok(_) => Ok(String::new()),
+                Err(e) => Err(e),
+            };
+            if result.is_ok() && !mail && !prompt.trim().is_empty() {
+                result = control
+                    .commit(
+                        &run_id,
+                        HistoryEvent::User {
+                            text: prompt.clone(),
+                            attachments: vec![],
+                        },
+                    )
+                    .map(|_| String::new());
+            }
+            if result.is_ok() {
+                result = if mail {
+                    child_state.drain_mailbox().map(|()| String::new())
+                } else {
+                    child_state
+                        .deliver_queue(true)
+                        .and_then(|_| child_state.drain_mailbox())
+                        .map(|()| String::new())
+                };
+            }
+            let mut final_reply = String::new();
+            while result.is_ok() && !token.is_cancelled() {
+                let turn_prompt = build_toolless_child_prompt(&child_state.history());
+                match control
+                    .run_toolless_harness_prompt(
+                        &harness_name,
+                        &harness_model,
+                        &role_label,
+                        &stable_prompt,
+                        &turn_prompt,
+                        &token,
+                    )
+                    .await
+                {
+                    Ok(reply) => {
+                        final_reply = reply.clone();
+                        if let Err(e) = control.commit(
+                            &run_id,
+                            HistoryEvent::Assistant {
+                                text: reply,
+                                reasoning: vec![],
+                                tool_calls: vec![],
+                                replay: None,
+                                status: CompletionStatus::EndTurn,
+                                native_reason: "end_turn".into(),
+                            },
+                        ) {
+                            result = Err(e);
+                            break;
+                        }
+                        // Consume any follow-up queue or mailbox messages that arrived
+                        // while the auxiliary run was executing; propagate commit/drain errors.
+                        if let Err(e) = child_state
+                            .deliver_queue(true)
+                            .and_then(|_| child_state.drain_mailbox())
+                        {
+                            result = Err(e);
+                            break;
+                        }
+                        let has_more = {
+                            let h = child_state.history();
+                            let last_asst = h
+                                .iter()
+                                .rposition(|e| matches!(e, HistoryEvent::Assistant { .. }))
+                                .map_or(0, |i| i + 1);
+                            h[last_asst..].iter().any(|e| {
+                                matches!(
+                                    e,
+                                    HistoryEvent::User { .. } | HistoryEvent::SystemReminder { .. }
+                                )
+                            })
+                        };
+                        if !has_more {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                }
+            }
+            if result.is_ok() && !token.is_cancelled() && final_reply.trim().is_empty() {
+                result = Err(EngineError::bad("Child returned an empty final report"));
+            }
+            let status = if token.is_cancelled() {
+                "killed"
+            } else if result.is_ok() {
+                "done"
+            } else {
+                "failed"
+            };
+            let status = control
+                .finish_agent_status(&run_id, status, &token)
+                .unwrap_or_else(|_| status.into());
+            let report = match &result {
+                Ok(_) => final_reply,
+                Err(e) => {
+                    let _ = control.commit(&run_id, HistoryEvent::TurnError { error: e.clone() });
+                    format!("Error: {e}")
+                }
+            };
+            let transcript = String::new();
+            let _ = control.commit(
+                &run_id,
+                HistoryEvent::AgentReport {
+                    report: report.clone(),
+                    transcript: transcript.clone(),
+                },
+            );
+            control.journal.lock().unwrap().activities.remove(&run_id);
+            control.emit(EngineEvent::AgentFinished {
+                agent_id: run_id.clone(),
+                status: status.clone(),
+                report: report.clone(),
+                transcript: transcript.clone(),
+                breadcrumb: control.breadcrumb(&run_id),
+            });
+            if let Some(job) = job {
+                let _ = job.append(report.as_bytes());
+                let _ =
+                    control.finish_job(&job.id, &status, report.clone(), Some(transcript.clone()));
+            }
+            let detached = {
+                let mut res = run_handle.result.lock().unwrap();
+                *res = Some(Ok(json!({
+                    "agentId": run_id,
+                    "status": status,
+                    "report": report,
+                    "transcript": transcript,
+                    "idleSeconds": idle_seconds,
+                    "context": result_context.as_ref().map(|c| &c.0),
+                    "contextReason": result_context.as_ref().map(|c| &c.1),
+                })));
+                finished.cancel();
+                run_handle.detached_for_question.load(Ordering::Acquire)
+            };
+            if !matches!(status.as_str(), "done" | "failed") {
+                control.fallback_pending_user_queue_deliveries(&run_id);
+            }
+            control.resume_for_mail(None);
+            if detached {
+                let _ = control.message(
+                    &run_id,
+                    &run_handle.parent,
+                    format!("Child {run_id} {status}: {report}"),
+                );
+            }
+            run_handle.done.notify_waiters();
+            control.changed.notify_waiters();
+        });
+        *child.task.lock().await = Some(task);
+        child.done.notify_waiters();
+        reservation.armed = false;
+        if mail {
+            return Ok(String::new());
+        }
+        if let Some(job_id) = job_id {
+            return Ok(json!({
+                "agentId": id,
+                "jobId": job_id,
+                "status": "running",
+                "idleSeconds": idle_seconds,
+                "context": context_decision.as_ref().map(|c| &c.0),
+                "contextReason": context_decision.as_ref().map(|c| &c.1),
+            })
+            .to_string());
+        }
+        state.tools.wait_child(true);
+        if !state.tools.in_background() {
+            state.control.settle_wait_status(&state.agent_id)?;
+        }
+        let result = child
+            .wait_foreground(&state.control, &id, cancel, || {
+                state.tools.yield_to_question()
+            })
+            .await;
+        state.tools.wait_child(false);
+        if !state.tools.in_background() {
+            state.control.settle_wait_status(&state.agent_id)?;
+        }
+        return result.map(|v| v.to_string());
+    }
     // Finish fallible setup before publishing a job or an unfinished runtime child.
     let target = scheduler::Target::model(&child_state.model()?);
     let job = if background && !mail {
