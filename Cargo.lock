@@ -636,7 +636,7 @@ dependencies = [
 
 [[package]]
 name = "cockpit-code"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "async-trait",
  "clap",
@@ -654,7 +654,7 @@ dependencies = [
 
 [[package]]
 name = "code-acp"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "agent-client-protocol-schema",
  "base64 0.23.1",
@@ -668,7 +668,7 @@ dependencies = [
 
 [[package]]
 name = "code-config"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "libc",
  "serde",
@@ -679,7 +679,7 @@ dependencies = [
 
 [[package]]
 name = "code-engine"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -729,7 +729,7 @@ dependencies = [
 
 [[package]]
 name = "code-harness"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -753,7 +753,7 @@ dependencies = [
 
 [[package]]
 name = "code-login"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -775,7 +775,7 @@ dependencies = [
 
 [[package]]
 name = "code-tui"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "arboard",
  "async-trait",

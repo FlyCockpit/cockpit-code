@@ -4,14 +4,14 @@ External harnesses let Cockpit Code drive other coding-agent CLIs over ACP v1 (o
 
 ## Built-in harnesses (6)
 
-| Name | Protocol | Command / adapter | Strictest ask enforcement | Notes |
-|---|---|---|---|---|
-| `agy` | ACP v1 | `agy acp` | `session/set_mode("default")` | `writeTextFile` disabled by default; uses `cockpit-code mcp` CLI env for shared MCP tools. |
-| `claude` | ACP v1 | Pinned SHA-256 `claude-agent-acp` binary (or confirmed `npx`) | `session/set_mode("default")` + `settingSources: []`, `allowDangerouslySkipPermissions: false` | Scrubs enclosing `CLAUDECODE` / `CLAUDE_CODE_*` env vars. |
-| `codex` | Native `app-server` | `codex app-server --stdio` | `approvalPolicy: "untrusted"`, `approvalsReviewer: "user"` | Mid-turn steering via `turn/steer`; models probed via `model/list`. |
-| `copilot` | ACP v1 | `copilot --acp` (or pinned `@github/copilot@1.0.121` via confirmed `npx` after tarball SHA-256 verification) | Per-action ACP permission prompts; scrubs `COPILOT_ALLOW_ALL` / `GH_COPILOT_ALLOW_ALL` / `COPILOT_AUTO_APPROVE` | Run `copilot` and `/login` once in a terminal to authenticate. |
-| `grok` | ACP v1 | `grok agent --no-leader stdio` | `session/set_mode("ask")` | Always `--no-leader` for session isolation; X search works natively. |
-| `opencode` | ACP v1 | `opencode acp` | `OPENCODE_CONFIG_CONTENT={"permission":"ask"}` | Models probed from `session/new` `configOptions`. |
+| Name | Protocol | Command / adapter | Strictest ask enforcement | Mid-turn steering (root / child) | Notes |
+|---|---|---|---|---|---|
+| `agy` | ACP v1 | `agy acp` | `session/set_mode("default")` | Queued next-turn / concurrent prompt | `writeTextFile` disabled by default; uses `cockpit-code mcp` CLI env for shared MCP tools. |
+| `claude` | ACP v1 | Pinned SHA-256 `claude-agent-acp` binary (or confirmed `npx`) | `session/set_mode("default")` + `settingSources: []`, `allowDangerouslySkipPermissions: false` | Live (`_session/steering`) / live | Scrubs enclosing `CLAUDECODE` / `CLAUDE_CODE_*` env vars. |
+| `codex` | Native `app-server` | `codex app-server --stdio` | `approvalPolicy: "untrusted"`, `approvalsReviewer: "user"` | Live (`turn/steer`) / live | Models probed via `model/list`. |
+| `copilot` | ACP v1 | `copilot --acp` (or pinned `@github/copilot@1.0.121` via confirmed `npx` after tarball SHA-256 verification) | Per-action ACP permission prompts; scrubs `COPILOT_ALLOW_ALL` / `GH_COPILOT_ALLOW_ALL` / `COPILOT_AUTO_APPROVE` | Queued next-turn / turn boundary (unless `_meta.steering.supported`) | Run `copilot` and `/login` once in a terminal to authenticate. |
+| `grok` | ACP v1 | `grok agent --no-leader stdio` | `session/set_mode("ask")` | Queued next-turn / turn boundary | Always `--no-leader` for session isolation; X search works natively. |
+| `opencode` | ACP v1 | `opencode acp` | `OPENCODE_CONFIG_CONTENT={"permission":"ask"}` | Queued next-turn / turn boundary | Models probed from `session/new` `configOptions`. |
 
 ## Configuration (`config.json`)
 
@@ -105,4 +105,4 @@ Select any enabled harness model (`<harness>/<model>`, e.g. `agy/gemini-4-neon-h
 - Harnesses with a confirmed synchronous steer RPC (`claude` via `_session/steering`, `codex` via `turn/steer`, and custom ACP harnesses opting in via `midTurnSteer: true` or advertising `_meta.steering.supported`) deliver `Steer` messages live mid-turn with a per-steer idempotency key and durable pre-dispatch policy admission (so permission reviews for root and all live children immediately see new user words without deadlocking). If delivery is indeterminate (timeout, transport EOF, or ambiguous server error), Cockpit cancels the active turn and every running child, retires the root harness, never auto-replays the steer, and surfaces it for explicit user resolution via `/steer resend` or `/steer dismiss`.
 - Harnesses without confirmed mid-turn steering (`agy`, `grok`, `opencode`, and `copilot` unless advertised) queue mid-turn user messages for the next turn with a UI note (`queued: <harness> cannot take input mid-turn`), while `Interrupt` cancels the active turn and sends the replacement next.
 - Transcript events, `[not gated]` records, and usage from the harness are journaled and restored on `--resume`.
-- Auxiliary work (safety reviewer, `/compact` summaries, and native `build`/`plan`/`explore` subagents) uses a configured Cockpit Code model when available; if you have only external harnesses configured, Cockpit Code runs it in a separate tool-less session of the same harness (no MCP relay, no filesystem capabilities, fail-closed gate) and shows a UI note.
+- Auxiliary work (safety reviewer, `/compact` summaries, and native `build`/`plan`/`explore` subagents) uses a configured Cockpit Code model when available; if you have only external harnesses configured, `agy`, `claude`, `codex`, and `opencode` fall back to a separate tool-less session of the same harness (no MCP relay, no filesystem capabilities, fail-closed gate) and show a UI note, whereas `copilot`, `grok`, and custom ACP harnesses require a configured native Cockpit model for auxiliary work.

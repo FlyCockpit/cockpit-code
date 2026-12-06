@@ -170,8 +170,7 @@ flat-forbidden tools never return through discovery. Native definitions and the
 callable catalog freeze per session/role/model before its first request; resume,
 compaction, continuations and hidden forks preserve them, except that a compacted
 or fresh cold context adds or removes the native user terminal by the current
-mode. Script discovery also hides the terminal while unattended and the web tools
-while exclusive `blockNetwork` is on. Start a new session
+mode. Script discovery exposes the user-action tools (`terminal`, `user_script`, `user_queue`) whenever an interactive frontend opts in (non-blocking `wait: "whenever"` only while unattended; hidden in ACP and headless `-p`) and hides the web tools while exclusive `blockNetwork` is on. Start a new session
 to apply changed tiers/overrides. Keep full unless per-model comparison supports
 core; it is opt-in.
 Only name/description/parameter descriptions/enabled may change; shape is fixed.
