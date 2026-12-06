@@ -238,6 +238,7 @@ impl SessionGate {
                 cwd,
                 cpu_secs,
                 max_calls,
+                ..
             } => (
                 "user_script",
                 json!({

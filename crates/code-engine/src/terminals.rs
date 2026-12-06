@@ -73,6 +73,10 @@ impl std::fmt::Debug for TerminalEvent {
         f.write_str("TerminalEvent::Output(<redacted>)")
     }
 }
+pub(crate) struct PendingScriptPrompt {
+    pub request: crate::schema::UserScriptPromptRequest,
+    pub answer_tx: tokio::sync::oneshot::Sender<crate::schema::UserScriptPromptAnswer>,
+}
 pub(crate) struct Hub {
     pub infos: Mutex<BTreeMap<String, TerminalInfo>>,
     pub bytes: broadcast::Sender<TerminalEvent>,
@@ -83,6 +87,7 @@ pub(crate) struct Hub {
         Mutex<BTreeMap<String, tokio::sync::oneshot::Sender<Result<String, EngineError>>>>,
     pub queue_cancels: Mutex<BTreeMap<String, tokio_util::sync::CancellationToken>>,
     pub pending_resume_deliveries: Mutex<BTreeMap<String, Vec<String>>>,
+    pub script_prompts: Mutex<BTreeMap<String, PendingScriptPrompt>>,
 }
 impl Default for Hub {
     fn default() -> Self {
@@ -95,6 +100,7 @@ impl Default for Hub {
             queue_waiters: Mutex::default(),
             queue_cancels: Mutex::default(),
             pending_resume_deliveries: Mutex::default(),
+            script_prompts: Mutex::default(),
         }
     }
 }

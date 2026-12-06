@@ -95,13 +95,100 @@ impl Control {
                 feedback: crate::UNATTENDED_DENIED.into(),
             });
         }
+        drop(approvals);
         // A shutdown closes them itself.
         if !work.closing {
-            for (id, terminal) in open {
+            for (id, terminal) in &open {
                 let control = self.clone();
+                let id = id.clone();
                 work.tasks.push(terminal.runtime.spawn(async move {
                     let _ = control.close_user_terminal(&id, None).await;
                 }));
+            }
+            // Cancel active user_script prompts and running scripts, and convert any
+            // parked blocking user_script waiters into non-blocking `whenever` items so
+            // no agent stays deadlocked after switching to unattended mode.
+            let prompts: Vec<_> =
+                std::mem::take(&mut *self.terminals.script_prompts.lock().unwrap())
+                    .into_values()
+                    .collect();
+            for pending in prompts {
+                let _ = pending.answer_tx.send(UserScriptPromptAnswer::Cancel);
+                self.emit(EngineEvent::UserScriptPromptClosed {
+                    item_id: pending.request.item_id,
+                    prompt_id: pending.request.prompt_id,
+                });
+            }
+            let script_cancels: Vec<_> = self
+                .terminals
+                .queue_cancels
+                .lock()
+                .unwrap()
+                .values()
+                .cloned()
+                .collect();
+            for token in script_cancels {
+                token.cancel();
+            }
+            let non_pty_waiters: Vec<(String, _)> = {
+                let mut waiters = self.terminals.queue_waiters.lock().unwrap();
+                let j = self.journal.lock().unwrap();
+                let ids: Vec<String> = waiters
+                    .keys()
+                    .filter(|id| {
+                        !open.contains_key(*id)
+                            && j.user_queue_item(id).is_some_and(|item| {
+                                matches!(
+                                    item.status,
+                                    UserActionStatus::Queued | UserActionStatus::Opened
+                                )
+                            })
+                    })
+                    .cloned()
+                    .collect();
+                drop(j);
+                ids.into_iter()
+                    .filter_map(|id| waiters.remove(&id).map(|tx| (id, tx)))
+                    .collect()
+            };
+            for (id, tx) in non_pty_waiters {
+                let converted = {
+                    let mut j = self.journal.lock().unwrap();
+                    if let Some(mut item) = j.user_queue_item(&id)
+                        && !item.status.is_final()
+                    {
+                        item.wait = "whenever".into();
+                        item.updated_at = crate::sessions::now();
+                        let agent = if j.agents.contains_key(&item.agent_id) {
+                            item.agent_id.clone()
+                        } else {
+                            "root".into()
+                        };
+                        let env = j.append(
+                            &agent,
+                            HistoryEvent::UserQueueUpserted {
+                                item: Box::new(item.clone()),
+                            },
+                        );
+                        let waiting = j.waiting_user_queue_count();
+                        env.ok().map(|e| (e, item, waiting))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((envelope, saved, waiting)) = converted {
+                    self.emit(EngineEvent::Committed { envelope });
+                    self.emit(EngineEvent::UserQueueChanged {
+                        item: Box::new(saved),
+                        waiting_count: waiting,
+                    });
+                }
+                let _ = tx.send(Ok(json!({
+                    "id": id,
+                    "userScriptId": id,
+                    "status": "queued; session switched to unattended, result arrives when user runs or rejects it",
+                })
+                .to_string()));
             }
         }
         result

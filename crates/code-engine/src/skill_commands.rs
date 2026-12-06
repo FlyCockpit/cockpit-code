@@ -215,6 +215,7 @@ fn selection_function(sink: SelectionSink, selected: Arc<AtomicBool>) -> ForkFun
     }) }
 }
 fn functions(
+    control: Arc<Control>,
     index: Arc<SkillIndex>,
     skills: Arc<Vec<Skill>>,
     sink: SelectionSink,
@@ -227,7 +228,10 @@ fn functions(
     }) }, ForkFunction { name: "skills.read".into(), description: "skills.read(name=...) reads up to 16 KB of skill instructions after front matter.".into(), call: Arc::new(move |_, args| {
         let name = args["name"].as_str().ok_or("name required")?;
         let skill = skills.iter().find(|s| s.name == name && !s.disable_model_invocation && crate::skill_search::selector_name(name)).ok_or("model-invocable skill not found")?;
-        let raw = selector_read(&read_index, skill).map_err(|e| e.message)?;
+        let raw = control
+            .with_non_private_path(&skill.path, || selector_read(&read_index, skill))
+            .ok_or_else(|| "skill unavailable".to_owned())?
+            .map_err(|e| e.message)?;
         let body = capped(skill_body(&raw), 16 * 1024).to_owned();
         Ok(Value::String(body))
     }) }, selection_function(sink, selected)]
@@ -294,7 +298,10 @@ impl State {
                 .as_ref()
                 .unwrap()
                 .model_skills()
-                .filter(|s| crate::skill_search::selector_name(&s.name))
+                .filter(|s| {
+                    crate::skill_search::selector_name(&s.name)
+                        && !self.control.is_private_path(&s.path)
+                })
                 .cloned()
                 .collect::<Vec<_>>(),
         );
@@ -414,7 +421,13 @@ impl State {
                         ),
                         copies: 1,
                         max_steps: Some(6),
-                        functions: functions(index, skills.clone(), sink.clone(), selected.clone()),
+                        functions: functions(
+                            control.clone(),
+                            index,
+                            skills.clone(),
+                            sink.clone(),
+                            selected.clone(),
+                        ),
                         agent_id: agent.clone(),
                         purpose: "skills".into(),
                     };
@@ -624,6 +637,41 @@ impl Control {
         skills: &[Skill],
         cwd: &Path,
     ) -> Result<Arc<SkillIndex>, EngineError> {
+        let watch = self.subscription_watch.clone();
+        let has_secret_activity = watch.lock().unwrap().has_secret_activity();
+        #[cfg(test)]
+        let delay = self.skill_index_delay_ms.load(Ordering::Relaxed);
+        #[cfg(test)]
+        let panic_index = self.skill_index_panic.load(Ordering::Relaxed);
+        let skills_vec = skills.to_vec();
+        let cwd_owned = cwd.to_owned();
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let build =
+            move |skills: Vec<Skill>,
+                  cwd: std::path::PathBuf,
+                  home: Option<std::path::PathBuf>,
+                  watch: Arc<std::sync::Mutex<crate::subscriptions::WatchState>>| {
+                #[cfg(test)]
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+                #[cfg(test)]
+                assert!(!panic_index, "index test panic");
+                SkillIndex::new_guarded(&skills, &cwd, home.as_deref(), |path, read| {
+                    let guard = watch.lock().unwrap();
+                    if guard.path_is_private(path) {
+                        return None;
+                    }
+                    Some(read())
+                })
+            };
+        if has_secret_activity {
+            // Do not cache or reuse cached indexes once secret ops have occurred;
+            // build fresh with per-file atomic privacy guards.
+            let (index, _) =
+                tokio::task::spawn_blocking(move || build(skills_vec, cwd_owned, home, watch))
+                    .await
+                    .map_err(|e| EngineError::bad(e.to_string()))?;
+            return Ok(Arc::new(index));
+        }
         let key = crate::context::digest(
             &serde_json::to_vec(&(skills, cwd))
                 .map_err(|_| EngineError::bad("selector failed: index error"))?,
@@ -643,30 +691,54 @@ impl Control {
             cell
         };
         // The owner task survives a cancelled/timed-out waiter. Concurrent owners
-        // share OnceCell initialization; a failed build leaves it retryable.
-        let skills = skills.to_vec();
-        #[cfg(test)]
-        let delay = self.skill_index_delay_ms.load(Ordering::Relaxed);
-        #[cfg(test)]
-        let panic_index = self.skill_index_panic.load(Ordering::Relaxed);
-        let cwd = cwd.to_owned();
-        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-        tokio::spawn(async move {
+        // share OnceCell initialization; if a secret op raced mid-build we return the
+        // guarded index without caching it into OnceCell.
+        let uncached: Arc<std::sync::Mutex<Option<Arc<SkillIndex>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let uncached_slot = uncached.clone();
+        let watch_for_task = watch.clone();
+        let build_for_task = build;
+        let skills_for_task = skills_vec.clone();
+        let cwd_for_task = cwd_owned.clone();
+        let home_for_task = home.clone();
+        let res = tokio::spawn(async move {
             cell.get_or_try_init(|| async {
-                tokio::task::spawn_blocking(move || {
-                    #[cfg(test)]
-                    std::thread::sleep(std::time::Duration::from_millis(delay));
-                    #[cfg(test)]
-                    assert!(!panic_index, "index test panic");
-                    Arc::new(SkillIndex::new(&skills, &cwd, home.as_deref()))
+                let (index, skipped) = tokio::task::spawn_blocking(move || {
+                    build_for_task(skills_for_task, cwd_for_task, home_for_task, watch_for_task)
                 })
                 .await
-                .map_err(|e| EngineError::bad(e.to_string()))
+                .map_err(|e| EngineError::bad(e.to_string()))?;
+                let index = Arc::new(index);
+                if skipped {
+                    *uncached_slot.lock().unwrap() = Some(index);
+                    return Err(EngineError::bad("skill index skipped private path"));
+                }
+                Ok(index)
             })
             .await
             .cloned()
         })
         .await
-        .map_err(|e| EngineError::bad(e.to_string()))?
+        .map_err(|e| EngineError::bad(e.to_string()))?;
+        match res {
+            Ok(index) => {
+                if watch.lock().unwrap().has_secret_activity() {
+                    let (fresh, _) = tokio::task::spawn_blocking(move || {
+                        build(skills_vec, cwd_owned, home, watch)
+                    })
+                    .await
+                    .map_err(|e| EngineError::bad(e.to_string()))?;
+                    return Ok(Arc::new(fresh));
+                }
+                Ok(index)
+            }
+            Err(err) => {
+                if let Some(index) = uncached.lock().unwrap().take() {
+                    Ok(index)
+                } else {
+                    Err(err)
+                }
+            }
+        }
     }
 }

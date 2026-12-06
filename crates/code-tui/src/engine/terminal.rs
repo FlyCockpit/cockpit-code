@@ -233,6 +233,15 @@ impl Engine {
             .map_err(|e| e.message)
     }
 
+    pub fn user_queue_open_script(
+        &self,
+        id: &str,
+    ) -> Result<code_engine::schema::UserQueueItem, String> {
+        self.session
+            .user_queue_open_script(id)
+            .map_err(|e| e.message)
+    }
+
     pub fn spawn_user_queue_open(&self, id: String, errors: std_mpsc::Sender<String>) {
         let session = self.session.clone();
         tokio::spawn(async move {
@@ -245,18 +254,19 @@ impl Engine {
     pub fn spawn_user_queue_edit(
         &self,
         id: String,
+        op_id: u64,
         new_text: String,
         expected_revision: Option<u64>,
-        errors: std_mpsc::Sender<String>,
+        done: std_mpsc::Sender<(String, u64, Result<(), String>)>,
     ) {
         let session = self.session.clone();
         tokio::spawn(async move {
-            if let Err(e) = session
+            let res = session
                 .user_queue_edit(&id, new_text, expected_revision)
                 .await
-            {
-                let _ = errors.send(format!("edit queued item: {}", e.message));
-            }
+                .map(|_| ())
+                .map_err(|e| e.message);
+            let _ = done.send((id, op_id, res));
         });
     }
 
@@ -272,5 +282,39 @@ impl Engine {
                 let _ = errors.send(format!("reject queued item: {}", e.message));
             }
         });
+    }
+
+    pub fn spawn_user_script_run(
+        &self,
+        id: String,
+        expected_revision: Option<u64>,
+        note: Option<String>,
+        errors: std_mpsc::Sender<String>,
+    ) {
+        let session = self.session.clone();
+        tokio::spawn(async move {
+            if let Err(e) = session.user_script_run(&id, expected_revision, note).await {
+                let _ = errors.send(format!("run user_script: {}", e.message));
+            }
+        });
+    }
+
+    pub fn active_user_script_prompts(&self) -> Vec<code_engine::schema::UserScriptPromptRequest> {
+        self.session.active_user_script_prompts()
+    }
+
+    pub fn user_script_answer(
+        &self,
+        item_id: &str,
+        prompt_id: &str,
+        answer: code_engine::schema::UserScriptPromptAnswer,
+    ) -> Result<(), String> {
+        self.session
+            .user_script_answer(item_id, prompt_id, answer)
+            .map_err(|e| e.message)
+    }
+
+    pub fn user_script_cancel(&self, id: &str) -> Result<(), String> {
+        self.session.user_script_cancel(id).map_err(|e| e.message)
     }
 }

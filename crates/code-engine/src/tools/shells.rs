@@ -146,6 +146,345 @@ impl crate::Control {
     }
 }
 
+pub(crate) type RedactFn = std::sync::Arc<dyn Fn(&str) -> String + Send + Sync>;
+pub(crate) type RedactPrefixFn =
+    std::sync::Arc<dyn Fn(&str, usize, usize) -> (String, usize, usize) + Send + Sync>;
+pub(crate) type MaxNeedleFn = std::sync::Arc<dyn Fn() -> usize + Send + Sync>;
+
+#[derive(Clone)]
+pub(crate) struct SecretRedactor {
+    redact_fn: RedactFn,
+    redact_prefix_fn: RedactPrefixFn,
+    max_needle_fn: MaxNeedleFn,
+}
+
+impl SecretRedactor {
+    pub(crate) fn new(
+        redact_fn: RedactFn,
+        redact_prefix_fn: RedactPrefixFn,
+        max_needle_fn: MaxNeedleFn,
+    ) -> Self {
+        Self {
+            redact_fn,
+            redact_prefix_fn,
+            max_needle_fn,
+        }
+    }
+
+    pub(crate) fn redact(&self, text: &str) -> String {
+        (self.redact_fn)(text)
+    }
+
+    pub(crate) fn redact_prefix(
+        &self,
+        text: &str,
+        safe_limit: usize,
+        pre_covered: usize,
+    ) -> (String, usize, usize) {
+        (self.redact_prefix_fn)(text, safe_limit, pre_covered)
+    }
+
+    pub(crate) fn max_needle_len(&self) -> usize {
+        (self.max_needle_fn)()
+    }
+
+    pub(crate) fn redact_json(&self, value: &mut serde_json::Value) {
+        redact_json_value(value, self.redact_fn.as_ref());
+    }
+}
+
+pub(crate) fn zeroize_string_bytes(s: &mut String) {
+    let mut bytes = std::mem::take(s).into_bytes();
+    let cap = bytes.capacity();
+    let ptr = bytes.as_mut_ptr();
+    // SAFETY: `ptr` points to a valid allocation of `cap` bytes owned by `bytes`.
+    unsafe {
+        for i in 0..cap {
+            std::ptr::write_volatile(ptr.add(i), 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    bytes.clear();
+}
+
+fn redact_json_value(
+    value: &mut serde_json::Value,
+    redact: &(dyn Fn(&str) -> String + Send + Sync),
+) {
+    match value {
+        serde_json::Value::String(s) => {
+            let next = redact(s);
+            if next != *s {
+                zeroize_string_bytes(s);
+                *s = next;
+            }
+        }
+        serde_json::Value::Number(n) => {
+            let raw = n.to_string();
+            let next = redact(&raw);
+            if next != raw {
+                *value = serde_json::Value::String(next);
+            }
+        }
+        serde_json::Value::Bool(b) => {
+            let raw = if *b { "true" } else { "false" };
+            let next = redact(raw);
+            if next != raw {
+                *value = serde_json::Value::String(next);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                redact_json_value(item, redact);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let old = std::mem::take(map);
+            for (mut k, mut v) in old {
+                redact_json_value(&mut v, redact);
+                let rk = redact(&k);
+                if rk != k {
+                    zeroize_string_bytes(&mut k);
+                }
+                map.insert(rk, v);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Stream-redact a shell pipe BEFORE head/tail truncation (1 MiB head + 1 MiB tail)
+/// using a rolling overlap window >= max_needle_len AND preserving incomplete
+/// multi-byte UTF-8 sequences across chunk boundaries so multibyte secrets split
+/// across reads are never corrupted into `\u{FFFD}` before matching.
+pub(crate) async fn capture_redacted(
+    mut pipe: impl tokio::io::AsyncRead + Unpin,
+    redactor: SecretRedactor,
+) -> std::io::Result<String> {
+    use tokio::io::AsyncReadExt;
+    const HALF: usize = 1024 * 1024;
+    let mut head = Vec::new();
+    let mut tail = std::collections::VecDeque::new();
+    let mut total = 0usize;
+    struct RedactedScratch {
+        buf: [u8; 8192],
+        raw_tail: Vec<u8>,
+        pending: String,
+    }
+    impl Drop for RedactedScratch {
+        fn drop(&mut self) {
+            // SAFETY: volatile writes over valid owned slices/allocations wipe raw pipe bytes
+            // even on task cancellation or early I/O error.
+            unsafe {
+                for b in &mut self.buf {
+                    std::ptr::write_volatile(b, 0);
+                }
+                let ptr = self.raw_tail.as_mut_ptr();
+                for i in 0..self.raw_tail.capacity() {
+                    std::ptr::write_volatile(ptr.add(i), 0);
+                }
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            self.raw_tail.clear();
+            zeroize_string_bytes(&mut self.pending);
+        }
+    }
+    let mut scratch = RedactedScratch {
+        buf: [0u8; 8192],
+        raw_tail: Vec::new(),
+        pending: String::new(),
+    };
+    let mut pre_covered = 0usize;
+    let push_bytes = |slice: &[u8],
+                      head: &mut Vec<u8>,
+                      tail: &mut std::collections::VecDeque<u8>,
+                      total: &mut usize| {
+        *total += slice.len();
+        for b in slice {
+            if head.len() < HALF {
+                head.push(*b);
+            } else {
+                if tail.len() == HALF {
+                    tail.pop_front();
+                }
+                tail.push_back(*b);
+            }
+        }
+    };
+    let decode_stream = |raw: &mut Vec<u8>, dst: &mut String, eof: bool| {
+        while !raw.is_empty() {
+            match std::str::from_utf8(raw) {
+                Ok(valid) => {
+                    dst.push_str(valid);
+                    raw.clear();
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        // SAFETY: `valid_up_to` is guaranteed valid UTF-8 by `from_utf8`.
+                        dst.push_str(unsafe { std::str::from_utf8_unchecked(&raw[..valid_up_to]) });
+                    }
+                    if let Some(bad_len) = err.error_len() {
+                        dst.push('\u{FFFD}');
+                        raw.drain(..valid_up_to + bad_len);
+                    } else if eof {
+                        dst.push('\u{FFFD}');
+                        raw.clear();
+                    } else {
+                        raw.drain(..valid_up_to);
+                        break;
+                    }
+                }
+            }
+        }
+    };
+    loop {
+        let n = pipe.read(&mut scratch.buf).await?;
+        if n == 0 {
+            break;
+        }
+        scratch.raw_tail.extend_from_slice(&scratch.buf[..n]);
+        decode_stream(&mut scratch.raw_tail, &mut scratch.pending, false);
+        let overlap = redactor.max_needle_len().max(1);
+        if scratch.pending.len() > overlap * 2 + 8192 {
+            // Keep `overlap` trailing bytes so `safe_limit >= overlap + 8192 > overlap`
+            // (every single secret up to 64 KiB at byte 0 fits inside `safe_limit`, and
+            // `pre_covered` carries any continuing overlapping chain across flushes).
+            let target = scratch.pending.len().saturating_sub(overlap);
+            let safe_limit = (0..=target)
+                .rev()
+                .find(|i| scratch.pending.is_char_boundary(*i))
+                .unwrap_or(0);
+            if safe_limit > 0 {
+                let (emitted, consumed, next_covered) =
+                    redactor.redact_prefix(&scratch.pending, safe_limit, pre_covered);
+                if consumed > 0 {
+                    push_bytes(emitted.as_bytes(), &mut head, &mut tail, &mut total);
+                    scratch.pending.drain(..consumed);
+                    pre_covered = next_covered;
+                }
+            }
+        }
+    }
+    decode_stream(&mut scratch.raw_tail, &mut scratch.pending, true);
+    if !scratch.pending.is_empty() {
+        let (emitted, _, _) =
+            redactor.redact_prefix(&scratch.pending, scratch.pending.len(), pre_covered);
+        push_bytes(emitted.as_bytes(), &mut head, &mut tail, &mut total);
+    }
+    drop(scratch);
+    let mut result = String::from_utf8_lossy(&head).into_owned();
+    if total > HALF * 2 {
+        result.push_str(&format!(
+            "\n… {} captured bytes elided …\n",
+            total - HALF * 2
+        ));
+    }
+    result.push_str(&String::from_utf8_lossy(
+        &tail.into_iter().collect::<Vec<_>>(),
+    ));
+    Ok(redactor.redact(&result))
+}
+
+pub(crate) async fn capture(
+    mut pipe: impl tokio::io::AsyncRead + Unpin,
+    job: Option<std::sync::Arc<crate::jobs::JobHandle>>,
+    foreground: Option<std::sync::Arc<crate::foreground::Output>>,
+    spool: Option<std::sync::Arc<std::sync::Mutex<std::fs::File>>>,
+) -> std::io::Result<String> {
+    use tokio::io::AsyncReadExt;
+    // Bounded memory while continuing to drain a noisy child: 1 MiB head + 1 MiB tail.
+    const HALF: usize = 1024 * 1024;
+    let mut head = Vec::new();
+    let mut tail = std::collections::VecDeque::new();
+    let mut total = 0usize;
+    let mut buf = [0; 8192];
+    loop {
+        let n = pipe.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        if let Some(spool) = &spool {
+            std::io::Write::write_all(&mut *spool.lock().unwrap(), &buf[..n])?;
+        }
+        if let Some(job) = &job {
+            job.append(&buf[..n])?;
+        }
+        if let Some(foreground) = &foreground {
+            foreground.append(&buf[..n])?;
+        }
+        total += n;
+        for b in &buf[..n] {
+            if head.len() < HALF {
+                head.push(*b);
+            } else {
+                if tail.len() == HALF {
+                    tail.pop_front();
+                }
+                tail.push_back(*b);
+            }
+        }
+    }
+    let mut result = String::from_utf8_lossy(&head).into_owned();
+    if total > HALF * 2 {
+        result.push_str(&format!(
+            "\n… {} captured bytes elided …\n",
+            total - HALF * 2
+        ));
+    }
+    result.push_str(&String::from_utf8_lossy(
+        &tail.into_iter().collect::<Vec<_>>(),
+    ));
+    Ok(result)
+}
+
+/// How long a shell call waits for its command and how long that may run.
+/// Script calls are not schema-checked, so the ranges are enforced here.
+pub(crate) struct ShellLimits {
+    yield_ms: Option<u64>,
+    timeout: Option<std::time::Duration>,
+}
+
+impl ShellLimits {
+    pub(crate) fn new(args: &serde_json::Value) -> Result<Self> {
+        use anyhow::Context;
+        let limit = |key: &str, min: u64, max: u64| match &args[key] {
+            serde_json::Value::Null => Ok(None),
+            value => value
+                .as_u64()
+                .filter(|n| (min..=max).contains(n))
+                .map(Some)
+                .with_context(|| format!("{key} must be an integer from {min} to {max}")),
+        };
+        Ok(Self {
+            yield_ms: limit("yieldMs", 0, 600_000)?,
+            timeout: limit("timeout_secs", 1, 600)?.map(std::time::Duration::from_secs),
+        })
+    }
+
+    pub(crate) async fn expired(
+        &self,
+        waits: bool,
+        foreground: Option<&crate::foreground::Output>,
+    ) {
+        let default = tokio::time::sleep(std::time::Duration::from_secs(120));
+        match (self.timeout, foreground) {
+            (Some(limit), _) => tokio::time::sleep(limit).await,
+            (None, _) if !waits => std::future::pending().await,
+            (None, None) => default.await,
+            (None, Some(foreground)) => tokio::select! {
+                _ = foreground.backgrounded() => std::future::pending().await,
+                _ = default => {}
+            },
+        }
+    }
+
+    pub(crate) fn wait_ms(&self, default: u64) -> u64 {
+        self.yield_ms.unwrap_or(default)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,5 +733,184 @@ mod tests {
             frozen
         );
         session.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn capture_redacted_handles_multibyte_utf8_secret_split_at_every_byte() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, ReadBuf};
+
+        struct ChunkReader {
+            data: Vec<u8>,
+            pos: usize,
+            split: usize,
+        }
+        impl AsyncRead for ChunkReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if self.pos >= self.data.len() {
+                    return Poll::Ready(Ok(()));
+                }
+                let next_end = if self.pos < self.split {
+                    self.split.min(self.data.len())
+                } else {
+                    self.data.len()
+                };
+                let take = (next_end - self.pos).min(buf.remaining());
+                buf.put_slice(&self.data[self.pos..self.pos + take]);
+                self.pos += take;
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        const SECRET: &str = "éTOKEN_🚀_9f7d3a";
+        let payload = format!("prefix-{SECRET}-suffix").into_bytes();
+        for split in 1..payload.len() {
+            let reader = ChunkReader {
+                data: payload.clone(),
+                pos: 0,
+                split,
+            };
+            let redactor = SecretRedactor::new(
+                std::sync::Arc::new(|s: &str| s.replace(SECRET, "[secret]")),
+                std::sync::Arc::new(|s: &str, limit: usize, _pre: usize| {
+                    (s[..limit].replace(SECRET, "[secret]"), limit, 0)
+                }),
+                std::sync::Arc::new(|| SECRET.len()),
+            );
+            let captured = capture_redacted(reader, redactor).await.unwrap();
+            assert_eq!(
+                captured, "prefix-[secret]-suffix",
+                "failed when split at byte {split}"
+            );
+        }
+
+        let make_merge_redactor = |needles: Vec<String>| {
+            let max_len = needles.iter().map(String::len).max().unwrap_or(0);
+            let n1 = needles.clone();
+            let n2 = needles;
+            let merge = move |s: &str, pre_cov: usize, ns: &[String]| {
+                let mut spans = Vec::new();
+                if pre_cov > 0 {
+                    spans.push((0, pre_cov.min(s.len())));
+                }
+                for n in ns {
+                    let mut off = 0;
+                    while let Some(p) = s[off..].find(n.as_str()) {
+                        spans.push((off + p, off + p + n.len()));
+                        off = off + p + 1;
+                    }
+                }
+                spans.sort_by_key(|&(a, b)| (a, std::cmp::Reverse(b)));
+                let mut merged: Vec<(usize, usize)> = Vec::new();
+                for (a, b) in spans {
+                    if let Some(last) = merged.last_mut()
+                        && a <= last.1
+                    {
+                        last.1 = last.1.max(b);
+                    } else {
+                        merged.push((a, b));
+                    }
+                }
+                merged
+            };
+            SecretRedactor::new(
+                std::sync::Arc::new(move |s: &str| {
+                    let merged = merge(s, 0, &n1);
+                    let mut out = String::new();
+                    let mut cur = 0;
+                    for (a, b) in merged {
+                        out.push_str(&s[cur..a]);
+                        out.push_str("[secret]");
+                        cur = b;
+                    }
+                    out.push_str(&s[cur..]);
+                    out
+                }),
+                std::sync::Arc::new(move |s: &str, limit: usize, pre: usize| {
+                    let limit = limit.min(s.len());
+                    let merged = merge(s, pre, &n2);
+                    let mut out = String::new();
+                    let mut cur = 0;
+                    for (a, b) in merged {
+                        if a >= limit {
+                            break;
+                        }
+                        if b > limit {
+                            if a > 0 {
+                                out.push_str(&s[cur..a]);
+                                return (out, a, 0);
+                            }
+                            if pre == 0 {
+                                out.push_str("[secret]");
+                            }
+                            return (out, limit, b - limit);
+                        }
+                        out.push_str(&s[cur..a]);
+                        if !(a == 0 && pre > 0) {
+                            out.push_str("[secret]");
+                        }
+                        cur = b;
+                    }
+                    out.push_str(&s[cur..limit]);
+                    (out, limit, 0)
+                }),
+                std::sync::Arc::new(move || max_len),
+            )
+        };
+
+        // Test 1: overlapping secrets across >8192-byte flush boundary (s1="ABCDEF", s2="F12345").
+        let mut big = vec![b'x'; 16378];
+        big.extend_from_slice(b"ABCDEF");
+        let split_at = big.len();
+        big.extend_from_slice(b"12345");
+        let captured = capture_redacted(
+            ChunkReader {
+                data: big,
+                pos: 0,
+                split: split_at,
+            },
+            make_merge_redactor(vec!["ABCDEF".into(), "F12345".into()]),
+        )
+        .await
+        .unwrap();
+        assert!(captured.ends_with("[secret]"));
+        assert!(!captured.contains("12345"));
+
+        // Test 2: Repeating overlapping chain starting at byte 0 (`ABCDEF` + `FABCDE` * 2729 + "xxxxxxxxxx")
+        let mut chain = "ABCDEF".repeat(2729).into_bytes();
+        chain.extend_from_slice(b"xxxxxxxxxx");
+        let captured_chain = capture_redacted(
+            ChunkReader {
+                data: chain,
+                pos: 0,
+                split: 8192,
+            },
+            make_merge_redactor(vec!["ABCDEF".into(), "FABCDE".into()]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(captured_chain, "[secret]xxxxxxxxxx");
+
+        // Test 3: Single > 8 KiB secret (20 KiB PEM-style secret) followed by 30 KiB plain text
+        let big_sec = "S".repeat(20_000);
+        let mut pem_payload = big_sec.as_bytes().to_vec();
+        pem_payload.extend_from_slice(&vec![b'x'; 30_000]);
+        let captured_pem = capture_redacted(
+            ChunkReader {
+                data: pem_payload,
+                pos: 0,
+                split: 8192,
+            },
+            make_merge_redactor(vec![big_sec]),
+        )
+        .await
+        .unwrap();
+        assert!(!captured_pem.contains('S'), "20 KiB secret tail leaked!");
+        assert!(captured_pem.starts_with("[secret]xxxx"));
     }
 }

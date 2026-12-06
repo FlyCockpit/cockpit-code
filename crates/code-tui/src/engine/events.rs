@@ -264,6 +264,10 @@ pub(super) fn translate(event: EngineEvent) -> Option<UiEvent> {
         EngineEvent::DecisionUpdated { open_count, .. } => UiEvent::Decision { open_count },
         EngineEvent::UserQueueChanged { waiting_count, .. } => UiEvent::UserQueue { waiting_count },
         EngineEvent::UserInboxChanged { unread_count } => UiEvent::UserInbox { unread_count },
+        EngineEvent::UserScriptPrompt { request } => UiEvent::UserScriptPrompt(request),
+        EngineEvent::UserScriptPromptClosed { item_id, prompt_id } => {
+            UiEvent::UserScriptPromptClosed { item_id, prompt_id }
+        }
         EngineEvent::GuidanceSelected { selection } => UiEvent::Guidance(guidance_sel(selection)),
         EngineEvent::SkillSuggested { suggestion } => UiEvent::SkillSuggestion(suggestion),
         EngineEvent::SubscriptionNotice {
@@ -539,6 +543,8 @@ pub(super) fn translate(event: EngineEvent) -> Option<UiEvent> {
                 EngineEvent::TerminalChanged { .. }
                     | EngineEvent::UserQueueChanged { .. }
                     | EngineEvent::UserInboxChanged { .. }
+                    | EngineEvent::UserScriptPrompt { .. }
+                    | EngineEvent::UserScriptPromptClosed { .. }
             ) =>
         {
             return translate(*event);

@@ -1,13 +1,14 @@
 //! Panels and controls: `/agents` with ask status,
 //! finalize (and its live progress) and stop, the agent strip's actions,
 //! `/decisions` and `/subagents`.
-use super::{App, DialogPurpose, Overlay};
+use super::{App, DialogPurpose, EditTarget, EditorReq, Overlay};
 use crate::agents::Tree;
 use crate::agentsview::{AgentRow, AgentsAction, AgentsView};
 use crate::decisionsview::{DecisionsAction, DecisionsView};
 use crate::dialog::{Body, Dialog, DialogOption};
 use crate::engine::{AgentDone, Review, agent_filters};
 use crate::queueview::{QueueAction, QueueView};
+use crate::scriptview::{PromptAction, ScriptAction, ScriptView};
 use crate::transcript::{Card, CardPart, Level, Tone};
 use crate::wrap::truncate;
 use serde_json::Value;
@@ -253,6 +254,17 @@ impl App {
             ),
             Overlay::Decisions(d) => d.set(self.engine.decisions(), self.decision_labels()),
             Overlay::Queue(q) => q.set(self.engine.user_queue(), self.engine.user_inbox()),
+            Overlay::UserScript(v) => {
+                if let Some(updated) = self
+                    .engine
+                    .user_queue()
+                    .into_iter()
+                    .find(|i| i.id == v.item.id)
+                {
+                    let in_flight = self.pending_script_edits.contains_key(&updated.id);
+                    v.update(updated, in_flight);
+                }
+            }
             _ => {}
         }
         if matches!(self.overlay, Overlay::None) {
@@ -296,6 +308,7 @@ impl App {
             self.overlay = o;
             self.refresh_panels();
         }
+        self.show_next_script_prompt();
     }
 
     pub(super) fn ask_dialog(&mut self, id: &str) {
@@ -559,15 +572,52 @@ impl App {
             QueueAction::None => {}
             QueueAction::Close => self.overlay = Overlay::None,
             QueueAction::Open(id) => {
-                self.engine
-                    .spawn_user_queue_open(id, self.async_errors.0.clone());
-                self.overlay = Overlay::None;
-                self.hint("opening queued item…");
+                let is_script = self.engine.user_queue().into_iter().any(|i| {
+                    i.id == id
+                        && matches!(
+                            i.kind,
+                            code_engine::schema::UserActionKind::UserScript { .. }
+                        )
+                });
+                if is_script {
+                    match self.engine.user_queue_open_script(&id) {
+                        Ok(item) => {
+                            let in_flight = self.pending_script_edits.contains_key(&item.id);
+                            self.overlay =
+                                Overlay::UserScript(Box::new(ScriptView::new(item, in_flight)));
+                            self.hint("reviewing user script…");
+                        }
+                        Err(e) => self.hint(e),
+                    }
+                } else {
+                    self.engine
+                        .spawn_user_queue_open(id, self.async_errors.0.clone());
+                    self.overlay = Overlay::None;
+                    self.hint("opening queued item…");
+                }
             }
             QueueAction::Edit(id) => {
                 let Some(item) = self.engine.user_queue().into_iter().find(|i| i.id == id) else {
                     return;
                 };
+                if matches!(
+                    item.kind,
+                    code_engine::schema::UserActionKind::UserScript { .. }
+                ) {
+                    // Multiline scripts MUST open in ScriptView's multiline editor rather than
+                    // the single-line Dialog (which flattens newlines into spaces).
+                    match self.engine.user_queue_open_script(&id) {
+                        Ok(opened) => {
+                            let in_flight = self.pending_script_edits.contains_key(&opened.id);
+                            self.overlay = Overlay::UserScript(Box::new(ScriptView::new_editing(
+                                opened, in_flight,
+                            )));
+                            self.hint("editing user script (Ctrl+S to save & re-review)…");
+                        }
+                        Err(e) => self.hint(e),
+                    }
+                    return;
+                }
                 let initial = match &item.kind {
                     code_engine::schema::UserActionKind::Terminal { command, .. } => {
                         command.clone().unwrap_or_default()
@@ -631,6 +681,165 @@ impl App {
                 }
                 self.refresh_panels();
             }
+        }
+    }
+
+    pub(super) fn begin_script_edit(&mut self, id: String, text: String, expected_rev: u64) {
+        if self.pending_script_edits.contains_key(&id) {
+            self.hint("already reviewing an edit for this item…");
+            return;
+        }
+        self.next_script_edit_op = self.next_script_edit_op.wrapping_add(1);
+        let op_id = self.next_script_edit_op;
+        self.pending_script_edits
+            .entry(id.clone())
+            .or_default()
+            .insert(op_id);
+        self.engine.spawn_user_queue_edit(
+            id,
+            op_id,
+            text,
+            Some(expected_rev),
+            self.script_edit_done.0.clone(),
+        );
+        self.refresh_panels();
+    }
+
+    pub(super) fn script_action(&mut self, action: ScriptAction) {
+        match action {
+            ScriptAction::None => {}
+            ScriptAction::Close => self.overlay = Overlay::None,
+            ScriptAction::Run(id, rev) => {
+                self.engine
+                    .spawn_user_script_run(id, Some(rev), None, self.async_errors.0.clone());
+                self.hint("running user script…");
+            }
+            ScriptAction::SaveInline(id, text, rev) => {
+                self.begin_script_edit(id, text, rev);
+                self.hint("saving edited script & running fresh safety review…");
+            }
+            ScriptAction::ExternalEdit(id, text, rev) => {
+                self.editor = Some(EditorReq {
+                    text,
+                    target: EditTarget::QueueScript(id, rev),
+                });
+            }
+            ScriptAction::DowngradeShare(id) => {
+                match self.engine.user_queue_make_private(&id) {
+                    Ok(()) => self.hint("sharing set to status only"),
+                    Err(e) => self.hint(e),
+                }
+                self.refresh_panels();
+            }
+            ScriptAction::Reject(id) => {
+                self.queue_action(QueueAction::Reject(id));
+            }
+            ScriptAction::CancelRun(id) => match self.engine.user_script_cancel(&id) {
+                Ok(()) => self.hint("cancelling user script…"),
+                Err(e) => self.hint(e),
+            },
+        }
+    }
+
+    pub(super) fn enqueue_script_prompt(
+        &mut self,
+        request: code_engine::schema::UserScriptPromptRequest,
+    ) {
+        // Suspend transcript search whenever a script prompt arrives so pasted secrets
+        // can never enter an unmasked search bar.
+        self.search = None;
+        let dup_active = matches!(&self.overlay, Overlay::ScriptPrompt(v) if v.request.item_id == request.item_id && v.request.prompt_id == request.prompt_id);
+        let dup_queued = self
+            .script_prompts
+            .iter()
+            .any(|p| p.item_id == request.item_id && p.prompt_id == request.prompt_id);
+        if dup_active || dup_queued {
+            return;
+        }
+        // Never overwrite an active ScriptPrompt, blocking Dialog, or live terminal focus;
+        // queue FIFO instead and surface when the user leaves that context.
+        if self.term_typing()
+            || matches!(
+                self.overlay,
+                Overlay::ScriptPrompt(_) | Overlay::Dialog(..) | Overlay::Questions(_)
+            )
+        {
+            self.script_prompts.push_back(request);
+            return;
+        }
+        let prev = std::mem::replace(&mut self.overlay, Overlay::None);
+        if matches!(prev, Overlay::UserScript(_) | Overlay::Queue(_)) {
+            self.overlay_back = Some(prev);
+        }
+        self.overlay =
+            Overlay::ScriptPrompt(Box::new(crate::scriptview::ScriptPromptView::new(request)));
+    }
+
+    pub(super) fn close_script_prompt(&mut self, item_id: &str, prompt_id: &str) {
+        self.script_prompts
+            .retain(|p| !(p.item_id == item_id && p.prompt_id == prompt_id));
+        if let Overlay::ScriptPrompt(v) = &self.overlay
+            && v.request.item_id == item_id
+            && v.request.prompt_id == prompt_id
+        {
+            self.overlay = self.overlay_back.take().unwrap_or(Overlay::None);
+            self.show_next_script_prompt();
+        }
+        self.refresh_panels();
+    }
+
+    pub(super) fn show_next_script_prompt(&mut self) {
+        if self.term_typing()
+            || matches!(
+                self.overlay,
+                Overlay::ScriptPrompt(_) | Overlay::Dialog(..) | Overlay::Questions(_)
+            )
+        {
+            return;
+        }
+        // Reconcile against engine's live active prompts in case any arrived while busy.
+        for active in self.engine.active_user_script_prompts() {
+            if !self
+                .script_prompts
+                .iter()
+                .any(|p| p.item_id == active.item_id && p.prompt_id == active.prompt_id)
+            {
+                self.script_prompts.push_back(active);
+            }
+        }
+        let active_now = self.engine.active_user_script_prompts();
+        while let Some(next) = self.script_prompts.pop_front() {
+            if active_now
+                .iter()
+                .any(|a| a.item_id == next.item_id && a.prompt_id == next.prompt_id)
+            {
+                self.search = None;
+                let prev = std::mem::replace(&mut self.overlay, Overlay::None);
+                if matches!(prev, Overlay::UserScript(_) | Overlay::Queue(_)) {
+                    self.overlay_back = Some(prev);
+                }
+                self.overlay =
+                    Overlay::ScriptPrompt(Box::new(crate::scriptview::ScriptPromptView::new(next)));
+                break;
+            }
+        }
+    }
+
+    pub(super) fn script_prompt_action(&mut self, action: PromptAction) {
+        match action {
+            PromptAction::None => {}
+            PromptAction::Submit {
+                item_id,
+                prompt_id,
+                answer,
+            } => match self.engine.user_script_answer(&item_id, &prompt_id, answer) {
+                Ok(()) => {
+                    self.overlay = self.overlay_back.take().unwrap_or(Overlay::None);
+                    self.show_next_script_prompt();
+                    self.refresh_panels();
+                }
+                Err(e) => self.hint(e),
+            },
         }
     }
 
@@ -774,12 +983,7 @@ impl App {
             }
             PanelDialog::QueueEdit(qid, expected_rev) if id == "save" => {
                 if let Some(new_text) = text {
-                    self.engine.spawn_user_queue_edit(
-                        qid,
-                        new_text,
-                        Some(expected_rev),
-                        self.async_errors.0.clone(),
-                    );
+                    self.begin_script_edit(qid, new_text, expected_rev);
                     self.hint("reviewing edited item…");
                 }
             }

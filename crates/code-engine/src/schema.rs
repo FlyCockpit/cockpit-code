@@ -861,6 +861,13 @@ pub enum EngineEvent {
     UserInboxChanged {
         unread_count: usize,
     },
+    UserScriptPrompt {
+        request: UserScriptPromptRequest,
+    },
+    UserScriptPromptClosed {
+        item_id: String,
+        prompt_id: String,
+    },
     DecisionUpdated {
         record: Box<crate::DecisionRecord>,
         open_count: usize,
@@ -1147,6 +1154,8 @@ pub enum UserActionKind {
         cwd: std::path::PathBuf,
         cpu_secs: u64,
         max_calls: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1194,6 +1203,71 @@ pub struct UserQueueItem {
     pub result: Option<Value>,
     #[serde(default)]
     pub result_delivered: bool,
+}
+/// Kind of interactive user prompt requested by a running `user_script`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UserScriptPromptKind {
+    Secret,
+    Text {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default: Option<String>,
+    },
+    Confirm,
+    #[serde(rename_all = "camelCase")]
+    Choose {
+        options: Vec<String>,
+        multiple: bool,
+        allow_custom: bool,
+    },
+}
+/// Metadata for an active interactive prompt from a user-run script.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserScriptPromptRequest {
+    pub item_id: String,
+    pub prompt_id: String,
+    pub breadcrumb: String,
+    pub prompt: String,
+    #[serde(flatten)]
+    pub kind: UserScriptPromptKind,
+}
+/// In-process answer from the frontend to a running `user_script` prompt.
+/// Deliberately NOT Serialize/Deserialize so secret answers can never be journaled.
+pub enum UserScriptPromptAnswer {
+    Secret(String),
+    Text(String),
+    Confirm(bool),
+    Choose(Vec<String>),
+    Cancel,
+}
+impl Drop for UserScriptPromptAnswer {
+    fn drop(&mut self) {
+        if let Self::Secret(s) = self {
+            let mut bytes = std::mem::take(s).into_bytes();
+            let cap = bytes.capacity();
+            let ptr = bytes.as_mut_ptr();
+            // SAFETY: `ptr` points to a valid allocation of `cap` bytes owned by `bytes`.
+            unsafe {
+                for i in 0..cap {
+                    std::ptr::write_volatile(ptr.add(i), 0);
+                }
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            bytes.clear();
+        }
+    }
+}
+impl std::fmt::Debug for UserScriptPromptAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Secret(_) => f.write_str("UserScriptPromptAnswer::Secret([secret])"),
+            Self::Text(_) => f.write_str("UserScriptPromptAnswer::Text(<redacted>)"),
+            Self::Confirm(v) => f.debug_tuple("Confirm").field(v).finish(),
+            Self::Choose(v) => f.debug_tuple("Choose").field(&v.len()).finish(),
+            Self::Cancel => f.write_str("UserScriptPromptAnswer::Cancel"),
+        }
+    }
 }
 /// Fallback session inbox item when an asking agent and its parents cannot be resumed.
 #[derive(Clone, Debug, Serialize, Deserialize)]

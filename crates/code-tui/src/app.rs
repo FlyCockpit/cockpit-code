@@ -280,6 +280,10 @@ enum Overlay {
     Decisions(Box<crate::decisionsview::DecisionsView>),
     /// `/queue`.
     Queue(Box<crate::queueview::QueueView>),
+    /// Review/edit/run view for a queued `user_script`.
+    UserScript(Box<crate::scriptview::ScriptView>),
+    /// Interactive prompt modal from a running `user_script`.
+    ScriptPrompt(Box<crate::scriptview::ScriptPromptView>),
     Ledger(Box<crate::ledgerview::LedgerView>),
 }
 
@@ -305,6 +309,8 @@ enum ModelsNotice {
     /// No models, with each provider's discovery failure.
     Missing(Vec<Option<String>>),
 }
+
+type ScriptEditDone = (String, u64, Result<(), String>);
 
 pub struct App {
     login: login::State,
@@ -377,6 +383,15 @@ pub struct App {
     /// The overlay a pager was opened from (a finding location in
     /// `/criteria`, an output in `/agents`); Esc returns to it.
     overlay_back: Option<Overlay>,
+    /// FIFO queue of interactive `user_script` prompts waiting to be shown.
+    script_prompts: std::collections::VecDeque<code_engine::schema::UserScriptPromptRequest>,
+    /// In-flight user queue edit operations keyed by item id -> active monotonic op ids.
+    pending_script_edits: BTreeMap<String, std::collections::BTreeSet<u64>>,
+    next_script_edit_op: u64,
+    script_edit_done: (
+        std::sync::mpsc::Sender<ScriptEditDone>,
+        std::sync::mpsc::Receiver<ScriptEditDone>,
+    ),
     /// A fork chat set aside while its own web-tool approval is shown;
     /// it comes back when no fork-chat approval is left.
     parked_fork: Option<Box<ForkChat>>,
@@ -491,6 +506,8 @@ enum EditTarget {
     View,
     /// The goal contract as YAML, and the draft before editing.
     Contract(EditPurpose, Box<crate::engine::ContractDraft>),
+    /// A queued `user_script` edited in `$VISUAL`/`$EDITOR` (item id, expected revision).
+    QueueScript(String, u64),
 }
 
 pub async fn recv(rx: &mut Option<EventRx>) -> Option<UiEvent> {
@@ -565,6 +582,10 @@ impl App {
             scroll: None,
             overlay: Overlay::None,
             overlay_back: None,
+            script_prompts: std::collections::VecDeque::new(),
+            pending_script_edits: BTreeMap::new(),
+            next_script_edit_op: 0,
+            script_edit_done: std::sync::mpsc::channel(),
             parked_fork: None,
             queued_snapshots: BTreeMap::new(),
             slash_sel: 0,
@@ -1075,6 +1096,15 @@ impl App {
         self.editor.is_some()
     }
 
+    /// Temp-file extension for the pending `$EDITOR` request.
+    pub fn editor_ext(&self) -> &'static str {
+        match self.editor.as_ref().map(|r| &r.target) {
+            Some(EditTarget::QueueScript(..)) => "py",
+            Some(EditTarget::Contract(..)) => "yaml",
+            _ => "md",
+        }
+    }
+
     /// Run the pending `$EDITOR` request through `edit` (the text in, the
     /// edited text or None out) and apply the result.
     pub async fn run_editor<F>(&mut self, edit: impl FnOnce(String) -> F)
@@ -1265,6 +1295,10 @@ impl App {
         self.decision_count = self.engine.decision_open_count();
         self.queue_waiting = self.engine.waiting_user_queue_count();
         self.inbox_unread = self.engine.unread_user_inbox_count();
+        self.overlay_back = None;
+        self.script_prompts.clear();
+        self.pending_script_edits.clear();
+        self.script_edit_done = std::sync::mpsc::channel();
     }
 
     /// Switch sessions; asks first while background work runs (it is stopped).
@@ -1643,6 +1677,10 @@ impl App {
         // for it (a password) must not land in a dialog field. The
         // prompt waits (status line) until ctrl+] leaves the terminal.
         if self.term_typing() {
+            return;
+        }
+        self.show_next_script_prompt();
+        if !matches!(self.overlay, Overlay::None) {
             return;
         }
         if self.parked_fork.is_some()
@@ -2218,6 +2256,12 @@ impl App {
             UiEvent::UserInbox { unread_count } => {
                 self.inbox_unread = unread_count;
                 self.refresh_panels();
+            }
+            UiEvent::UserScriptPrompt(request) => {
+                self.enqueue_script_prompt(request);
+            }
+            UiEvent::UserScriptPromptClosed { item_id, prompt_id } => {
+                self.close_script_prompt(&item_id, &prompt_id);
             }
             UiEvent::IdleCompacted => self.transcript.notice(
                 Level::Info,
@@ -2897,8 +2941,21 @@ impl App {
                 self.attention_seen();
                 self.on_key(key)
             }
-            Event::Paste(text) => {
-                let text = text.replace("\r\n", "\n").replace('\r', "\n");
+            Event::Paste(mut raw) => {
+                // Route ScriptPrompt paste BEFORE normalizing newlines so secret clipboard
+                // payloads are never duplicated into unzeroized intermediate Strings, and
+                // zeroize the raw event buffer immediately after ingestion.
+                if let Overlay::ScriptPrompt(v) = &mut self.overlay {
+                    v.paste(&raw);
+                    crate::scriptview::zeroize_string(&mut raw);
+                    return;
+                }
+                let text = raw.replace("\r\n", "\n").replace('\r', "\n");
+                // Active script review modal captures paste before transcript search.
+                if let Overlay::UserScript(v) = &mut self.overlay {
+                    v.paste(&text);
+                    return;
+                }
                 if let Some(search) = &mut self.search {
                     search.query.push_str(&text.replace('\n', " "));
                     search.committed = false;
@@ -2914,7 +2971,9 @@ impl App {
                     Overlay::ForkChat(c) => c.paste(&text),
                     Overlay::Contract(ed, _) => ed.paste(&text),
                     Overlay::Questions(d) => d.paste(&text),
-                    Overlay::Criteria(_)
+                    Overlay::UserScript(_)
+                    | Overlay::ScriptPrompt(_)
+                    | Overlay::Criteria(_)
                     | Overlay::Picker(_)
                     | Overlay::List(..)
                     | Overlay::Pager(_)
@@ -3376,6 +3435,14 @@ impl App {
             Overlay::Queue(v) => {
                 let action = v.handle_key(key);
                 return self.queue_action(action);
+            }
+            Overlay::UserScript(v) => {
+                let action = v.handle_key(key);
+                return self.script_action(action);
+            }
+            Overlay::ScriptPrompt(v) => {
+                let action = v.handle_key(key);
+                return self.script_prompt_action(action);
             }
             Overlay::Pager(p) => {
                 let id = p.id.clone();
@@ -4407,6 +4474,14 @@ impl App {
                     self.hint("paste updated");
                 }
                 self.composer.edited();
+            }
+            EditTarget::QueueScript(id, rev) => {
+                if text.trim().is_empty() {
+                    self.hint("empty script ignored; nothing changed");
+                } else {
+                    self.begin_script_edit(id, text, rev);
+                    self.hint("saving edited script & running fresh safety review…");
+                }
             }
             EditTarget::View | EditTarget::Contract(..) => {}
         }

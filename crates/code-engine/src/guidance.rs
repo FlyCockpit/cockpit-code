@@ -37,10 +37,12 @@ struct Pin {
     content: Option<Vec<u8>>,
     sha256: Option<String>,
     parent: PathBuf,
+    restored_stamp: Option<Option<crate::subscriptions::FileStamp>>,
 }
 struct ApprovedWrite {
     paths: Vec<PathBuf>,
     job_id: Option<String>,
+    completed_deferred: bool,
 }
 impl Session {
     pub fn pending_reviewer_guidance(&self) -> Vec<ReviewerGuidanceRequest> {
@@ -105,6 +107,7 @@ impl Session {
                         sha256: bytes.as_deref().map(crate::context::digest),
                         content: bytes,
                         parent: resolved_parent(&request.path)?,
+                        restored_stamp: None,
                     },
                 );
             }
@@ -287,8 +290,11 @@ impl Control {
             Some(content)
         } else {
             // Trust controls prompt use, not whether an existing file may be read.
-            // Capture the initial bytes so a read-only call is not called tampering.
-            read_content(&path)?
+            // Capture the initial bytes atomically only when the path is non-private.
+            match self.with_non_private_path(&path, || read_content(&path)) {
+                Some(res) => res?,
+                None => None,
+            }
         };
         state.watched.insert(
             path,
@@ -296,6 +302,7 @@ impl Control {
                 sha256: content.as_deref().map(crate::context::digest),
                 content,
                 parent: resolved_parent(&cwd.join(".cockpit-code/reviewer-guidance.md"))?,
+                restored_stamp: None,
             },
         );
         Ok(())
@@ -324,6 +331,7 @@ impl Control {
             ApprovedWrite {
                 paths,
                 job_id: op.job_id.clone(),
+                completed_deferred: false,
             },
         );
         Ok(())
@@ -354,24 +362,104 @@ impl Control {
             .collect::<std::collections::BTreeSet<_>>();
         let mut flags = Vec::new();
         let mut requests = Vec::new();
+        let mut deferred_approved = std::collections::BTreeSet::<PathBuf>::new();
+        enum GuidanceRead {
+            Content(Option<Vec<u8>>),
+            Unreadable(EngineError),
+            StatError(std::io::Error),
+        }
+        let read_guidance = |path: &Path| match std::fs::symlink_metadata(path) {
+            Ok(_) => match read_content(path) {
+                Ok(bytes) => GuidanceRead::Content(bytes),
+                Err(e) => GuidanceRead::Unreadable(e),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => GuidanceRead::Content(None),
+            Err(e) => GuidanceRead::StatError(e),
+        };
         for (path, mut pin) in state.watched.clone() {
-            // A missing file is a content change too. Hash even if mtime/length match.
-            let bytes = match std::fs::symlink_metadata(&path) {
-                Ok(_) => match read_content(&path) {
-                    Ok(bytes) => bytes,
-                    Err(e) => {
-                        let restored = self.journal.lock().unwrap().with_owner(Box::new(|| {
+            let is_approved = approved.contains(&path);
+            let read_outcome = if is_approved {
+                // Approved normal write/edit: defer without dropping approval if an
+                // unrelated secret op is in flight; drop if explicitly written by a
+                // user_script; otherwise read atomically and exempt the verified stamp.
+                match self.with_approved_guidance_path(&path, || {
+                    let outcome = read_guidance(&path);
+                    let digest = match &outcome {
+                        GuidanceRead::Content(Some(bytes)) => Some(crate::context::digest(bytes)),
+                        _ => None,
+                    };
+                    (outcome, digest)
+                }) {
+                    crate::subscriptions::ApprovedPathCheck::Allowed(outcome) => outcome,
+                    crate::subscriptions::ApprovedPathCheck::DeferredSecretOp => {
+                        deferred_approved.insert(path);
+                        continue;
+                    }
+                    crate::subscriptions::ApprovedPathCheck::ExplicitlyPrivate => continue,
+                }
+            } else {
+                // Non-approved path: check privacy and read (or restore while secret_ops == 0)
+                // atomically under the subscription-watch lock so no racing user_script
+                // write can leak into pending JSON or poison `restored_stamp`.
+                let mut updated_pin: Option<Pin> = None;
+                let outcome = self.with_non_private_or_restore(
+                    &path,
+                    || read_guidance(&path),
+                    || {
+                        let current_stamp = crate::subscriptions::file_stamp(&path);
+                        if pin.restored_stamp.as_ref() != Some(&current_stamp) {
+                            let needs_write = !(pin.content.is_none() && current_stamp.is_none());
+                            let ok = if needs_write {
+                                self.journal
+                                    .lock()
+                                    .unwrap()
+                                    .with_owner(Box::new(|| {
+                                        validate_parent(&path, &pin.parent)?;
+                                        replace_content(&path, pin.content.as_deref())
+                                            .map_err(anyhow::Error::from)
+                                    }))
+                                    .is_ok()
+                            } else {
+                                true
+                            };
+                            if ok {
+                                pin.restored_stamp = Some(crate::subscriptions::file_stamp(&path));
+                                updated_pin = Some(pin.clone());
+                            }
+                        }
+                    },
+                );
+                if let Some(pin) = updated_pin {
+                    state.watched.insert(path.clone(), pin);
+                }
+                match outcome {
+                    crate::subscriptions::NonPrivateOutcome::Read(outcome) => outcome,
+                    crate::subscriptions::NonPrivateOutcome::ActiveSecretOp
+                    | crate::subscriptions::NonPrivateOutcome::PrivateHandled => continue,
+                }
+            };
+            let bytes = match read_outcome {
+                GuidanceRead::Content(bytes) => bytes,
+                GuidanceRead::Unreadable(e) => {
+                    let restored = self.with_no_active_secret_op(|| {
+                        self.journal.lock().unwrap().with_owner(Box::new(|| {
                             validate_parent(&path, &pin.parent)?;
                             replace_content(&path, pin.content.as_deref())
                                 .map_err(anyhow::Error::from)
-                        }));
-                        flags.push(format!("REVIEWER-GUIDANCE TAMPER: {}; restoration: {}. Cannot offer unreadable content for trust.",
-                            e.message, restored.map_or_else(|e|format!("FAILED: {e}"), |_|"restored approved state".into())));
-                        continue;
-                    }
-                },
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => {
+                        }))
+                    });
+                    let restoration = match restored {
+                        Some(Ok(())) => "restored approved state".into(),
+                        Some(Err(err)) => format!("FAILED: {err}"),
+                        None => "deferred (secret op active)".into(),
+                    };
+                    flags.push(format!(
+                        "REVIEWER-GUIDANCE TAMPER: {}; restoration: {restoration}. Cannot offer unreadable content for trust.",
+                        e.message
+                    ));
+                    continue;
+                }
+                GuidanceRead::StatError(e) => {
                     flags.push(format!(
                         "reviewer-guidance stat failed: {}: {e}",
                         path.display()
@@ -397,12 +485,13 @@ impl Control {
                 };
                 pin.sha256 = content.as_deref().map(crate::context::digest);
                 pin.content = content;
+                pin.restored_stamp = None;
                 state.watched.insert(path.clone(), pin.clone());
                 if hash == pin.sha256 {
                     continue;
                 }
             }
-            if approved.contains(&path) {
+            if is_approved {
                 if let Err(e) = pin_content(&self.data_dir, &path, bytes.as_deref()) {
                     flags.push(format!(
                         "approved reviewer-guidance pin failed: {}",
@@ -415,24 +504,28 @@ impl Control {
                             sha256: hash,
                             content: bytes,
                             parent: pin.parent,
+                            restored_stamp: None,
                         },
                     );
                 }
                 continue;
             }
-            let restored = self.journal.lock().unwrap().with_owner(Box::new(|| {
-                validate_parent(&path, &pin.parent)?;
-                replace_content(&path, pin.content.as_deref()).map_err(anyhow::Error::from)
-            }));
+            let restored = self.with_no_active_secret_op(|| {
+                self.journal.lock().unwrap().with_owner(Box::new(|| {
+                    validate_parent(&path, &pin.parent)?;
+                    replace_content(&path, pin.content.as_deref()).map_err(anyhow::Error::from)
+                }))
+            });
             let restoration = match restored {
-                Ok(()) => {
+                Some(Ok(())) => {
                     if pin.content.is_some() {
                         "restored approved content".into()
                     } else {
                         "removed unapproved file (no approved content)".into()
                     }
                 }
-                Err(e) => format!("RESTORATION FAILED: {e}"),
+                Some(Err(e)) => format!("RESTORATION FAILED: {e}"),
+                None => "deferred (secret op active)".into(),
             };
             flags.push(format!("REVIEWER-GUIDANCE TAMPER: {} changed without a user-approved write; {restoration}. The proposed content requires user trust in every mode.",path.display()));
             let content = match bytes.as_deref().map(std::str::from_utf8).transpose() {
@@ -465,12 +558,23 @@ impl Control {
             state.pending.insert(request.id.clone(), request.clone());
             requests.push(request);
         }
-        if completed {
-            state.approved.retain(|id, write| {
-                !(call_id == Some(id.as_str())
-                    || job_id.is_some_and(|job| write.job_id.as_deref() == Some(job)))
-            });
-        }
+        state.approved.retain(|id, write| {
+            let still_deferred = write.paths.iter().any(|p| deferred_approved.contains(p));
+            if write.completed_deferred {
+                return still_deferred;
+            }
+            let finished_now = completed
+                && (call_id == Some(id.as_str())
+                    || job_id.is_some_and(|job| write.job_id.as_deref() == Some(job)));
+            if finished_now {
+                if still_deferred {
+                    write.completed_deferred = true;
+                    return true;
+                }
+                return false;
+            }
+            true
+        });
         if !requests.is_empty()
             && let Err(e) = self.save_guidance_pending(&state.pending)
         {
@@ -520,16 +624,26 @@ impl Control {
             tokio::pin!(changed);
             changed.as_mut().enable();
             let path = path.to_path_buf();
+            if self.is_private_path(&path) {
+                return Ok(None);
+            }
             if !library && let Some(cwd) = path.parent().and_then(Path::parent) {
                 self.watch_reviewer_guidance(cwd)?;
             }
             if !path.exists() {
                 return Ok(None);
             }
+            let watch = self.subscription_watch.clone();
             let file = path.clone();
-            let bytes = tokio::task::spawn_blocking(move || read_content(&file))
-                .await
-                .map_err(|e| EngineError::bad(e.to_string()))??;
+            let bytes = tokio::task::spawn_blocking(move || {
+                let guard = watch.lock().unwrap();
+                if guard.path_is_private(&file) {
+                    return Ok(None);
+                }
+                read_content(&file)
+            })
+            .await
+            .map_err(|e| EngineError::bad(e.to_string()))??;
             let Some(bytes) = bytes else {
                 return Ok(None);
             };

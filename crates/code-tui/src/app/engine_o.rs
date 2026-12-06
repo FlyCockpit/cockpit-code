@@ -430,12 +430,30 @@ impl App {
             .resolve_scope(rid, choice, self.async_errors.0.clone());
     }
 
-    /// Errors from background engine calls (a failed scope answer).
+    /// Errors from background engine calls (a failed scope answer) and completed queue edits.
     pub(super) fn poll_async_errors(&mut self) -> bool {
         let mut any = false;
         while let Ok(e) = self.async_errors.1.try_recv() {
             self.transcript.notice(Level::Error, e);
             any = true;
+        }
+        let mut edits_done = false;
+        while let Ok((item_id, op_id, res)) = self.script_edit_done.1.try_recv() {
+            if let Some(ops) = self.pending_script_edits.get_mut(&item_id) {
+                ops.remove(&op_id);
+                if ops.is_empty() {
+                    self.pending_script_edits.remove(&item_id);
+                }
+            }
+            if let Err(e) = res {
+                self.transcript
+                    .notice(Level::Error, format!("edit queued item: {e}"));
+            }
+            edits_done = true;
+            any = true;
+        }
+        if edits_done {
+            self.refresh_panels();
         }
         any
     }

@@ -515,9 +515,9 @@ impl QueueView {
                         Span::styled(one_line(&cwd.display().to_string()), t.faint()),
                     ]));
                     detail_lines.push(Line::from(Span::styled("Script:", t.muted())));
-                    for line in code.lines() {
+                    for line in crate::scriptview::split_python_lines(code) {
                         detail_lines.push(Line::from(Span::styled(
-                            format!("  {}", one_line(line)),
+                            format!("  {}", crate::scriptview::display_code_line(line)),
                             Style::default().fg(t.code_fg),
                         )));
                     }

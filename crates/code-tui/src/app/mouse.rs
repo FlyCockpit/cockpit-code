@@ -100,6 +100,14 @@ impl App {
                     let action = v.click_act(a);
                     self.queue_action(action);
                 }
+                Overlay::UserScript(v) => {
+                    let action = v.click_act(a);
+                    self.script_action(action);
+                }
+                Overlay::ScriptPrompt(v) => {
+                    let action = v.click_act(a);
+                    self.script_prompt_action(action);
+                }
                 _ => {}
             },
             Target::Open(path, line) => self.open_in_pager(std::path::Path::new(&path), line),
@@ -145,9 +153,10 @@ impl App {
             Overlay::Agents(v) => v.wheel(delta),
             Overlay::Decisions(v) => v.wheel(delta),
             Overlay::Queue(v) => v.wheel(delta),
+            Overlay::UserScript(v) => v.wheel(delta),
             // Menus are short and never scroll; the wheel leaves the
             // highlighted item alone.
-            Overlay::Menu(_) | Overlay::Ledger(_) | Overlay::None => {}
+            Overlay::Menu(_) | Overlay::Ledger(_) | Overlay::ScriptPrompt(_) | Overlay::None => {}
         }
     }
 
@@ -197,12 +206,14 @@ impl App {
             }
             Overlay::Decisions(v) => v.click(i),
             Overlay::Queue(v) => v.click(i),
+            Overlay::ScriptPrompt(v) => v.click(i),
             Overlay::Criteria(v) => v.click(i),
             Overlay::Contract(ed, _) => ed.click(i),
             Overlay::Diff(d) => d.click(i),
             Overlay::Pager(_)
             | Overlay::Cost(_)
             | Overlay::ForkChat(_)
+            | Overlay::UserScript(_)
             | Overlay::Ledger(_)
             | Overlay::None => {}
         }
@@ -582,6 +593,8 @@ impl App {
                 | Overlay::ForkChat(_)
                 | Overlay::Ledger(_)
                 | Overlay::Queue(_)
+                | Overlay::UserScript(_)
+                | Overlay::ScriptPrompt(_)
                 | Overlay::None => {}
             },
         }

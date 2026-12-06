@@ -33,12 +33,12 @@ use std::{
     sync::{Arc, Mutex, OnceLock, Weak},
     time::Duration,
 };
-use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 pub use crate::tool_definition::ToolDefinition;
 pub(crate) use own_changes::Writes;
 pub use shells::Shells;
+pub(crate) use shells::{SecretRedactor, ShellLimits};
 /// Authorization sees exactly the target, canonical arguments and diff execution will use.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -287,6 +287,15 @@ pub trait PermissionGate: Send + Sync {
     fn commit(&self, action: Box<dyn FnOnce() -> Result<()> + Send + '_>) -> Result<()> {
         action()
     }
+    /// Holds any session ownership guard across the final filesystem replacement,
+    /// atomically enforcing `write_scope` under the same journal guard when requested.
+    fn commit_checked(
+        &self,
+        _write_scope: Option<(&str, &Path)>,
+        action: Box<dyn FnOnce() -> Result<()> + Send + '_>,
+    ) -> Result<()> {
+        self.commit(action)
+    }
 }
 pub struct YoloGate;
 #[async_trait]
@@ -375,6 +384,7 @@ pub struct ToolBox {
     pub(crate) intel: Arc<crate::intel::Manager>,
     shell_history: Arc<Mutex<HashMap<String, shell_hints::History>>>,
     names: Arc<Mutex<crate::tool_names::Names>>,
+    secret_redactor: Option<SecretRedactor>,
 }
 pub struct ToolOutput {
     pub details: ToolResultDetails,
@@ -406,6 +416,7 @@ impl ToolBox {
             intel: Arc::default(),
             shell_history: Arc::default(),
             names: Arc::default(),
+            secret_redactor: None,
         }
     }
     /// A tool box whose session-dependent tools (jobs, scopes, terminals) reach `control`.
@@ -461,6 +472,7 @@ impl ToolBox {
             intel: self.intel.clone(),
             shell_history: self.shell_history.clone(),
             names: Arc::new(Mutex::new(self.names.lock().unwrap().clone())),
+            secret_redactor: None,
         }
     }
     pub(crate) fn for_job(&self, job_id: Option<String>) -> Self {
@@ -468,6 +480,24 @@ impl ToolBox {
         tools.job_id = job_id;
         tools.structured = true;
         tools
+    }
+    pub(crate) fn with_gate(&self, gate: Arc<dyn PermissionGate>) -> Self {
+        let mut tools = self.clone();
+        tools.gate = gate;
+        tools
+    }
+    pub(crate) fn with_secret_redactor(&self, redactor: SecretRedactor) -> Self {
+        let mut tools = self.clone();
+        tools.secret_redactor = Some(redactor);
+        tools
+    }
+    pub(crate) fn is_user_script(&self) -> bool {
+        self.secret_redactor.is_some()
+    }
+    fn contains_secret(&self, text: &str) -> bool {
+        self.secret_redactor
+            .as_ref()
+            .is_some_and(|redact| redact.redact(text) != text)
     }
     /// Tool calls a script makes are reported under the script's own call.
     pub(crate) fn for_script_call(&self, job_id: Option<String>, call_id: String) -> Self {
@@ -587,7 +617,18 @@ impl ToolBox {
                             .lock()
                             .unwrap()
                             .insert(path.clone(), revision);
-                        let notice = self.read_contents.lock().unwrap().notice(&path);
+                        let notice = if let Some(control) = self.control.upgrade() {
+                            if let Some(n) = control.with_non_private_path(&path, || {
+                                self.read_contents.lock().unwrap().notice(&path)
+                            }) {
+                                n
+                            } else {
+                                self.read_contents.lock().unwrap().forget(&path);
+                                format!("{} changed; re-read it.", path.display())
+                            }
+                        } else {
+                            self.read_contents.lock().unwrap().notice(&path)
+                        };
                         Some((path, shown, notice))
                     }
                     Err(_) => {
@@ -605,12 +646,26 @@ impl ToolBox {
         self.read_contents.lock().unwrap().remember(path, bytes);
     }
     pub(crate) fn read_notice(&self, path: &Path) -> Option<String> {
-        let memory = self.read_contents.lock().unwrap();
-        memory
+        let has = self
+            .read_contents
+            .lock()
+            .unwrap()
             .paths()
             .iter()
-            .any(|p| p == path)
-            .then(|| memory.notice(path))
+            .any(|p| p == path);
+        if !has {
+            return None;
+        }
+        if let Some(control) = self.control.upgrade() {
+            if let Some(notice) = control
+                .with_non_private_path(path, || self.read_contents.lock().unwrap().notice(path))
+            {
+                return Some(notice);
+            }
+            self.read_contents.lock().unwrap().forget(path);
+            return Some(format!("{} changed; re-read it.", path.display()));
+        }
+        Some(self.read_contents.lock().unwrap().notice(path))
     }
     pub fn definitions() -> Vec<ToolDefinition> {
         let string = json!({"type":"string"});
@@ -663,6 +718,7 @@ impl ToolBox {
         definitions.push(lsp::definition());
         definitions.extend(crate::intel::definitions());
         definitions.push(crate::user_terminal::definition());
+        definitions.push(crate::user_terminal::script::definition());
         definitions.push(crate::user_terminal::queue::queue_definition());
         definitions
     }
@@ -794,10 +850,17 @@ impl ToolBox {
             let mut prepared = self.prepare(call, None, &shells)?;
             if let Some(control) = self.control.upgrade() {
                 let dir = control.outputs_dir();
+                // Use `resolve_literal` (NOT `resolve`) so a non-existent `<session>/outputs`
+                // never suffix-salvages to `<cwd>/outputs`, while still canonicalizing symlinked
+                // ancestors such as macOS `/var` -> `/private/var`.
+                let resolved_dir = self
+                    .resolver
+                    .resolve_literal(&dir.to_string_lossy())
+                    .unwrap_or_else(|_| dir.clone());
                 if prepared
                     .target
                     .as_ref()
-                    .is_some_and(|p| p.starts_with(&dir))
+                    .is_some_and(|p| p.starts_with(&dir) || p.starts_with(&resolved_dir))
                     && matches!(prepared.call.name.as_str(), "write" | "edit" | "generate")
                 {
                     bail!("session output files are read-only; writes there are refused");
@@ -866,7 +929,31 @@ impl ToolBox {
                     self.intelligence(&prepared.call, &cancel).await
                 }
                 "shell" => {
-                    if prepared.call.arguments["background"] == true
+                    if self.secret_redactor.is_some() {
+                        if prepared.call.arguments["background"] == true
+                            || prepared.call.arguments["tty"] == true
+                            || prepared
+                                .call
+                                .arguments
+                                .get("yieldMs")
+                                .is_some_and(|v| !v.is_null())
+                        {
+                            bail!(
+                                "background, tty, and yieldMs shell calls are refused inside user_script"
+                            );
+                        }
+                        let _sub_guard = self
+                            .control
+                            .upgrade()
+                            .map(|c| c.subscription_guard_secret_op(None));
+                        self.run_shell(
+                            &prepared.call.id,
+                            &prepared.call.arguments,
+                            &cancel,
+                            None,
+                        )
+                        .await
+                    } else if prepared.call.arguments["background"] == true
                         || prepared.call.arguments["tty"] == true
                         || (prepared.call.arguments["yieldMs"].is_u64()
                             && !self.owns_foreground(&prepared.call.id))
@@ -886,23 +973,42 @@ impl ToolBox {
                     let path = prepared.target.clone().context("missing write path")?;
                     let text =
                         String::from_utf8(prepared.bytes.clone().context("missing write bytes")?)?;
-                    let before = self
-                        .lsp
-                        .before_write(&self.cwd, &path, &self.agent_id, &cancel)
-                        .await;
+                    let secret_mode = self.secret_redactor.is_some();
+                    // Never forward any user_script write (even private user.text or literal
+                    // "[secret]") to an external LSP server.
+                    let before = if secret_mode {
+                        None
+                    } else {
+                        Some(
+                            self.lsp
+                                .before_write(&self.cwd, &path, &self.agent_id, &cancel)
+                                .await,
+                        )
+                    };
                     let edits = prepared.edits.clone();
                     let this = self.clone();
+                    let _sub_guard = if secret_mode {
+                        self.control
+                            .upgrade()
+                            .map(|c| c.subscription_guard_secret_op(Some(path.clone())))
+                    } else {
+                        None
+                    };
                     let output =
                         tokio::task::spawn_blocking(move || this.commit_write(prepared, &barrier))
                             .await??;
                     details.edits = edits;
-                    let note = match self.lsp.after_write(before, &path, &text, &cancel).await {
-                        Some(note) => note,
-                        None => {
-                            tokio::task::spawn_blocking(move || data_syntax::check(&path, &text))
-                                .await
-                                .unwrap_or_default()
+                    let note = if let Some(before) = before {
+                        match self.lsp.after_write(before, &path, &text, &cancel).await {
+                            Some(note) => note,
+                            None => tokio::task::spawn_blocking(move || {
+                                data_syntax::check(&path, &text)
+                            })
+                            .await
+                            .unwrap_or_default(),
                         }
+                    } else {
+                        String::new()
                     };
                     Ok(format!("{output}{note}"))
                 }
@@ -922,23 +1028,54 @@ impl ToolBox {
             })
         }
         .await;
+        if let Some(redact) = &self.secret_redactor {
+            redact.redact_json(&mut canonical.arguments);
+            for edit in &mut details.edits {
+                edit.path = PathBuf::from(redact.redact(&edit.path.to_string_lossy()));
+                for hunk in &mut edit.hunks {
+                    let old_next = redact.redact(&hunk.old_text);
+                    if old_next != hunk.old_text {
+                        shells::zeroize_string_bytes(&mut hunk.old_text);
+                        hunk.old_text = old_next;
+                    }
+                    let new_next = redact.redact(&hunk.new_text);
+                    if new_next != hunk.new_text {
+                        shells::zeroize_string_bytes(&mut hunk.new_text);
+                        hunk.new_text = new_next;
+                    }
+                }
+            }
+        }
         match result {
-            Ok(output) => ToolOutput {
-                details,
-                output: if self.structured && serde_json::from_str::<Value>(&output).is_ok() {
-                    output
-                } else {
-                    cap(&output)
-                },
-                is_error: false,
-                canonical_call: canonical,
-            },
-            Err(e) => ToolOutput {
-                details: Default::default(),
-                output: cap(&format!("Error: {e:#}")),
-                is_error: true,
-                canonical_call: canonical,
-            },
+            Ok(output) => {
+                let output = match &self.secret_redactor {
+                    Some(redact) => redact.redact(&output),
+                    None => output,
+                };
+                ToolOutput {
+                    details,
+                    output: if self.structured && serde_json::from_str::<Value>(&output).is_ok() {
+                        output
+                    } else {
+                        cap(&output)
+                    },
+                    is_error: false,
+                    canonical_call: canonical,
+                }
+            }
+            Err(e) => {
+                let raw = format!("Error: {e:#}");
+                let output = match &self.secret_redactor {
+                    Some(redact) => redact.redact(&raw),
+                    None => raw,
+                };
+                ToolOutput {
+                    details: Default::default(),
+                    output: cap(&output),
+                    is_error: true,
+                    canonical_call: canonical,
+                }
+            }
         }
     }
     pub(crate) fn prepare_scope_apply(
@@ -997,6 +1134,16 @@ impl ToolBox {
             {
                 bail!("scope request changed during approval; retry with a fresh request");
             }
+            return Ok(None);
+        }
+        if self.secret_redactor.is_some() {
+            if !op.in_space()
+                && let Some(path) = &op.target
+                && control.write_scope_blocked(&op.agent_id, path)
+            {
+                bail!("writing outside the agent's write scope is refused inside user_script");
+            }
+            // Never fall through to durable `request_scope` inside user_script.
             return Ok(None);
         }
         control
@@ -1190,31 +1337,44 @@ impl ToolBox {
         temp.as_file().sync_all()?;
         let path_lock = path_barrier(path);
         let _path_guard = path_lock.lock().unwrap();
+        let check_scope = (self.secret_redactor.is_some() && !prepared.in_space())
+            .then_some((self.agent_id.as_str(), path.as_path()));
         barrier.commit(|| {
-            self.gate.commit(Box::new(|| {
-                self.resolver.validate(path)?;
-                check_space(prepared.space.as_ref(), path)?;
-                match &prepared.expected {
-                    Some(expected) if hash(&read_bytes(path)?) != *expected => {
-                        bail!("file changed during approval/preparation; read it again")
+            self.gate.commit_checked(
+                check_scope,
+                Box::new(|| {
+                    self.resolver.validate(path)?;
+                    check_space(prepared.space.as_ref(), path)?;
+                    match &prepared.expected {
+                        Some(expected) if hash(&read_bytes(path)?) != *expected => {
+                            bail!("file changed during approval/preparation; read it again")
+                        }
+                        None if path.exists() => {
+                            bail!("file appeared during approval/preparation; read it first")
+                        }
+                        _ => {}
                     }
-                    None if path.exists() => {
-                        bail!("file appeared during approval/preparation; read it first")
+                    if prepared.expected.is_none() {
+                        temp.persist_noclobber(path).map_err(|e| e.error)?;
+                    } else {
+                        temp.persist(path).map_err(|e| e.error)?;
                     }
-                    _ => {}
-                }
-                if prepared.expected.is_none() {
-                    temp.persist_noclobber(path).map_err(|e| e.error)?;
-                } else {
-                    temp.persist(path).map_err(|e| e.error)?;
-                }
-                self.saw(path, hash(bytes));
-                self.remember_write(path, bytes);
-                Ok(())
-            }))
+                    let has_secret_bytes = self.secret_redactor.is_some()
+                        || self.contains_secret(&String::from_utf8_lossy(bytes));
+                    self.saw(path, hash(bytes));
+                    if !has_secret_bytes {
+                        self.remember_write(path, bytes);
+                    }
+                    Ok(())
+                }),
+            )
         })?;
+        let has_secret_bytes =
+            self.secret_redactor.is_some() || self.contains_secret(&String::from_utf8_lossy(bytes));
         if let Some(control) = self.control.upgrade() {
-            control.subscription_write_bytes(&self.agent_id, path, bytes)?;
+            if !has_secret_bytes {
+                control.subscription_write_bytes(&self.agent_id, path, bytes)?;
+            }
             control.notice_parent_scope_write(&self.agent_id, path)?;
         }
         let replaced = prepared
@@ -1222,12 +1382,16 @@ impl ToolBox {
             .as_ref()
             .map(|text| format!("\nreplaced text (differs from old_string):\n{text}"))
             .unwrap_or_default();
-        Ok(format!(
-            "{}: {} ({} bytes){replaced}",
-            prepared.note,
-            path.display(),
-            bytes.len()
-        ))
+        if self.secret_redactor.is_some() {
+            Ok(format!("{}: {}{replaced}", prepared.note, path.display()))
+        } else {
+            Ok(format!(
+                "{}: {} ({} bytes){replaced}",
+                prepared.note,
+                path.display(),
+                bytes.len()
+            ))
+        }
     }
     fn file_tool(&self, call: &mut ToolCall, cancel: &CancellationToken) -> Result<String> {
         let args = &call.arguments;
@@ -1390,6 +1554,9 @@ impl ToolBox {
         call: &crate::schema::ToolCall,
         cancel: &CancellationToken,
     ) -> Result<String> {
+        if self.secret_redactor.is_some() {
+            bail!("background or tty shell is refused inside user_script");
+        }
         let control = self
             .control
             .upgrade()
@@ -1479,8 +1646,9 @@ impl ToolBox {
         if own_run && let Some(foreground) = &self.foreground {
             foreground.started(Duration::from_millis(limits.wait_ms(SHELL_YIELD_MS)));
         }
-        // Drain every raw byte to disk before bounded preview capture/compression.
-        let spool = if job.is_none() {
+        // Drain every raw byte to disk before bounded preview capture/compression,
+        // except in user_script secret-redacted runs where no raw output may touch disk.
+        let spool = if job.is_none() && self.secret_redactor.is_none() {
             Some(Arc::new(Mutex::new(tempfile::tempfile()?)))
         } else {
             None
@@ -1530,18 +1698,27 @@ impl ToolBox {
         } else {
             Box::new(child.stderr.take().unwrap())
         };
-        let out_task = tokio::spawn(capture(
-            stdout,
-            job.clone(),
-            self.foreground.clone(),
-            spool.clone(),
-        ));
-        let err_task = tokio::spawn(capture(
-            stderr,
-            job.clone(),
-            self.foreground.clone(),
-            spool.clone(),
-        ));
+        let (out_task, err_task) = if let Some(redactor) = self.secret_redactor.clone() {
+            (
+                tokio::spawn(shells::capture_redacted(stdout, redactor.clone())),
+                tokio::spawn(shells::capture_redacted(stderr, redactor)),
+            )
+        } else {
+            (
+                tokio::spawn(shells::capture(
+                    stdout,
+                    job.clone(),
+                    self.foreground.clone(),
+                    spool.clone(),
+                )),
+                tokio::spawn(shells::capture(
+                    stderr,
+                    job.clone(),
+                    self.foreground.clone(),
+                    spool.clone(),
+                )),
+            )
+        };
         // One deadline from the start, also during the grace after an interrupt.
         let expired = limits.expired(waits, self.foreground.as_deref());
         tokio::pin!(expired);
@@ -1574,6 +1751,11 @@ impl ToolBox {
         drop(guard);
         let stdout = out_task.await??;
         let stderr = err_task.await??;
+        let (stdout, stderr) = if let Some(redact) = &self.secret_redactor {
+            (redact.redact(&stdout), redact.redact(&stderr))
+        } else {
+            (stdout, stderr)
+        };
         let mut output = format!(
             "exit: {}{}\nstdout:\n{}\nstderr:\n{}",
             status
@@ -1584,45 +1766,49 @@ impl ToolBox {
             shell_compress::compress_stream(command, &stdout),
             shell_compress::compress_stream(command, &stderr)
         );
-        let hint = {
-            let control = self.control.upgrade();
-            let journal = control.as_ref().map(|c| c.journal.lock().unwrap());
-            let context = journal
-                .as_ref()
-                .and_then(|j| j.contexts.get(&self.agent_id))
-                .copied()
-                .unwrap_or(0);
-            let mut histories = self.shell_history.lock().unwrap();
-            let history = histories.entry(self.agent_id.clone()).or_default();
-            if history.context != context {
-                let names = self.names.lock().unwrap();
-                *history = shell_hints::History::restore(context, |tip| {
-                    let tip = names.rewrite(&format!("[tip: {tip}]"));
-                    journal
-                        .as_ref()
-                        .and_then(|j| j.histories.get(&self.agent_id))
-                        .is_some_and(|events| {
-                            events.iter().any(|event| match event {
-                                HistoryEvent::ToolResult { output, .. } => output.contains(&tip),
-                                HistoryEvent::ScriptCall {
-                                    result: Some(result),
-                                    ..
-                                } => result.output.contains(&tip),
-                                _ => false,
+        if self.secret_redactor.is_none() {
+            let hint = {
+                let control = self.control.upgrade();
+                let journal = control.as_ref().map(|c| c.journal.lock().unwrap());
+                let context = journal
+                    .as_ref()
+                    .and_then(|j| j.contexts.get(&self.agent_id))
+                    .copied()
+                    .unwrap_or(0);
+                let mut histories = self.shell_history.lock().unwrap();
+                let history = histories.entry(self.agent_id.clone()).or_default();
+                if history.context != context {
+                    let names = self.names.lock().unwrap();
+                    *history = shell_hints::History::restore(context, |tip| {
+                        let tip = names.rewrite(&format!("[tip: {tip}]"));
+                        journal
+                            .as_ref()
+                            .and_then(|j| j.histories.get(&self.agent_id))
+                            .is_some_and(|events| {
+                                events.iter().any(|event| match event {
+                                    HistoryEvent::ToolResult { output, .. } => {
+                                        output.contains(&tip)
+                                    }
+                                    HistoryEvent::ScriptCall {
+                                        result: Some(result),
+                                        ..
+                                    } => result.output.contains(&tip),
+                                    _ => false,
+                                })
                             })
-                        })
-                });
-            }
-            drop(journal);
-            shell_hints::append(
-                history,
-                command,
-                status.success() && reason.is_none(),
-                &stdout,
-                &stderr,
-            )
-        };
-        output.push_str(&self.names.lock().unwrap().rewrite(&hint));
+                    });
+                }
+                drop(journal);
+                shell_hints::append(
+                    history,
+                    command,
+                    status.success() && reason.is_none(),
+                    &stdout,
+                    &stderr,
+                )
+            };
+            output.push_str(&self.names.lock().unwrap().rewrite(&hint));
+        }
         let raw_bytes = if let Some(spool) = &spool {
             spool.lock().unwrap().metadata()?.len()
         } else if let Some(job) = &job {
@@ -1633,7 +1819,8 @@ impl ToolBox {
         } else {
             0
         };
-        if (raw_bytes > 8192 || output.len() > 8192)
+        if self.secret_redactor.is_none()
+            && (raw_bytes > 8192 || output.len() > 8192)
             && let Some(control) = self.control.upgrade()
         {
             let path = if let Some(job) = &job {
@@ -1674,46 +1861,6 @@ impl ToolBox {
 }
 /// How long a direct shell call waits before its command moves to the background.
 const SHELL_YIELD_MS: u64 = 15_000;
-/// How long a shell call waits for its command and how long that may run.
-/// Script calls are not schema-checked, so the ranges are enforced here.
-struct ShellLimits {
-    yield_ms: Option<u64>,
-    timeout: Option<Duration>,
-}
-impl ShellLimits {
-    fn new(args: &Value) -> Result<Self> {
-        let limit = |key: &str, min: u64, max: u64| match &args[key] {
-            Value::Null => Ok(None),
-            value => value
-                .as_u64()
-                .filter(|n| (min..=max).contains(n))
-                .map(Some)
-                .with_context(|| format!("{key} must be an integer from {min} to {max}")),
-        };
-        Ok(Self {
-            yield_ms: limit("yieldMs", 0, 600_000)?,
-            timeout: limit("timeout_secs", 1, 600)?.map(Duration::from_secs),
-        })
-    }
-    /// Resolves when the command must be killed: at `timeout_secs`, whether or not
-    /// it runs in the background, else after 120 s in a call that waits for the
-    /// end. That default ends when the script around it moves to the background.
-    async fn expired(&self, waits: bool, foreground: Option<&crate::foreground::Output>) {
-        let default = tokio::time::sleep(Duration::from_secs(120));
-        match (self.timeout, foreground) {
-            (Some(limit), _) => tokio::time::sleep(limit).await,
-            (None, _) if !waits => std::future::pending().await,
-            (None, None) => default.await,
-            (None, Some(foreground)) => tokio::select! {
-                _ = foreground.backgrounded() => std::future::pending().await,
-                _ = default => {}
-            },
-        }
-    }
-    fn wait_ms(&self, default: u64) -> u64 {
-        self.yield_ms.unwrap_or(default)
-    }
-}
 /// Script calls are not schema-checked: anything but a name is refused, not ignored.
 fn shell_arg(args: &Value) -> Result<Option<&str>> {
     match &args["shell"] {
@@ -1827,54 +1974,4 @@ impl Drop for ProcessGroup {
         self.signal(libc::SIGKILL);
         crate::process_groups::forget(self.0);
     }
-}
-async fn capture(
-    mut pipe: impl tokio::io::AsyncRead + Unpin,
-    job: Option<Arc<crate::jobs::JobHandle>>,
-    foreground: Option<Arc<crate::foreground::Output>>,
-    spool: Option<Arc<Mutex<std::fs::File>>>,
-) -> std::io::Result<String> {
-    // Bounded memory while continuing to drain a noisy child: 1 MiB head + 1 MiB tail.
-    const HALF: usize = 1024 * 1024;
-    let mut head = Vec::new();
-    let mut tail = std::collections::VecDeque::new();
-    let mut total = 0usize;
-    let mut buf = [0; 8192];
-    loop {
-        let n = pipe.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        if let Some(spool) = &spool {
-            std::io::Write::write_all(&mut *spool.lock().unwrap(), &buf[..n])?;
-        }
-        if let Some(job) = &job {
-            job.append(&buf[..n])?;
-        }
-        if let Some(foreground) = &foreground {
-            foreground.append(&buf[..n])?;
-        }
-        total += n;
-        for b in &buf[..n] {
-            if head.len() < HALF {
-                head.push(*b);
-            } else {
-                if tail.len() == HALF {
-                    tail.pop_front();
-                }
-                tail.push_back(*b);
-            }
-        }
-    }
-    let mut result = String::from_utf8_lossy(&head).into_owned();
-    if total > HALF * 2 {
-        result.push_str(&format!(
-            "\n… {} captured bytes elided …\n",
-            total - HALF * 2
-        ));
-    }
-    result.push_str(&String::from_utf8_lossy(
-        &tail.into_iter().collect::<Vec<_>>(),
-    ));
-    Ok(result)
 }

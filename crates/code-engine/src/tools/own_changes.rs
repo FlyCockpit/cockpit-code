@@ -208,11 +208,13 @@ impl ToolBox {
             let own = signature != crate::subscriptions::file_signature(&path)
                 && !self.written_since(&path, &before.command);
             if own && !written.contains(&path) {
-                let change = control.subscription_write(&self.agent_id, &path);
-                if let Ok(change) = change
-                    && subscribed
-                {
-                    shown.push(change);
+                if !control.is_private_path(&path) {
+                    let change = control.subscription_write(&self.agent_id, &path);
+                    if let Ok(change) = change
+                        && subscribed
+                    {
+                        shown.push(change);
+                    }
                 }
                 written.insert(path);
             }
@@ -252,7 +254,9 @@ impl ToolBox {
         let lock = path_barrier(path);
         let _guard = lock.lock().unwrap();
         let change = self.take_change(known, command)?;
-        if let Some(control) = self.control.upgrade() {
+        if let Some(control) = self.control.upgrade()
+            && !control.is_private_path(path)
+        {
             let _ = control.subscription_write(&self.agent_id, path);
         }
         Some(change)
@@ -277,14 +281,33 @@ impl ToolBox {
         {
             return None;
         }
-        let mut change = self.read_contents.lock().unwrap().notice(path);
-        if change.is_empty() {
-            change = format!("{} changed", path.display());
-        }
+        let change_opt = if let Some(control) = self.control.upgrade() {
+            control.with_non_private_path(path, || {
+                let mut change = self.read_contents.lock().unwrap().notice(path);
+                if change.is_empty() {
+                    change = format!("{} changed", path.display());
+                }
+                self.remember_write(path, &bytes);
+                change
+            })
+        } else {
+            let mut change = self.read_contents.lock().unwrap().notice(path);
+            if change.is_empty() {
+                change = format!("{} changed", path.display());
+            }
+            self.remember_write(path, &bytes);
+            Some(change)
+        };
+        let Some(change) = change_opt else {
+            self.read_contents.lock().unwrap().forget(path);
+            if let Some(read) = self.reads.lock().unwrap().get_mut(path) {
+                *read = revision;
+            }
+            return Some(format!("{} changed", path.display()));
+        };
         if let Some(read) = self.reads.lock().unwrap().get_mut(path) {
             *read = revision;
         }
-        self.remember_write(path, &bytes);
         Some(change)
     }
     /// Diffs while they fit in `limit`, then only paths, then a file with all of them.

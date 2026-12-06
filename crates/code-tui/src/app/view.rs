@@ -369,6 +369,8 @@ impl App {
             Overlay::Agents(v) => v.render(frame, area, &mut self.hits),
             Overlay::Decisions(v) => v.render(frame, area, &mut self.hits),
             Overlay::Queue(v) => v.render(frame, area, &mut self.hits),
+            Overlay::UserScript(v) => v.render(frame, area, &mut self.hits),
+            Overlay::ScriptPrompt(v) => v.render(frame, area, &mut self.hits),
             Overlay::Ledger(v) => v.render(frame, area, &mut self.hits),
         }
         self.paint_hover(frame);

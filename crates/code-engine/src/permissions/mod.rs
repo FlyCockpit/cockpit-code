@@ -87,6 +87,14 @@ impl PermissionGate for CustomGate {
     fn commit(&self, action: Box<dyn FnOnce() -> Result<()> + Send + '_>) -> Result<()> {
         self.custom.commit(action)
     }
+    fn commit_checked(
+        &self,
+        write_scope: Option<(&str, &Path)>,
+        action: Box<dyn FnOnce() -> Result<()> + Send + '_>,
+    ) -> Result<()> {
+        self.policy
+            .commit_checked(write_scope, Box::new(move || self.custom.commit(action)))
+    }
     async fn review_user_action(
         &self,
         request: &crate::tools::UserRunReviewRequest,
@@ -1758,6 +1766,20 @@ impl PermissionGate for SessionGate {
     }
     fn commit(&self, action: Box<dyn FnOnce() -> Result<()> + Send + '_>) -> Result<()> {
         self.commit_owned(action)
+    }
+    fn commit_checked(
+        &self,
+        write_scope: Option<(&str, &Path)>,
+        action: Box<dyn FnOnce() -> Result<()> + Send + '_>,
+    ) -> Result<()> {
+        let shared = write_scope.map(|_| self.config.lock().unwrap().config().shared_paths.clone());
+        let mut journal = self.control.journal.lock().unwrap();
+        if let (Some((agent_id, path)), Some(shared)) = (write_scope, shared.as_deref())
+            && crate::scopes::owner(&journal, agent_id, path, shared).is_some()
+        {
+            bail!("writing outside the agent's write scope is refused inside user_script");
+        }
+        journal.with_owner(action)
     }
     async fn authorize(&self, op: &PreparedOperation, cancel: &CancellationToken) -> Result<()> {
         self.authorize_operation(op, cancel).await

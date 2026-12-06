@@ -88,6 +88,7 @@ pub(crate) fn native(
                         | "history"
                         | "question"
                         | "terminal"
+                        | "user_script"
                         | "user_queue"
                         | "answer"
                         | "escalate"

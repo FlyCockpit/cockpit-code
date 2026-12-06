@@ -130,7 +130,7 @@ fn shared(root: &Path, path: &Path, patterns: &[String]) -> bool {
     })
 }
 /// Root/ancestor writes are allowed through active descendants, but lateral writes request ownership.
-fn owner(
+pub(crate) fn owner(
     j: &sessions::Journal,
     requester: &str,
     path: &Path,
@@ -336,6 +336,11 @@ impl Control {
         }
         self.changed.notify_waiters();
         Ok(request)
+    }
+    pub(crate) fn write_scope_blocked(&self, agent_id: &str, path: &Path) -> bool {
+        let shared = self.config.lock().unwrap().config().shared_paths.clone();
+        let j = self.journal.lock().unwrap();
+        owner(&j, agent_id, path, &shared).is_some()
     }
     pub(crate) async fn request_scope(
         &self,

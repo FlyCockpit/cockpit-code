@@ -156,7 +156,7 @@ pub(crate) struct Control {
     guidance_selection_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     guidance_turns: Mutex<HashMap<String, Arc<Mutex<guidance_selector::Turn>>>>,
     guidance: Mutex<guidance::Trust>,
-    subscription_watch: Mutex<subscriptions::WatchState>,
+    subscription_watch: Arc<Mutex<subscriptions::WatchState>>,
     /// Which agent wrote which file.
     writes: Arc<Mutex<tools::Writes>>,
     scope_serviced: Mutex<std::collections::BTreeSet<String>>,
@@ -946,7 +946,7 @@ impl Session {
             guidance_turns: Mutex::default(),
             guidance_selection_locks: Mutex::default(),
             guidance: Mutex::default(),
-            subscription_watch: Mutex::default(),
+            subscription_watch: Arc::default(),
             writes: Arc::default(),
             scope_serviced: Mutex::default(),
             scope_applies: Mutex::default(),
@@ -2025,7 +2025,11 @@ impl State {
     }
     fn model_settings(&self) -> SessionSettings {
         let mut settings = self.control.journal.lock().unwrap().settings.clone();
-        if self.agent_id != "root" && settings.exclusive.is_none() {
+        if self.tools.is_user_script() {
+            if let Some(m) = &self.model_override {
+                settings.model = Some(m.clone());
+            }
+        } else if self.agent_id != "root" && settings.exclusive.is_none() {
             settings.model = self.model_override.clone();
             settings.effort = self.effort_override.clone();
         }
@@ -2517,7 +2521,14 @@ impl State {
                 .iter()
                 .map(|p| {
                     self.tools.read_notice(p).unwrap_or_else(|| {
-                        self.context_state.source_contents.lock().unwrap().notice(p)
+                        if let Some(notice) = self.control.with_non_private_path(p, || {
+                            self.context_state.source_contents.lock().unwrap().notice(p)
+                        }) {
+                            notice
+                        } else {
+                            self.context_state.source_contents.lock().unwrap().forget(p);
+                            format!("{} changed; re-read it.", p.display())
+                        }
                     })
                 })
                 .collect::<Vec<_>>()
@@ -4057,7 +4068,7 @@ fn execute_raw<'a>(
         let writing = matches!(call.name.as_str(), "write" | "edit");
         let nested_script = call.name == "script" && state.script_depth > 0;
         let mut result = execute_inner(state, call, cancel.clone(), barrier, tx).await;
-        if writing {
+        if writing && !state.tools.is_user_script() {
             guidance_selector::after_write(state, &mut result, &cancel).await;
         }
         if nested_script
@@ -4226,6 +4237,7 @@ fn execute_inner<'a>(
         match call.name.as_str(){
             "release_asset" => state.release_asset(&call.arguments),
             "terminal" => user_terminal::execute(state, &call, &cancel).await,
+            "user_script" => user_terminal::script::execute(state, &call, &cancel).await,
             "user_queue" => user_terminal::queue::execute_queue(state, &call, &cancel).await,
             "skill" => skill_commands::read(state, &call.arguments, &cancel, barrier.clone(), tx).await,
             "script" => script::execute(state, &call, &cancel, barrier.clone(), tx).await,
@@ -4271,6 +4283,7 @@ fn execute_inner<'a>(
                     | "skill"
                     | "question"
                     | "terminal"
+                    | "user_script"
                     | "user_queue"
                     | "script"
                     | "web_search"
@@ -4285,6 +4298,7 @@ fn execute_inner<'a>(
                 details: Default::default(),
                 output: if state.script_depth > 0
                     || call.name == "terminal" // bounded, and never in a file
+                    || call.name == "user_script" // bounded and redacted, never in a file
                     || (call.name == "script"
                         && serde_json::from_str::<serde_json::Value>(&output)
                             .is_ok_and(|v| v["guidance"].is_array()))

@@ -25,6 +25,7 @@ mod picker;
 mod questions;
 mod queueview;
 mod rows;
+mod scriptview;
 mod termview;
 mod textbuf;
 mod theme;
@@ -145,7 +146,7 @@ fn repaint_all<B: ratatui::backend::Backend>(
 /// reading stopped, mouse capture, bracketed paste, keyboard flags, the
 /// alternate screen and raw mode all released, then restored. Ok(None)
 /// when the editor exited unsuccessfully (the text is left unchanged).
-async fn external_edit(mouse: bool, text: String) -> Result<Option<String>, String> {
+async fn external_edit(mouse: bool, text: String, ext: &str) -> Result<Option<String>, String> {
     use std::io::Write;
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
@@ -153,7 +154,7 @@ async fn external_edit(mouse: bool, text: String) -> Result<Option<String>, Stri
         .iter()
         .find_map(|v| std::env::var(v).ok().filter(|e| !e.trim().is_empty()))
         .ok_or("set $VISUAL or $EDITOR to edit in an external editor")?;
-    let path = std::env::temp_dir().join(format!("cockpit-code-{}.md", paste::fresh_id("")));
+    let path = std::env::temp_dir().join(format!("cockpit-code-{}.{ext}", paste::fresh_id("")));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -338,9 +339,10 @@ async fn event_loop(app: &mut app::App, typed: &[u8]) -> Result<(), String> {
             drop(input.take());
             let mouse = app.mouse;
             let (input, terminal, cursor) = (&mut input, &mut terminal, &mut cursor);
+            let ext = app.editor_ext();
             // The terminal is restored before the result is applied.
             app.run_editor(|text| async move {
-                let result = external_edit(mouse, text).await;
+                let result = external_edit(mouse, text, ext).await;
                 *input = Some(EventStream::new());
                 let _ = repaint_all(terminal);
                 *cursor = SetCursorStyle::DefaultUserShape;

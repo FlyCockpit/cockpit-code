@@ -248,7 +248,25 @@ pub(crate) fn skill_body(raw: &str) -> &str {
 }
 
 impl SkillIndex {
+    #[cfg(test)]
     pub(crate) fn new(skills: &[Skill], cwd: &Path, home: Option<&Path>) -> Self {
+        Self::new_guarded(skills, cwd, home, |_, read| Some(read())).0
+    }
+    /// Build a search index while guarding each skill file read atomically with
+    /// `guard_read`. Any skill for which `guard_read` returns `None` is excluded from
+    /// the index, pins, and term statistics, and the returned bool is `true`.
+    pub(crate) fn new_guarded<F>(
+        skills: &[Skill],
+        cwd: &Path,
+        home: Option<&Path>,
+        mut guard_read: F,
+    ) -> (Self, bool)
+    where
+        F: FnMut(
+            &Path,
+            &mut dyn FnMut() -> std::io::Result<String>,
+        ) -> Option<std::io::Result<String>>,
+    {
         let skills: Vec<_> = skills
             .iter()
             .filter(|s| !s.disable_model_invocation)
@@ -279,7 +297,7 @@ impl SkillIndex {
                 (root, captured)
             })
             .collect();
-        let pins: BTreeMap<_, _> = skills
+        let mut pins: BTreeMap<_, _> = skills
             .iter()
             .filter_map(|skill| {
                 let root_path = skill.path.parent().and_then(Path::parent)?;
@@ -298,47 +316,54 @@ impl SkillIndex {
             })
             .collect();
         let mut frequency = BTreeMap::<String, usize>::new();
-        let terms = skills
-            .iter()
-            .map(|skill| {
-                let mut terms = BTreeMap::<String, u8>::new();
-                for (text, weight) in [
-                    (&skill.name, 6),
-                    (&skill.description, 3),
-                    (
-                        &pins
-                            .get(&skill.path)
-                            .and_then(|pin| pin.read().ok())
-                            .map(|raw| body(&raw))
-                            .unwrap_or_default(),
-                        1,
-                    ),
-                ] {
-                    for token in tokens(text) {
-                        *terms.entry(token).or_default() += weight;
-                    }
+        let mut indexed_skills = Vec::with_capacity(skills.len());
+        let mut terms = Vec::with_capacity(skills.len());
+        let mut skipped_private = false;
+        for skill in skills {
+            let body_text = if let Some(pin) = pins.get(&skill.path) {
+                let Some(res) = guard_read(&skill.path, &mut || pin.read()) else {
+                    skipped_private = true;
+                    pins.remove(&skill.path);
+                    continue;
+                };
+                res.ok().map(|raw| body(&raw)).unwrap_or_default()
+            } else {
+                if guard_read(&skill.path, &mut || Ok(String::new())).is_none() {
+                    skipped_private = true;
+                    continue;
                 }
-                for token in terms.keys() {
-                    *frequency.entry(token.clone()).or_default() += 1;
+                String::new()
+            };
+            let mut skill_terms = BTreeMap::<String, u8>::new();
+            for (text, weight) in [(&skill.name, 6), (&skill.description, 3), (&body_text, 1)] {
+                for token in tokens(text) {
+                    *skill_terms.entry(token).or_default() += weight;
                 }
-                terms
-            })
-            .collect();
+            }
+            for token in skill_terms.keys() {
+                *frequency.entry(token.clone()).or_default() += 1;
+            }
+            indexed_skills.push(skill);
+            terms.push(skill_terms);
+        }
         let idf = frequency
             .into_iter()
             .map(|(term, count)| {
                 (
                     term,
-                    1.0 + ((skills.len() as f64 + 1.0) / (count as f64 + 1.0)).ln(),
+                    1.0 + ((indexed_skills.len() as f64 + 1.0) / (count as f64 + 1.0)).ln(),
                 )
             })
             .collect();
-        Self {
-            skills,
-            pins,
-            terms,
-            idf,
-        }
+        (
+            Self {
+                skills: indexed_skills,
+                pins,
+                terms,
+                idf,
+            },
+            skipped_private,
+        )
     }
     pub(crate) fn read(&self, skill: &Skill) -> std::io::Result<String> {
         self.pins

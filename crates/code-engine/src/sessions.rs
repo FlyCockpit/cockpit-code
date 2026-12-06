@@ -600,6 +600,7 @@ pub(crate) struct Journal {
     pub growth_pending: BTreeMap<String, Vec<crate::reporting::GrowthNotice>>,
     user_queue: BTreeMap<String, UserQueueItem>,
     user_inbox: Vec<SessionInboxItem>,
+    user_action_delivered: BTreeSet<String>,
     pub decisions: BTreeMap<String, crate::DecisionRecord>,
     /// What images show, by asset path.
     descriptions: BTreeMap<String, String>,
@@ -1024,6 +1025,7 @@ impl Journal {
             growth_pending: BTreeMap::new(),
             user_queue: BTreeMap::new(),
             user_inbox: Vec::new(),
+            user_action_delivered: BTreeSet::new(),
             decisions: BTreeMap::new(),
             descriptions: BTreeMap::new(),
             used: BTreeMap::new(),
@@ -1191,6 +1193,7 @@ impl Journal {
                 growth_pending: BTreeMap::new(),
                 user_queue: BTreeMap::new(),
                 user_inbox: Vec::new(),
+                user_action_delivered: BTreeSet::new(),
                 decisions: BTreeMap::new(),
                 descriptions: BTreeMap::new(),
                 used: BTreeMap::new(),
@@ -1811,6 +1814,17 @@ pub(crate) fn direct_final_user_action_id(raw: &str) -> Option<String> {
     None
 }
 
+fn job_mail_user_action_id(text: &str) -> Option<String> {
+    if !(text.starts_with("User terminal result for ")
+        || text.starts_with("User script result for ")
+        || text.starts_with("User action result for "))
+    {
+        return None;
+    }
+    text.split_once("): ")
+        .and_then(|(_, payload)| direct_final_user_action_id(payload))
+}
+
 impl Journal {
     pub(crate) fn user_queue_pending_deliveries(&self) -> Vec<UserQueueItem> {
         let mut items: Vec<_> = self
@@ -1824,62 +1838,19 @@ impl Journal {
         items.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
         items
     }
-    fn is_user_action_tool(&self, agent_id: &str, tool_name: &str) -> bool {
-        let base = tool_name.split('.').next().unwrap_or(tool_name);
-        if matches!(base, "terminal" | "user_script") {
-            return true;
-        }
-        self.skill_tool_names.get(agent_id).is_some_and(|sets| {
-            sets.values()
-                .any(|names| matches!(names.canonical(base), "terminal" | "user_script"))
-        })
-    }
     pub(crate) fn user_action_already_delivered(&self, item_id: &str) -> bool {
-        if self
-            .user_inbox
-            .iter()
-            .any(|item| item.source_item_id == item_id)
+        if self.user_action_delivered.contains(item_id)
+            || self
+                .user_inbox
+                .iter()
+                .any(|item| item.source_item_id == item_id)
         {
             return true;
         }
-        let matches_job_mail = |text: &str| -> bool {
-            (text.starts_with("User terminal result for ")
-                || text.starts_with("User script result for ")
-                || text.starts_with("User action result for "))
-                && text
-                    .split_once("): ")
-                    .and_then(|(_, payload)| direct_final_user_action_id(payload))
-                    .is_some_and(|id| id == item_id)
-        };
-        if self.mailbox.values().any(|msgs| {
+        self.mailbox.values().any(|msgs| {
             msgs.iter().any(|m| {
                 let body = m.strip_prefix("Message from jobs: ").unwrap_or(m);
-                matches_job_mail(body)
-            })
-        }) {
-            return true;
-        }
-        self.histories.iter().any(|(agent_id, events)| {
-            events.iter().any(|ev| match ev {
-                HistoryEvent::Message { from, text, .. } => {
-                    from == "jobs" && matches_job_mail(text)
-                }
-                HistoryEvent::ToolResult {
-                    name,
-                    output,
-                    is_error,
-                    ..
-                } if !is_error && self.is_user_action_tool(agent_id, name) => {
-                    direct_final_user_action_id(output).is_some_and(|id| id == item_id)
-                }
-                HistoryEvent::ScriptCall {
-                    call,
-                    result: Some(res),
-                    ..
-                } if !res.is_error && self.is_user_action_tool(agent_id, &call.name) => {
-                    direct_final_user_action_id(&res.output).is_some_and(|id| id == item_id)
-                }
-                _ => false,
+                job_mail_user_action_id(body).as_deref() == Some(item_id)
             })
         })
     }
@@ -1908,6 +1879,110 @@ impl Journal {
             _ => true,
         }
     }
+    fn resolve_request_names(&mut self, agent: &str) -> Option<&crate::tool_names::Names> {
+        if !self.skill_request_names.contains_key(agent) {
+            // Activities are live-only; the durable request also identifies fallback
+            // aliases during replay. Parse it only when a possible aliased call arrives.
+            let actual = self.requests.get(agent).and_then(|p| {
+                #[cfg(test)]
+                {
+                    self.skill_request_body_parses += 1;
+                }
+                let body: Value = serde_json::from_slice(&p.request.body).ok()?;
+                Some(format!("{}/{}", p.provider_id, body["model"].as_str()?))
+            });
+            let model = actual
+                .as_deref()
+                .or_else(|| {
+                    self.agents
+                        .get(agent)
+                        .and_then(|a| a.model.as_deref())
+                        .or(self.settings.model.as_deref())
+                })
+                .unwrap_or("");
+            let names = self
+                .skill_tool_names
+                .get(agent)
+                .and_then(|names| {
+                    names
+                        .get(model)
+                        .or_else(|| {
+                            model
+                                .split_once('/')
+                                .and_then(|(provider, _)| names.get(&format!("{provider}/")))
+                        })
+                        .or_else(|| names.get(""))
+                })
+                .cloned();
+            self.skill_request_names.insert(agent.into(), names);
+        }
+        self.skill_request_names.get(agent).and_then(Option::as_ref)
+    }
+
+    fn note_user_action_delivery(&mut self, agent: &str, event: &HistoryEvent) {
+        match event {
+            HistoryEvent::HistoryReplace { history, .. } => {
+                // Only record unambiguous job-mail/inbox markers from replaced history;
+                // never reinterpret historical ToolResult/ScriptCall aliases under a newer model.
+                for nested in history {
+                    match nested {
+                        HistoryEvent::UserInboxAdded { item } => {
+                            self.user_action_delivered
+                                .insert(item.source_item_id.clone());
+                        }
+                        HistoryEvent::Message { from, text, .. } if from == "jobs" => {
+                            if let Some(id) = job_mail_user_action_id(text) {
+                                self.user_action_delivered.insert(id);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            HistoryEvent::UserInboxAdded { item } => {
+                self.user_action_delivered
+                    .insert(item.source_item_id.clone());
+            }
+            HistoryEvent::Message { from, text, .. } if from == "jobs" => {
+                if let Some(id) = job_mail_user_action_id(text) {
+                    self.user_action_delivered.insert(id);
+                }
+            }
+            HistoryEvent::ToolResult {
+                name,
+                output,
+                is_error,
+                ..
+            } if !is_error => {
+                if let Some(id) = direct_final_user_action_id(output) {
+                    let base = name.split('.').next().unwrap_or(name.as_str());
+                    let canonical = self
+                        .resolve_request_names(agent)
+                        .map_or(base, |n| n.canonical(base));
+                    if matches!(canonical, "terminal" | "user_script") {
+                        self.user_action_delivered.insert(id);
+                    }
+                }
+            }
+            HistoryEvent::ScriptCall {
+                call,
+                result: Some(res),
+                ..
+            } if !res.is_error => {
+                if let Some(id) = direct_final_user_action_id(&res.output) {
+                    let base = call.name.split('.').next().unwrap_or(call.name.as_str());
+                    let canonical = self
+                        .resolve_request_names(agent)
+                        .map_or(base, |n| n.canonical(base));
+                    if matches!(canonical, "terminal" | "user_script") {
+                        self.user_action_delivered.insert(id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn note_loaded_skills(&mut self, agent: &str, event: &HistoryEvent) {
         if let HistoryEvent::HistoryReplace { history, .. } = event {
             // A fork inherits before receiving its own PromptContext or request.
@@ -1967,43 +2042,8 @@ impl Journal {
         }) {
             return;
         }
-        if !self.skill_request_names.contains_key(agent) {
-            // Activities are live-only; the durable request also identifies fallback
-            // aliases during replay. Parse it only when a possible skill call arrives.
-            let actual = self.requests.get(agent).and_then(|p| {
-                #[cfg(test)]
-                {
-                    self.skill_request_body_parses += 1;
-                }
-                let body: Value = serde_json::from_slice(&p.request.body).ok()?;
-                Some(format!("{}/{}", p.provider_id, body["model"].as_str()?))
-            });
-            let model = actual
-                .as_deref()
-                .or_else(|| {
-                    self.agents
-                        .get(agent)
-                        .and_then(|a| a.model.as_deref())
-                        .or(self.settings.model.as_deref())
-                })
-                .unwrap_or("");
-            let names = self
-                .skill_tool_names
-                .get(agent)
-                .and_then(|names| {
-                    names
-                        .get(model)
-                        .or_else(|| {
-                            model
-                                .split_once('/')
-                                .and_then(|(provider, _)| names.get(&format!("{provider}/")))
-                        })
-                        .or_else(|| names.get(""))
-                })
-                .cloned();
-            self.skill_request_names.insert(agent.into(), names);
-        }
-        let names = self.skill_request_names.get(agent).and_then(Option::as_ref);
+        let names = self.resolve_request_names(agent).cloned();
+        let names = names.as_ref();
         let loaded = self.loaded_skills.entry(agent.into()).or_default();
         for call in calls {
             if names.map_or(call.name.as_str(), |n| n.canonical(&call.name)) == "skill"
@@ -2035,6 +2075,7 @@ impl Journal {
 
     fn metadata(&mut self, agent: &str, event: &HistoryEvent) {
         self.note_loaded_skills(agent, event);
+        self.note_user_action_delivery(agent, event);
         match event {
             HistoryEvent::DecisionRecorded { record }
             | HistoryEvent::DecisionReviewed { record } => {
@@ -2340,10 +2381,11 @@ impl Journal {
                 settings[key] = value.clone();
                 if let Ok(settings) = serde_json::from_value(settings) {
                     self.settings = settings;
-                    if key == "model"
-                        && let Some(root) = self.agents.get_mut("root")
-                    {
-                        root.model = self.settings.model.clone();
+                    if key == "model" {
+                        if let Some(root) = self.agents.get_mut("root") {
+                            root.model = self.settings.model.clone();
+                        }
+                        self.skill_request_names.remove("root");
                     }
                 }
                 if let Some(before) = before {

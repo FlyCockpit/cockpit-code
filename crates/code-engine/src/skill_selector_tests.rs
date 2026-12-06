@@ -708,6 +708,7 @@ async fn skill_selection_excludes_installed_malicious_names_everywhere() {
     );
     let sink = Arc::new(Mutex::new(None));
     let funcs = functions(
+        f.session.control.clone(),
         Arc::new(SkillIndex::new(&catalog, f.temp.path(), None)),
         Arc::new(catalog.clone()),
         sink,
@@ -1089,6 +1090,7 @@ async fn skill_selection_global_links_and_unreadable_project_skills_stay_suggest
         .await
         .unwrap();
     let funcs = functions(
+        f.session.control.clone(),
         index.clone(),
         Arc::new(skills),
         Arc::new(Mutex::new(None)),

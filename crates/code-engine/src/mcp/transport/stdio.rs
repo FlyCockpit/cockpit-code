@@ -102,14 +102,20 @@ impl StdioClient {
         Ok(())
     }
     async fn request(&mut self, method: &str, params: Option<Value>) -> Result<JsonRpcResponse> {
+        let mut params_guard = crate::mcp::ZeroizeOptValue::new(params);
         if self.has_exited()? {
             bail!("MCP server exited; next call will restart it");
         }
         let id = self.next_id;
         self.next_id += 1;
-        let mut bytes = serde_json::to_vec(&JsonRpcRequest::new(id, method, params))?;
-        bytes.push(b'\n');
-        self.stdin.write_all(&bytes).await?;
+        let mut req = JsonRpcRequest::new(id, method, params_guard.take());
+        let payload = crate::mcp::ZeroizeBuf::new(serde_json::to_vec(&req)?);
+        if let Some(v) = &mut req.params {
+            crate::mcp::zeroize_value_strings(v);
+        }
+        self.stdin.write_all(payload.as_bytes()).await?;
+        drop(payload);
+        self.stdin.write_all(b"\n").await?;
         self.stdin.flush().await?;
         loop {
             let mut line = Vec::new();

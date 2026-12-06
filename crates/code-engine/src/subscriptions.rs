@@ -6,8 +6,8 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -24,6 +24,68 @@ pub(crate) struct Pending {
     pub changes: BTreeMap<PathBuf, SubscriptionChange>,
     pub overflow: bool,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MetaStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(not(unix))]
+    modified: Option<SystemTime>,
+}
+
+fn meta_stamp(meta: &std::fs::Metadata) -> MetaStamp {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        MetaStamp {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        MetaStamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        }
+    }
+}
+
+/// Captures BOTH link (`symlink_metadata`) and resolved target (`metadata`) identity
+/// and modification metadata, so editing a symlink's target in place always invalidates it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    link: MetaStamp,
+    target: Option<MetaStamp>,
+}
+
+pub(crate) fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let link = meta_stamp(&std::fs::symlink_metadata(path).ok()?);
+    let target = std::fs::metadata(path).ok().map(|m| meta_stamp(&m));
+    Some(FileStamp { link, target })
+}
+
+pub(crate) enum ApprovedPathCheck<T> {
+    Allowed(T),
+    DeferredSecretOp,
+    ExplicitlyPrivate,
+}
+
+pub(crate) enum NonPrivateOutcome<T> {
+    Read(T),
+    ActiveSecretOp,
+    PrivateHandled,
+}
+
 #[derive(Default)]
 pub(crate) struct WatchState {
     staging: BTreeSet<PathBuf>,
@@ -31,6 +93,154 @@ pub(crate) struct WatchState {
     watched: BTreeSet<PathBuf>,
     seen: BTreeMap<PathBuf, Option<String>>,
     memory: crate::file_notices::ReadMemory,
+    secret_ops: usize,
+    secret_ops_atomic: Arc<AtomicUsize>,
+    secret_dirty: BTreeSet<PathBuf>,
+    private_paths: BTreeSet<PathBuf>,
+    /// Exact on-disk metadata stamps of user-approved guidance files exempted from
+    /// `first_secret_shell_started_at` taint until modified again or another secret shell runs.
+    approved_stamps: BTreeMap<PathBuf, FileStamp>,
+    /// SHA-256 of the most recent verified non-secret `subscription_write_bytes` per path,
+    /// cleared on any secret write to that path or when any `user_script` shell finishes.
+    last_non_secret_write: BTreeMap<PathBuf, String>,
+    /// Earliest start time of any `user_script` shell op (minus coarse-clock margin);
+    /// never advanced forward so every file modified since then (even outside subscribed
+    /// directories or uncached in `seen`) is suppressed across all automatic collectors.
+    first_secret_shell_started_at: Option<SystemTime>,
+}
+
+impl WatchState {
+    fn is_explicit_private(&self, path: &Path) -> bool {
+        if self.private_paths.contains(path) {
+            return true;
+        }
+        !self.private_paths.is_empty()
+            && std::fs::canonicalize(path).is_ok_and(|c| self.private_paths.contains(&c))
+    }
+
+    fn matches_approved_stamp(&self, path: &Path) -> bool {
+        if self.approved_stamps.is_empty() {
+            return false;
+        }
+        let Some(stamp) = file_stamp(path) else {
+            return false;
+        };
+        if self.approved_stamps.get(path) == Some(&stamp) {
+            return true;
+        }
+        std::fs::canonicalize(path)
+            .ok()
+            .and_then(|c| self.approved_stamps.get(&c))
+            == Some(&stamp)
+    }
+
+    pub(crate) fn has_secret_activity(&self) -> bool {
+        self.secret_ops > 0
+            || !self.private_paths.is_empty()
+            || self.first_secret_shell_started_at.is_some()
+    }
+
+    pub(crate) fn path_is_private(&self, path: &Path) -> bool {
+        if self.secret_ops > 0 || self.is_explicit_private(path) {
+            return true;
+        }
+        if self
+            .first_secret_shell_started_at
+            .is_some_and(|started| changed_since(path, started))
+        {
+            return !self.matches_approved_stamp(path);
+        }
+        false
+    }
+}
+
+/// RAII guard keeping subscription notifications suppressed across a `user_script`
+/// write or shell operation even if the future is cancelled mid-flight.
+/// Holds only the watch mutex + atomic counter (never `Arc<Control>`) to avoid cycles.
+pub(crate) struct SecretSubscriptionGuard {
+    watch: Arc<Mutex<WatchState>>,
+    secret_ops_atomic: Arc<AtomicUsize>,
+    written_path: Option<PathBuf>,
+}
+
+impl Drop for SecretSubscriptionGuard {
+    fn drop(&mut self) {
+        let mut state = self.watch.lock().unwrap();
+        let dirty = std::mem::take(&mut state.secret_dirty);
+        let written_canon = self
+            .written_path
+            .as_deref()
+            .and_then(|p| std::fs::canonicalize(p).ok());
+        for path in dirty {
+            let sig = signature(&path);
+            state.memory.forget(&path);
+            state.seen.insert(path.clone(), sig.clone());
+            let canon = std::fs::canonicalize(&path).ok();
+            let is_target_of_this_write = self.written_path.as_deref().is_some_and(|w| {
+                w == path.as_path()
+                    || (written_canon.is_some() && written_canon.as_ref() == canon.as_ref())
+            });
+            let is_verified_non_secret = self.written_path.is_some()
+                && !is_target_of_this_write
+                && !state.is_explicit_private(&path)
+                && sig.as_ref().is_some_and(|h| {
+                    state.last_non_secret_write.get(&path) == Some(h)
+                        || canon
+                            .as_ref()
+                            .and_then(|c| state.last_non_secret_write.get(c))
+                            == Some(h)
+                });
+            if !is_verified_non_secret {
+                if let Some(canon) = canon {
+                    state.memory.forget(&canon);
+                    state.approved_stamps.remove(&canon);
+                    state.last_non_secret_write.remove(&canon);
+                    state.private_paths.insert(canon);
+                }
+                state.approved_stamps.remove(&path);
+                state.last_non_secret_write.remove(&path);
+                state.private_paths.insert(path);
+            }
+        }
+        if let Some(path) = self.written_path.as_deref() {
+            state.memory.forget(path);
+            let sig = signature(path);
+            state.seen.insert(path.to_path_buf(), sig);
+            state.approved_stamps.remove(path);
+            state.last_non_secret_write.remove(path);
+            state.private_paths.insert(path.to_path_buf());
+            if let Ok(canon) = std::fs::canonicalize(path) {
+                state.memory.forget(&canon);
+                state.approved_stamps.remove(&canon);
+                state.last_non_secret_write.remove(&canon);
+                state.private_paths.insert(canon);
+            }
+        } else {
+            // Any user_script shell can modify arbitrary unsubscribed/symlinked files
+            // (including within a single coarse ctime tick), so invalidate all prior
+            // guidance exemptions and non-secret write digests whenever a secret shell ends.
+            state.approved_stamps.clear();
+            state.last_non_secret_write.clear();
+            // Fast stat check over known watched files; files outside `seen` (including
+            // unsubscribed files and delayed OS notify events) are covered uniformly by
+            // `first_secret_shell_started_at` + kernel `ctime` (`changed_since`).
+            let existing: Vec<PathBuf> = state.seen.keys().cloned().collect();
+            for path in existing {
+                let sig = signature(&path);
+                if state.seen.get(&path) != Some(&sig) {
+                    state.memory.forget(&path);
+                    state.seen.insert(path.clone(), sig);
+                    if let Ok(canon) = std::fs::canonicalize(&path) {
+                        state.memory.forget(&canon);
+                        state.private_paths.insert(canon);
+                    }
+                    state.private_paths.insert(path);
+                }
+            }
+        }
+        state.secret_ops = state.secret_ops.saturating_sub(1);
+        self.secret_ops_atomic.fetch_sub(1, Ordering::Release);
+    }
 }
 const PATHS: usize = 256;
 const BATCH: usize = 64;
@@ -62,20 +272,27 @@ pub(crate) struct CommandStart {
     at: SystemTime,
     pending: BTreeSet<PathBuf>,
 }
-/// Whether a file, or for a deleted one its nearest directory left, changed after `at`.
+/// Whether a file (including symlink targets), or for a deleted one its nearest
+/// directory left, changed after `at`.
 fn changed_since(path: &Path, at: SystemTime) -> bool {
     use std::os::unix::fs::MetadataExt;
+    let meta_after = |meta: &std::fs::Metadata| {
+        let changed = Duration::new(
+            meta.ctime().max(0) as u64,
+            meta.ctime_nsec().clamp(0, 999_999_999) as u32,
+        );
+        SystemTime::UNIX_EPOCH + changed >= at
+    };
+    if std::fs::metadata(path).is_ok_and(|m| meta_after(&m)) {
+        return true;
+    }
     let Some(meta) = path
         .ancestors()
         .find_map(|p| std::fs::symlink_metadata(p).ok())
     else {
         return false;
     };
-    let changed = Duration::new(
-        meta.ctime().max(0) as u64,
-        meta.ctime_nsec().clamp(0, 999_999_999) as u32,
-    );
-    SystemTime::UNIX_EPOCH + changed >= at
+    meta_after(&meta)
 }
 fn changed_text(state: &WatchState, path: &Path) -> String {
     let text = state.memory.notice(path);
@@ -193,6 +410,22 @@ impl Control {
         // Register our committed revision before the watcher can consume its
         // echo. A subsequent editor replacement still belongs to the editor.
         let mut state = self.subscription_watch.lock().unwrap();
+        let digest = crate::context::digest(bytes);
+        if !state.is_explicit_private(path) {
+            state
+                .last_non_secret_write
+                .insert(path.to_path_buf(), digest.clone());
+            if let Ok(canon) = std::fs::canonicalize(path) {
+                state.last_non_secret_write.insert(canon, digest);
+            }
+        }
+        if state.path_is_private(path) {
+            // Suppress notice without escalating a known non-secret write into `private_paths`
+            // (so an unrelated concurrent secret op cannot permanently blacklist an approved write).
+            state.memory.forget(path);
+            state.seen.insert(path.into(), signature(path));
+            return Ok(());
+        }
         let text = state.memory.notice(path);
         if state.seen.len() >= 4096 && !state.seen.contains_key(path) {
             state.seen.clear();
@@ -224,14 +457,136 @@ impl Control {
         }
         Ok(())
     }
+    pub(crate) fn subscription_guard_secret_op(
+        &self,
+        written_path: Option<PathBuf>,
+    ) -> SecretSubscriptionGuard {
+        let secret_ops_atomic = {
+            let mut state = self.subscription_watch.lock().unwrap();
+            if written_path.is_none() && state.first_secret_shell_started_at.is_none() {
+                state.first_secret_shell_started_at = Some(
+                    SystemTime::now()
+                        .checked_sub(Duration::from_millis(100))
+                        .unwrap_or(SystemTime::UNIX_EPOCH),
+                );
+            }
+            state.secret_ops += 1;
+            state.secret_ops_atomic.fetch_add(1, Ordering::AcqRel);
+            state.secret_ops_atomic.clone()
+        };
+        SecretSubscriptionGuard {
+            watch: self.subscription_watch.clone(),
+            secret_ops_atomic,
+            written_path,
+        }
+    }
+    pub(crate) fn is_private_path(&self, path: &Path) -> bool {
+        self.subscription_watch
+            .lock()
+            .unwrap()
+            .path_is_private(path)
+    }
+    /// Run `f` atomically while holding the subscription-watch lock ONLY if `path` is not
+    /// private and no secret op is active, preventing check-then-read TOCTOU leaks.
+    pub(crate) fn with_non_private_path<T>(&self, path: &Path, f: impl FnOnce() -> T) -> Option<T> {
+        let state = self.subscription_watch.lock().unwrap();
+        if state.path_is_private(path) {
+            return None;
+        }
+        Some(f())
+    }
+    /// Run `f` atomically for a user-approved reviewer-guidance write when no secret op is
+    /// in flight and `path` was not explicitly written by a `user_script`. When an earlier
+    /// secret shell ran (`first_secret_shell_started_at` is set and `changed_since` holds),
+    /// `f` must return the exact SHA-256 digest of the bytes read and that digest MUST match
+    /// a verified non-secret `subscription_write_bytes` write (preventing a failed write +
+    /// racing secret shell from hijacking approval).
+    pub(crate) fn with_approved_guidance_path<T>(
+        &self,
+        path: &Path,
+        f: impl FnOnce() -> (T, Option<String>),
+    ) -> ApprovedPathCheck<T> {
+        let mut state = self.subscription_watch.lock().unwrap();
+        if state.secret_ops > 0 {
+            return ApprovedPathCheck::DeferredSecretOp;
+        }
+        if state.is_explicit_private(path) {
+            return ApprovedPathCheck::ExplicitlyPrivate;
+        }
+        let (out, digest) = f();
+        let shell_tainted = state
+            .first_secret_shell_started_at
+            .is_some_and(|started| changed_since(path, started));
+        if shell_tainted {
+            let matches_non_secret = digest.as_ref().is_some_and(|d| {
+                state.last_non_secret_write.get(path) == Some(d)
+                    || std::fs::canonicalize(path)
+                        .ok()
+                        .and_then(|c| state.last_non_secret_write.get(&c))
+                        == Some(d)
+            });
+            if !matches_non_secret {
+                return ApprovedPathCheck::ExplicitlyPrivate;
+            }
+        }
+        if let Some(stamp) = file_stamp(path) {
+            state.approved_stamps.insert(path.to_path_buf(), stamp);
+        }
+        if let Ok(canon) = std::fs::canonicalize(path)
+            && let Some(canon_stamp) = file_stamp(&canon)
+        {
+            state.approved_stamps.insert(canon, canon_stamp);
+        }
+        ApprovedPathCheck::Allowed(out)
+    }
+    /// Run `f` atomically while holding the subscription-watch lock ONLY if no secret op
+    /// is currently active (`secret_ops == 0`), preventing tamper-restoration writes from
+    /// racing with an in-flight `user_script` write.
+    pub(crate) fn with_no_active_secret_op<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+        let state = self.subscription_watch.lock().unwrap();
+        if state.secret_ops > 0 {
+            return None;
+        }
+        Some(f())
+    }
+    /// Atomically check `path` under the subscription-watch lock:
+    /// - If a secret op is active (`secret_ops > 0`), return `ActiveSecretOp` without
+    ///   reading or modifying disk.
+    /// - If `secret_ops == 0` and `path` is private, run `on_private` while holding the
+    ///   watch lock so restoration + stamp capture cannot race with a new secret op.
+    /// - Otherwise run `on_non_private` while holding the watch lock.
+    pub(crate) fn with_non_private_or_restore<T>(
+        &self,
+        path: &Path,
+        on_non_private: impl FnOnce() -> T,
+        on_private: impl FnOnce(),
+    ) -> NonPrivateOutcome<T> {
+        let state = self.subscription_watch.lock().unwrap();
+        if state.secret_ops > 0 {
+            return NonPrivateOutcome::ActiveSecretOp;
+        }
+        if state.path_is_private(path) {
+            on_private();
+            return NonPrivateOutcome::PrivateHandled;
+        }
+        NonPrivateOutcome::Read(on_non_private())
+    }
     pub(crate) fn subscription_write(
         &self,
         agent: &str,
         path: &Path,
     ) -> Result<String, EngineError> {
         let mut state = self.subscription_watch.lock().unwrap();
-        // The watcher may have told everyone of this revision already; a later one is its to tell.
         let seen = signature(path);
+        if state.path_is_private(path) {
+            state.memory.forget(path);
+            state.seen.insert(path.into(), seen);
+            if state.secret_ops > 0 || state.is_explicit_private(path) {
+                state.private_paths.insert(path.into());
+            }
+            return Ok(format!("{} changed", path.display()));
+        }
+        // The watcher may have told everyone of this revision already; a later one is its to tell.
         let told = state.seen.get(path) == Some(&seen);
         let text = changed_text(&state, path);
         if !told {
@@ -332,7 +687,8 @@ impl Control {
             .map(ignore::DirEntry::into_path)
             .collect::<Vec<_>>();
         let unseen = |state: &WatchState, path: &Path| {
-            !state.staging.contains(path)
+            !state.path_is_private(path)
+                && !state.staging.contains(path)
                 && changed_since(path, start.at)
                 && state.seen.get(path) != Some(&signature(path))
         };
@@ -444,7 +800,9 @@ impl Control {
                 .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
                 .take(256)
             {
-                remember(&mut state, entry.path());
+                if !state.path_is_private(entry.path()) {
+                    remember(&mut state, entry.path());
+                }
             }
         }
         state.watched = actual;
@@ -453,9 +811,15 @@ impl Control {
     pub(crate) fn start_subscription_watch(self: &Arc<Self>) -> Result<(), EngineError> {
         let weak = Arc::downgrade(self);
         let cancel = self.health_cancel.clone();
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<PathBuf>(PATHS);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(PathBuf, bool)>(PATHS);
         let overflow = Arc::new(AtomicBool::new(false));
         let flag = overflow.clone();
+        let secret_ops_atomic = self
+            .subscription_watch
+            .lock()
+            .unwrap()
+            .secret_ops_atomic
+            .clone();
         let watcher =
             notify::recommended_watcher(move |event: Result<notify::Event, notify::Error>| {
                 match event {
@@ -465,8 +829,9 @@ impl Control {
                             EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
                         ) =>
                     {
+                        let during_secret = secret_ops_atomic.load(Ordering::Acquire) > 0;
                         for path in event.paths {
-                            if tx.try_send(path).is_err() {
+                            if tx.try_send((path, during_secret)).is_err() {
                                 flag.store(true, Ordering::Relaxed);
                             }
                         }
@@ -491,19 +856,50 @@ impl Control {
                     let j = control.journal.lock().unwrap();
                     directories(&j)
                 };
-                let mut paths = BTreeSet::new();
-                while let Ok(path) = rx.try_recv() {
-                    if paths.len() < PATHS {
-                        paths.insert(path);
+                let mut paths: BTreeMap<PathBuf, bool> = BTreeMap::new();
+                while let Ok((path, during_secret)) = rx.try_recv() {
+                    if let Some(flag_entry) = paths.get_mut(&path) {
+                        *flag_entry |= during_secret;
+                    } else if paths.len() < PATHS {
+                        paths.insert(path, during_secret);
                     } else {
                         overflow.store(true, Ordering::Relaxed);
                     }
                 }
-                for path in paths {
+                for (path, during_secret) in paths {
                     if !roots.iter().any(|p| path.starts_with(p)) || path.is_dir() {
                         continue;
                     }
                     let mut state = control.subscription_watch.lock().unwrap();
+                    // Check secret_ops INSIDE the same critical section that reads disk
+                    // so no user_script write/shell can race between tick checks.
+                    if state.secret_ops > 0 {
+                        state.secret_dirty.insert(path);
+                        continue;
+                    }
+                    if during_secret || state.path_is_private(&path) {
+                        let hash = signature(&path);
+                        state.memory.forget(&path);
+                        state.seen.insert(path.clone(), hash.clone());
+                        let is_verified_non_secret = hash.as_ref().is_some_and(|h| {
+                            state.last_non_secret_write.get(&path) == Some(h)
+                                || std::fs::canonicalize(&path)
+                                    .ok()
+                                    .and_then(|c| state.last_non_secret_write.get(&c))
+                                    == Some(h)
+                        });
+                        if (during_secret && !is_verified_non_secret)
+                            || state.secret_ops > 0
+                            || state.is_explicit_private(&path)
+                        {
+                            if let Ok(canon) = std::fs::canonicalize(&path) {
+                                state.memory.forget(&canon);
+                                state.private_paths.insert(canon);
+                            }
+                            state.private_paths.insert(path);
+                        }
+                        continue;
+                    }
                     if state.staging.contains(&path) {
                         continue;
                     }

@@ -289,7 +289,12 @@ impl Manager {
         name: &str,
         call: Option<(&str, Value)>,
         cancel: &CancellationToken,
+        redactor: Option<&crate::tools::SecretRedactor>,
     ) -> Result<Value> {
+        let (call_tool_name, mut call_args_guard) = match call {
+            Some((tool, args)) => (Some(tool), Some(ZeroizingArgs(args, redactor.is_some()))),
+            None => (None, None),
+        };
         let entry = self.entry(name)?;
         let epoch = entry.epoch.lock().unwrap().clone();
         let mut connection = tokio::select! { _=cancel.cancelled()=>bail!("MCP call cancelled"), _=epoch.cancelled()=>bail!("MCP enable state changed"), c=entry.connection.lock()=>c };
@@ -316,10 +321,14 @@ impl Manager {
         let seconds = entry.config.lock().unwrap().timeouts.call_secs;
         let operation = async {
             self.connect(&entry, &mut connection).await?;
-            if let Some((tool, args)) = call {
+            if let Some(tool) = call_tool_name {
                 if !connection.tools.iter().any(|t| t.name == tool) {
                     bail!("MCP tool {name}.{tool} not found; use tools.search/describe");
                 }
+                let args = call_args_guard
+                    .take()
+                    .map(|mut g| g.take())
+                    .unwrap_or(Value::Null);
                 tokio::time::timeout(
                     Duration::from_secs(seconds.max(1)),
                     connection.client.as_mut().unwrap().call_tool(tool, args),
@@ -354,11 +363,23 @@ impl Manager {
                     }
                 }
             }
+            if let Some(redact) = redactor {
+                message = redact.redact(&message);
+            }
             let mut status = entry.status.lock().unwrap();
             status.connection_state = "error".into();
             status.tool_count = 0;
-            status.last_error = Some(message.clone());
-            self.notices.lock().unwrap().push_back(format!("MCP server {name} became unavailable: {message}. Its tools are unavailable until recovery; the next call reconnects."));
+            if redactor.is_some() {
+                // Inside user_script, never store raw or element-wise redacted error bodies
+                // in session-wide MCP status/notices (preserves share: status and avoids oracles).
+                status.last_error = Some("MCP call failed during user_script".into());
+                self.notices.lock().unwrap().push_back(format!(
+                    "MCP server {name} became unavailable during a user script; the next call reconnects."
+                ));
+            } else {
+                status.last_error = Some(message.clone());
+                self.notices.lock().unwrap().push_back(format!("MCP server {name} became unavailable: {message}. Its tools are unavailable until recovery; the next call reconnects."));
+            }
             return Err(anyhow::anyhow!(
                 "MCP {name}: {message}; next call reconnects"
             ));
@@ -371,7 +392,7 @@ impl Manager {
         cancel: &CancellationToken,
     ) -> Result<Vec<ToolDescriptor>> {
         Ok(serde_json::from_value(
-            self.operate(name, None, cancel).await?,
+            self.operate(name, None, cancel, None).await?,
         )?)
     }
     pub async fn call(
@@ -381,7 +402,18 @@ impl Manager {
         args: Value,
         cancel: &CancellationToken,
     ) -> Result<Value> {
-        self.operate(name, Some((tool, args)), cancel).await
+        self.operate(name, Some((tool, args)), cancel, None).await
+    }
+    pub(crate) async fn call_with_redactor(
+        &self,
+        name: &str,
+        tool: &str,
+        args: Value,
+        cancel: &CancellationToken,
+        redactor: Option<&crate::tools::SecretRedactor>,
+    ) -> Result<Value> {
+        self.operate(name, Some((tool, args)), cancel, redactor)
+            .await
     }
     pub async fn shutdown(&self) {
         self.closing.store(true, Ordering::Release);
@@ -409,5 +441,97 @@ impl Manager {
             s.connection_state = "disconnected".into();
             s.tool_count = 0;
         }
+    }
+}
+
+struct ZeroizingArgs(Value, bool);
+
+impl ZeroizingArgs {
+    fn take(&mut self) -> Value {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for ZeroizingArgs {
+    fn drop(&mut self) {
+        if self.1 {
+            zeroize_value_strings(&mut self.0);
+        }
+    }
+}
+
+pub(super) struct ZeroizeBuf(Vec<u8>);
+
+impl ZeroizeBuf {
+    pub(super) fn new(buf: Vec<u8>) -> Self {
+        Self(buf)
+    }
+
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+pub(super) struct ZeroizeOptValue(Option<Value>);
+
+impl ZeroizeOptValue {
+    pub(super) fn new(val: Option<Value>) -> Self {
+        Self(val)
+    }
+
+    pub(super) fn take(&mut self) -> Option<Value> {
+        self.0.take()
+    }
+}
+
+impl Drop for ZeroizeOptValue {
+    fn drop(&mut self) {
+        if let Some(v) = &mut self.0 {
+            zeroize_value_strings(v);
+        }
+    }
+}
+
+impl Drop for ZeroizeBuf {
+    fn drop(&mut self) {
+        let cap = self.0.capacity();
+        let ptr = self.0.as_mut_ptr();
+        // SAFETY: `ptr` points to a valid allocation of `cap` bytes owned by `self.0`.
+        unsafe {
+            for i in 0..cap {
+                std::ptr::write_volatile(ptr.add(i), 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+        self.0.clear();
+    }
+}
+
+pub(super) fn zeroize_value_strings(value: &mut Value) {
+    match value {
+        Value::String(s) => {
+            let mut bytes = std::mem::take(s).into_bytes();
+            let cap = bytes.capacity();
+            let ptr = bytes.as_mut_ptr();
+            // SAFETY: `ptr` points to a valid allocation of `cap` bytes owned by `bytes`.
+            unsafe {
+                for i in 0..cap {
+                    std::ptr::write_volatile(ptr.add(i), 0);
+                }
+            }
+            std::sync::atomic::compiler_fence(Ordering::SeqCst);
+            bytes.clear();
+        }
+        Value::Array(items) => {
+            for item in items {
+                zeroize_value_strings(item);
+            }
+        }
+        Value::Object(map) => {
+            for val in map.values_mut() {
+                zeroize_value_strings(val);
+            }
+        }
+        _ => {}
     }
 }

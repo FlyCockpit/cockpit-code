@@ -45,14 +45,22 @@ impl HttpClient {
         builder.header("MCP-Protocol-Version", &self.protocol_version)
     }
     async fn request(&mut self, method: &str, params: Option<Value>) -> Result<Value> {
+        let mut params_guard = crate::mcp::ZeroizeOptValue::new(params);
         let id = self.next_id;
         self.next_id += 1;
+        let mut req = JsonRpcRequest::new(id, method, params_guard.take());
+        let payload = crate::mcp::ZeroizeBuf::new(serde_json::to_vec(&req)?);
+        if let Some(v) = &mut req.params {
+            crate::mcp::zeroize_value_strings(v);
+        }
         let response = self
             .builder()
-            .json(&JsonRpcRequest::new(id, method, params))
+            .header("content-type", "application/json")
+            .body(payload.as_bytes().to_vec())
             .send()
             .await
             .map_err(|e| timeout_error("MCP HTTP request", e))?;
+        drop(payload);
         if !response.status().is_success() {
             bail!("MCP HTTP {}", response.status());
         }

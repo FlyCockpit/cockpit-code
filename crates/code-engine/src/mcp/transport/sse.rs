@@ -92,11 +92,12 @@ impl SseClient {
         self.rx = Some(rx);
         Ok(())
     }
-    async fn post(&self, value: Value) -> Result<()> {
+    async fn post_bytes(&self, payload: crate::mcp::ZeroizeBuf) -> Result<()> {
         let mut builder = self
             .http
             .post(self.post_url.as_ref().context("MCP SSE not connected")?)
-            .json(&value);
+            .header("content-type", "application/json")
+            .body(payload.as_bytes().to_vec());
         for (k, v) in &self.headers {
             builder = builder.header(k, v);
         }
@@ -104,21 +105,30 @@ impl SseClient {
             .send()
             .await
             .map_err(|e| timeout_error("MCP SSE POST", e))?;
+        drop(payload);
         if !response.status().is_success() {
             bail!("MCP SSE POST HTTP {}", response.status());
         }
         Ok(())
     }
+    async fn post(&self, mut value: Value) -> Result<()> {
+        let payload = crate::mcp::ZeroizeBuf::new(serde_json::to_vec(&value)?);
+        crate::mcp::zeroize_value_strings(&mut value);
+        self.post_bytes(payload).await
+    }
     async fn request(&mut self, method: &str, params: Option<Value>) -> Result<Value> {
+        let mut params_guard = crate::mcp::ZeroizeOptValue::new(params);
         if self.post_url.is_none() {
             self.connect().await?;
         }
         let id = self.next_id;
         self.next_id += 1;
-        self.post(serde_json::to_value(JsonRpcRequest::new(
-            id, method, params,
-        ))?)
-        .await?;
+        let mut req = JsonRpcRequest::new(id, method, params_guard.take());
+        let payload = crate::mcp::ZeroizeBuf::new(serde_json::to_vec(&req)?);
+        if let Some(v) = &mut req.params {
+            crate::mcp::zeroize_value_strings(v);
+        }
+        self.post_bytes(payload).await?;
         let rx = self.rx.as_mut().context("MCP SSE receiver missing")?;
         while let Some(value) = rx.recv().await {
             if response_id(&value) == Some(id) {

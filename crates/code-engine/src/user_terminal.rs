@@ -4,8 +4,13 @@ mod mode;
 pub(crate) mod queue;
 #[cfg(test)]
 mod queue_tests;
+pub(crate) mod script;
+#[cfg(test)]
+mod script_tests;
+mod secrets;
 #[cfg(test)]
 mod tests;
+mod vm;
 
 use crate::{Control, Session, State, schema::*, terminals::*, tools::ToolDefinition};
 use serde::Serialize;
@@ -208,6 +213,17 @@ impl Control {
     }
     pub(crate) async fn abort_user_terminals(self: &Arc<Self>) {
         // Cancel any running script executions or pending waits.
+        let prompts: Vec<PendingScriptPrompt> =
+            std::mem::take(&mut *self.terminals.script_prompts.lock().unwrap())
+                .into_values()
+                .collect();
+        for pending in prompts {
+            let _ = pending.answer_tx.send(UserScriptPromptAnswer::Cancel);
+            self.emit(EngineEvent::UserScriptPromptClosed {
+                item_id: pending.request.item_id,
+                prompt_id: pending.request.prompt_id,
+            });
+        }
         let cancels: Vec<CancellationToken> =
             std::mem::take(&mut *self.terminals.queue_cancels.lock().unwrap())
                 .into_values()
@@ -963,6 +979,24 @@ impl Session {
         }
         Ok(item)
     }
+    /// Synchronously open a queued `user_script` item (marks `opened = true`, bumps
+    /// `revision`, and returns the authoritative post-open item so UI edit/run binds
+    /// to the exact reviewed revision without an async open race).
+    pub fn user_queue_open_script(&self, id: &str) -> Result<UserQueueItem, EngineError> {
+        self.control.check_owner()?;
+        let is_script = {
+            let j = self.control.journal.lock().unwrap();
+            matches!(
+                j.user_queue_item(id).map(|i| i.kind),
+                Some(UserActionKind::UserScript { .. })
+            )
+        };
+        if !is_script {
+            return Err(EngineError::bad("queued item is not a user_script"));
+        }
+        let OpenedQueueItem { item, .. } = open_queue_item_atomic(&self.control, id)?;
+        Ok(item)
+    }
     /// Reject a queued/opened user action and deliver the rejection back to the asking node
     /// (resuming it if ended, or falling back to parent / session inbox).
     pub async fn user_queue_reject(
@@ -998,6 +1032,20 @@ impl Session {
         let delivery = self
             .control
             .deliver_user_action_result(&item, result_json, kind_label);
+        if let Some(pending) = self
+            .control
+            .terminals
+            .script_prompts
+            .lock()
+            .unwrap()
+            .remove(id)
+        {
+            let _ = pending.answer_tx.send(UserScriptPromptAnswer::Cancel);
+            self.control.emit(EngineEvent::UserScriptPromptClosed {
+                item_id: pending.request.item_id,
+                prompt_id: pending.request.prompt_id,
+            });
+        }
         if let Some(token) = self
             .control
             .terminals

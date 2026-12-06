@@ -59,6 +59,7 @@ fn item_summary(item: &UserQueueItem) -> Value {
             cwd,
             cpu_secs,
             max_calls,
+            ..
         } => (
             "user_script",
             json!({
@@ -150,8 +151,21 @@ impl Control {
         status: UserActionStatus,
         result: Value,
     ) -> Result<Option<UserQueueItem>, EngineError> {
+        self.finalize_queue_item_with(id, status, |_| result)
+            .map(|opt| opt.map(|(item, _)| item))
+    }
+
+    /// Atomically finalize a non-final queued item while reading the authoritative
+    /// `item.share` under the same `terminals.work` + `journal` lock critical section
+    /// used by `user_queue_set_share` (eliminating any share-downgrade TOCTOU race).
+    pub(super) fn finalize_queue_item_with(
+        &self,
+        id: &str,
+        status: UserActionStatus,
+        build_result: impl FnOnce(ShareMode) -> Value,
+    ) -> Result<Option<(UserQueueItem, Value)>, EngineError> {
         let _work = self.terminals.work.lock().unwrap();
-        let (item, waiting) = {
+        let (item, result_val, waiting) = {
             let mut j = self.journal.lock().unwrap();
             let Some(mut item) = j.user_queue_item(id) else {
                 return Ok(None);
@@ -159,10 +173,11 @@ impl Control {
             if item.status.is_final() {
                 return Ok(None);
             }
+            let result_val = build_result(item.share);
             item.opened = true;
             item.status = status;
             item.terminal_id = None;
-            item.result = Some(result);
+            item.result = Some(result_val.clone());
             item.result_delivered = false;
             item.revision += 1;
             item.updated_at = sessions::now();
@@ -180,14 +195,14 @@ impl Control {
             let waiting = j.waiting_user_queue_count();
             drop(j);
             self.emit(EngineEvent::Committed { envelope });
-            (item, waiting)
+            (item, result_val, waiting)
         };
         self.emit(EngineEvent::UserQueueChanged {
             item: Box::new(item.clone()),
             waiting_count: waiting,
         });
         self.changed.notify_waiters();
-        Ok(Some(item))
+        Ok(Some((item, result_val)))
     }
 
     /// Acknowledge that a finalized queue item's result has been durably delivered.
@@ -552,7 +567,14 @@ impl Control {
             let _ = waiter.send(Ok(cancel_result.to_string()));
         }
         let _ = self.mark_queue_result_delivered(id);
-        // Cancel any running script execution or live PTY quietly (no result mail on agent cancel).
+        // Cancel any running script prompt, script execution, or live PTY quietly (no result mail on agent cancel).
+        if let Some(pending) = self.terminals.script_prompts.lock().unwrap().remove(id) {
+            let _ = pending.answer_tx.send(UserScriptPromptAnswer::Cancel);
+            self.emit(EngineEvent::UserScriptPromptClosed {
+                item_id: pending.request.item_id,
+                prompt_id: pending.request.prompt_id,
+            });
+        }
         if let Some(token) = self.terminals.queue_cancels.lock().unwrap().remove(id) {
             token.cancel();
         }

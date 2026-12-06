@@ -505,6 +505,13 @@ pub enum UiEvent {
     UserInbox {
         unread_count: usize,
     },
+    /// A running `user_script` is requesting interactive user input.
+    UserScriptPrompt(code_engine::schema::UserScriptPromptRequest),
+    /// An active `user_script` prompt was answered or closed.
+    UserScriptPromptClosed {
+        item_id: String,
+        prompt_id: String,
+    },
     /// Background model discovery finished: re-read the catalog.
     DiscoveryUpdated,
     /// An agent's criteria contract changed.
