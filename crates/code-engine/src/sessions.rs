@@ -1804,6 +1804,64 @@ impl Journal {
             && idle(ANY_AGENT).is_none_or(|idle| idle > limit)
             && self.related_idle().is_none_or(|idle| idle > limit)
     }
+    /// Deterministically age recorded prompt-cache usage timestamps (in memory, in
+    /// persisted journal context logs, and via context file `mtime`) so cache-expiry
+    /// tests never depend on wall-clock sleeps.
+    #[cfg(test)]
+    pub(crate) fn backdate_use_for_test(&mut self, elapsed: Duration) {
+        let delta = chrono::Duration::from_std(elapsed).expect("valid backdate duration");
+        let shift_ts = |raw: &str| -> String {
+            let dt =
+                chrono::DateTime::parse_from_rfc3339(raw).expect("valid RFC3339 journal timestamp");
+            (dt.with_timezone(&chrono::Utc) - delta)
+                .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+        };
+        for (ts, uptime) in self.used.values_mut() {
+            *ts = shift_ts(ts);
+            // Preserve monotonic `boot_time()` coverage whenever host uptime >= elapsed;
+            // fall back to `None` (same as `Session::resume`) on newly booted VMs.
+            *uptime = uptime.and_then(|then| then.checked_sub(elapsed));
+        }
+        let target_mtime = std::time::SystemTime::now()
+            .checked_sub(elapsed)
+            .unwrap_or(std::time::UNIX_EPOCH);
+        let agents_dir = self.dir.join("agents");
+        let agents = fs::read_dir(&agents_dir).expect("read session agents directory");
+        for agent in agents {
+            let agent = agent.expect("read agent dir entry");
+            let contexts_dir = agent.path().join("contexts");
+            if !contexts_dir.exists() {
+                continue;
+            }
+            for file in fs::read_dir(&contexts_dir).expect("read contexts directory") {
+                let path = file.expect("read context file entry").path();
+                if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                let raw = fs::read_to_string(&path).expect("read context jsonl");
+                let mut out = String::with_capacity(raw.len());
+                for line in raw.lines() {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let mut env: EventEnvelope =
+                        serde_json::from_str(line).expect("parse journal envelope");
+                    // Shift every envelope uniformly so monotonic `ts` ordering
+                    // (used by explicit ForkPoint and replay sorting) stays intact.
+                    env.ts = shift_ts(&env.ts);
+                    out.push_str(&serde_json::to_string(&env).expect("encode journal envelope"));
+                    out.push('\n');
+                }
+                fs::write(&path, out).expect("write backdated context jsonl");
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .expect("open context jsonl for mtime update")
+                    .set_modified(target_mtime)
+                    .expect("backdate context jsonl mtime");
+            }
+        }
+    }
     /// Time since a session that shares history with this one, through session forks, was
     /// last written.
     fn related_idle(&self) -> Option<Duration> {

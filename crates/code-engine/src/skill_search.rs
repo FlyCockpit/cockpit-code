@@ -23,7 +23,9 @@ pub struct Skill {
 pub(crate) struct SkillIndex {
     skills: Vec<Skill>,
     pins: BTreeMap<PathBuf, FilePin>,
-    terms: Vec<BTreeMap<String, u8>>,
+    postings: BTreeMap<String, Vec<(usize, u8)>>,
+    lower_names: Vec<String>,
+    lower_name_descs: Vec<String>,
     idf: BTreeMap<String, f64>,
 }
 fn tokens(text: &str) -> BTreeSet<String> {
@@ -317,7 +319,9 @@ impl SkillIndex {
             .collect();
         let mut frequency = BTreeMap::<String, usize>::new();
         let mut indexed_skills = Vec::with_capacity(skills.len());
-        let mut terms = Vec::with_capacity(skills.len());
+        let mut postings = BTreeMap::<String, Vec<(usize, u8)>>::new();
+        let mut lower_names = Vec::with_capacity(skills.len());
+        let mut lower_name_descs = Vec::with_capacity(skills.len());
         let mut skipped_private = false;
         for skill in skills {
             let body_text = if let Some(pin) = pins.get(&skill.path) {
@@ -334,17 +338,22 @@ impl SkillIndex {
                 }
                 String::new()
             };
+            let doc_id = indexed_skills.len();
             let mut skill_terms = BTreeMap::<String, u8>::new();
             for (text, weight) in [(&skill.name, 6), (&skill.description, 3), (&body_text, 1)] {
                 for token in tokens(text) {
                     *skill_terms.entry(token).or_default() += weight;
                 }
             }
-            for token in skill_terms.keys() {
+            for (token, weight) in skill_terms {
                 *frequency.entry(token.clone()).or_default() += 1;
+                postings.entry(token).or_default().push((doc_id, weight));
             }
+            let lower_name = skill.name.to_lowercase();
+            let lower_name_desc = format!("{lower_name} {}", skill.description.to_lowercase());
+            lower_names.push(lower_name);
+            lower_name_descs.push(lower_name_desc);
             indexed_skills.push(skill);
-            terms.push(skill_terms);
         }
         let idf = frequency
             .into_iter()
@@ -359,7 +368,9 @@ impl SkillIndex {
             Self {
                 skills: indexed_skills,
                 pins,
-                terms,
+                postings,
+                lower_names,
+                lower_name_descs,
                 idf,
             },
             skipped_private,
@@ -403,35 +414,38 @@ impl SkillIndex {
         // Preserve substring discovery in short name/description queries, even
         // for infixes or prefixes excluded by the bounded vocabulary expansion.
         let substring = !list && text.len() <= 64;
+        let mut doc_scores = vec![0.0_f64; self.skills.len()];
+        let mut term_best = BTreeMap::<usize, f64>::new();
+        for words in &terms {
+            term_best.clear();
+            for (word, weight) in words {
+                if let Some(docs) = self.postings.get(*word) {
+                    for &(doc_id, tf) in docs {
+                        let score = tf as f64 * weight;
+                        let entry = term_best.entry(doc_id).or_insert(0.0);
+                        if score > *entry {
+                            *entry = score;
+                        }
+                    }
+                }
+            }
+            for (&doc_id, &score) in &term_best {
+                doc_scores[doc_id] += score;
+            }
+        }
         let mut ranked: Vec<_> = self
             .skills
             .iter()
             .enumerate()
             .filter_map(|(i, skill)| {
-                let score: f64 = terms
-                    .iter()
-                    .map(|words| {
-                        words
-                            .iter()
-                            .map(|(word, weight)| {
-                                self.terms[i].get(*word).copied().unwrap_or(0) as f64 * weight
-                            })
-                            .fold(0.0, f64::max)
-                    })
-                    .sum();
-                let substring_score: f64 = if substring && skill.name.to_lowercase().contains(&text)
-                {
+                let substring_score: f64 = if substring && self.lower_names[i].contains(&text) {
                     6.0 * 0.75
-                } else if substring
-                    && format!("{} {}", skill.name, skill.description)
-                        .to_lowercase()
-                        .contains(&text)
-                {
+                } else if substring && self.lower_name_descs[i].contains(&text) {
                     3.0 * 0.75
                 } else {
                     0.0
                 };
-                let score = score.max(substring_score);
+                let score = doc_scores[i].max(substring_score);
                 (list || score > 0.0).then_some((score, i, skill))
             })
             .collect();

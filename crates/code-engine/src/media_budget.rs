@@ -635,7 +635,7 @@ printf '%s\n' '{"type":"text","delta":"done"}' '{"type":"done","stopReason":"end
     async fn an_expired_cache_is_used_to_drop_media() {
         for resume in [false, true] {
             let (_temp, root) = workspace(1 << 40);
-            configure_provider(&root, json!({"cacheTtlSecs":1}));
+            configure_provider(&root, json!({"cacheTtlSecs":300}));
             let mut current = session(&root);
             let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
             png.resize(1_200_000, 0);
@@ -643,7 +643,12 @@ printf '%s\n' '{"type":"text","delta":"done"}' '{"type":"done","stopReason":"end
                 let image = current.attach_bytes("shot.png", "image/png", &png).unwrap();
                 turn(&current, vec![image]).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+            current
+                .control
+                .journal
+                .lock()
+                .unwrap()
+                .backdate_use_for_test(std::time::Duration::from_secs(600));
             for again in [resume, false, true] {
                 if again {
                     let id = current.id();
@@ -668,7 +673,7 @@ printf '%s\n' '{"type":"text","delta":"done"}' '{"type":"done","stopReason":"end
     #[tokio::test]
     async fn an_expired_cache_drops_media_of_the_turn_above_half_the_budget() {
         let (_temp, root) = workspace(1 << 40);
-        configure_provider(&root, json!({"cacheTtlSecs":1}));
+        configure_provider(&root, json!({"cacheTtlSecs":300}));
         let current = session(&root);
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
         png.resize(1_200_000, 0);
@@ -689,7 +694,12 @@ printf '%s\n' '{"type":"text","delta":"done"}' '{"type":"done","stopReason":"end
         let model = state.model().unwrap();
         let request = state.prepare(&model, &[], &state.history()).unwrap();
         assert!(!state.fit_media_budget(&model, &request).unwrap());
-        tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+        current
+            .control
+            .journal
+            .lock()
+            .unwrap()
+            .backdate_use_for_test(std::time::Duration::from_secs(600));
         assert!(state.fit_media_budget(&model, &request).unwrap());
         assert_eq!(state.media().len(), 1);
         assert!(!state.fit_media_budget(&model, &request).unwrap());
@@ -965,7 +975,7 @@ printf '%s\n' '{"type":"text","delta":"done"}' '{"type":"done","stopReason":"end
     #[tokio::test]
     async fn a_session_fork_keeps_the_cache_alive() {
         let (_temp, root) = workspace(1 << 40);
-        configure_provider(&root, json!({"cacheTtlSecs":1}));
+        configure_provider(&root, json!({"cacheTtlSecs":300}));
         let current = session(&root);
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
         png.resize(1_200_000, 0);
@@ -973,10 +983,15 @@ printf '%s\n' '{"type":"text","delta":"done"}' '{"type":"done","stopReason":"end
             let image = current.attach_bytes("shot.png", "image/png", &png).unwrap();
             turn(&current, vec![image]).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+        current
+            .control
+            .journal
+            .lock()
+            .unwrap()
+            .backdate_use_for_test(std::time::Duration::from_secs(600));
         let expired = |session: &Session| {
             let journal = session.control.journal.lock().unwrap();
-            journal.idle_for("root", 1)
+            journal.idle_for("root", 300)
         };
         assert!(expired(&current));
         let id = current.id();
