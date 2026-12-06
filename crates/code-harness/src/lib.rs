@@ -6,7 +6,7 @@
 //! - `claude` (`claude-agent-acp`, pinned SHA-256 standalone binary or `npx`)
 //! - `codex` (`codex app-server --stdio`, native JSON-RPC with `approvalPolicy: "untrusted"`)
 //! - `grok` (`grok agent --no-leader stdio`, native ACP v1)
-//! - `opencode` (`opencode --standalone acp` with `OPENCODE_CONFIG_CONTENT={"permission":"ask"}`)
+//! - `opencode` (`opencode acp` with `OPENCODE_CONFIG_CONTENT={"permission":"ask"}`)
 
 pub mod acp_client;
 pub mod adapter;
@@ -14,11 +14,14 @@ mod archive;
 pub mod cli_client;
 pub mod client_fs;
 pub mod codex_client;
+pub mod host;
 pub mod permission;
 pub mod process;
 pub mod relay;
 pub mod spec;
 pub mod types;
+
+pub use host::HarnessHost;
 
 use crate::{
     acp_client::AcpSession,
@@ -36,7 +39,7 @@ use crate::{
         SteerOutcome, TurnOutcome,
     },
 };
-use code_config::{HarnessKind, HarnessesConfig};
+use code_config::{HarnessKind, HarnessesConfig, ResolvedHarnessConfig};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -96,6 +99,20 @@ impl HarnessSession {
         }
     }
 
+    pub fn take_pending_not_gated(&self) -> Vec<crate::types::NotGatedAction> {
+        match &self.inner {
+            SessionDriver::Acp(s) => s.take_pending_not_gated(),
+            SessionDriver::Codex(s) => s.take_pending_not_gated(),
+        }
+    }
+
+    pub async fn terminate(&self) {
+        match &self.inner {
+            SessionDriver::Acp(s) => s.terminate().await,
+            SessionDriver::Codex(s) => s.terminate().await,
+        }
+    }
+
     pub async fn shutdown(mut self) {
         if let Some(lease) = self._relay_lease.as_mut() {
             lease.revoke_now();
@@ -120,15 +137,13 @@ impl HarnessLauncher {
         })
     }
 
-    /// Resolve a [`LaunchPlan`] for `kind` under `config`, failing closed if the
-    /// harness is disabled or its binary/adapter is unavailable.
-    pub async fn resolve_launch_plan(
+    /// Resolve a [`LaunchPlan`] from an already-resolved [`ResolvedHarnessConfig`].
+    pub async fn resolve_launch_plan_for(
         &self,
-        kind: HarnessKind,
-        config: &HarnessesConfig,
+        resolved_cfg: &ResolvedHarnessConfig,
         confirm: &dyn AdapterConfirm,
     ) -> Result<LaunchPlan> {
-        let resolved_cfg = config.resolve(kind);
+        let kind = resolved_cfg.kind();
         if !resolved_cfg.is_enabled() {
             return Err(HarnessError::Disabled(kind));
         }
@@ -146,7 +161,7 @@ impl HarnessLauncher {
             let artifact = claude_adapter_for_host();
             let adapter = self
                 .adapters
-                .resolve(&resolved_cfg, artifact.as_ref(), confirm, None)
+                .resolve(resolved_cfg, artifact.as_ref(), confirm, None)
                 .await?;
             return Ok(build_claude_launch_plan(
                 adapter.program().to_path_buf(),
@@ -163,7 +178,19 @@ impl HarnessLauncher {
                     kind
                 ))
             })?;
-        Ok(build_native_launch_plan(&resolved_cfg, bin))
+        Ok(build_native_launch_plan(resolved_cfg, bin))
+    }
+
+    /// Resolve a [`LaunchPlan`] for `kind` under `config`, failing closed if the
+    /// harness is disabled or its binary/adapter is unavailable.
+    pub async fn resolve_launch_plan(
+        &self,
+        kind: HarnessKind,
+        config: &HarnessesConfig,
+        confirm: &dyn AdapterConfirm,
+    ) -> Result<LaunchPlan> {
+        let resolved_cfg = config.resolve(kind);
+        self.resolve_launch_plan_for(&resolved_cfg, confirm).await
     }
 
     /// Launch a harness child session using a pre-resolved [`LaunchPlan`]
@@ -187,17 +214,34 @@ impl HarnessLauncher {
 
         let (inner, capabilities) = match plan.transport() {
             HarnessTransport::Acp => {
-                let client_fs = Arc::new(ClientFsHandler::new(
-                    request.cwd().clone(),
-                    advertise_fs_write(plan.kind()),
-                    fs_gate,
-                ));
+                let client_fs = Arc::new(
+                    ClientFsHandler::new(
+                        request.cwd().clone(),
+                        advertise_fs_write(plan.kind()),
+                        fs_gate,
+                    )
+                    .with_secret(relay_info.map(|r| r.token().clone())),
+                );
+                // `agy` does not consume ACP `mcpServers`; provide the loopback
+                // relay env vars so it can reach shared MCP tools via `cockpit-code mcp`.
+                let extra_env: Vec<(String, String)> = if plan.kind() == HarnessKind::Agy {
+                    relay_info
+                        .map(cli_client::non_acp_env_pairs)
+                        .map(|pairs| pairs.into_iter().collect())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let extra_env_refs: Vec<(&str, &str)> = extra_env
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
                 let (acp, caps) = AcpSession::connect(
                     plan,
                     request.cwd(),
                     relay_info,
                     revoker,
-                    &[],
+                    &extra_env_refs,
                     timeout,
                     bridge,
                     client_fs,
@@ -229,6 +273,30 @@ impl HarnessLauncher {
         })
     }
 
+    /// Launch a harness child session using a [`ResolvedHarnessConfig`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn launch_resolved(
+        &self,
+        resolved_cfg: &ResolvedHarnessConfig,
+        request: &HarnessLaunchRequest,
+        relay_lease: Option<RelayTokenLease>,
+        confirm: &dyn AdapterConfirm,
+        gate: Arc<dyn HarnessGate>,
+        fs_gate: Arc<dyn FsGate>,
+        events_tx: mpsc::Sender<HarnessEvent>,
+    ) -> Result<HarnessSession> {
+        let plan = self.resolve_launch_plan_for(resolved_cfg, confirm).await?;
+        debug_assert_eq!(plan.transport(), transport_for(request.kind()));
+        let effective_req = if request.startup_timeout_override().is_some() {
+            request.clone()
+        } else {
+            request
+                .clone()
+                .with_startup_timeout_secs(resolved_cfg.startup_timeout_secs())
+        };
+        Self::launch_with_plan(&plan, &effective_req, relay_lease, gate, fs_gate, events_tx).await
+    }
+
     /// Full production launch path: enforces `HarnessesConfig`, propagates the
     /// configured startup timeout unless explicitly overridden on `request`,
     /// resolves adapter, and connects using the harness's configured transport.
@@ -243,18 +311,16 @@ impl HarnessLauncher {
         fs_gate: Arc<dyn FsGate>,
         events_tx: mpsc::Sender<HarnessEvent>,
     ) -> Result<HarnessSession> {
-        let plan = self
-            .resolve_launch_plan(request.kind(), config, confirm)
-            .await?;
-        debug_assert_eq!(plan.transport(), transport_for(request.kind()));
-        let effective_req = if request.startup_timeout_override().is_some() {
-            request.clone()
-        } else {
-            let resolved_cfg = config.resolve(request.kind());
-            request
-                .clone()
-                .with_startup_timeout_secs(resolved_cfg.startup_timeout_secs())
-        };
-        Self::launch_with_plan(&plan, &effective_req, relay_lease, gate, fs_gate, events_tx).await
+        let resolved_cfg = config.resolve(request.kind());
+        self.launch_resolved(
+            &resolved_cfg,
+            request,
+            relay_lease,
+            confirm,
+            gate,
+            fs_gate,
+            events_tx,
+        )
+        .await
     }
 }

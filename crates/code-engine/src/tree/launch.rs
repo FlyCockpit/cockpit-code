@@ -354,7 +354,11 @@ pub(super) fn free_slots(state: &State) -> usize {
             .map_or(usize::MAX, |n| n.saturating_sub(total)),
     )
 }
-fn check_capacity(j: &Journal, parent: &str, snapshot: &ConfigStore) -> Result<(), EngineError> {
+pub(super) fn check_capacity(
+    j: &Journal,
+    parent: &str,
+    snapshot: &ConfigStore,
+) -> Result<(), EngineError> {
     if j.finalizing
         .iter()
         .any(|ancestor| ancestor == parent || crate::agents::descendant(j, ancestor, parent))

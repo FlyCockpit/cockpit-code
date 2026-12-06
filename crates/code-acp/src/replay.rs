@@ -22,7 +22,12 @@ pub fn replay(out: &Out, sid: &str, session: &Session) {
                 envelopes
                     .iter()
                     .filter(|e| {
-                        agent == "root" || matches!(e.event, HistoryEvent::SkillSuggestion { .. })
+                        agent == "root"
+                            || matches!(
+                                e.event,
+                                HistoryEvent::SkillSuggestion { .. }
+                                    | HistoryEvent::HarnessNotGated { .. }
+                            )
                     })
                     .map(|e| (agent, context, e)),
             );
@@ -40,27 +45,46 @@ pub fn replay(out: &Out, sid: &str, session: &Session) {
             continue;
         }
         if agent != "root" {
-            if let HistoryEvent::SkillSuggestion { suggestion } = &e.event {
-                let mut chain = vec![agent.as_str()];
-                while let Some(parent) = snapshot
-                    .agents
-                    .get(*chain.last().unwrap())
-                    .and_then(|a| a.parent_id.as_deref())
-                {
-                    if chain.contains(&parent) {
-                        break;
-                    }
-                    chain.push(parent);
+            let mut chain = vec![agent.as_str()];
+            while let Some(parent) = snapshot
+                .agents
+                .get(*chain.last().unwrap())
+                .and_then(|a| a.parent_id.as_deref())
+            {
+                if chain.contains(&parent) {
+                    break;
                 }
-                chain.reverse();
-                view.child(
-                    out,
-                    sid,
-                    Some((agent, &chain.join(" › "))),
-                    code_engine::schema::EngineEvent::SkillSuggested {
-                        suggestion: suggestion.clone(),
-                    },
-                );
+                chain.push(parent);
+            }
+            chain.reverse();
+            let crumb = chain.join(" › ");
+            match &e.event {
+                HistoryEvent::SkillSuggestion { suggestion } => {
+                    view.child(
+                        out,
+                        sid,
+                        Some((agent, &crumb)),
+                        code_engine::schema::EngineEvent::SkillSuggested {
+                            suggestion: suggestion.clone(),
+                        },
+                    );
+                }
+                HistoryEvent::HarnessNotGated {
+                    tool_call_id,
+                    title,
+                    action_kind,
+                } => {
+                    let msg = format!(
+                        "\n\n_[{crumb} [not gated] {action_kind}: {}]_\n\n",
+                        clip(title, 160)
+                    );
+                    let _ = tool_call_id;
+                    out.update(
+                        sid,
+                        json!({"sessionUpdate":"agent_message_chunk","content":text_block(&msg)}),
+                    );
+                }
+                _ => {}
             }
             continue;
         }

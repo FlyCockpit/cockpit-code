@@ -32,6 +32,7 @@ Remote server:
 | `env` | object | stdio only; `${VAR}` allowed. Credentials go here. |
 | `url`, `headers` | string, object | http/sse only; `${VAR}` allowed. Credentials go in `headers`. |
 | `enabledByDefault` | bool, default `false` | Initial state in a new session. |
+| `share` | bool, default `true` | Share this server with child external harnesses via the per-session loopback relay (when `mcpSharing.enabled` is true). |
 | `description` | string | Shown in `/mcp` and to agents. |
 | `timeouts` | `{startupSecs, callSecs}` | |
 

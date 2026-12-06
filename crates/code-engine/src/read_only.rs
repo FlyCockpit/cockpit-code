@@ -138,6 +138,20 @@ impl ReadOnly {
             receipts: Arc::default(),
         }
     }
+    /// Read-only view strictly rooted at `cwd` (never widening to an enclosing `.git` root).
+    pub(crate) fn new_scoped(cwd: PathBuf) -> Self {
+        let roots = vec![cwd.clone()];
+        Self {
+            allowed: None,
+            aliases: crate::tool_names::Names::default(),
+            checks: None,
+            web: None,
+            tools: ToolBox::new(cwd.clone(), Arc::new(Scope(roots.clone()))),
+            resolver: crate::paths::Resolver::new(cwd),
+            roots,
+            receipts: Arc::default(),
+        }
+    }
     pub(crate) fn with_checks(mut self, checks: CheckAccess) -> Self {
         self.checks = Some(checks);
         self

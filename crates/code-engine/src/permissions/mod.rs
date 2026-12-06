@@ -1777,7 +1777,7 @@ impl PermissionGate for SessionGate {
         if let (Some((agent_id, path)), Some(shared)) = (write_scope, shared.as_deref())
             && crate::scopes::owner(&journal, agent_id, path, shared).is_some()
         {
-            bail!("writing outside the agent's write scope is refused inside user_script");
+            bail!("writing outside the agent's write scope is refused");
         }
         journal.with_owner(action)
     }

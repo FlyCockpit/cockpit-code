@@ -403,3 +403,337 @@ pub fn redact_token(text: &str, token: Option<&RelayToken>) -> String {
         _ => text.to_owned(),
     }
 }
+
+/// Recursively redact a known relay secret token across all string leaves of a JSON value.
+pub fn redact_token_json(val: Value, token: Option<&RelayToken>) -> Value {
+    let Some(secret) = token.filter(|t| !t.expose().is_empty()) else {
+        return val;
+    };
+    match val {
+        Value::String(s) => Value::String(s.replace(secret.expose(), "[redacted]")),
+        Value::Array(arr) => Value::Array(
+            arr.into_iter()
+                .map(|v| redact_token_json(v, Some(secret)))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| {
+                    (
+                        redact_token(&k, Some(secret)),
+                        redact_token_json(v, Some(secret)),
+                    )
+                })
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// Streaming redactor and per-turn byte-budget enforcer for live harness deltas.
+/// Handles tokens split across chunk boundaries and caps aggregate downstream
+/// emission to `max_bytes`, emitting a single truncation marker once exceeded.
+pub struct StreamFilter {
+    secret: Option<String>,
+    max_bytes: usize,
+    emitted: usize,
+    truncated: bool,
+    carry: String,
+}
+
+impl StreamFilter {
+    pub fn new(token: Option<&RelayToken>, max_bytes: usize) -> Self {
+        let secret = token
+            .map(|t| t.expose().to_owned())
+            .filter(|s| !s.is_empty());
+        Self {
+            secret,
+            max_bytes,
+            emitted: 0,
+            truncated: false,
+            carry: String::new(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.emitted = 0;
+        self.truncated = false;
+        self.carry.clear();
+    }
+
+    /// Process one incoming delta. Returns `(safe_chunk_to_emit, newly_truncated)`.
+    pub fn push(&mut self, chunk: &str) -> (String, bool) {
+        if self.truncated || chunk.is_empty() {
+            return (String::new(), false);
+        }
+        let emit_ready = if let Some(secret) = &self.secret {
+            self.carry.push_str(chunk);
+            let scrubbed = self.carry.replace(secret, "[redacted]");
+            let keep = secret.len().saturating_sub(1);
+            if scrubbed.len() <= keep {
+                self.carry = scrubbed;
+                return (String::new(), false);
+            }
+            let mut split = scrubbed.len() - keep;
+            while split > 0 && !scrubbed.is_char_boundary(split) {
+                split -= 1;
+            }
+            let ready = scrubbed[..split].to_owned();
+            self.carry = scrubbed[split..].to_owned();
+            ready
+        } else {
+            chunk.to_owned()
+        };
+        self.apply_budget(emit_ready)
+    }
+
+    /// Flush any buffered tail at the end of a turn.
+    pub fn flush(&mut self) -> (String, bool) {
+        if self.truncated || self.carry.is_empty() {
+            self.carry.clear();
+            return (String::new(), false);
+        }
+        let tail = std::mem::take(&mut self.carry);
+        let scrubbed = match &self.secret {
+            Some(secret) => tail.replace(secret, "[redacted]"),
+            None => tail,
+        };
+        self.apply_budget(scrubbed)
+    }
+
+    fn apply_budget(&mut self, text: String) -> (String, bool) {
+        if text.is_empty() || self.truncated {
+            return (String::new(), false);
+        }
+        let remaining = self.max_bytes.saturating_sub(self.emitted);
+        if text.len() <= remaining {
+            self.emitted += text.len();
+            return (text, false);
+        }
+        let mut end = remaining;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.emitted = self.max_bytes;
+        self.truncated = true;
+        self.carry.clear();
+        (text[..end].to_owned(), true)
+    }
+}
+
+/// Per-turn untrusted output sink encapsulating token redaction (including
+/// split-chunk tokens across deltas) and aggregate live-streaming byte budgets
+/// for both text and thinking streams.
+pub struct TurnOutputSink {
+    secret: Option<RelayToken>,
+    text_buf: String,
+    text_filter: StreamFilter,
+    thinking_filter: StreamFilter,
+}
+
+impl TurnOutputSink {
+    pub fn new(secret: Option<RelayToken>) -> Self {
+        let text_filter = StreamFilter::new(secret.as_ref(), MAX_UNTRUSTED_TEXT_BYTES);
+        let thinking_filter = StreamFilter::new(secret.as_ref(), MAX_UNTRUSTED_TEXT_BYTES);
+        Self {
+            secret,
+            text_buf: String::new(),
+            text_filter,
+            thinking_filter,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.text_buf.clear();
+        self.text_filter.reset();
+        self.thinking_filter.reset();
+    }
+
+    pub fn push_text(&mut self, chunk: &str) -> (String, bool) {
+        let (safe, truncated) = self.text_filter.push(chunk);
+        if !safe.is_empty() {
+            self.text_buf.push_str(&safe);
+        }
+        if truncated {
+            self.text_buf.push_str("… [truncated]");
+        }
+        (safe, truncated)
+    }
+
+    pub fn push_thinking(&mut self, chunk: &str) -> (String, bool) {
+        self.thinking_filter.push(chunk)
+    }
+
+    /// Flush remaining buffered tails at turn end and take accumulated text.
+    /// Returns `(full_text, final_text_delta, final_thinking_delta, any_truncated)`.
+    pub fn finish_turn(&mut self) -> (String, String, String, bool) {
+        let (t_tail, t_trunc) = self.text_filter.flush();
+        if !t_tail.is_empty() {
+            self.text_buf.push_str(&t_tail);
+        }
+        if t_trunc {
+            self.text_buf.push_str("… [truncated]");
+        }
+        let (th_tail, th_trunc) = self.thinking_filter.flush();
+        let full = std::mem::take(&mut self.text_buf);
+        let full = redact_token(&full, self.secret.as_ref());
+        (full, t_tail, th_tail, t_trunc || th_trunc)
+    }
+
+    pub fn redact_str(&self, raw: &str) -> String {
+        redact_token(raw, self.secret.as_ref())
+    }
+
+    pub fn redact_tool_call(&self, tc: HarnessToolCall) -> HarnessToolCall {
+        HarnessToolCall::new(
+            self.redact_str(tc.tool_call_id()),
+            self.redact_str(tc.title()),
+            self.redact_str(tc.kind()),
+            self.redact_str(tc.status()),
+            tc.is_gated(),
+            tc.raw_input()
+                .cloned()
+                .map(|v| redact_token_json(v, self.secret.as_ref())),
+        )
+    }
+
+    pub fn redact_not_gated(&self, ng: NotGatedAction) -> NotGatedAction {
+        NotGatedAction::new(
+            self.redact_str(ng.tool_call_id()),
+            self.redact_str(ng.title()),
+            self.redact_str(ng.kind()),
+            self.redact_str(ng.reason()),
+        )
+    }
+}
+
+/// Bounded per-turn buffer for `[not gated]` actions with explicit overflow
+/// accounting so actions beyond the per-turn cap never disappear silently.
+#[derive(Default)]
+pub struct TurnNotGatedBuffer {
+    items: Vec<NotGatedAction>,
+    overflow: usize,
+    turn_seq: u64,
+}
+
+impl TurnNotGatedBuffer {
+    pub const MAX_ITEMS: usize = 256;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+        self.overflow = 0;
+    }
+
+    pub fn record(&mut self, action: NotGatedAction) {
+        if self.items.len() < Self::MAX_ITEMS {
+            self.items.push(action);
+        } else {
+            self.overflow = self.overflow.saturating_add(1);
+        }
+    }
+
+    pub fn drain(&mut self) -> Vec<NotGatedAction> {
+        let mut out = std::mem::take(&mut self.items);
+        let overflow = std::mem::take(&mut self.overflow);
+        if overflow > 0 {
+            self.turn_seq = self.turn_seq.saturating_add(1);
+            let seq = self.turn_seq;
+            out.push(NotGatedAction::new(
+                format!("not-gated-overflow-t{seq}-{overflow}"),
+                format!("{overflow} additional ungated action(s) exceeded per-turn audit cap"),
+                "other".to_owned(),
+                "per-turn audit cap exceeded".to_owned(),
+            ));
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod redaction_and_buffer_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn redaction_scrubs_json_keys_tool_metadata_and_not_gated_fields() {
+        let tok = RelayToken::new("secret-tok-999".to_owned());
+        let v = json!({
+            "key_secret-tok-999": { "inner": "val_secret-tok-999" }
+        });
+        let scrubbed = redact_token_json(v, Some(&tok));
+        let rendered = scrubbed.to_string();
+        assert!(
+            !rendered.contains("secret-tok-999"),
+            "leaked in json: {rendered}"
+        );
+        assert!(rendered.contains("key_[redacted]"));
+        assert!(rendered.contains("val_[redacted]"));
+
+        let sink = TurnOutputSink::new(Some(tok));
+        let tc = sink.redact_tool_call(HarnessToolCall::new(
+            "id-secret-tok-999".into(),
+            "title-secret-tok-999".into(),
+            "kind-secret-tok-999".into(),
+            "status-secret-tok-999".into(),
+            false,
+            Some(json!({ "secret-tok-999": "secret-tok-999" })),
+        ));
+        assert!(!tc.tool_call_id().contains("secret-tok-999"));
+        assert!(!tc.title().contains("secret-tok-999"));
+        assert!(!tc.kind().contains("secret-tok-999"));
+        assert!(!tc.status().contains("secret-tok-999"));
+        assert!(
+            !tc.raw_input()
+                .unwrap()
+                .to_string()
+                .contains("secret-tok-999")
+        );
+
+        let ng = sink.redact_not_gated(NotGatedAction::new(
+            "ng-secret-tok-999".into(),
+            "t-secret-tok-999".into(),
+            "k-secret-tok-999".into(),
+            "r-secret-tok-999".into(),
+        ));
+        assert!(!ng.tool_call_id().contains("secret-tok-999"));
+        assert!(!ng.title().contains("secret-tok-999"));
+        assert!(!ng.kind().contains("secret-tok-999"));
+        assert!(!ng.reason().contains("secret-tok-999"));
+    }
+
+    #[test]
+    fn turn_not_gated_buffer_emits_overflow_record_above_cap() {
+        let mut buf = TurnNotGatedBuffer::new();
+        for i in 0..(TurnNotGatedBuffer::MAX_ITEMS + 3) {
+            buf.record(NotGatedAction::new(
+                format!("tc-{i}"),
+                format!("action {i}"),
+                "execute".into(),
+                "ungated".into(),
+            ));
+        }
+        let drained = buf.drain();
+        assert_eq!(drained.len(), TurnNotGatedBuffer::MAX_ITEMS + 1);
+        let last1 = drained.last().unwrap();
+        assert!(last1.tool_call_id().contains("overflow-t1-3"));
+        assert!(last1.title().contains("3 additional ungated"));
+
+        // A second turn overflowing by the same count gets a distinct turn-scoped ID.
+        for i in 0..(TurnNotGatedBuffer::MAX_ITEMS + 3) {
+            buf.record(NotGatedAction::new(
+                format!("tc2-{i}"),
+                format!("action {i}"),
+                "execute".into(),
+                "ungated".into(),
+            ));
+        }
+        let drained2 = buf.drain();
+        let last2 = drained2.last().unwrap();
+        assert!(last2.tool_call_id().contains("overflow-t2-3"));
+        assert_ne!(last1.tool_call_id(), last2.tool_call_id());
+    }
+}

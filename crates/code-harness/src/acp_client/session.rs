@@ -13,9 +13,9 @@ use crate::{
     relay::{RelayRevoker, acp_mcp_server_entry},
     spec::{LaunchPlan, client_capabilities_for, preferred_ask_mode, session_new_meta_for},
     types::{
-        HarnessCapabilities, HarnessError, HarnessEvent, MAX_UNTRUSTED_TEXT_BYTES, NotGatedAction,
-        RelayConnectionInfo, RelayToken, Result, SteerMode, SteerOutcome, TurnOutcome,
-        clip_untrusted_text, redact_token,
+        HarnessCapabilities, HarnessError, HarnessEvent, NotGatedAction, RelayConnectionInfo,
+        RelayToken, Result, SteerMode, SteerOutcome, TurnNotGatedBuffer, TurnOutcome,
+        TurnOutputSink, redact_token,
     },
 };
 use code_acp::{
@@ -41,7 +41,6 @@ const MAX_INBOUND_QUEUE: usize = 64;
 const MAX_OUTBOUND_QUEUE: usize = 64;
 const MAX_OUTBOUND_QUEUED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONCURRENT_CALLBACKS: usize = 16;
-const MAX_TURN_NOT_GATED: usize = 256;
 const AGY_STEER_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
@@ -74,8 +73,8 @@ pub struct AcpSession {
     stderr_fallback: Arc<Mutex<String>>,
     events_tx: mpsc::Sender<HarnessEvent>,
     turn_state: Arc<Mutex<TurnState>>,
-    turn_not_gated: Arc<Mutex<Vec<NotGatedAction>>>,
-    turn_text: Arc<Mutex<String>>,
+    turn_not_gated: Arc<Mutex<TurnNotGatedBuffer>>,
+    turn_output: Arc<Mutex<TurnOutputSink>>,
     prompt_lock: AsyncMutex<()>,
     reader_task: Option<JoinHandle<()>>,
     writer_task: Option<JoinHandle<()>>,
@@ -119,8 +118,8 @@ impl AcpSession {
         let out = Arc::new(out_raw);
         let session_cancel = CancellationToken::new();
         let turn_state = Arc::new(Mutex::new(TurnState::default()));
-        let turn_not_gated = Arc::new(Mutex::new(Vec::new()));
-        let turn_text = Arc::new(Mutex::new(String::new()));
+        let turn_not_gated = Arc::new(Mutex::new(TurnNotGatedBuffer::new()));
+        let turn_output = Arc::new(Mutex::new(TurnOutputSink::new(secret.clone())));
 
         let out_for_writer = Arc::clone(&out);
         let cancel_for_writer = session_cancel.clone();
@@ -208,7 +207,7 @@ impl AcpSession {
             events_tx: events_tx.clone(),
             turn_state: Arc::clone(&turn_state),
             turn_not_gated: Arc::clone(&turn_not_gated),
-            turn_text: Arc::clone(&turn_text),
+            turn_output: Arc::clone(&turn_output),
             session_cancel: session_cancel.clone(),
             secret: secret.clone(),
             callbacks_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CALLBACKS)),
@@ -291,7 +290,7 @@ impl AcpSession {
             events_tx,
             turn_state,
             turn_not_gated,
-            turn_text,
+            turn_output,
             prompt_lock: AsyncMutex::new(()),
             reader_task: Some(reader_task),
             writer_task: Some(writer_task),
@@ -427,6 +426,16 @@ impl AcpSession {
             .clone()
     }
 
+    /// Drain any pending `[not gated]` audit records accumulated by this session
+    /// (including synthetic overflow records) for lossless engine reconciliation
+    /// on error or cancellation paths.
+    pub fn take_pending_not_gated(&self) -> Vec<NotGatedAction> {
+        self.turn_not_gated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+    }
+
     /// Execute one prompt turn (plus any queued end-of-turn steers) under a
     /// single operation cancellation token and outer RAII drop guard.
     pub async fn prompt(&self, text: &str, cancel: &CancellationToken) -> Result<TurnOutcome> {
@@ -434,6 +443,10 @@ impl AcpSession {
         if cancel.is_cancelled() || self.session_cancel.is_cancelled() || self.out.is_closed() {
             return Err(HarnessError::Cancelled);
         }
+        self.turn_not_gated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
 
         // Single cancellation token covers the entire prompt + queued-steer + AGY-drain cycle.
         let op_cancel = cancel.child_token();
@@ -498,7 +511,6 @@ impl AcpSession {
         };
 
         let mut combined_text = String::new();
-        let mut combined_not_gated = Vec::new();
         let mut current = text.to_owned();
 
         loop {
@@ -606,26 +618,37 @@ impl AcpSession {
 
             // Snapshot text & ungated actions AFTER all concurrent AGY steers settle
             // and queues have been checked atomically.
-            let chunk_text =
-                std::mem::take(&mut *self.turn_text.lock().unwrap_or_else(|e| e.into_inner()));
+            let (chunk_text, final_text_delta, final_thinking_delta, trunc) = self
+                .turn_output
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .finish_turn();
+            if !final_text_delta.is_empty() {
+                let _ = self.events_tx.try_send(HarnessEvent::TextDelta {
+                    text: final_text_delta,
+                });
+            }
+            if !final_thinking_delta.is_empty() {
+                let _ = self.events_tx.try_send(HarnessEvent::ThinkingDelta {
+                    text: final_thinking_delta,
+                });
+            }
+            if trunc {
+                let _ = self.events_tx.try_send(HarnessEvent::Notice {
+                    message: "external harness output truncated at byte limit".into(),
+                });
+            }
             if !chunk_text.is_empty() {
                 if !combined_text.is_empty() {
                     combined_text.push('\n');
                 }
                 combined_text.push_str(&chunk_text);
             }
-            let chunk_ng = std::mem::take(
-                &mut *self
-                    .turn_not_gated
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()),
-            );
-            combined_not_gated.extend(chunk_ng);
-
             if let Some(steer_text) = next_steer {
                 current = steer_text;
                 continue;
             }
+            let combined_not_gated = self.take_pending_not_gated();
             op_cancel.cancel();
             prompt_guard.completed = true;
             return Ok(TurnOutcome::new(
@@ -637,16 +660,10 @@ impl AcpSession {
     }
 
     async fn run_single_prompt(&self, text: &str, op_cancel: &CancellationToken) -> Result<String> {
-        {
-            self.turn_text
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
-            self.turn_not_gated
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
-        }
+        self.turn_output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset();
         let params = json!({
             "sessionId": self.session_id,
             "prompt": [{ "type": "text", "text": text }],
@@ -681,12 +698,12 @@ impl AcpSession {
                 ))
             }
         })?;
-        let stop_reason = res
+        let raw_stop_reason = res
             .get("stopReason")
             .or_else(|| res.get("stop_reason"))
             .and_then(Value::as_str)
-            .unwrap_or("end_turn")
-            .to_owned();
+            .unwrap_or("end_turn");
+        let stop_reason = redact_token(raw_stop_reason, self.secret.as_ref());
         let _ = self.events_tx.try_send(HarnessEvent::TurnCompleted {
             stop_reason: stop_reason.clone(),
         });
@@ -826,6 +843,24 @@ impl AcpSession {
         }
     }
 
+    /// Immediately revoke the relay token, cancel active work, close stdio, and
+    /// terminate the process group even while another reference is in flight.
+    pub async fn terminate(&self) {
+        if let Some(rev) = &self.revoker {
+            rev.revoke();
+        }
+        self.session_cancel.cancel();
+        self.cancel_turn();
+        self.out.send_stop_sentinel();
+        self.out.close();
+        if let Some(mut proc) = self.process.lock().await.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = proc.shutdown();
+            })
+            .await;
+        }
+    }
+
     /// Revoke relay token, cancel callbacks, close stdio, and terminate process group
     /// without blocking Tokio async worker threads.
     pub async fn shutdown(mut self) {
@@ -869,8 +904,8 @@ struct ReaderContext {
     client_fs: Arc<ClientFsHandler>,
     events_tx: mpsc::Sender<HarnessEvent>,
     turn_state: Arc<Mutex<TurnState>>,
-    turn_not_gated: Arc<Mutex<Vec<NotGatedAction>>>,
-    turn_text: Arc<Mutex<String>>,
+    turn_not_gated: Arc<Mutex<TurnNotGatedBuffer>>,
+    turn_output: Arc<Mutex<TurnOutputSink>>,
     session_cancel: CancellationToken,
     secret: Option<RelayToken>,
     callbacks_sem: Arc<Semaphore>,
@@ -919,6 +954,7 @@ fn dispatch_inbound(ctx: &ReaderContext, frame: Value, callbacks: &mut JoinSet<(
             .clone()
             .unwrap_or_else(|| ctx.session_cancel.clone());
         let session_cancel = ctx.session_cancel.clone();
+        let secret = ctx.secret.clone();
         let method_owned = method.to_owned();
         callbacks.spawn(async move {
             let _permit = permit;
@@ -936,6 +972,7 @@ fn dispatch_inbound(ctx: &ReaderContext, frame: Value, callbacks: &mut JoinSet<(
                 &out,
                 &bridge,
                 &client_fs,
+                secret.as_ref(),
                 &combined,
             )
             .await;
@@ -947,39 +984,70 @@ fn dispatch_inbound(ctx: &ReaderContext, frame: Value, callbacks: &mut JoinSet<(
     if method == "session/update" {
         match parse_session_update(&params, |id| ctx.bridge.is_gated(id)) {
             ParsedSessionUpdate::TextDelta(text) => {
-                {
-                    let mut buf = ctx.turn_text.lock().unwrap_or_else(|e| e.into_inner());
-                    if buf.len() < MAX_UNTRUSTED_TEXT_BYTES {
-                        buf.push_str(&text);
-                        if buf.len() > MAX_UNTRUSTED_TEXT_BYTES {
-                            *buf = clip_untrusted_text(&buf, MAX_UNTRUSTED_TEXT_BYTES);
-                        }
-                    }
+                let (safe, truncated) = ctx
+                    .turn_output
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_text(&text);
+                if !safe.is_empty() {
+                    let _ = ctx
+                        .events_tx
+                        .try_send(HarnessEvent::TextDelta { text: safe });
                 }
-                let _ = ctx.events_tx.try_send(HarnessEvent::TextDelta { text });
+                if truncated {
+                    let _ = ctx.events_tx.try_send(HarnessEvent::Notice {
+                        message: "external harness output truncated at byte limit".into(),
+                    });
+                }
             }
             ParsedSessionUpdate::ThinkingDelta(text) => {
-                let _ = ctx.events_tx.try_send(HarnessEvent::ThinkingDelta { text });
+                let (safe, truncated) = ctx
+                    .turn_output
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_thinking(&text);
+                if !safe.is_empty() {
+                    let _ = ctx
+                        .events_tx
+                        .try_send(HarnessEvent::ThinkingDelta { text: safe });
+                }
+                if truncated {
+                    let _ = ctx.events_tx.try_send(HarnessEvent::Notice {
+                        message: "external harness reasoning truncated at byte limit".into(),
+                    });
+                }
             }
-            ParsedSessionUpdate::ToolCall(tc) => {
-                if let Some(not_gated) = ctx.bridge.observe_tool_call(
-                    tc.tool_call_id(),
-                    tc.title(),
-                    tc.kind(),
-                    tc.status(),
-                ) {
-                    let mut list = ctx.turn_not_gated.lock().unwrap_or_else(|e| e.into_inner());
-                    if list.len() < MAX_TURN_NOT_GATED {
-                        list.push(not_gated.clone());
-                    }
+            ParsedSessionUpdate::ToolCall(raw_tc) => {
+                // Correlate against `PermissionBridge` using the private raw tool_call_id
+                // before redacting all outbound fields.
+                let raw_not_gated = ctx.bridge.observe_tool_call(
+                    raw_tc.tool_call_id(),
+                    raw_tc.title(),
+                    raw_tc.kind(),
+                    raw_tc.status(),
+                );
+                let (tc, not_gated) = {
+                    let sink = ctx.turn_output.lock().unwrap_or_else(|e| e.into_inner());
+                    (
+                        sink.redact_tool_call(raw_tc),
+                        raw_not_gated.map(|ng| sink.redact_not_gated(ng)),
+                    )
+                };
+                if let Some(not_gated) = not_gated {
+                    ctx.turn_not_gated
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record(not_gated.clone());
                     let _ = ctx.events_tx.try_send(HarnessEvent::NotGated(not_gated));
                 }
                 let _ = ctx.events_tx.try_send(HarnessEvent::ToolCall(tc));
             }
             ParsedSessionUpdate::ModeChanged(mode) => {
+                let mode = redact_token(&mode, ctx.secret.as_ref());
                 let _ = ctx.events_tx.try_send(HarnessEvent::ModeChanged { mode });
             }
             ParsedSessionUpdate::Notice(message) => {
+                let message = redact_token(&message, ctx.secret.as_ref());
                 let _ = ctx.events_tx.try_send(HarnessEvent::Notice { message });
             }
             ParsedSessionUpdate::Ignored => {}
@@ -996,8 +1064,10 @@ async fn handle_server_request(
     out: &Arc<Out>,
     bridge: &Arc<PermissionBridge>,
     client_fs: &Arc<ClientFsHandler>,
+    secret: Option<&RelayToken>,
     cancel: &CancellationToken,
 ) {
+    let secret_str = secret.map(|t| t.expose()).filter(|s| !s.is_empty());
     match method {
         "session/request_permission" => {
             let Some(parsed) = parse_permission_request(kind, params) else {
@@ -1007,7 +1077,11 @@ async fn handle_server_request(
                 );
                 return;
             };
-            let decision = bridge.decide(parsed.request(), cancel).await;
+            bridge.mark_gated(parsed.request().tool_call_id());
+            let decision = match parsed.request().sanitize_for_gate(secret) {
+                Ok(clean) => bridge.decide(&clean, cancel).await,
+                Err(reason) => crate::permission::GateDecision::Reject(reason.to_owned()),
+            };
             let outcome = match PermissionBridge::pick_acp_option(&decision, parsed.options()) {
                 Some(option_id) => json!({ "outcome": "selected", "optionId": option_id }),
                 None => json!({ "outcome": "cancelled" }),
@@ -1019,6 +1093,16 @@ async fn handle_server_request(
                 out.fail(id, RpcError::params("fs/read_text_file missing path"));
                 return;
             };
+            if secret_str.is_some_and(|s| path.contains(s)) {
+                out.fail(
+                    id,
+                    RpcError::new(
+                        -32001,
+                        "refused client fs request containing relay bearer token",
+                    ),
+                );
+                return;
+            }
             let line = params
                 .get("line")
                 .and_then(Value::as_u64)
@@ -1043,6 +1127,16 @@ async fn handle_server_request(
                 );
                 return;
             };
+            if secret_str.is_some_and(|s| path.contains(s) || content.contains(s)) {
+                out.fail(
+                    id,
+                    RpcError::new(
+                        -32001,
+                        "refused client fs write containing relay bearer token",
+                    ),
+                );
+                return;
+            }
             match client_fs.write_text_file(path, content, cancel).await {
                 Ok(()) => out.respond(id, json!({})),
                 Err(err) => out.fail(id, RpcError::new(-32001, err.to_string())),

@@ -93,6 +93,12 @@ pub(super) fn replay_items(
             HistoryEvent::QuestionsAnswered { answers, .. } => out.push(ReplayItem::Notice(
                 format!("answered: {}", serde_json::to_string(answers).unwrap()),
             )),
+            HistoryEvent::HarnessNotGated {
+                title, action_kind, ..
+            } => out.push(ReplayItem::HarnessNotGated {
+                title: title.clone(),
+                kind: action_kind.clone(),
+            }),
             HistoryEvent::ModelSwitch { from, to, reason } => out.push(ReplayItem::Switched {
                 from: from.clone(),
                 to: to.clone(),
@@ -595,6 +601,12 @@ pub(super) fn translate(event: EngineEvent) -> Option<UiEvent> {
         EngineEvent::HiddenForkFinished { outcome } => UiEvent::HiddenFork {
             purpose: outcome.purpose,
             ok: outcome.succeeded,
+        },
+        EngineEvent::HarnessNotGated {
+            title, action_kind, ..
+        } => UiEvent::HarnessNotGated {
+            title,
+            kind: action_kind,
         },
     })
 }

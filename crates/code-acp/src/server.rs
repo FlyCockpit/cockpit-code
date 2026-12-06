@@ -7,6 +7,7 @@ use agent_client_protocol_schema::v1;
 use base64::Engine as _;
 use code_config::{ConfigStore, Directories};
 use code_engine::context::{ClientPrompt, ClientPromptMode};
+use code_engine::harness_api::ExternalHarnessHost;
 use code_engine::schema::{Attachment, ErrorKind};
 use code_engine::{Session, SessionOptions, sessions};
 use serde::Deserialize as _;
@@ -26,6 +27,8 @@ pub struct Options {
     pub effort: Option<String>,
     /// Permission mode for new sessions (`manual|auto|unattended|yolo`).
     pub mode: Option<String>,
+    /// Host for external coding harness child sessions (`agy`, `claude`, `codex`, `grok`, `opencode`).
+    pub harness_host: Option<Arc<dyn ExternalHarnessHost>>,
 }
 
 const PAGE: usize = 100;
@@ -297,6 +300,7 @@ impl Server {
                     model: self.options.model.clone(),
                     effort: self.options.effort.clone(),
                     system_prompt,
+                    harness_host: self.options.harness_host.clone(),
                 },
             )
             .map_err(|e| RpcError::internal(e.message))?;
@@ -359,7 +363,10 @@ impl Server {
                 same_system_prompt(&acp_id, Some(supplied), stored)?;
             }
             let store = self.store()?;
-            let options = SessionOptions::default();
+            let options = SessionOptions {
+                harness_host: self.options.harness_host.clone(),
+                ..SessionOptions::default()
+            };
             let opened = match lock.as_deref() {
                 None => Session::resume(store.clone(), &acp_id, options),
                 Some("claim") => Session::claim(store.clone(), &acp_id, options),

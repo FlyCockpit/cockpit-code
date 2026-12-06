@@ -333,6 +333,15 @@ impl View {
                     self.note(out, sid, &task, line);
                 }
             }
+            EngineEvent::HarnessNotGated {
+                title, action_kind, ..
+            } if agent.is_some() => {
+                let (id, crumb) = agent.unwrap();
+                if let Some(task) = task_of(self, id) {
+                    let line = format!("{crumb} [not gated] {action_kind}: {}", clip(&title, 160));
+                    self.note(out, sid, &task, line);
+                }
+            }
             EngineEvent::Error { error } if agent.is_some() => {
                 let (id, crumb) = agent.unwrap();
                 let line = format!("{crumb} error: {}", clip(&error.message, 200));

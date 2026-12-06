@@ -60,6 +60,8 @@ impl FsGate for AllowFsGate {
         &self,
         _op: FsOperation,
         _path: &Path,
+        _before_bytes: Option<&[u8]>,
+        _write_content: Option<&str>,
         _cancel: &CancellationToken,
     ) -> Result<()> {
         Ok(())

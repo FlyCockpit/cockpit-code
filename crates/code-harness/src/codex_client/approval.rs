@@ -1,7 +1,10 @@
 //! Translates Codex `app-server` server-initiated approval requests into
 //! cockpit-code's [`PermissionBridge`] and builds the exact Codex reply.
 
-use crate::permission::{GateDecision, HarnessActionKind, HarnessActionRequest, PermissionBridge};
+use crate::{
+    permission::{GateDecision, HarnessActionKind, HarnessActionRequest, PermissionBridge},
+    types::RelayToken,
+};
 use code_acp::rpc::RpcError;
 use code_config::HarnessKind;
 use serde_json::{Value, json};
@@ -12,11 +15,13 @@ pub async fn handle_approval_request(
     method: &str,
     params: &Value,
     bridge: &PermissionBridge,
+    secret: Option<&RelayToken>,
     cancel: &CancellationToken,
 ) -> std::result::Result<Value, RpcError> {
     match method {
         "item/commandExecution/requestApproval" => {
             let item_id = item_id_from(params);
+            bridge.mark_gated(&item_id);
             let command = params
                 .get("command")
                 .and_then(Value::as_str)
@@ -33,7 +38,10 @@ pub async fn handle_approval_request(
             )
             .with_command(command)
             .with_raw_input(Some(params.clone()));
-            let decision = bridge.decide(&req, cancel).await;
+            let decision = match req.sanitize_for_gate(secret) {
+                Ok(clean) => bridge.decide(&clean, cancel).await,
+                Err(reason) => GateDecision::Reject(reason.to_owned()),
+            };
             // Never return `acceptForSession` so cockpit-code remains sole judge.
             let reply = if decision.is_allowed() {
                 "accept"
@@ -44,6 +52,7 @@ pub async fn handle_approval_request(
         }
         "item/fileChange/requestApproval" => {
             let item_id = item_id_from(params);
+            bridge.mark_gated(&item_id);
             let paths = extract_file_change_paths(params);
             let title = if paths.is_empty() {
                 "Codex file change".to_owned()
@@ -58,7 +67,10 @@ pub async fn handle_approval_request(
             )
             .with_paths(paths)
             .with_raw_input(Some(params.clone()));
-            let decision = bridge.decide(&req, cancel).await;
+            let decision = match req.sanitize_for_gate(secret) {
+                Ok(clean) => bridge.decide(&clean, cancel).await,
+                Err(reason) => GateDecision::Reject(reason.to_owned()),
+            };
             let reply = if decision.is_allowed() {
                 "accept"
             } else {
@@ -68,6 +80,7 @@ pub async fn handle_approval_request(
         }
         "item/permissions/requestApproval" => {
             let item_id = item_id_from(params);
+            bridge.mark_gated(&item_id);
             let requested = params
                 .get("permissions")
                 .cloned()
@@ -83,7 +96,10 @@ pub async fn handle_approval_request(
                 reason,
             )
             .with_raw_input(Some(params.clone()));
-            let decision = bridge.decide(&req, cancel).await;
+            let decision = match req.sanitize_for_gate(secret) {
+                Ok(clean) => bridge.decide(&clean, cancel).await,
+                Err(reason) => GateDecision::Reject(reason.to_owned()),
+            };
             if decision.is_allowed() {
                 Ok(json!({ "permissions": requested, "scope": "turn" }))
             } else {
@@ -104,6 +120,7 @@ pub async fn handle_approval_request(
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| format!("mcp-elicitation:{server}"));
+            bridge.mark_gated(&id);
             let req = HarnessActionRequest::new(
                 HarnessKind::Codex,
                 id,
@@ -111,7 +128,10 @@ pub async fn handle_approval_request(
                 format!("MCP {server}: {message}"),
             )
             .with_raw_input(Some(params.clone()));
-            let decision = bridge.decide(&req, cancel).await;
+            let decision = match req.sanitize_for_gate(secret) {
+                Ok(clean) => bridge.decide(&clean, cancel).await,
+                Err(reason) => GateDecision::Reject(reason.to_owned()),
+            };
             let action = match decision {
                 GateDecision::AllowOnce | GateDecision::AllowAlways => "accept",
                 GateDecision::Reject(_) => "decline",

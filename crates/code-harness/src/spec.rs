@@ -234,7 +234,7 @@ pub fn build_native_launch_plan(
             HarnessKind::Opencode,
             HarnessTransport::Acp,
             resolved_binary,
-            vec!["--standalone".into(), "acp".into()],
+            vec!["acp".into()],
         )
         .with_env("OPENCODE_CONFIG_CONTENT", OPENCODE_ASK_ALL_CONFIG),
         HarnessKind::Claude => LaunchPlan::new(
@@ -385,7 +385,7 @@ mod tests {
             &cfg.resolve(HarnessKind::Opencode),
             PathBuf::from("opencode"),
         );
-        assert_eq!(opencode.args(), &["--standalone", "acp"]);
+        assert_eq!(opencode.args(), &["acp"]);
         assert_eq!(
             opencode
                 .env_set()

@@ -1130,7 +1130,8 @@ struct TerminalRequest<'a> {
 }
 
 fn parse_terminal_args<'a>(
-    state: &State,
+    control: &Control,
+    base_cwd: &Path,
     args: &'a serde_json::Value,
 ) -> Result<TerminalRequest<'a>, EngineError> {
     let prompt = args["prompt"]
@@ -1148,7 +1149,7 @@ fn parse_terminal_args<'a>(
         "output" => ShareMode::Output,
         _ => return Err(EngineError::bad("share must be status or output")),
     };
-    let unattended = state.control.unattended();
+    let unattended = control.unattended();
     let wait = match args.get("wait") {
         Some(serde_json::Value::String(w)) => w.as_str(),
         None if unattended => "whenever",
@@ -1169,7 +1170,7 @@ fn parse_terminal_args<'a>(
     if run_once && proposed.trim().is_empty() {
         return Err(EngineError::bad("mode command needs a command"));
     }
-    let resolver = crate::paths::Resolver::new(state.cwd.clone());
+    let resolver = crate::paths::Resolver::new(base_cwd.to_path_buf());
     let cwd = resolver
         .resolve(args["cwd"].as_str().unwrap_or("."))
         .map_err(|_| EngineError::bad("terminal cwd could not be resolved"))?;
@@ -1194,14 +1195,14 @@ fn parse_terminal_args<'a>(
 
 async fn await_terminal_result(
     control: &Arc<Control>,
-    state: &State,
+    agent_id: &str,
     id: &str,
     terminal: &Arc<UserTerminal>,
     wait_rx: tokio::sync::oneshot::Receiver<Result<String, EngineError>>,
     cancel: &CancellationToken,
 ) -> Result<String, EngineError> {
-    control.scheduler.park(&state.agent_id);
-    control.agent_status(&state.agent_id, "waiting")?;
+    control.scheduler.park(agent_id);
+    control.agent_status(agent_id, "waiting")?;
     control
         .goal_clock
         .lock()
@@ -1266,8 +1267,8 @@ async fn await_terminal_result(
         .lock()
         .unwrap()
         .resume(&format!("terminal:{id}"));
-    control.scheduler.wake(&state.agent_id);
-    let _ = control.agent_status(&state.agent_id, "running");
+    control.scheduler.wake(agent_id);
+    let _ = control.agent_status(agent_id, "running");
     result
 }
 
@@ -1276,13 +1277,51 @@ pub(crate) async fn execute(
     call: &ToolCall,
     cancel: &CancellationToken,
 ) -> Result<String, EngineError> {
-    let control = &state.control;
-    if !control.user_terminals_enabled() || !state.offers_user_terminal() {
+    if !state.control.user_terminals_enabled() || !state.offers_user_terminal() {
         return Err(EngineError::bad(
             "user terminal is absent from this frozen frontend/tool profile",
         ));
     }
-    let req = parse_terminal_args(state, &call.arguments)?;
+    execute_inner(
+        &state.control,
+        &state.gate,
+        &state.agent_id,
+        &state.cwd,
+        state.script_depth > 0,
+        &call.arguments,
+        cancel,
+    )
+    .await
+}
+
+/// Queue or open a user terminal on behalf of an external harness child node,
+/// reusing the exact lasting queue, mode rules, safety review, and delivery path.
+pub(crate) async fn execute_for_external(
+    control: &Arc<Control>,
+    gate: &Arc<dyn crate::tools::PermissionGate>,
+    agent_id: &str,
+    cwd: &Path,
+    arguments: &serde_json::Value,
+    cancel: &CancellationToken,
+) -> Result<String, EngineError> {
+    if !control.user_terminals_enabled() {
+        return Err(EngineError::bad(
+            "terminal is unavailable without an interactive frontend (ACP or headless)",
+        ));
+    }
+    execute_inner(control, gate, agent_id, cwd, false, arguments, cancel).await
+}
+
+async fn execute_inner(
+    control: &Arc<Control>,
+    gate: &Arc<dyn crate::tools::PermissionGate>,
+    agent_id: &str,
+    base_cwd: &Path,
+    scripted: bool,
+    arguments: &serde_json::Value,
+    cancel: &CancellationToken,
+) -> Result<String, EngineError> {
+    let req = parse_terminal_args(control, base_cwd, arguments)?;
     if cancel.is_cancelled() {
         return Err(EngineError::cancelled());
     }
@@ -1292,10 +1331,10 @@ pub(crate) async fn execute(
         cwd: req.cwd.clone(),
         run_once: req.run_once,
     };
-    let breadcrumb = control.breadcrumb(&state.agent_id);
+    let breadcrumb = control.breadcrumb(agent_id);
     let review_req = crate::tools::UserRunReviewRequest {
         id: id.clone(),
-        agent_id: state.agent_id.clone(),
+        agent_id: agent_id.into(),
         breadcrumb: breadcrumb.clone(),
         cwd: req.cwd.clone(),
         kind: kind.clone(),
@@ -1305,7 +1344,7 @@ pub(crate) async fn execute(
         edited_by_user: false,
         revision: 1,
     };
-    let review = state.gate.review_user_action(&review_req, cancel).await;
+    let review = gate.review_user_action(&review_req, cancel).await;
     if cancel.is_cancelled() {
         return Err(EngineError::cancelled());
     }
@@ -1315,7 +1354,7 @@ pub(crate) async fn execute(
     let now = crate::sessions::now();
     let item = UserQueueItem {
         id: id.clone(),
-        agent_id: state.agent_id.clone(),
+        agent_id: agent_id.into(),
         breadcrumb,
         prompt: req.prompt.into(),
         kind,
@@ -1356,7 +1395,7 @@ pub(crate) async fn execute(
         .lock()
         .unwrap()
         .insert(id.clone(), wait_tx);
-    let terminal = match spawn_blocking_terminal(control, &item, state.script_depth > 0, cancel) {
+    let terminal = match spawn_blocking_terminal(control, &item, scripted, cancel) {
         Ok(terminal) => terminal,
         Err(error) => {
             control.terminals.queue_waiters.lock().unwrap().remove(&id);
@@ -1370,7 +1409,7 @@ pub(crate) async fn execute(
         }
         return Err(error);
     }
-    await_terminal_result(control, state, &id, &terminal, wait_rx, cancel).await
+    await_terminal_result(control, agent_id, &id, &terminal, wait_rx, cancel).await
 }
 
 fn account_shell() -> Result<std::ffi::OsString, EngineError> {

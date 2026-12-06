@@ -63,6 +63,7 @@ pub struct Options {
     pub claim_lock: bool,
     pub mode: Option<String>,
     pub flat: bool,
+    pub harness_host: Option<std::sync::Arc<dyn code_engine::harness_api::ExternalHarnessHost>>,
 }
 
 /// Coalesce a bounded burst so drawing and input get another select turn.
@@ -274,6 +275,7 @@ async fn run_inner(options: Options, drained: &mut bool) -> Result<(), String> {
         claim_lock: options.claim_lock,
         mode: options.mode,
         flat: options.flat,
+        harness_host: options.harness_host,
     });
     let mut typed = early.end();
     let (engine, events, issue) = started?;

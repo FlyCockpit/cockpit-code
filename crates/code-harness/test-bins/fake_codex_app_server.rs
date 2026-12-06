@@ -283,7 +283,17 @@ fn main() {
                     }
 
                     if text.contains("STEER_WAIT") {
-                        for _ in 0..60 {
+                        // Pad past StreamFilter's rolling secret-redaction hold-back tail so
+                        // clients observe the readiness marker immediately mid-turn.
+                        let ready = format!("waiting;{}\n", ".".repeat(128));
+                        send_frame(
+                            &out,
+                            &json!({
+                                "method": "item/agentMessage/delta",
+                                "params": { "threadId": "thr-1", "turnId": turn_id, "delta": ready }
+                            }),
+                        );
+                        for _ in 0..100 {
                             if interrupted_arc.load(Ordering::SeqCst) {
                                 send_frame(
                                     &out,

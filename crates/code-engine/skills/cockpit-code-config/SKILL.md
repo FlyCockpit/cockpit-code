@@ -118,6 +118,8 @@ For `terminal`, arguments `prompt`/`command`/`cwd`/`share`/`wait`/`mode` have fi
 
 `heartbeat` (native and Monty `heartbeat.set/list/stop`) is available in every mode, including headless and ACP. `set` requires `intervalSecs` (minimum 300 / 5 minutes, max 86400) and bounded `maxDurationSecs` (`>= intervalSecs`, max 7 days), with optional `count` (`count: 1` for a one-shot check-in) and `label`, capped at 4 active per agent and 16 per session. Each check-in arrives as a new turn with a short status summary (queued items, jobs, changed files). Heartbeats end with the session or when a `/goal` completes or is cleared, and can be listed/cancelled in the TUI via `/heartbeats`.
 
+External harnesses (`agy`, `claude`, `codex`, `grok`, `opencode`) run as child agents in the same tree (`harnesses.<name>` in `config.json` controls `enabled`, `path`, `adapterPath`, `autoDownloadAdapter`, `npxFallback`, `startupTimeoutSecs`). Permission requests bridge through Cockpit Code's permission mode and actions taken without asking display as `[not gated]` (OS isolation is separate from permission gating). Cockpit Code shares MCP servers with child harnesses over a per-session loopback relay (`mcpSharing.enabled` globally, `"share": true|false` in `mcps/<id>.json`).
+
 ## No models, or a provider without its models
 
 The TUI starts with the last discovered lists and refreshes due ones in the background; it shows "discovering…" until the first list arrives. If no model is available, its notice names each provider file and the reason. `cockpit-code provider discover <id> --refresh` prints the full reason; ctrl+r in `/model` refreshes by hand, ctrl+d makes a model the default. See `references/command-providers.md`, Discovery.

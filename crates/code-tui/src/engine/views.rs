@@ -4,10 +4,12 @@ use super::goal::{ContractView, ProposalView, RoadblockView};
 use super::terminal::TermInfo;
 use super::tree::TreeRow;
 use crate::usage::Limit;
-use code_engine::ForkChatMessage;
+use code_engine::harness_api::ExternalHarnessHost;
 use code_engine::schema::{ToolCall, ToolResultData, ToolResultDetails};
+use code_engine::{ForkChatMessage, SessionOptions};
 use serde_json::Value;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -598,6 +600,11 @@ pub enum UiEvent {
         asker: String,
         summary: String,
     },
+    /// An external harness performed an action without requesting permission.
+    HarnessNotGated {
+        title: String,
+        kind: String,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -624,6 +631,18 @@ pub struct Launch {
     pub claim_lock: bool,
     pub mode: Option<String>,
     pub flat: bool,
+    pub harness_host: Option<Arc<dyn ExternalHarnessHost>>,
+}
+
+impl Launch {
+    pub(super) fn session_options(&self, model: Option<String>) -> SessionOptions {
+        SessionOptions {
+            model,
+            effort: self.effort.clone(),
+            system_prompt: None,
+            harness_host: self.harness_host.clone(),
+        }
+    }
 }
 
 /// Holder of a session lock, for the lock dialog.
@@ -761,6 +780,11 @@ pub enum ReplayItem {
     },
     Compacted(String),
     Notice(String),
+    /// An external harness performed an action without requesting permission.
+    HarnessNotGated {
+        title: String,
+        kind: String,
+    },
     /// A backup model took over (from, to, reason).
     Switched {
         from: String,

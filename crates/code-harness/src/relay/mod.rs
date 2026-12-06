@@ -139,10 +139,15 @@ impl McpRelayServer {
         self.tokens.revoke_agent(session_id, agent_id)
     }
 
-    /// Revoke all tokens, cancel the listener and active connections, and wait for cleanup.
-    pub async fn shutdown(mut self) {
+    /// Immediately revoke every issued token and cancel the listener/connections.
+    pub fn stop(&self) {
         self.tokens.revoke_all();
         self.cancel.cancel();
+    }
+
+    /// Revoke all tokens, cancel the listener and active connections, and wait for cleanup.
+    pub async fn shutdown(mut self) {
+        self.stop();
         if let Some(handle) = self.accept_task.take() {
             let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
         }

@@ -17,6 +17,7 @@ pub use exclusive::{Exclusive, ExclusiveSafety};
 mod guidance;
 pub mod guidance_library;
 pub mod guidance_selector;
+pub mod harness_api;
 mod helper_model;
 mod hex;
 mod http_client;
@@ -134,6 +135,8 @@ pub struct SessionOptions {
     /// the session, fixed for its lifetime; opening an existing session ignores
     /// this and keeps the stored value (see [`sessions::stored_system_prompt`]).
     pub system_prompt: Option<context::ClientPrompt>,
+    /// Optional external harness runtime (provided by `code-harness`).
+    pub harness_host: Option<Arc<dyn harness_api::ExternalHarnessHost>>,
 }
 pub(crate) struct Control {
     skill_pending: Mutex<std::collections::BTreeMap<String, Vec<skill_commands::PendingSkills>>>,
@@ -217,6 +220,9 @@ pub(crate) struct Control {
     /// Safety models missing from a list that is not out of date, which were
     /// looked for once more.
     safety_discovered: Mutex<std::collections::BTreeSet<String>>,
+    harness_host: Mutex<Option<Arc<dyn harness_api::ExternalHarnessHost>>>,
+    harness_instance_id: String,
+    pub(crate) external_harnesses: harness_api::ExternalHarnessRegistry,
 }
 /// Why an approval ends when the session switches to unattended.
 pub(crate) const UNATTENDED_DENIED: &str = "the session became unattended before the user answered";
@@ -851,6 +857,8 @@ impl Drop for SessionLifetime {
         let idle = self.coordinator.lock().unwrap().active.is_none()
             && self.control.terminals.user.lock().unwrap().is_empty()
             && !self.control.runtime.has_unfinished()
+            && !self.control.external_harnesses.has_any()
+            && !self.control.external_harnesses.is_relay_used()
             && !self.control.mcp.has_connections()
             && !self.control.lsp.has_connections()
             && !self
@@ -890,6 +898,7 @@ impl Session {
         options: SessionOptions,
     ) -> Result<Self, EngineError> {
         let cwd = canonical_cwd(cwd)?;
+        let harness_host = options.harness_host;
         let settings = SessionSettings {
             model: options.model,
             effort: options.effort,
@@ -899,7 +908,11 @@ impl Session {
             ..Default::default()
         };
         let journal = Journal::create(&store, cwd, settings)?;
-        Self::from_journal(store, journal, None)
+        let session = Self::from_journal(store, journal, None)?;
+        if let Some(host) = harness_host {
+            session.set_harness_host(host);
+        }
+        Ok(session)
     }
     pub fn resume(
         store: ConfigStore,
@@ -1050,6 +1063,9 @@ impl Session {
             goal_progress: AtomicU64::new(0),
             discovery_pending: Mutex::default(),
             safety_discovered: Mutex::default(),
+            harness_host: Mutex::default(),
+            harness_instance_id: Uuid::new_v4().to_string(),
+            external_harnesses: harness_api::ExternalHarnessRegistry::default(),
         });
         control.watch_reviewer_guidance(&cwd)?;
         control.restore_guidance_requests()?;
@@ -1137,6 +1153,9 @@ impl Session {
         Ok(session)
     }
     fn apply_options(&self, options: SessionOptions) -> Result<(), EngineError> {
+        if let Some(host) = options.harness_host {
+            self.set_harness_host(host);
+        }
         if let Some(model) = options.model {
             self.set_model(model)?;
         }
@@ -1144,6 +1163,10 @@ impl Session {
             self.set_effort(Some(effort))?;
         }
         Ok(())
+    }
+    /// Attach an external harness runtime (`code-harness`) to this session.
+    pub fn set_harness_host(&self, host: Arc<dyn harness_api::ExternalHarnessHost>) {
+        *self.control.harness_host.lock().unwrap() = Some(host);
     }
     pub fn id(&self) -> String {
         self.control.journal.lock().unwrap().header.id.clone()
@@ -1548,6 +1571,8 @@ impl Session {
             || !work.children.is_empty()
             || self.control.mail_pending()
             || self.control.runtime.has_unfinished()
+            || self.control.external_harnesses.has_any()
+            || self.control.external_harnesses.is_relay_used()
             || self.control.mcp.has_connections()
             || self.control.lsp.has_connections()
             || self.title_generation_running()
@@ -1840,6 +1865,12 @@ async fn shutdown_tree(
     // Discussion continuations may have registered a child while cancellation began.
     control.finish_owned("root").await;
     control.finish_owned(tree::MAIL_OWNER).await;
+    control.external_harnesses.shutdown_all().await;
+    if let Some(host) = control.harness_host() {
+        let session_key = control.harness_session_key();
+        host.shutdown_session(&session_key).await;
+    }
+    control.external_harnesses.clear_relay_used();
     control.mcp.shutdown().await;
     control.lsp.shutdown().await;
     control.end_all_heartbeats("session ended");
@@ -1849,6 +1880,18 @@ async fn shutdown_tree(
     control.journal.lock().unwrap().close()
 }
 impl Control {
+    pub(crate) fn harness_host(&self) -> Option<Arc<dyn harness_api::ExternalHarnessHost>> {
+        self.harness_host.lock().unwrap().clone()
+    }
+    /// Unique per-`Session`-instance key for isolating loopback MCP relays across
+    /// overlapping retire/reopen/claim transitions on a shared `HarnessHost`.
+    pub(crate) fn harness_session_key(&self) -> String {
+        format!(
+            "{}:{}",
+            self.journal.lock().unwrap().header.id,
+            self.harness_instance_id
+        )
+    }
     fn cancel_tree(&self, coordinator: &Mutex<Coordinator>) {
         // Mark terminal work closing BEFORE cancelling active turns/children so
         // parked `await_terminal_result` tasks observe `work.closing == true` and
@@ -1863,6 +1906,7 @@ impl Control {
             turn.cancel.cancel();
         }
         self.runtime.cancel_all();
+        self.external_harnesses.cancel_all();
         self.title_work.lock().unwrap().cancel.cancel();
     }
 }

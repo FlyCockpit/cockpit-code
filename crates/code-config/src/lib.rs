@@ -392,17 +392,25 @@ impl Config {
     pub fn reviewer_guidance(&self) -> Option<&str> {
         self.permissions.resolved_reviewer_guidance.as_deref()
     }
-    pub fn harnesses(&self) -> &HarnessesConfig {
-        &self.harnesses
+    /// Resolve effective settings for one built-in external harness.
+    pub fn resolve_harness(&self, kind: HarnessKind) -> ResolvedHarnessConfig {
+        self.harnesses.resolve(kind)
     }
-    pub fn harnesses_mut(&mut self) -> &mut HarnessesConfig {
-        &mut self.harnesses
+    /// Whether the given built-in external harness is enabled.
+    pub fn is_harness_enabled(&self, kind: HarnessKind) -> bool {
+        self.harnesses.is_enabled(kind)
     }
-    pub fn mcp_sharing(&self) -> &McpSharingConfig {
-        &self.mcp_sharing
+    /// All built-in external harnesses currently enabled in config.
+    pub fn enabled_harnesses(&self) -> Vec<HarnessKind> {
+        self.harnesses.enabled_kinds()
     }
-    pub fn mcp_sharing_mut(&mut self) -> &mut McpSharingConfig {
-        &mut self.mcp_sharing
+    /// Whether sharing cockpit-code MCP servers with child external harnesses is enabled.
+    pub fn is_mcp_sharing_enabled(&self) -> bool {
+        self.mcp_sharing.is_enabled()
+    }
+    /// Set or replace an override entry under `harnesses.<name>`.
+    pub fn set_harness_override(&mut self, name: impl Into<String>, override_cfg: HarnessOverride) {
+        self.harnesses.set_override(name, override_cfg);
     }
     /// The limits `config.json` must respect beyond its schema.
     fn validate(&self) -> Result<()> {

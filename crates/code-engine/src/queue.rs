@@ -538,6 +538,20 @@ impl Session {
             refuse_stopped(agent, &target.status)?;
         }
         let (text, attachments) = self.import_attachment_tags(text.into(), attachments)?;
+        // External harness children take direct mid-turn steering (or end-of-turn
+        // queue for grok/opencode) and interrupt (= cancel + send) natively.
+        if agent != "root" && self.control.external_harnesses.get(agent).is_some() {
+            if !attachments.is_empty() {
+                return Err(EngineError::bad(
+                    "file attachments are not supported when messaging external harness children",
+                ));
+            }
+            self.control.user_prompted(agent, "")?;
+            self.control
+                .steer_external_harness("user", agent, text, class, None)?;
+            self.control.queue_changed();
+            return Ok(0);
+        }
         // The user wrote to the agent: what they allowed it for one time ends now,
         // not only when the message is delivered.
         self.control.user_prompted(agent, "")?;

@@ -215,10 +215,10 @@ mod tests {
     #[test]
     fn defaults_enable_all_five_harnesses_and_mcp_sharing() {
         let cfg = Config::default();
-        assert!(cfg.mcp_sharing().is_enabled());
-        assert_eq!(cfg.harnesses().enabled_kinds(), HarnessKind::ALL.to_vec());
+        assert!(cfg.is_mcp_sharing_enabled());
+        assert_eq!(cfg.enabled_harnesses(), HarnessKind::ALL.to_vec());
         for kind in HarnessKind::ALL {
-            let resolved = cfg.harnesses().resolve(kind);
+            let resolved = cfg.resolve_harness(kind);
             assert!(resolved.is_enabled());
             assert!(resolved.npx_fallback());
             assert_eq!(resolved.startup_timeout_secs(), 60);
@@ -243,8 +243,8 @@ mod tests {
         }))
         .unwrap();
         assert!(cfg.validate().is_ok());
-        assert!(!cfg.mcp_sharing().is_enabled());
-        let claude = cfg.harnesses().resolve(HarnessKind::Claude);
+        assert!(!cfg.is_mcp_sharing_enabled());
+        let claude = cfg.resolve_harness(HarnessKind::Claude);
         assert!(!claude.is_enabled());
         assert_eq!(claude.path(), Some(Path::new("/opt/bin/claude")));
         assert_eq!(
@@ -254,7 +254,7 @@ mod tests {
         assert_eq!(claude.auto_download_adapter(), Some(true));
         assert!(!claude.npx_fallback());
         assert_eq!(claude.startup_timeout_secs(), 90);
-        assert!(cfg.harnesses().is_enabled(HarnessKind::Grok));
+        assert!(cfg.is_harness_enabled(HarnessKind::Grok));
 
         let bad_name: Config = serde_json::from_value(serde_json::json!({
             "harnesses": { "unknown": { "enabled": true } }

@@ -206,7 +206,7 @@ impl Control {
     }
 
     /// Acknowledge that a finalized queue item's result has been durably delivered.
-    pub(super) fn mark_queue_result_delivered(&self, id: &str) -> Result<(), EngineError> {
+    pub(crate) fn mark_queue_result_delivered(&self, id: &str) -> Result<(), EngineError> {
         let (item, waiting) = {
             let mut j = self.journal.lock().unwrap();
             if j.read_only || j.is_closed() {
@@ -347,24 +347,50 @@ impl Control {
                 }
                 break;
             }
+            if self.external_harnesses.get(&target).is_some() {
+                match self.steer_external_harness(
+                    "jobs",
+                    &target,
+                    mail_text.clone(),
+                    code_config::QueueClass::NextTurn,
+                    Some(source_item_id.to_owned()),
+                ) {
+                    Ok(true) => {
+                        // `steer_external_harness` marks `source_item_id` delivered only
+                        // after the external harness accepts it, and falls back to
+                        // parent/inbox on failure.
+                        return Ok(());
+                    }
+                    Ok(false) => {
+                        // Entry exited between check and steer; fall through to normal routing.
+                    }
+                    Err(_) => {
+                        // Ensure fallback routed the delivery once (no-op if already routed)
+                        // without falling through to native `resume_for_mail` on an external harness.
+                        self.fallback_pending_user_queue_deliveries(&target);
+                        return Ok(());
+                    }
+                }
+            }
             // Serialize recipient eligibility recheck, pending registration, and mail enqueue
             // under `self.queue` (the same lock `fallback_pending_user_queue_deliveries` takes)
             // so a child finishing as killed/roadblocked cannot race and strand this result.
             let (queued, parent) = {
                 let mut q = self.queue.lock().unwrap();
-                let (status, has_exec, is_finalizing, parent) = {
+                let (status, has_exec, is_finalizing, is_external, parent) = {
                     let j = self.journal.lock().unwrap();
                     match j.agents.get(&target) {
                         Some(agent) => (
                             Some(agent.status.clone()),
                             j.executions.contains_key(&target),
                             j.finalizing.contains(&target),
+                            code_config::HarnessKind::parse(&agent.agent).is_some(),
                             agent.parent_id.clone(),
                         ),
-                        None => (None, false, false, None),
+                        None => (None, false, false, false, None),
                     }
                 };
-                if is_finalizing {
+                if is_finalizing || is_external {
                     (false, parent)
                 } else {
                     let is_live = !self.runtime.result_published(&target)

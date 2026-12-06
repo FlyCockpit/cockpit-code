@@ -169,6 +169,7 @@ pub struct Engine {
     model_selection: Option<std_mpsc::Receiver<Result<String, String>>>,
     /// Opting a switched-to session into private terminals failed.
     pub terminal_issue: Option<String>,
+    harness_host: Option<std::sync::Arc<dyn code_engine::harness_api::ExternalHarnessHost>>,
     #[cfg(test)]
     pub(crate) after_enqueue: Option<fn(&Session, &str)>,
 }
@@ -179,25 +180,14 @@ impl Engine {
     pub fn start(launch: Launch) -> Result<(Self, EventRx, Option<OpenError>), String> {
         let directories = Directories::resolve().map_err(|e| e.to_string())?;
         let cwd = std::fs::canonicalize(&launch.cwd).unwrap_or(launch.cwd.clone());
-        let options = SessionOptions {
-            model: launch.model.clone(),
-            effort: launch.effort.clone(),
-            system_prompt: None,
-        };
+        let options = launch.session_options(launch.model.clone());
         // An existing conversation switches models through the UI's
         // cache-aware confirmation.
         let has_history =
             launch.fork.is_some() || launch.continue_session || launch.resume.is_some();
         let deferred_model = launch.model.clone().filter(|_| has_history);
-        let target_options = SessionOptions {
-            model: if has_history {
-                None
-            } else {
-                launch.model.clone()
-            },
-            effort: launch.effort.clone(),
-            system_prompt: None,
-        };
+        let target_options =
+            launch.session_options((!has_history).then(|| launch.model.clone()).flatten());
         let mut issue = None;
         let target = if let Some(f) = &launch.fork {
             let (id, point) = parse_fork(f)?;
@@ -282,6 +272,7 @@ impl Engine {
                 #[cfg(test)]
                 after_enqueue: None,
                 model_selection: None,
+                harness_host: launch.harness_host,
                 terminal_issue: terminal_issue
                     .map(|e| format!("private terminals unavailable: {}", e.message)),
             },
@@ -313,9 +304,13 @@ impl Engine {
                     model: settings.model.clone().filter(|_| kept.is_none()),
                     effort: settings.effort.clone().filter(|_| kept.is_none()),
                     system_prompt: None,
+                    harness_host: self.harness_host.clone(),
                 }
             } else {
-                SessionOptions::default()
+                SessionOptions {
+                    harness_host: self.harness_host.clone(),
+                    ..SessionOptions::default()
+                }
             },
         )?;
         // /new keeps the mode without writing the new session yet.
@@ -1603,6 +1598,7 @@ pub(crate) mod test_support {
             deferred_model: None,
             kept_model: None,
             model_selection: None,
+            harness_host: None,
             terminal_issue: None,
             after_enqueue: None,
         };

@@ -11,8 +11,10 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-/// Maximum cumulative uncompressed bytes processed from one adapter archive (256 MiB).
-pub const MAX_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum cumulative uncompressed bytes processed from one adapter archive (512 MiB).
+/// Archives are SHA-256 verified before decompression; standalone Bun adapters
+/// such as `claude-agent-acp` exceed 256 MiB uncompressed.
+pub const MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
 /// Maximum archive entries permitted in one adapter archive.
 const MAX_ARCHIVE_ENTRIES: usize = 1024;
 

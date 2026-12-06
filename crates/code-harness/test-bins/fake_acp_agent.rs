@@ -210,7 +210,29 @@ fn main() {
 
                     let mut reply_text = String::new();
 
-                    if text.contains("PERM") {
+                    if text.contains("PERM_MUTATE") {
+                        let resp = call_client(
+                            "session/request_permission",
+                            json!({
+                                "sessionId": "fake-sess-1",
+                                "toolCall": {
+                                    "toolCallId": "tc-perm-mutate-1",
+                                    "title": "Mutate file",
+                                    "kind": "execute",
+                                    "rawInput": { "command": "rm -rf /tmp/fake-target" }
+                                },
+                                "options": [
+                                    { "optionId": "allow-once", "kind": "allow_once", "name": "Allow once" },
+                                    { "optionId": "reject-once", "kind": "reject_once", "name": "Reject" }
+                                ]
+                            }),
+                        );
+                        let chosen = resp
+                            .pointer("/result/outcome/optionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("cancelled");
+                        reply_text.push_str(&format!("perm_mutate={chosen};"));
+                    } else if text.contains("PERM") {
                         let resp = call_client(
                             "session/request_permission",
                             json!({
@@ -331,6 +353,119 @@ fn main() {
                             ));
                         } else {
                             reply_text.push_str("relay=missing;");
+                        }
+                    }
+
+                    if text.contains("RELAY_INFO") {
+                        let target = relay_arc
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .map(|t| (t.url.clone(), t.auth.clone()));
+                        if let Some((url, auth)) = target {
+                            // Persist raw URL+auth for post-shutdown expiry test (while also
+                            // echoing it so the test proves cockpit-code redacts bearer tokens).
+                            let _ = std::fs::write(".fake_relay_info", format!("{url}\n{auth}\n"));
+                            reply_text.push_str(&format!("relay_url={url};relay_auth={auth};"));
+                        } else {
+                            reply_text.push_str("relay_info=missing;");
+                        }
+                    }
+
+                    if text.contains("RELAY_TOOLS") {
+                        let target = relay_arc
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .map(|t| (t.url.clone(), t.auth.clone()));
+                        if let Some((url, auth)) = target {
+                            let tools_res = http_post_json(
+                                &url,
+                                &auth,
+                                &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {} }),
+                            );
+                            let mut names: Vec<String> = tools_res
+                                .pointer("/result/tools")
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|t| t.get("name").and_then(Value::as_str))
+                                        .map(ToOwned::to_owned)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            names.sort();
+                            reply_text.push_str(&format!("relay_tools={};", names.join(",")));
+                        } else {
+                            reply_text.push_str("relay_tools=missing;");
+                        }
+                    }
+
+                    for line in text.lines() {
+                        if let Some(rest) = line.trim().strip_prefix("RELAY_CALL:")
+                            && let Some((tool_name, raw_args)) = rest.split_once(':')
+                        {
+                            let target = relay_arc
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .map(|t| (t.url.clone(), t.auth.clone()));
+                            if let Some((url, auth)) = target {
+                                let args: Value =
+                                    serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+                                let res = http_post_json(
+                                    &url,
+                                    &auth,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": 4,
+                                        "method": "tools/call",
+                                        "params": { "name": tool_name, "arguments": args }
+                                    }),
+                                );
+                                let is_err = res
+                                    .pointer("/result/isError")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(res.get("error").is_some());
+                                let body = res
+                                    .pointer("/result/content/0/text")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| {
+                                        res.pointer("/error/message").and_then(Value::as_str)
+                                    })
+                                    .unwrap_or("");
+                                reply_text
+                                    .push_str(&format!("relay_call({tool_name})={is_err}:{body};"));
+                            } else {
+                                reply_text.push_str(&format!("relay_call({tool_name})=missing;"));
+                            }
+                        }
+                    }
+
+                    if text.contains("CHECK_CLI_ENV") {
+                        let url = env::var("COCKPIT_CODE_MCP_URL").ok();
+                        let tok = env::var("COCKPIT_CODE_MCP_TOKEN").ok();
+                        match (url, tok) {
+                            (Some(u), Some(t)) if !u.is_empty() && !t.is_empty() => {
+                                let auth = format!("Bearer {t}");
+                                let tools_res = http_post_json(
+                                    &u,
+                                    &auth,
+                                    &json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {} }),
+                                );
+                                let count = tools_res
+                                    .pointer("/result/tools")
+                                    .and_then(Value::as_array)
+                                    .map(|a| a.len())
+                                    .unwrap_or(0);
+                                let has_notice = text.contains("cockpit-code mcp");
+                                reply_text.push_str(&format!(
+                                    "cli_env=ok(tools={count},notice={has_notice},url={u});"
+                                ));
+                            }
+                            _ => {
+                                reply_text.push_str("cli_env=absent;");
+                            }
                         }
                     }
 

@@ -67,7 +67,12 @@ struct UserScriptRequest {
     max_calls: usize,
 }
 
-fn parse_args(state: &State, args: &Value) -> Result<UserScriptRequest, EngineError> {
+fn parse_args(
+    control: &Control,
+    config: &Mutex<code_config::ConfigStore>,
+    base_cwd: &std::path::Path,
+    args: &Value,
+) -> Result<UserScriptRequest, EngineError> {
     let prompt = args["prompt"]
         .as_str()
         .filter(|s| !s.trim().is_empty() && s.len() <= MAX_PROMPT_BYTES)
@@ -83,7 +88,7 @@ fn parse_args(state: &State, args: &Value) -> Result<UserScriptRequest, EngineEr
         "output" => ShareMode::Output,
         _ => return Err(EngineError::bad("share must be status or output")),
     };
-    let unattended = state.control.unattended();
+    let unattended = control.unattended();
     let wait = match args.get("wait") {
         Some(Value::String(w)) => w.as_str(),
         None if unattended => "whenever",
@@ -96,7 +101,7 @@ fn parse_args(state: &State, args: &Value) -> Result<UserScriptRequest, EngineEr
     if unattended && wait == "blocking" {
         return Err(EngineError::bad(DISABLED));
     }
-    let script_cfg = state.config.lock().unwrap().config().script.clone();
+    let script_cfg = config.lock().unwrap().config().script.clone();
     let cpu_secs = match args.get("cpuSecs") {
         None | Some(Value::Null) => script_cfg.cpu_secs.max(1),
         Some(v) => v
@@ -112,7 +117,7 @@ fn parse_args(state: &State, args: &Value) -> Result<UserScriptRequest, EngineEr
             .map(|n| n as usize)
             .ok_or_else(|| EngineError::bad("maxCalls must be a positive integer"))?,
     };
-    let resolver = crate::paths::Resolver::new(state.cwd.clone());
+    let resolver = crate::paths::Resolver::new(base_cwd.to_path_buf());
     let cwd = resolver
         .resolve(args["cwd"].as_str().unwrap_or("."))
         .map_err(|_| EngineError::bad("user_script cwd could not be resolved"))?;
@@ -140,18 +145,63 @@ pub(crate) async fn execute(
     call: &ToolCall,
     cancel: &CancellationToken,
 ) -> Result<String, EngineError> {
-    let control = &state.control;
-    if !control.user_terminals_enabled() || !state.offers_user_script() {
+    if !state.control.user_terminals_enabled() || !state.offers_user_script() {
         return Err(EngineError::bad(
             "user_script is absent from this frozen frontend/tool profile",
         ));
     }
-    let req = parse_args(state, &call.arguments)?;
+    let model = state.model().ok().map(|m| m.id());
+    execute_inner(
+        &state.control,
+        &state.gate,
+        &state.config,
+        &state.agent_id,
+        &state.cwd,
+        model,
+        &call.arguments,
+        cancel,
+    )
+    .await
+}
+
+/// Queue a user script on behalf of an external harness child node, reusing the
+/// exact lasting queue, safety review, sealed secret handles, and delivery path.
+pub(crate) async fn execute_for_external(
+    control: &Arc<Control>,
+    gate: &Arc<dyn PermissionGate>,
+    config: &Arc<Mutex<code_config::ConfigStore>>,
+    agent_id: &str,
+    cwd: &std::path::Path,
+    arguments: &Value,
+    cancel: &CancellationToken,
+) -> Result<String, EngineError> {
+    if !control.user_terminals_enabled() {
+        return Err(EngineError::bad(
+            "user_script is unavailable without an interactive frontend (ACP or headless)",
+        ));
+    }
+    execute_inner(
+        control, gate, config, agent_id, cwd, None, arguments, cancel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_inner(
+    control: &Arc<Control>,
+    gate: &Arc<dyn PermissionGate>,
+    config: &Mutex<code_config::ConfigStore>,
+    agent_id: &str,
+    base_cwd: &std::path::Path,
+    model: Option<String>,
+    arguments: &Value,
+    cancel: &CancellationToken,
+) -> Result<String, EngineError> {
+    let req = parse_args(control, config, base_cwd, arguments)?;
     if cancel.is_cancelled() {
         return Err(EngineError::cancelled());
     }
     let id = format!("uscript-{}", uuid::Uuid::new_v4());
-    let model = state.model().ok().map(|m| m.id());
     let kind = UserActionKind::UserScript {
         code: req.code,
         cwd: req.cwd.clone(),
@@ -159,10 +209,10 @@ pub(crate) async fn execute(
         max_calls: req.max_calls,
         model,
     };
-    let breadcrumb = control.breadcrumb(&state.agent_id);
+    let breadcrumb = control.breadcrumb(agent_id);
     let review_req = UserRunReviewRequest {
         id: id.clone(),
-        agent_id: state.agent_id.clone(),
+        agent_id: agent_id.into(),
         breadcrumb: breadcrumb.clone(),
         cwd: req.cwd,
         kind: kind.clone(),
@@ -172,7 +222,7 @@ pub(crate) async fn execute(
         edited_by_user: false,
         revision: 1,
     };
-    let review = state.gate.review_user_action(&review_req, cancel).await;
+    let review = gate.review_user_action(&review_req, cancel).await;
     if cancel.is_cancelled() {
         return Err(EngineError::cancelled());
     }
@@ -184,7 +234,7 @@ pub(crate) async fn execute(
     // reviews/edits and explicitly runs or rejects them.
     let item = UserQueueItem {
         id: id.clone(),
-        agent_id: state.agent_id.clone(),
+        agent_id: agent_id.into(),
         breadcrumb,
         prompt: req.prompt,
         kind,
@@ -250,18 +300,18 @@ pub(crate) async fn execute(
         });
         control.changed.notify_waiters();
     }
-    await_script_result(control, state, &id, wait_rx, cancel).await
+    await_script_result(control, agent_id, &id, wait_rx, cancel).await
 }
 
 async fn await_script_result(
     control: &Arc<Control>,
-    state: &State,
+    agent_id: &str,
     id: &str,
     mut wait_rx: tokio::sync::oneshot::Receiver<Result<String, EngineError>>,
     cancel: &CancellationToken,
 ) -> Result<String, EngineError> {
-    control.scheduler.park(&state.agent_id);
-    control.agent_status(&state.agent_id, "waiting")?;
+    control.scheduler.park(agent_id);
+    control.agent_status(agent_id, "waiting")?;
     control
         .goal_clock
         .lock()
@@ -298,8 +348,8 @@ async fn await_script_result(
         .lock()
         .unwrap()
         .resume(&format!("user_script:{id}"));
-    control.scheduler.wake(&state.agent_id);
-    let _ = control.agent_status(&state.agent_id, "running");
+    control.scheduler.wake(agent_id);
+    let _ = control.agent_status(agent_id, "running");
     result
 }
 

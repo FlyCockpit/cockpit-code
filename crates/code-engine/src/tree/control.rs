@@ -1,9 +1,24 @@
 //! Agent-tree operations on `Control`: stopping, messaging, questions and owned work.
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NormalizedTurnStatus {
+    Done,
+    Cancelled,
+    Failed,
+}
+
+fn normalize_external_stop_reason(raw: &str) -> NormalizedTurnStatus {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "cancelled" | "canceled" | "interrupted" => NormalizedTurnStatus::Cancelled,
+        "failed" | "error" | "aborted" => NormalizedTurnStatus::Failed,
+        _ => NormalizedTurnStatus::Done,
+    }
+}
+
 impl Control {
     pub(crate) async fn stop_subtree(
-        &self,
+        self: &Arc<Self>,
         caller: &str,
         target: &str,
         reason: &str,
@@ -11,18 +26,21 @@ impl Control {
         if reason.trim().is_empty() {
             return Err(EngineError::bad("stop reason must not be empty"));
         }
-        let (target, parent, ids, runs) = {
-            let j = self.journal.lock().unwrap();
+        let (target, parent, ids, runs, stopped_harnesses, killed_envelopes) = {
+            let mut j = self.journal.lock().unwrap();
             let target = j.resolve_agent_id(target)?;
             if !crate::agents::descendant(&j, caller, &target) {
                 return Err(EngineError::bad(
                     "agents stop is limited to your descendants",
                 ));
             }
-            if !matches!(
-                j.agents[&target].status.as_str(),
-                "running" | "waiting" | "compacting" | "roadblocked"
-            ) && !j.agents[&target].status.starts_with("queued")
+            let has_live_harness = self.external_harnesses.get(&target).is_some();
+            if !has_live_harness
+                && !matches!(
+                    j.agents[&target].status.as_str(),
+                    "running" | "waiting" | "compacting" | "roadblocked"
+                )
+                && !j.agents[&target].status.starts_with("queued")
             {
                 return Err(EngineError::bad(
                     "target is already terminal; inspect it with agents show",
@@ -44,18 +62,60 @@ impl Control {
                     .filter_map(|id| runtime.get(id).cloned())
                     .collect::<Vec<_>>()
             };
+            // Atomically close and take external harness entries while holding
+            // `journal` so idle/finishing harnesses cannot admit new turns concurrently.
+            let mut stopped_harnesses = Vec::new();
+            let mut killed_envelopes = Vec::new();
+            for id in &ids {
+                if let Some(handle) = self.external_harnesses.take(id) {
+                    if let Some(mut agent) = j.agents.get(id).cloned()
+                        && matches!(agent.status.as_str(), "done" | "failed")
+                    {
+                        agent.status = "killed".into();
+                        let _ = j.update_agent(agent.clone());
+                        if let Ok(env) = j.append(id, HistoryEvent::AgentState { agent }) {
+                            killed_envelopes.push((id.clone(), env));
+                        }
+                    }
+                    stopped_harnesses.push(handle);
+                }
+            }
             // Serialize stop intent with admission and the runner's terminal write.
             // Revoke barriers only after releasing journal/runtime locks.
             for run in &runs {
                 run.cancel.cancel();
             }
-            (target, parent, ids, runs)
+            (
+                target,
+                parent,
+                ids,
+                runs,
+                stopped_harnesses,
+                killed_envelopes,
+            )
         };
+        for (killed_id, env) in killed_envelopes {
+            self.emit(EngineEvent::Committed { envelope: env });
+            self.emit(EngineEvent::AgentStatus {
+                agent_id: killed_id.clone(),
+                status: "killed".into(),
+                question_id: None,
+                breadcrumb: self.breadcrumb(&killed_id),
+            });
+        }
         for run in &runs {
             run.barrier.revoke();
         }
         for run in runs {
             run.join().await?;
+        }
+        // Shut down all taken external harness child processes and revoke their
+        // relay tokens across the entire cancelled subtree.
+        for handle in stopped_harnesses {
+            handle.shutdown().await;
+        }
+        for id in &ids {
+            self.fallback_pending_user_queue_deliveries(id);
         }
         let report = format!(
             "Stopped by {caller}: {reason}\nPartial progress:\n{}",
@@ -79,6 +139,615 @@ impl Control {
     }
     pub(crate) fn breadcrumb(&self, id: &str) -> String {
         session_tools::breadcrumb(&self.journal.lock().unwrap().agents, id)
+    }
+
+    /// Steer, queue for next turn, or interrupt a live external harness child node.
+    /// Returns `Ok(true)` if `agent_id` is a live external harness (handled),
+    /// or `Ok(false)` if it is a native cockpit-code agent.
+    pub(crate) fn steer_external_harness(
+        self: &Arc<Self>,
+        from: &str,
+        agent_id: &str,
+        text: String,
+        class: code_config::QueueClass,
+        source_queue_item_id: Option<String>,
+    ) -> Result<bool, EngineError> {
+        let Some(entry) = self.external_harnesses.get_entry(agent_id) else {
+            return Ok(false);
+        };
+        if let Some(ref item_id) = source_queue_item_id {
+            let mut pending = self.terminals.pending_resume_deliveries.lock().unwrap();
+            let list = pending.entry(agent_id.to_owned()).or_default();
+            if !list.iter().any(|id| id == item_id) {
+                list.push(item_id.clone());
+            }
+        }
+        // Always commit child messages as `HistoryEvent::Message` (including `from == "user"`)
+        // so `SessionGate::review_context` preserves user provenance instead of treating
+        // non-root `HistoryEvent::User` as untrusted parent input.
+        self.commit(
+            agent_id,
+            HistoryEvent::Message {
+                from: from.to_owned(),
+                to: agent_id.to_owned(),
+                text: text.clone(),
+            },
+        )?;
+        self.emit(EngineEvent::AgentMessage {
+            from: from.to_owned(),
+            to: agent_id.to_owned(),
+            text: text.clone(),
+            breadcrumb: self.breadcrumb(agent_id),
+        });
+        let wire_text = if from == "user" {
+            text
+        } else {
+            format!("[message from {from}]\n{text}")
+        };
+        let msg = crate::harness_api::QueuedHarnessMessage {
+            text: wire_text,
+            source_queue_item_id,
+        };
+
+        if class == code_config::QueueClass::Interrupt {
+            match entry.enqueue_interrupt_if_active(msg) {
+                crate::harness_api::InterruptAdmission::Queued => return Ok(true),
+                crate::harness_api::InterruptAdmission::Idle(idle_msg) => {
+                    self.resume_idle_external_harness(agent_id, entry, vec![idle_msg])?;
+                    return Ok(true);
+                }
+                crate::harness_api::InterruptAdmission::Closed(closed_msg) => {
+                    if closed_msg.source_queue_item_id.is_some() {
+                        self.fallback_pending_user_queue_deliveries(agent_id);
+                    }
+                    return Err(EngineError::bad(format!(
+                        "external harness child {agent_id} is no longer active"
+                    )));
+                }
+            }
+        }
+
+        // User-queue deliveries and `NextTurn` messages always route through the
+        // single turn runner so acknowledgement only happens after actual execution.
+        if class == code_config::QueueClass::NextTurn || msg.source_queue_item_id.is_some() {
+            match entry.enqueue_next_turn_if_active(msg) {
+                Ok(()) => return Ok(true),
+                Err(idle_msg) => {
+                    self.resume_idle_external_harness(agent_id, entry, vec![idle_msg])?;
+                    return Ok(true);
+                }
+            }
+        }
+
+        // Interactive `QueueClass::Steer`: try mid-turn steer if active, otherwise
+        // admit a tracked idle continuation.
+        if entry.is_active() {
+            let control_bg = Arc::clone(self);
+            let target = agent_id.to_owned();
+            let handle = entry.handle();
+            tokio::spawn(async move {
+                match handle.steer(&msg.text).await {
+                    Ok(crate::harness_api::ExternalHarnessSteerResult::InjectedMidTurn)
+                    | Ok(crate::harness_api::ExternalHarnessSteerResult::QueuedForEndOfTurn) => {}
+                    Ok(crate::harness_api::ExternalHarnessSteerResult::Idle) => {
+                        if let Err(err) = control_bg.resume_idle_external_harness(
+                            &target,
+                            Arc::clone(&entry),
+                            vec![msg],
+                        ) {
+                            control_bg.emit_for(&target, EngineEvent::Error { error: err });
+                        }
+                    }
+                    Err(err) => {
+                        control_bg.emit_for(
+                            &target,
+                            EngineEvent::Error {
+                                error: EngineError::bad(err),
+                            },
+                        );
+                    }
+                }
+            });
+            return Ok(true);
+        }
+
+        self.resume_idle_external_harness(agent_id, entry, vec![msg])?;
+        Ok(true)
+    }
+
+    fn check_external_idle_capacity(&self, j: &Journal, parent: &str) -> Result<(), EngineError> {
+        if j.finalizing
+            .iter()
+            .any(|ancestor| ancestor == parent || crate::agents::descendant(j, ancestor, parent))
+        {
+            return Err(EngineError::bad(
+                "this subtree is finalizing; new launches and continuations are disabled",
+            ));
+        }
+        if crate::subtree::remaining(j, parent) == Some(0) {
+            return Err(EngineError::bad(
+                "maxDescendants exhausted for this subtree; wait does not replenish the launch budget",
+            ));
+        }
+        let mut live_children = 0usize;
+        let mut live_total = 0usize;
+        for agent in j.agents.values().filter(|a| {
+            matches!(
+                a.status.as_str(),
+                "running" | "waiting" | "compacting" | "roadblocked"
+            ) || a.status.starts_with("queued")
+        }) {
+            live_total += 1;
+            if agent.parent_id.as_deref() == Some(parent) {
+                live_children += 1;
+            }
+        }
+        let cfg = self.config.lock().unwrap();
+        let caps = &cfg.config().subagents;
+        if live_children >= caps.max_concurrent_children {
+            return Err(EngineError::unavailable(
+                "maxConcurrentChildren reached; wait for an existing child",
+            ));
+        }
+        if caps.max_total_agents.is_some_and(|n| live_total >= n) {
+            return Err(EngineError::unavailable("maxTotalAgents reached"));
+        }
+        Ok(())
+    }
+
+    /// Admit an idle follow-up turn for a live external harness child through the
+    /// tracked continuation & runtime machinery (exclusive check, finalizing check,
+    /// capacity check, durable `AgentStarted` launch accounting, fresh `AgentRun`,
+    /// and atomic single-lock `try_begin_or_enqueue_batch`).
+    pub(crate) fn resume_idle_external_harness(
+        self: &Arc<Self>,
+        agent_id: &str,
+        entry: Arc<crate::harness_api::ExternalHarnessEntry>,
+        batch: Vec<crate::harness_api::QueuedHarnessMessage>,
+    ) -> Result<(), EngineError> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let mut has_queue_items = batch.iter().any(|m| m.source_queue_item_id.is_some());
+
+        let admission: Result<Option<(EventEnvelope, AgentRecord, AgentExecution)>, EngineError> =
+            (|| {
+                let mut j = self.journal.lock().unwrap();
+                if j.settings.exclusive.is_some() {
+                    return Err(EngineError::bad(
+                        "external harnesses cannot run follow-up turns in exclusive mode",
+                    ));
+                }
+                let mut agent = j
+                    .agents
+                    .get(agent_id)
+                    .cloned()
+                    .ok_or_else(|| EngineError::bad("child not found"))?;
+                if j.finalizing.contains(agent_id) {
+                    return Err(EngineError::bad(
+                        "this child is finalizing; continuations are disabled",
+                    ));
+                }
+                let parent_id = agent.parent_id.clone().unwrap_or_else(|| "root".to_owned());
+
+                let deactivate_track = |has_q: &mut bool| {
+                    let drained = entry.force_deactivate();
+                    if drained.iter().any(|m| m.source_queue_item_id.is_some()) {
+                        *has_q = true;
+                    }
+                };
+
+                // Check if already active: hand batch atomically to active runner without
+                // failing on `status == "running"`.
+                let first = if entry.is_active() {
+                    match entry.try_begin_or_enqueue_batch(batch) {
+                        crate::harness_api::BatchAdmission::EnqueuedToActive => return Ok(None),
+                        crate::harness_api::BatchAdmission::Closed => {
+                            return Err(EngineError::bad(format!(
+                                "external harness child {agent_id} is no longer active"
+                            )));
+                        }
+                        crate::harness_api::BatchAdmission::Claimed(first) => {
+                            if !matches!(agent.status.as_str(), "done" | "failed")
+                                || !self.runtime.result_published(agent_id)
+                            {
+                                deactivate_track(&mut has_queue_items);
+                                return Err(EngineError::unavailable(
+                                    "child is not ready for a new turn; retry at the next boundary",
+                                ));
+                            }
+                            if let Err(err) = self.check_external_idle_capacity(&j, &parent_id) {
+                                deactivate_track(&mut has_queue_items);
+                                return Err(err);
+                            }
+                            first
+                        }
+                    }
+                } else {
+                    // Harness appears idle: check ALL fallible preconditions BEFORE claiming `entry.state`.
+                    if !matches!(agent.status.as_str(), "done" | "failed")
+                        || !self.runtime.result_published(agent_id)
+                    {
+                        return Err(EngineError::unavailable(
+                            "child is not ready for a new turn; retry at the next boundary",
+                        ));
+                    }
+                    self.check_external_idle_capacity(&j, &parent_id)?;
+                    if !j.executions.contains_key(agent_id) {
+                        return Err(EngineError::bad("child execution metadata unavailable"));
+                    }
+                    match entry.try_begin_or_enqueue_batch(batch) {
+                        crate::harness_api::BatchAdmission::EnqueuedToActive => return Ok(None),
+                        crate::harness_api::BatchAdmission::Closed => {
+                            return Err(EngineError::bad(format!(
+                                "external harness child {agent_id} is no longer active"
+                            )));
+                        }
+                        crate::harness_api::BatchAdmission::Claimed(first) => first,
+                    }
+                };
+
+                let mut execution = match j.executions.get(agent_id).cloned() {
+                    Some(e) => e,
+                    None => {
+                        deactivate_track(&mut has_queue_items);
+                        return Err(EngineError::bad("child execution metadata unavailable"));
+                    }
+                };
+                execution.launch_id = Uuid::new_v4().to_string();
+                execution.spawning_context = j.contexts.get(&parent_id).copied();
+                execution.task = first.text.clone();
+                execution.background = true;
+                let prev_agent = agent.clone();
+                agent.status = "running".into();
+                if let Err(err) = j.update_agent(agent.clone()) {
+                    deactivate_track(&mut has_queue_items);
+                    return Err(err);
+                }
+                let env = match j.append(
+                    agent_id,
+                    HistoryEvent::AgentStarted {
+                        agent: agent.clone(),
+                        execution: execution.clone(),
+                        task_call_id: None,
+                    },
+                ) {
+                    Ok(env) => env,
+                    Err(err) => {
+                        let _ = j.update_agent(prev_agent);
+                        deactivate_track(&mut has_queue_items);
+                        return Err(err);
+                    }
+                };
+                let run = AgentRun::new(parent_id.clone(), &CancellationToken::new());
+                let finished = CancellationToken::new();
+                let task_handle = tokio::spawn(Arc::clone(self).run_external_turn_task(
+                    agent_id.to_owned(),
+                    parent_id,
+                    Arc::clone(&run),
+                    Arc::clone(&entry),
+                    first,
+                    None,
+                    finished,
+                ));
+                *run.task.try_lock().unwrap() = Some(task_handle);
+                self.runtime
+                    .agents
+                    .lock()
+                    .unwrap()
+                    .insert(agent_id.to_owned(), run);
+                Ok(Some((env, agent, execution)))
+            })();
+
+        match admission {
+            Ok(Some((env, agent, execution))) => {
+                self.emit(EngineEvent::Committed { envelope: env });
+                self.emit(EngineEvent::AgentStarted {
+                    agent,
+                    execution,
+                    breadcrumb: self.breadcrumb(agent_id),
+                    task_call_id: None,
+                });
+                self.emit(EngineEvent::AgentStatus {
+                    agent_id: agent_id.to_owned(),
+                    status: "running".into(),
+                    question_id: None,
+                    breadcrumb: self.breadcrumb(agent_id),
+                });
+                self.changed.notify_waiters();
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(err) => {
+                if has_queue_items {
+                    self.fallback_pending_user_queue_deliveries(agent_id);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn reconcile_external_not_gated(
+        &self,
+        id: &str,
+        entry: &crate::harness_api::ExternalHarnessEntry,
+        items: &[(String, String, String)],
+    ) {
+        for (tc_id, title, action_kind) in items {
+            if entry.mark_not_gated_recorded(tc_id) {
+                let _ = self.commit(
+                    id,
+                    HistoryEvent::HarnessNotGated {
+                        tool_call_id: tc_id.clone(),
+                        title: title.clone(),
+                        action_kind: action_kind.clone(),
+                    },
+                );
+                self.emit_for(
+                    id,
+                    EngineEvent::HarnessNotGated {
+                        tool_call_id: tc_id.clone(),
+                        title: title.clone(),
+                        action_kind: action_kind.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    fn commit_external_turn_outcome(
+        &self,
+        id: &str,
+        entry: &crate::harness_api::ExternalHarnessEntry,
+        outcome: &crate::harness_api::ExternalHarnessTurnResult,
+    ) -> String {
+        self.reconcile_external_not_gated(id, entry, &outcome.not_gated);
+        const MAX_TEXT: usize = 256 * 1024;
+        let text = if outcome.text.len() > MAX_TEXT {
+            let mut end = MAX_TEXT;
+            while end > 0 && !outcome.text.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}… [truncated]", &outcome.text[..end])
+        } else {
+            outcome.text.clone()
+        };
+        let _ = self.commit(
+            id,
+            HistoryEvent::Assistant {
+                text: text.clone(),
+                reasoning: vec![],
+                tool_calls: vec![],
+                replay: None,
+                status: crate::schema::CompletionStatus::EndTurn,
+                native_reason: outcome.stop_reason.clone(),
+            },
+        );
+        text
+    }
+
+    /// Single owning runner for an external harness `AgentRun`: executes the
+    /// initial prompt plus any `Interrupt` replacements and `NextTurn` messages,
+    /// durably commits each completed turn, finalizes the run once, and hands any
+    /// messages that arrived during finalization to a fresh continuation run.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_external_turn_task(
+        self: Arc<Self>,
+        id: String,
+        parent_id: String,
+        run: Arc<AgentRun>,
+        entry: Arc<crate::harness_api::ExternalHarnessEntry>,
+        initial: crate::harness_api::QueuedHarnessMessage,
+        job_id: Option<String>,
+        finished: CancellationToken,
+    ) {
+        struct EntryDeactivateGuard<F: FnOnce()> {
+            entry: Arc<crate::harness_api::ExternalHarnessEntry>,
+            on_unwind: Option<F>,
+        }
+        impl<F: FnOnce()> Drop for EntryDeactivateGuard<F> {
+            fn drop(&mut self) {
+                if let Some(on_unwind) = self.on_unwind.take() {
+                    let _ = self.entry.force_deactivate();
+                    on_unwind();
+                }
+            }
+        }
+        let unwind_control = Arc::clone(&self);
+        let unwind_id = id.clone();
+        let mut entry_guard = EntryDeactivateGuard {
+            entry: Arc::clone(&entry),
+            on_unwind: Some(move || {
+                unwind_control.fallback_pending_user_queue_deliveries(&unwind_id);
+            }),
+        };
+
+        let mut current = initial;
+        let final_res: Result<(crate::harness_api::ExternalHarnessTurnResult, String), String> = loop {
+            let turn_cancel = run.cancel.child_token();
+            entry.set_active_turn_cancel(Some(turn_cancel.clone()));
+            let turn_res = entry.handle().prompt(&current.text, &turn_cancel).await;
+            entry.set_active_turn_cancel(None);
+
+            // Losslessly reconcile any buffered `[not gated]` actions (including
+            // synthetic overflow records) on error/cancel paths where `TurnOutcome`
+            // was not returned.
+            if turn_res.is_err() {
+                let leftover = entry.handle().take_pending_not_gated();
+                self.reconcile_external_not_gated(&id, &entry, &leftover);
+            }
+
+            if run.cancel.is_cancelled() {
+                break match turn_res {
+                    Ok(outcome) => {
+                        let text = self.commit_external_turn_outcome(&id, &entry, &outcome);
+                        Ok((outcome, text))
+                    }
+                    Err(err) => Err(err),
+                };
+            }
+
+            if let Some((next_msg, is_interrupt)) = entry.take_next_while_running() {
+                if is_interrupt {
+                    // Persist non-cancelled partial output if the interrupted turn finished
+                    // before cancel arrived; preserve any unacked source queue delivery
+                    // by re-enqueueing it behind the replacement turn.
+                    let mut acked_current = false;
+                    if let Ok(outcome) = turn_res {
+                        let norm = normalize_external_stop_reason(&outcome.stop_reason);
+                        if !outcome.not_gated.is_empty()
+                            || (!outcome.text.is_empty() && norm == NormalizedTurnStatus::Done)
+                        {
+                            let _ = self.commit_external_turn_outcome(&id, &entry, &outcome);
+                        }
+                        if norm == NormalizedTurnStatus::Done {
+                            acked_current = true;
+                            if let Some(ref item_id) = current.source_queue_item_id {
+                                self.ack_user_queue_delivery(&id, item_id);
+                            }
+                        }
+                    }
+                    if !acked_current && current.source_queue_item_id.is_some() {
+                        entry.requeue_while_active(current);
+                    }
+                    current = next_msg;
+                    continue;
+                }
+                match turn_res {
+                    Ok(outcome) => {
+                        let norm = normalize_external_stop_reason(&outcome.stop_reason);
+                        let text = self.commit_external_turn_outcome(&id, &entry, &outcome);
+                        if norm == NormalizedTurnStatus::Done {
+                            if let Some(ref item_id) = current.source_queue_item_id {
+                                self.ack_user_queue_delivery(&id, item_id);
+                            }
+                            current = next_msg;
+                            continue;
+                        }
+                        break Ok((outcome, text));
+                    }
+                    Err(err) => break Err(err),
+                }
+            }
+
+            break match turn_res {
+                Ok(outcome) => {
+                    let norm = normalize_external_stop_reason(&outcome.stop_reason);
+                    let text = self.commit_external_turn_outcome(&id, &entry, &outcome);
+                    if norm == NormalizedTurnStatus::Done
+                        && let Some(ref item_id) = current.source_queue_item_id
+                    {
+                        self.ack_user_queue_delivery(&id, item_id);
+                    }
+                    Ok((outcome, text))
+                }
+                Err(err) => Err(err),
+            };
+        };
+
+        let (status, result_val, report_text) = match final_res {
+            Ok((outcome, text)) => {
+                let norm = normalize_external_stop_reason(&outcome.stop_reason);
+                let st = if run.cancel.is_cancelled() || norm == NormalizedTurnStatus::Cancelled {
+                    "killed"
+                } else if norm == NormalizedTurnStatus::Failed {
+                    "failed"
+                } else {
+                    "done"
+                };
+                if st == "failed" {
+                    let _ = self.commit(
+                        &id,
+                        HistoryEvent::TurnError {
+                            error: EngineError::bad(format!(
+                                "external harness turn ended with status '{}'",
+                                outcome.stop_reason
+                            )),
+                        },
+                    );
+                } else {
+                    let _ = self.commit(
+                        &id,
+                        HistoryEvent::AgentReport {
+                            report: text.clone(),
+                            transcript: String::new(),
+                        },
+                    );
+                }
+                let val = json!({
+                    "agentId": id,
+                    "id": crate::ids::short(&id),
+                    "status": st,
+                    "stopReason": outcome.stop_reason,
+                    "report": text,
+                    "notGatedCount": outcome.not_gated.len(),
+                });
+                let res = if st == "failed" {
+                    Err(EngineError::bad(format!(
+                        "external harness turn failed ({})",
+                        outcome.stop_reason
+                    )))
+                } else {
+                    Ok(val)
+                };
+                (st.to_owned(), res, text)
+            }
+            Err(err) => {
+                let st = if run.cancel.is_cancelled() {
+                    "killed"
+                } else {
+                    "failed"
+                };
+                let _ = self.commit(
+                    &id,
+                    HistoryEvent::TurnError {
+                        error: EngineError::bad(err.clone()),
+                    },
+                );
+                (st.to_owned(), Err(EngineError::bad(err.clone())), err)
+            }
+        };
+
+        self.finish_owned(&id).await;
+        let final_status = self
+            .finish_agent_status(&id, &status, &run.cancel)
+            .unwrap_or(status);
+        let failed_or_killed =
+            matches!(final_status.as_str(), "killed" | "failed") || run.cancel.is_cancelled();
+        if failed_or_killed {
+            entry_guard.on_unwind = None;
+            let _ = entry.force_deactivate();
+            if let Some(dead) = self.external_harnesses.take(&id) {
+                dead.shutdown().await;
+            }
+            self.fallback_pending_user_queue_deliveries(&id);
+        }
+        self.emit(EngineEvent::AgentFinished {
+            agent_id: id.clone(),
+            status: final_status.clone(),
+            report: report_text.clone(),
+            transcript: String::new(),
+            breadcrumb: self.breadcrumb(&id),
+        });
+        if let Some(jid) = job_id.as_deref() {
+            let _ = self.finish_job(jid, &final_status, report_text, None);
+        } else if run.detached_for_question.load(Ordering::Acquire) {
+            let _ = self.message(&id, &parent_id, report_text);
+        }
+        *run.result.lock().unwrap() = Some(result_val);
+        run.done.notify_waiters();
+        self.changed.notify_waiters();
+        finished.cancel();
+
+        if !failed_or_killed {
+            entry_guard.on_unwind = None;
+            let arrived = entry.deactivate_and_take_arrived();
+            if !arrived.is_empty()
+                && let Err(err) = self.resume_idle_external_harness(&id, entry, arrived)
+            {
+                self.emit_for(&id, EngineEvent::Error { error: err });
+            }
+        }
     }
     pub(crate) fn emit_for(&self, id: &str, event: EngineEvent) {
         if id == "root"

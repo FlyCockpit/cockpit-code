@@ -3,7 +3,9 @@
 //! cockpit-code's unified permission gate across all four modes, plus tracking
 //! of actions that executed without asking ("not gated").
 
-use crate::types::{NotGatedAction, clip_untrusted_text};
+use crate::types::{
+    NotGatedAction, RelayToken, clip_untrusted_text, redact_token, redact_token_json,
+};
 use async_trait::async_trait;
 use code_config::{HarnessKind, PermissionMode};
 use serde::{Deserialize, Serialize};
@@ -15,6 +17,10 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 const MAX_SUMMARY_BYTES: usize = 8 * 1024;
+/// Hard ceiling on executable command length accepted for authorization (256 KiB).
+/// Commands larger than this are rejected (fail closed) rather than truncated so
+/// trailing malicious shell payload can never bypass policy inspection.
+pub const MAX_COMMAND_AUTH_BYTES: usize = 256 * 1024;
 const MAX_TRACKED_TOOL_CALLS: usize = 4096;
 
 /// High-level category of a harness action requesting permission.
@@ -107,8 +113,17 @@ impl HarnessActionRequest {
     }
 
     pub fn with_command(mut self, command: Option<String>) -> Self {
-        self.command = command.map(|c| clip_untrusted_text(&c, MAX_SUMMARY_BYTES));
+        // Preserve the full command for policy evaluation (never silently clip
+        // security semantics; `PermissionBridge::decide` fails closed if it
+        // exceeds `MAX_COMMAND_AUTH_BYTES`).
+        self.command = command;
         self
+    }
+
+    pub fn is_command_oversized(&self) -> bool {
+        self.command
+            .as_ref()
+            .is_some_and(|c| c.len() > MAX_COMMAND_AUTH_BYTES)
     }
 
     pub fn with_paths(mut self, paths: Vec<String>) -> Self {
@@ -147,6 +162,66 @@ impl HarnessActionRequest {
 
     pub fn raw_input(&self) -> Option<&Value> {
         self.raw_input.as_ref()
+    }
+
+    /// Prepare a request for engine authorization without leaking the active
+    /// relay bearer token into journaled `PreparedOperation` records or UI prompts.
+    /// Rejects fail-closed if execution-critical fields (`command`, `paths`, or
+    /// any `raw_input` working-directory alias) literally contain the bearer token,
+    /// and redacts the token from display and auxiliary metadata.
+    pub fn sanitize_for_gate(
+        &self,
+        secret: Option<&RelayToken>,
+    ) -> std::result::Result<Self, &'static str> {
+        let Some(tok) = secret.filter(|t| !t.expose().is_empty()) else {
+            return Ok(self.clone());
+        };
+        let needle = tok.expose();
+        if self.command.as_deref().is_some_and(|c| c.contains(needle))
+            || self.paths.iter().any(|p| p.contains(needle))
+        {
+            return Err("refused action request containing relay bearer token");
+        }
+        if let Some(raw_obj) = self.raw_input.as_ref().and_then(Value::as_object) {
+            for key in ["cwd", "workdir", "workingDirectory", "working_directory"] {
+                if let Some(val) = raw_obj.get(key)
+                    && val.as_str().is_some_and(|s| s.contains(needle))
+                {
+                    return Err("refused action request with token-bearing working directory");
+                }
+            }
+        }
+        if self.kind == HarnessActionKind::Permissions
+            && self
+                .raw_input
+                .as_ref()
+                .is_some_and(|v| json_contains_token(v, needle))
+        {
+            return Err("refused permissions request containing relay bearer token");
+        }
+        Ok(Self {
+            harness: self.harness,
+            tool_call_id: redact_token(&self.tool_call_id, Some(tok)),
+            kind: self.kind,
+            title: redact_token(&self.title, Some(tok)),
+            command: self.command.clone(),
+            paths: self.paths.clone(),
+            raw_input: self
+                .raw_input
+                .clone()
+                .map(|v| redact_token_json(v, Some(tok))),
+        })
+    }
+}
+
+fn json_contains_token(val: &Value, needle: &str) -> bool {
+    match val {
+        Value::String(s) => s.contains(needle),
+        Value::Array(arr) => arr.iter().any(|v| json_contains_token(v, needle)),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| k.contains(needle) || json_contains_token(v, needle)),
+        _ => false,
     }
 }
 
@@ -251,6 +326,11 @@ impl PermissionBridge {
         self.tracker.mark_gated(req.tool_call_id());
         if cancel.is_cancelled() {
             return GateDecision::Cancel;
+        }
+        if req.is_command_oversized() {
+            return GateDecision::Reject(format!(
+                "command exceeds maximum authorization size ({MAX_COMMAND_AUTH_BYTES} bytes)"
+            ));
         }
         let decision = tokio::select! {
             biased;
@@ -610,6 +690,112 @@ mod tests {
         assert_eq!(
             PermissionBridge::pick_acp_option(&GateDecision::AllowOnce, &always_only),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn long_commands_are_not_truncated_and_oversized_commands_fail_closed() {
+        let cancel = CancellationToken::new();
+        // A 12 KiB command (above 8 KiB display summary cap) preserves its full tail.
+        let padding = "#".repeat(10 * 1024);
+        let long_cmd = format!("echo ok\n{padding}\nrm -rf /");
+        let req = HarnessActionRequest::new(
+            HarnessKind::Claude,
+            "tc-long",
+            HarnessActionKind::Execute,
+            "run long",
+        )
+        .with_command(Some(long_cmd.clone()));
+        assert_eq!(req.command(), Some(long_cmd.as_str()));
+        assert!(!req.is_command_oversized());
+
+        // Commands above MAX_COMMAND_AUTH_BYTES are rejected fail-closed before calling gate.
+        let huge_cmd = "a".repeat(MAX_COMMAND_AUTH_BYTES + 1);
+        let huge_req = HarnessActionRequest::new(
+            HarnessKind::Claude,
+            "tc-huge",
+            HarnessActionKind::Execute,
+            "run huge",
+        )
+        .with_command(Some(huge_cmd));
+        assert!(huge_req.is_command_oversized());
+
+        let yolo = Arc::new(MockGate {
+            mode: PermissionMode::Yolo,
+            verdict: SafetyVerdict::Safe,
+            user_decision: GateDecision::AllowOnce,
+            protected: None,
+            asked: AtomicUsize::new(0),
+            reviewed: AtomicUsize::new(0),
+        });
+        let bridge = PermissionBridge::new(yolo.clone());
+        let decision = bridge.decide(&huge_req, &cancel).await;
+        assert!(matches!(decision, GateDecision::Reject(_)));
+        assert_eq!(yolo.asked.load(Ordering::SeqCst), 0);
+        assert_eq!(yolo.reviewed.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn sanitize_for_gate_rejects_secret_in_command_or_paths_and_redacts_metadata() {
+        let tok = RelayToken::new("relay-secret-xyz".into());
+
+        let bad_cmd = HarnessActionRequest::new(
+            HarnessKind::Claude,
+            "tc-1",
+            HarnessActionKind::Execute,
+            "run",
+        )
+        .with_command(Some("echo relay-secret-xyz".into()));
+        assert!(bad_cmd.sanitize_for_gate(Some(&tok)).is_err());
+
+        let bad_path =
+            HarnessActionRequest::new(HarnessKind::Claude, "tc-2", HarnessActionKind::Read, "read")
+                .with_paths(vec!["dir/relay-secret-xyz.txt".into()]);
+        assert!(bad_path.sanitize_for_gate(Some(&tok)).is_err());
+
+        let bad_cwd = HarnessActionRequest::new(
+            HarnessKind::Claude,
+            "tc-3",
+            HarnessActionKind::Execute,
+            "run",
+        )
+        .with_command(Some("ls".into()))
+        .with_raw_input(Some(serde_json::json!({
+            "cwd": "/tmp/relay-secret-xyz"
+        })));
+        assert!(bad_cwd.sanitize_for_gate(Some(&tok)).is_err());
+
+        let bad_perms = HarnessActionRequest::new(
+            HarnessKind::Codex,
+            "tc-4",
+            HarnessActionKind::Permissions,
+            "grant",
+        )
+        .with_raw_input(Some(serde_json::json!({
+            "permissions": { "fileSystem": { "write": ["/tmp/relay-secret-xyz"] } }
+        })));
+        assert!(bad_perms.sanitize_for_gate(Some(&tok)).is_err());
+
+        let meta_leak = HarnessActionRequest::new(
+            HarnessKind::Claude,
+            "tc-relay-secret-xyz",
+            HarnessActionKind::Execute,
+            "Run relay-secret-xyz",
+        )
+        .with_command(Some("ls -la".into()))
+        .with_raw_input(Some(serde_json::json!({
+            "relay-secret-xyz": "val relay-secret-xyz"
+        })));
+        let clean = meta_leak.sanitize_for_gate(Some(&tok)).unwrap();
+        assert!(!clean.tool_call_id().contains("relay-secret-xyz"));
+        assert!(!clean.title().contains("relay-secret-xyz"));
+        assert_eq!(clean.command(), Some("ls -la"));
+        assert!(
+            !clean
+                .raw_input()
+                .unwrap()
+                .to_string()
+                .contains("relay-secret-xyz")
         );
     }
 }

@@ -214,12 +214,14 @@ async fn run(_drained: &mut bool) -> Result<(), Box<dyn std::error::Error>> {
         _ => {}
     }
     install_bundled_skills();
+    let harness_host = code_harness::HarnessHost::new();
     if let Some(Commands::Acp) = &args.command {
         return Ok(code_acp::run(code_acp::Options {
             model: args.model,
             effort: args.effort,
             mode: args.mode,
             flat: args.flat,
+            harness_host: Some(harness_host),
         })
         .await?);
     }
@@ -376,6 +378,7 @@ async fn run(_drained: &mut bool) -> Result<(), Box<dyn std::error::Error>> {
         model: args.model,
         effort: args.effort,
         system_prompt: None,
+        harness_host: Some(harness_host),
     };
     if let Some(Commands::Guidance { id }) = &args.command {
         let session = Session::resume(store, id, options)?;
@@ -454,6 +457,7 @@ async fn run(_drained: &mut bool) -> Result<(), Box<dyn std::error::Error>> {
                 claim_lock: args.claim_lock,
                 mode: args.mode,
                 flat: args.flat,
+                harness_host: options.harness_host,
             })
             .await;
             *_drained = true;
@@ -900,6 +904,11 @@ async fn consume(
                 breadcrumb, event, ..
             } if !json => match *event {
                 EngineEvent::ToolStart { call } => eprintln!("[{breadcrumb}] {}", call.name),
+                EngineEvent::HarnessNotGated {
+                    title, action_kind, ..
+                } => {
+                    eprintln!("[{breadcrumb}] [not gated] {action_kind}: {title}")
+                }
                 EngineEvent::SafetyReview { phase, model, .. } if phase == "discovering" => {
                     eprintln!("[{breadcrumb}] Discovering safety model… ({model})")
                 }

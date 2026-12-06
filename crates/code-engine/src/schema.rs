@@ -299,6 +299,13 @@ pub enum HistoryEvent {
     AgentState {
         agent: crate::sessions::AgentRecord,
     },
+    /// Action executed by an external harness without requesting cockpit-code permission.
+    #[serde(rename_all = "camelCase")]
+    HarnessNotGated {
+        tool_call_id: String,
+        title: String,
+        action_kind: String,
+    },
     DecisionRecorded {
         record: crate::DecisionRecord,
     },
@@ -1010,6 +1017,13 @@ pub enum EngineEvent {
         breadcrumb: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         question_id: Option<String>,
+    },
+    /// Action executed by an external harness without requesting cockpit-code permission.
+    #[serde(rename_all = "camelCase")]
+    HarnessNotGated {
+        tool_call_id: String,
+        title: String,
+        action_kind: String,
     },
     #[serde(rename_all = "camelCase")]
     AgentFinished {

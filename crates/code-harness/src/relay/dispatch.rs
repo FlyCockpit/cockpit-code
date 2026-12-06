@@ -203,7 +203,7 @@ pub async fn dispatch_rpc(
 fn tool_definitions(scope: &RelayScope) -> Vec<Value> {
     let mut tools = vec![json!({
         "name": "script",
-        "description": "Run a short Monty Python script against cockpit-code's shared MCP servers (`mcp.SERVER.TOOL(...)`) and read-only discovery/search helpers (`tools.list()`, `tools.search()`, `tools.describe()`, `mcp.search()`, `mcp.describe()`). All MCP calls pass cockpit-code's permission gate; credentials never leave cockpit-code.",
+        "description": "Run a short Monty Python script against cockpit-code's shared MCP servers (`mcp.SERVER.TOOL(...)`) and read-only discovery/file helpers (`mcp.list()`, `mcp.search()`, `mcp.describe()`, `read(path=...)`, `grep(pattern=...)`, `glob(pattern=...)`). All calls pass cockpit-code's permission gate; credentials never leave cockpit-code.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -247,16 +247,22 @@ fn tool_definitions(scope: &RelayScope) -> Vec<Value> {
     if scope.allow_agents() {
         tools.push(json!({
             "name": "agents",
-            "description": "Start, list, steer, or stop subagents (native cockpit-code agents or enabled external harnesses) under this node in cockpit-code's session tree, respecting max_depth and per-harness settings.",
+            "description": "Start, list, inspect (`show`/`status`), steer (`message`/`steer`), or stop subagents (native cockpit-code agents or enabled external harnesses) under this node in cockpit-code's session tree, respecting max_depth and per-harness settings.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["start", "list", "status", "steer", "stop"] },
+                    "action": { "type": "string", "enum": ["start", "list", "show", "status", "message", "steer", "stop"] },
                     "harness": { "type": "string", "description": "Optional external harness: agy, claude, codex, grok, opencode." },
-                    "agent": { "type": "string", "description": "Native subagent role (build, plan, explore) when harness is omitted." },
+                    "agent": { "type": "string", "description": "Native subagent role (build, plan, explore) or external harness name (agy, claude, codex, grok, opencode)." },
                     "prompt": { "type": "string" },
+                    "text": { "type": "string", "description": "Message text for message/steer actions." },
                     "title": { "type": "string" },
-                    "agentId": { "type": "string" }
+                    "id": { "type": "string", "description": "Target agent id for show/status/stop." },
+                    "agentId": { "type": "string", "description": "Alias for id/to." },
+                    "to": { "type": "string", "description": "Target agent id (or 'parent') for message/steer." },
+                    "reason": { "type": "string", "description": "Reason for stop action." },
+                    "background": { "type": "boolean" },
+                    "cwd": { "type": "string" }
                 },
                 "required": ["action"]
             }
@@ -328,12 +334,23 @@ fn validate_agents_request(scope: &RelayScope, args: &Value) -> std::result::Res
                 scope.depth()
             ));
         }
-        if let Some(harness_name) = args.get("harness").and_then(Value::as_str) {
+        let requested_harness = args
+            .get("harness")
+            .and_then(Value::as_str)
+            .map(|s| (s, true))
+            .or_else(|| {
+                args.get("agent")
+                    .and_then(Value::as_str)
+                    .filter(|s| HarnessKind::parse(s).is_some())
+                    .map(|s| (s, false))
+            });
+        if let Some((harness_name, explicit)) = requested_harness {
             let kind = HarnessKind::parse(harness_name).ok_or_else(|| {
                 format!(
                     "unknown harness '{harness_name}'; expected one of: agy, claude, codex, grok, opencode"
                 )
             })?;
+            let _ = explicit;
             if !scope.is_harness_enabled(kind) {
                 return Err(format!(
                     "harness '{kind}' is disabled in cockpit-code settings and cannot be started"

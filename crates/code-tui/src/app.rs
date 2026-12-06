@@ -2281,6 +2281,9 @@ impl App {
                 Level::Info,
                 "compacted while idle, while the provider cache was warm · the full history stays on disk",
             ),
+            UiEvent::HarnessNotGated { title, kind } => self
+                .transcript
+                .notice(Level::Warn, format!("[not gated] {kind}: {title}")),
             UiEvent::DiscoveryUpdated => self.discovery_updated(),
             UiEvent::ContractChanged(agent) => {
                 if agent == "root" {
@@ -2569,6 +2572,9 @@ impl App {
             }
             UiEvent::ModelSwitched { from, to, reason } => {
                 tr.notice(Level::Warn, switch_text(&from, &to, &reason))
+            }
+            UiEvent::HarnessNotGated { title, kind } => {
+                tr.notice(Level::Warn, format!("[not gated] {kind}: {title}"))
             }
             UiEvent::Error { kind, message } => tr.notice(
                 Level::Error,
@@ -5233,6 +5239,9 @@ fn fill(t: &mut Transcript, items: Vec<ReplayItem>, tree: &Tree, agent: &str) {
             }
             ReplayItem::Compacted(summary) => t.push(Kind::Compacted(summary)),
             ReplayItem::Notice(text) => t.notice(Level::Info, text),
+            ReplayItem::HarnessNotGated { title, kind } => {
+                t.notice(Level::Warn, format!("[not gated] {kind}: {title}"))
+            }
             ReplayItem::Switched { from, to, reason } => {
                 t.notice(Level::Warn, switch_text(&from, &to, &reason))
             }
