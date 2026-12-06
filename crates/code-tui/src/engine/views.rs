@@ -605,6 +605,8 @@ pub enum UiEvent {
         title: String,
         kind: String,
     },
+    /// External harness capability check or session enable/disable state updated.
+    HarnessesUpdated,
 }
 
 #[derive(Debug, Clone, Default)]

@@ -21,9 +21,16 @@ pub fn initialize_params() -> Value {
     })
 }
 
-pub fn thread_start_params(cwd: &Path, relay: Option<&RelayConnectionInfo>) -> Value {
+pub fn thread_start_params(
+    cwd: &Path,
+    relay: Option<&RelayConnectionInfo>,
+    model: Option<&str>,
+) -> Value {
     let mut params = Map::new();
     params.insert("cwd".into(), json!(cwd.to_string_lossy()));
+    if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+        params.insert("model".into(), json!(m));
+    }
     if let Some(info) = relay {
         let mut cfg = Map::new();
         let (key, val) = codex_mcp_server_config(info);

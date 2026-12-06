@@ -160,7 +160,10 @@ pub(crate) fn list(control: &Control, caller: &str, args: &Value) -> Result<Valu
         {
             continue;
         }
-        let row = row(&j, caller, id);
+        let mut row = row(&j, caller, id);
+        if control.external_harnesses.is_agent_draining(id) {
+            row["draining"] = json!(true);
+        }
         if args["state"].as_str().is_some_and(|s| row["state"] != s)
             || (context != "any" && row["context"] != context)
         {
@@ -202,6 +205,9 @@ pub(crate) fn show(control: &Control, caller: &str, id: &str) -> Result<Value, E
         let j = control.journal.lock().unwrap();
         let id = j.resolve_agent_id(id)?;
         let mut value = row(&j, caller, &id);
+        if control.external_harnesses.is_agent_draining(&id) {
+            value["draining"] = json!(true);
+        }
         value["brief"] = json!(j.executions.get(&id).map(|e| e.task.as_str()));
         value["originalBrief"] = json!(j.executions.get(&id).map(|e| e.original_task.as_str()));
         value["report"] = json!(report(&j, &id));

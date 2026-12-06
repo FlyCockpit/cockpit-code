@@ -1111,6 +1111,25 @@ impl App {
             ),
             Some(StatusSeg::Mode),
         );
+        let probing_harnesses = self.engine.harnesses_probing();
+        if !probing_harnesses.is_empty() {
+            push(&mut spans, sep.clone(), None);
+            push(
+                &mut spans,
+                Span::styled(
+                    format!("harnesses probing ({})…", probing_harnesses.len()),
+                    t.muted(),
+                ),
+                None,
+            );
+        } else if !self.engine.harnesses_enabled() {
+            push(&mut spans, sep.clone(), None);
+            push(
+                &mut spans,
+                Span::styled("harnesses off", Style::default().fg(t.yellow)),
+                None,
+            );
+        }
         push(&mut spans, sep.clone(), None);
         let viewed = self.view.as_deref().and_then(|id| self.tree.get(id));
         let ctx = viewed.map_or(self.ctx, |agent| agent.ctx);

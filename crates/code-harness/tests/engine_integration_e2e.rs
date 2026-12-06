@@ -43,28 +43,7 @@ fn write_acp_flavor_wrapper(dir: &Path, name: &str, flavor: &str) -> PathBuf {
     path
 }
 
-/// Build an isolated config store with a scripted mock command provider that
-/// triggers a `task` tool call from the first user prompt (formatted as
-/// `TASK:<json>`) and prints the tool result back on the follow-up request.
-fn build_test_store(extra_config: Value) -> (TempDir, PathBuf, ConfigStore) {
-    let temp = TempDir::new().unwrap();
-    let work = temp.path().join("work");
-    let cfg = temp.path().join("config");
-    let data = temp.path().join("data");
-    let cache = temp.path().join("cache");
-    std::fs::create_dir_all(&work).unwrap();
-    std::fs::create_dir_all(cfg.join("providers")).unwrap();
-    std::fs::create_dir_all(&data).unwrap();
-    std::fs::create_dir_all(&cache).unwrap();
-
-    // Scripted command provider in Python (reads messagesFile JSON of HistoryEvent items):
-    // - If the last non-notice item is a tool_result, emit its output as assistant text and end_turn.
-    // - Else if the last non-notice user item starts with "TASK:", parse the JSON after "TASK:" and emit a `task` tool_call.
-    // - Else reply "reply:<text>".
-    let provider_py = temp.path().join("mock_provider.py");
-    std::fs::write(
-        &provider_py,
-        r#"#!/usr/bin/env python3
+const MOCK_DRIVER_PY: &str = r#"#!/usr/bin/env python3
 import json, sys, uuid
 
 try:
@@ -101,9 +80,28 @@ if text.startswith("TASK:"):
 else:
     print(json.dumps({"type": "text", "delta": f"reply:{text}"}))
     print(json.dumps({"type": "done", "stopReason": "end_turn"}))
-"#,
-    )
-    .unwrap();
+"#;
+
+/// Build an isolated config store with a scripted mock command provider that
+/// triggers a `task` tool call from the first user prompt (formatted as
+/// `TASK:<json>`) and prints the tool result back on the follow-up request.
+fn build_test_store(extra_config: Value) -> (TempDir, PathBuf, ConfigStore) {
+    let temp = TempDir::new().unwrap();
+    let work = temp.path().join("work");
+    let cfg = temp.path().join("config");
+    let data = temp.path().join("data");
+    let cache = temp.path().join("cache");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(cfg.join("providers")).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&cache).unwrap();
+
+    // Scripted command provider in Python (reads messagesFile JSON of HistoryEvent items):
+    // - If the last non-notice item is a tool_result, emit its output as assistant text and end_turn.
+    // - Else if the last non-notice user item starts with "TASK:", parse the JSON after "TASK:" and emit a `task` tool_call.
+    // - Else reply "reply:<text>".
+    let provider_py = temp.path().join("mock_provider.py");
+    std::fs::write(&provider_py, MOCK_DRIVER_PY).unwrap();
     let mut perms = std::fs::metadata(&provider_py).unwrap().permissions();
     perms.set_mode(0o755);
     std::fs::set_permissions(&provider_py, perms).unwrap();
@@ -131,6 +129,10 @@ else:
         "defaultModel": "p/m",
         "skills": { "suggest": false },
         "harnesses": {
+            "agy": { "enabled": false },
+            "grok": { "enabled": false },
+            "opencode": { "enabled": false },
+            "copilot": { "enabled": false },
             "claude": {
                 "enabled": true,
                 "adapterPath": fake_acp_bin().to_string_lossy(),
@@ -145,7 +147,18 @@ else:
     });
     if let (Some(base), Some(extra)) = (config_obj.as_object_mut(), extra_config.as_object()) {
         for (k, v) in extra {
-            base.insert(k.clone(), v.clone());
+            if k == "harnesses"
+                && let (Some(base_h), Some(extra_h)) = (
+                    base.get_mut("harnesses").and_then(Value::as_object_mut),
+                    v.as_object(),
+                )
+            {
+                for (hk, hv) in extra_h {
+                    base_h.insert(hk.clone(), hv.clone());
+                }
+            } else {
+                base.insert(k.clone(), v.clone());
+            }
         }
     }
     std::fs::write(cfg.join("config.json"), config_obj.to_string()).unwrap();
@@ -597,7 +610,7 @@ async fn engine_tree_max_depth_disabled_harness_and_cancel_cascade() {
     let (disabled_text, _, _) =
         run_turn_collect(&session, session.send(&disabled_prompt), None).await;
     assert!(
-        disabled_text.contains("disabled"),
+        disabled_text.contains("disabled") || disabled_text.contains("must be one of"),
         "disabled harness must be refused, got: {disabled_text}"
     );
 
@@ -868,6 +881,509 @@ async fn engine_concurrent_siblings_keep_independent_relay_callbacks_and_interru
     assert!(
         report.contains("relay_tools="),
         "sibling-1 relay must still work after sibling-2 stopped, got: {report}"
+    );
+
+    session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn engine_harness_enable_disable_and_mid_session_drain_and_tree_cancel() {
+    let (_temp, work, store) = build_test_store(json!({
+        "permissions": { "mode": "yolo" },
+        "harnesses": {
+            "enabled": true,
+            "claude": { "adapterPath": fake_acp_bin(), "enabled": true },
+            "grok": { "path": fake_acp_bin(), "enabled": true }
+        }
+    }));
+    let host = HarnessHost::new();
+    let session = Session::create(
+        store,
+        work.clone(),
+        SessionOptions {
+            harness_host: Some(host),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    session.set_harness_probe_timings_for_test(Duration::from_millis(50), Duration::from_secs(2));
+
+    // 1) Start two background claude children: start the indefinitely-blocked
+    //    `WAIT_CANCEL` child first so spawning it never eats into the 1s `SLOW_TURN`
+    //    window, then start `SLOW_TURN` and disable mid-turn right as `slow_started;`
+    //    arrives. Also capture `AgentFinished` for `cid_drain` if it arrives early.
+    let mut sub = session.subscribe();
+    let p_cancel = format!(
+        "TASK:{}",
+        json!({ "agent": "claude", "title": "cancel-me", "prompt": "WAIT_CANCEL", "background": true })
+    );
+    let mut rx_cancel = session.send(&p_cancel);
+    let mut rx_cancel_done = false;
+    let mut cid_cancel = None;
+    let deadline_cancel = tokio::time::sleep(Duration::from_secs(10));
+    tokio::pin!(deadline_cancel);
+    loop {
+        if rx_cancel_done && cid_cancel.is_some() {
+            break;
+        }
+        tokio::select! {
+            _ = &mut deadline_cancel => panic!("timed out waiting for cancel-me to start (rx_done={rx_cancel_done}, cid={cid_cancel:?})"),
+            ev = rx_cancel.recv(), if !rx_cancel_done => {
+                if ev.is_none() || matches!(ev, Some(EngineEvent::TurnEnd { .. })) {
+                    rx_cancel_done = true;
+                }
+            }
+            ev = sub.recv() => {
+                if let Some(EngineEvent::AgentStarted { agent, .. }) = ev
+                    && agent.agent == "claude"
+                {
+                    cid_cancel = Some(agent.agent_id);
+                }
+            }
+        }
+    }
+    let cid_cancel = cid_cancel.unwrap();
+
+    let p_drain = format!(
+        "TASK:{}",
+        json!({ "agent": "claude", "title": "drain-me", "prompt": "SLOW_TURN", "background": true })
+    );
+    let mut rx_drain = session.send(&p_drain);
+    let mut rx_drain_done = false;
+    let mut cid_drain = None;
+    let mut slow_started = false;
+    let mut drain_finished: Option<(String, String)> = None;
+    let deadline_drain = tokio::time::sleep(Duration::from_secs(10));
+    tokio::pin!(deadline_drain);
+    loop {
+        if rx_drain_done && cid_drain.is_some() && (slow_started || drain_finished.is_some()) {
+            break;
+        }
+        tokio::select! {
+            _ = &mut deadline_drain => panic!("timed out waiting for drain-me to start (rx_done={rx_drain_done}, cid={cid_drain:?}, started={slow_started})"),
+            ev = rx_drain.recv(), if !rx_drain_done => {
+                if ev.is_none() || matches!(ev, Some(EngineEvent::TurnEnd { .. })) {
+                    rx_drain_done = true;
+                }
+            }
+            ev = sub.recv() => {
+                match ev {
+                    Some(EngineEvent::AgentStarted { agent, .. })
+                        if agent.agent == "claude" && agent.agent_id != cid_cancel =>
+                    {
+                        cid_drain = Some(agent.agent_id);
+                    }
+                    Some(EngineEvent::AgentEvent { agent_id, event, .. })
+                        if Some(agent_id.as_str()) == cid_drain.as_deref() =>
+                    {
+                        if let EngineEvent::Text { delta } = event.as_ref()
+                            && delta.contains("slow_started;")
+                        {
+                            slow_started = true;
+                        }
+                    }
+                    Some(EngineEvent::AgentFinished { agent_id, status, report, .. })
+                        if Some(agent_id.as_str()) == cid_drain.as_deref() =>
+                    {
+                        drain_finished = Some((status, report));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let cid_drain = cid_drain.unwrap();
+
+    // 2) Disable `claude` mid-session:
+    //    - New starts MUST be refused immediately.
+    //    - Running child `cid_drain` MUST finish its current turn cleanly (`done` + `slow_finished;`) and then end.
+    //    - Running child `cid_cancel` can be cancelled immediately from the tree via `stop_agent`.
+    session.set_harness_enabled("claude", false).unwrap();
+    assert!(!session.is_harness_enabled("claude"));
+
+    let (refused_text, _, _) = run_turn_collect(
+        &session,
+        session.send(format!(
+            "TASK:{}",
+            json!({ "agent": "claude", "title": "refused", "prompt": "hello" })
+        )),
+        None,
+    )
+    .await;
+    assert!(
+        refused_text.contains("disabled") || refused_text.contains("must be one of"),
+        "new start after mid-session disable must be refused immediately, got: {refused_text}"
+    );
+
+    // Cancel `cid_cancel` immediately from the tree.
+    session
+        .stop_agent(&cid_cancel, "cancelled by user from tree")
+        .await
+        .unwrap();
+
+    // Wait for `cid_drain` to finish its current turn cleanly.
+    let (drain_status, drain_report) = if let Some(done) = drain_finished {
+        done
+    } else {
+        let wait_drain = tokio::time::sleep(Duration::from_secs(15));
+        tokio::pin!(wait_drain);
+        loop {
+            tokio::select! {
+                _ = &mut wait_drain => panic!("timed out waiting for draining child to finish turn"),
+                ev = sub.recv() => {
+                    if let Some(EngineEvent::AgentFinished { agent_id, status, report, .. }) = ev
+                        && agent_id == cid_drain
+                    {
+                        break (status, report);
+                    }
+                }
+            }
+        }
+    };
+    assert_eq!(drain_status, "done");
+    assert!(
+        drain_report.contains("slow_finished;"),
+        "draining child must finish its active turn before ending, got: {drain_report}"
+    );
+
+    // Background child completion may automatically trigger a root wake-up turn;
+    // wait for root to settle idle before sending the next explicit turn.
+    let settle_deadline = tokio::time::sleep(Duration::from_secs(10));
+    tokio::pin!(settle_deadline);
+    loop {
+        if !session.is_active() {
+            // Give any just-scheduled mailbox wake-up one scheduler tick to start.
+            tokio::task::yield_now().await;
+            if !session.is_active() {
+                break;
+            }
+        }
+        tokio::select! {
+            _ = &mut settle_deadline => panic!("timed out waiting for root to settle after draining child"),
+            ev = sub.recv() => {
+                if ev.is_none() {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Continuing `cid_drain` after its draining turn ended must fail because it shut down.
+    let (cont_text, _, _) = run_turn_collect(
+        &session,
+        session.send(format!(
+            "TASK:{}",
+            json!({ "continue": cid_drain, "prompt": "after drain" })
+        )),
+        None,
+    )
+    .await;
+    assert!(
+        cont_text.contains("no longer running") || cont_text.contains("disabled"),
+        "draining child must shut down after finishing its turn, got: {cont_text}"
+    );
+
+    // 3) Global session disable blocks even `grok`.
+    session.set_harnesses_enabled(false).unwrap();
+    assert!(!session.harnesses_enabled());
+    assert!(!session.is_harness_enabled("grok"));
+    let (global_refused, _, _) = run_turn_collect(
+        &session,
+        session.send(format!(
+            "TASK:{}",
+            json!({ "agent": "grok", "title": "global-off", "prompt": "hello" })
+        )),
+        None,
+    )
+    .await;
+    assert!(
+        global_refused.contains("disabled") || global_refused.contains("must be one of"),
+        "global disable must refuse grok, got: {global_refused}"
+    );
+
+    session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn engine_harness_startup_probe_cache_slow_timeout_and_auth_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let cfg_dir = temp.path().join("config");
+    let data_dir = temp.path().join("data");
+    let cache_dir = temp.path().join("cache");
+    let work = temp.path().join("work");
+    std::fs::create_dir_all(cfg_dir.join("providers")).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+
+    let driver_script = work.join("mock-driver.py");
+    std::fs::write(&driver_script, MOCK_DRIVER_PY).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&driver_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(
+        cfg_dir.join("providers/mock.json"),
+        serde_json::to_string_pretty(&json!({
+            "type": "command",
+            "enabled": true,
+            "command": {
+                "argv": [driver_script.to_string_lossy(), "{messagesFile}"],
+                "output": "jsonl"
+            },
+            "models": {
+                "fast": { "capabilities": { "input": ["text"], "output": ["text"], "tools": true } }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Seed a stale cache entry for `codex` so startup immediately exposes it while refreshing.
+    let mut seed_cache = code_harness::probe::HarnessProbeCache::default();
+    seed_cache.upsert(code_harness::probe::HarnessProbeRecord {
+        harness: "codex".into(),
+        checked_at_unix: 1, // stale!
+        installed: true,
+        logged_in: true,
+        models: vec![code_harness::probe::ProbedHarnessModel {
+            id: "stale-cached-model".into(),
+            name: "Stale Cached".into(),
+            ..Default::default()
+        }],
+        default_model: Some("stale-cached-model".into()),
+        config_fingerprint: "old-fp".into(),
+        ..Default::default()
+    });
+    seed_cache.save(&cache_dir).unwrap();
+
+    std::fs::write(
+        cfg_dir.join("config.json"),
+        serde_json::to_string_pretty(&json!({
+            "defaultModel": "mock/fast",
+            "permissions": { "mode": "yolo" },
+            "harnesses": {
+                "enabled": true,
+                "agy": { "enabled": false },
+                "claude": { "enabled": false },
+                "copilot": { "enabled": false },
+                "grok": { "enabled": false },
+                "opencode": { "enabled": false },
+                "codex": { "path": fake_codex_bin(), "enabled": true },
+                "slow-acp": {
+                    "protocol": "acp",
+                    "command": fake_acp_bin(),
+                    "args": ["--flavor", "slow"],
+                    "env": { "FAKE_ACP_DELAY_MS": "6000" },
+                    "models": ["hint-model"]
+                },
+                "unauth-acp": {
+                    "protocol": "acp",
+                    "command": fake_acp_bin(),
+                    "args": ["--flavor", "unauth"],
+                    "env": { "FAKE_ACP_AUTH_ERROR": "1" }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let dirs = Directories {
+        config: cfg_dir,
+        data: data_dir,
+        cache: cache_dir.clone(),
+    };
+    let store = ConfigStore::load(dirs).unwrap();
+    let host = HarnessHost::new();
+    let session = Session::create(
+        store,
+        work.clone(),
+        SessionOptions {
+            harness_host: Some(host),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Bound first-message wait to 250ms (far below slow-acp's 6000ms delay) so we prove
+    // the first message proceeds at the cap while slow-acp is still probing, and later
+    // updates dynamically when slow-acp completes.
+    session.set_harness_probe_timings_for_test(Duration::from_millis(250), Duration::from_secs(12));
+
+    // Stale cache is loaded synchronously on startup!
+    let initial_models: Vec<String> = session
+        .harness_models()
+        .into_iter()
+        .map(|(id, _, _)| id)
+        .collect();
+    assert!(
+        initial_models.iter().any(|m| m == "slow-acp/hint-model"),
+        "static hints must be available immediately: {initial_models:?}"
+    );
+
+    let mut sub = session.subscribe();
+    let (reply, _, _) = run_turn_collect(&session, session.send("plain hello"), None).await;
+    assert!(reply.contains("reply:plain hello"), "got: {reply}");
+    assert!(
+        session.harnesses_probing().iter().any(|h| h == "slow-acp"),
+        "first message must NOT wait for slow-acp to finish probing; probing={:?}",
+        session.harnesses_probing()
+    );
+
+    // Wait for slow-acp probe to complete in background and emit HarnessCapabilitiesUpdated.
+    let deadline = tokio::time::sleep(Duration::from_secs(15));
+    tokio::pin!(deadline);
+    loop {
+        if session.harnesses_probing().is_empty()
+            && session
+                .harness_models()
+                .iter()
+                .any(|(id, _, _)| id == "slow-acp/slow-fast")
+        {
+            break;
+        }
+        tokio::select! {
+            _ = &mut deadline => panic!(
+                "timed out waiting for background probe completion; probing={:?} models={:?}",
+                session.harnesses_probing(),
+                session.harness_models()
+            ),
+            ev = sub.recv() => {
+                if ev.is_none() {
+                    break;
+                }
+            }
+        }
+    }
+
+    let statuses = session.harness_statuses();
+    let codex_st = statuses.iter().find(|s| s.name == "codex").unwrap();
+    assert_eq!(codex_st.installed, Some(true));
+    assert_eq!(codex_st.logged_in, Some(true));
+    assert!(
+        codex_st.models.iter().any(|m| m.id == "gpt-6.2-sol"),
+        "codex probe must replace stale cache with live model/list: {:?}",
+        codex_st.models
+    );
+
+    let slow_st = statuses.iter().find(|s| s.name == "slow-acp").unwrap();
+    assert_eq!(slow_st.logged_in, Some(true));
+    assert!(slow_st.models.iter().any(|m| m.id == "slow-fast"));
+    assert!(slow_st.models.iter().any(|m| m.id == "hint-model"));
+
+    let unauth_st = statuses.iter().find(|s| s.name == "unauth-acp").unwrap();
+    assert_eq!(unauth_st.installed, Some(true));
+    assert_eq!(unauth_st.logged_in, Some(false));
+    assert!(
+        unauth_st
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("not logged in")),
+        "{:?}",
+        unauth_st.error
+    );
+
+    // Verify persistent cache file was updated on disk.
+    let disk_cache = code_harness::probe::HarnessProbeCache::load(&cache_dir);
+    assert!(disk_cache.get("codex").is_some_and(|r| r.logged_in));
+    assert!(disk_cache.get("slow-acp").is_some_and(|r| r.logged_in));
+
+    session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn engine_custom_acp_harness_safe_defaults_and_copilot_sixth_builtin() {
+    let (_temp, work, store) = build_test_store(json!({
+        "permissions": { "mode": "manual" },
+        "harnesses": {
+            "enabled": true,
+            "copilot": {
+                "path": fake_acp_bin(),
+                "enabled": true
+            },
+            "my-custom": {
+                "protocol": "acp",
+                "command": fake_acp_bin(),
+                "args": ["--flavor", "custom"],
+                "askPermissionOption": "ask-custom-once",
+                "models": ["custom-model-1"]
+            }
+        }
+    }));
+    let host = HarnessHost::new();
+    let session = Session::create(
+        store,
+        work.clone(),
+        SessionOptions {
+            harness_host: Some(host),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    session.set_harness_probe_timings_for_test(Duration::from_millis(50), Duration::from_secs(3));
+
+    // 1) Custom ACP harness:
+    //    - Safe default: writeTextFile is OFF (fs/write_text_file rejected!)
+    //    - Every action routes through cockpit permission gate
+    //    - askPermissionOption selects "ask-custom-once" instead of "other-once"
+    let blocked_file = work.join("custom-write.txt");
+    let custom_prompt = format!(
+        "TASK:{}",
+        json!({
+            "agent": "my-custom",
+            "title": "custom-test",
+            "prompt": format!("ASK_OPT_CUSTOM FS_WRITE:{}", blocked_file.display())
+        })
+    );
+    let (custom_out, _, custom_approvals) = run_turn_collect(
+        &session,
+        session.send(&custom_prompt),
+        Some(ApprovalDecision::Once),
+    )
+    .await;
+    assert!(
+        !custom_approvals.is_empty(),
+        "custom ACP harness must route through cockpit permission gate"
+    );
+    assert!(
+        custom_out.contains("custom_opt=ask-custom-once;"),
+        "askPermissionOption hint must be honored, got: {custom_out}"
+    );
+    assert!(
+        custom_out.contains("fs_write_err="),
+        "custom ACP harness must default writeTextFile=false, got: {custom_out}"
+    );
+    assert!(!blocked_file.exists());
+
+    // 2) GitHub Copilot CLI 6th built-in:
+    //    - Runs via ACP, scrubs COPILOT_ALLOW_ALL / GH_COPILOT_ALLOW_ALL
+    //    - Refines misclassified `kind: "read"` shell command into `Execute` at permission gate
+    //      (verified by denying in manual mode and seeing `copilot_cmd=reject-once`)
+    let copilot_prompt = format!(
+        "TASK:{}",
+        json!({
+            "agent": "copilot",
+            "title": "copilot-test",
+            "prompt": "COPILOT_READ_CMD"
+        })
+    );
+    let (copilot_out, _, copilot_approvals) = run_turn_collect(
+        &session,
+        session.send(&copilot_prompt),
+        Some(ApprovalDecision::Deny {
+            feedback: "denied by test".into(),
+        }),
+    )
+    .await;
+    assert!(
+        !copilot_approvals.is_empty(),
+        "copilot misclassified read+command must hit permission gate"
+    );
+    assert!(
+        copilot_out.contains("copilot_cmd=reject-once;")
+            && copilot_out.contains("copilot_scrubbed=true;"),
+        "expected copilot strict reject and scrubbed env, got: {copilot_out}"
     );
 
     session.shutdown().await.unwrap();

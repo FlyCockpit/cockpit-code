@@ -9,7 +9,6 @@ use crate::{
     types::{MAX_UNTRUSTED_TEXT_BYTES, RELAY_SERVER_NAME, clip_untrusted_text},
 };
 use async_trait::async_trait;
-use code_config::HarnessKind;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -337,25 +336,19 @@ fn validate_agents_request(scope: &RelayScope, args: &Value) -> std::result::Res
         let requested_harness = args
             .get("harness")
             .and_then(Value::as_str)
-            .map(|s| (s, true))
+            .map(|s| s.trim().to_ascii_lowercase())
             .or_else(|| {
                 args.get("agent")
                     .and_then(Value::as_str)
-                    .filter(|s| HarnessKind::parse(s).is_some())
-                    .map(|s| (s, false))
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !matches!(s.as_str(), "build" | "plan" | "explore"))
             });
-        if let Some((harness_name, explicit)) = requested_harness {
-            let kind = HarnessKind::parse(harness_name).ok_or_else(|| {
-                format!(
-                    "unknown harness '{harness_name}'; expected one of: agy, claude, codex, grok, opencode"
-                )
-            })?;
-            let _ = explicit;
-            if !scope.is_harness_enabled(kind) {
-                return Err(format!(
-                    "harness '{kind}' is disabled in cockpit-code settings and cannot be started"
-                ));
-            }
+        if let Some(harness_name) = requested_harness
+            && !scope.is_harness_name_enabled(&harness_name)
+        {
+            return Err(format!(
+                "harness '{harness_name}' is disabled or not configured in cockpit-code settings and cannot be started"
+            ));
         }
     }
     Ok(())

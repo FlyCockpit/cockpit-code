@@ -379,12 +379,17 @@ impl Control {
                 let mut q = self.queue.lock().unwrap();
                 let (status, has_exec, is_finalizing, is_external, parent) = {
                     let j = self.journal.lock().unwrap();
+                    let cfg_snap = self.config.lock().unwrap();
                     match j.agents.get(&target) {
                         Some(agent) => (
                             Some(agent.status.clone()),
                             j.executions.contains_key(&target),
                             j.finalizing.contains(&target),
-                            code_config::HarnessKind::parse(&agent.agent).is_some(),
+                            code_config::HarnessKind::parse(&agent.agent).is_some()
+                                || cfg_snap
+                                    .config()
+                                    .resolve_harness_by_name(&agent.agent)
+                                    .is_some(),
                             agent.parent_id.clone(),
                         ),
                         None => (None, false, false, false, None),

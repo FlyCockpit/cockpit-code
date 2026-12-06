@@ -4,14 +4,14 @@
 
 use crate::{
     acp_client::parse::{
-        ParsedSessionUpdate, parse_initialize_result, parse_new_session_result,
+        ParsedSessionUpdate, parse_initialize_result_for_plan, parse_new_session_result,
         parse_permission_request, parse_session_update,
     },
     client_fs::ClientFsHandler,
     permission::PermissionBridge,
     process::HarnessProcess,
     relay::{RelayRevoker, acp_mcp_server_entry},
-    spec::{LaunchPlan, client_capabilities_for, preferred_ask_mode, session_new_meta_for},
+    spec::{LaunchPlan, client_capabilities_with_write, preferred_ask_mode, session_new_meta_for},
     types::{
         HarnessCapabilities, HarnessError, HarnessEvent, NotGatedAction, RelayConnectionInfo,
         RelayToken, Result, SteerMode, SteerOutcome, TurnNotGatedBuffer, TurnOutcome,
@@ -46,6 +46,7 @@ const AGY_STEER_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Default)]
 struct TurnState {
     active: bool,
+    draining: bool,
     queued_steers: VecDeque<String>,
     cancel: Option<CancellationToken>,
     cancel_sent: bool,
@@ -65,7 +66,8 @@ impl Drop for AbortHandlesOnDrop {
 
 /// Active external harness session speaking ACP v1 over stdio.
 pub struct AcpSession {
-    kind: HarnessKind,
+    harness_name: String,
+    kind: Option<HarnessKind>,
     session_id: String,
     capabilities: HarnessCapabilities,
     out: Arc<Out>,
@@ -98,7 +100,9 @@ impl AcpSession {
         client_fs: Arc<ClientFsHandler>,
         events_tx: mpsc::Sender<HarnessEvent>,
     ) -> Result<(Self, HarnessCapabilities)> {
+        let harness_name = plan.name().to_owned();
         let kind = plan.kind();
+        let ask_option_hint = plan.ask_permission_option().map(ToOwned::to_owned);
         let secret = relay.map(|r| r.token().clone());
         let (process, io) = HarnessProcess::spawn(plan, cwd, extra_env, secret.clone())?;
         let (stdin_std, stdout) = io.into_parts();
@@ -169,7 +173,7 @@ impl AcpSession {
         let (frame_tx, mut frame_rx) =
             mpsc::channel::<std::result::Result<Value, String>>(MAX_INBOUND_QUEUE);
         std::thread::Builder::new()
-            .name(format!("acp-reader-{kind}"))
+            .name(format!("acp-reader-{harness_name}"))
             .spawn(move || {
                 let mut reader = LineReader::with_client_limits(stdout);
                 loop {
@@ -200,7 +204,8 @@ impl AcpSession {
             })?;
 
         let reader_ctx = ReaderContext {
-            kind,
+            harness_name: harness_name.clone(),
+            ask_option_hint,
             out: Arc::clone(&out),
             bridge: Arc::clone(&bridge),
             client_fs: Arc::clone(&client_fs),
@@ -273,11 +278,12 @@ impl AcpSession {
         });
 
         let mut session = Self {
+            harness_name: harness_name.clone(),
             kind,
             session_id: String::new(),
             capabilities: HarnessCapabilities::new(
-                kind,
-                kind.as_str().to_owned(),
+                harness_name.clone(),
+                harness_name.clone(),
                 None,
                 SteerMode::EndOfTurnQueue,
                 false,
@@ -299,7 +305,8 @@ impl AcpSession {
             revoker,
         };
 
-        let handshake = tokio::time::timeout(startup_timeout, session.handshake(cwd, relay)).await;
+        let handshake =
+            tokio::time::timeout(startup_timeout, session.handshake(plan, cwd, relay)).await;
         match handshake {
             Ok(Ok(caps)) => Ok((session, caps)),
             Ok(Err(err)) => {
@@ -312,7 +319,7 @@ impl AcpSession {
                 session.shutdown().await;
                 Err(append_stderr(
                     HarnessError::Timeout(format!(
-                        "{kind} ACP handshake exceeded {}s",
+                        "{harness_name} ACP handshake exceeded {}s",
                         startup_timeout.as_secs()
                     )),
                     &stderr,
@@ -323,12 +330,13 @@ impl AcpSession {
 
     async fn handshake(
         &mut self,
+        plan: &LaunchPlan,
         cwd: &Path,
         relay: Option<&RelayConnectionInfo>,
     ) -> Result<HarnessCapabilities> {
         let init_params = json!({
             "protocolVersion": 1,
-            "clientCapabilities": client_capabilities_for(self.kind),
+            "clientCapabilities": client_capabilities_with_write(plan.write_text_file()),
             "clientInfo": {
                 "name": "cockpit-code",
                 "version": env!("CARGO_PKG_VERSION"),
@@ -344,7 +352,7 @@ impl AcpSession {
                     redact_token(&e.message, self.secret.as_ref())
                 ))
             })?;
-        let init_info = parse_initialize_result(self.kind, &init_res);
+        let init_info = parse_initialize_result_for_plan(plan, &init_res);
         self.capabilities = init_info.capabilities().clone();
 
         let mut mcp_servers = Vec::new();
@@ -376,9 +384,14 @@ impl AcpSession {
         })?;
         self.session_id = sess_info.session_id().to_owned();
 
-        // Fail-closed ask-mode enforcement: if a strict ask mode is required and
-        // the session is not already in it, `session/set_mode` MUST succeed.
-        if let Some(ask_mode) = preferred_ask_mode(self.kind)
+        // Fail-closed ask-mode enforcement: built-ins with a required ask mode
+        // MUST enter it; custom harnesses with an `askPermissionOption` that
+        // matches an advertised ACP mode also switch into it fail-closed.
+        let required_mode = self.kind.and_then(preferred_ask_mode).or_else(|| {
+            plan.ask_permission_option()
+                .filter(|opt| sess_info.has_mode(opt))
+        });
+        if let Some(ask_mode) = required_mode
             && sess_info.current_mode() != Some(ask_mode)
         {
             self.out
@@ -393,15 +406,62 @@ impl AcpSession {
                 .map_err(|e| {
                     HarnessError::Startup(format!(
                         "failed to enforce ask mode '{ask_mode}' for {}: {}",
-                        self.kind,
+                        self.harness_name,
                         redact_token(&e.message, self.secret.as_ref())
                     ))
                 })?;
         }
+
+        // Apply requested model if specified and different from current session model.
+        if let Some(target_model) = plan.model()
+            && sess_info.current_model() != Some(target_model)
+        {
+            let set_res = self
+                .out
+                .request(
+                    "session/set_model",
+                    json!({
+                        "sessionId": self.session_id,
+                        "modelId": target_model,
+                    }),
+                )
+                .await;
+            if let Err(err) = set_res {
+                if let Some(opt_id) = sess_info.model_config_option_id() {
+                    self.out
+                        .request(
+                            "session/set_config_option",
+                            json!({
+                                "sessionId": self.session_id,
+                                "configId": opt_id,
+                                "value": target_model,
+                            }),
+                        )
+                        .await
+                        .map_err(|e2| {
+                            HarnessError::Startup(format!(
+                                "failed to select model '{target_model}' for {}: {}",
+                                self.harness_name,
+                                redact_token(&e2.message, self.secret.as_ref())
+                            ))
+                        })?;
+                } else {
+                    return Err(HarnessError::Startup(format!(
+                        "failed to select model '{target_model}' for {}: {}",
+                        self.harness_name,
+                        redact_token(&err.message, self.secret.as_ref())
+                    )));
+                }
+            }
+        }
         Ok(self.capabilities.clone())
     }
 
-    pub fn kind(&self) -> HarnessKind {
+    pub fn harness_name(&self) -> &str {
+        &self.harness_name
+    }
+
+    pub fn kind(&self) -> Option<HarnessKind> {
         self.kind
     }
 
@@ -712,6 +772,15 @@ impl AcpSession {
 
     /// Steer the active turn atomically under `turn_state`.
     pub async fn steer(&self, text: &str) -> Result<SteerOutcome> {
+        {
+            let st = self.turn_state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.draining {
+                return Err(HarnessError::Disabled(format!(
+                    "harness '{}' is draining and cannot accept steers",
+                    self.harness_name
+                )));
+            }
+        }
         match self.capabilities.steer_mode() {
             SteerMode::AcpSteering => {
                 if !self.is_turn_active() {
@@ -732,6 +801,12 @@ impl AcpSession {
                     return Ok(SteerOutcome::InjectedMidTurn);
                 }
                 let mut st = self.turn_state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.draining {
+                    return Err(HarnessError::Disabled(format!(
+                        "harness '{}' is draining and cannot accept steers",
+                        self.harness_name
+                    )));
+                }
                 if st.active {
                     st.queued_steers.push_back(text.to_owned());
                     Ok(SteerOutcome::QueuedForEndOfTurn)
@@ -741,6 +816,12 @@ impl AcpSession {
             }
             SteerMode::AcpConcurrentPrompt => {
                 let mut st = self.turn_state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.draining {
+                    return Err(HarnessError::Disabled(format!(
+                        "harness '{}' is draining and cannot accept steers",
+                        self.harness_name
+                    )));
+                }
                 if !st.active
                     || st.cancel_sent
                     || self.session_cancel.is_cancelled()
@@ -778,6 +859,12 @@ impl AcpSession {
             }
             SteerMode::EndOfTurnQueue | SteerMode::CodexTurnSteer => {
                 let mut st = self.turn_state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.draining {
+                    return Err(HarnessError::Disabled(format!(
+                        "harness '{}' is draining and cannot accept steers",
+                        self.harness_name
+                    )));
+                }
                 if !st.active {
                     return Ok(SteerOutcome::Idle);
                 }
@@ -785,6 +872,14 @@ impl AcpSession {
                 Ok(SteerOutcome::QueuedForEndOfTurn)
             }
         }
+    }
+
+    /// Mark draining and drop any queued end-of-turn steers (e.g. when a harness
+    /// is disabled mid-session and enters drain-after-current-turn mode).
+    pub fn clear_queued_steers(&self) {
+        let mut st = self.turn_state.lock().unwrap_or_else(|e| e.into_inner());
+        st.draining = true;
+        st.queued_steers.clear();
     }
 
     /// Cancel the currently running turn and drop any stale queued steers.
@@ -898,7 +993,8 @@ impl Drop for AcpSession {
 }
 
 struct ReaderContext {
-    kind: HarnessKind,
+    harness_name: String,
+    ask_option_hint: Option<String>,
     out: Arc<Out>,
     bridge: Arc<PermissionBridge>,
     client_fs: Arc<ClientFsHandler>,
@@ -945,7 +1041,8 @@ fn dispatch_inbound(ctx: &ReaderContext, frame: Value, callbacks: &mut JoinSet<(
         let out = Arc::clone(&ctx.out);
         let bridge = Arc::clone(&ctx.bridge);
         let client_fs = Arc::clone(&ctx.client_fs);
-        let kind = ctx.kind;
+        let harness_name = ctx.harness_name.clone();
+        let ask_option_hint = ctx.ask_option_hint.clone();
         let cancel = ctx
             .turn_state
             .lock()
@@ -965,7 +1062,8 @@ fn dispatch_inbound(ctx: &ReaderContext, frame: Value, callbacks: &mut JoinSet<(
                 combined_for_watch.cancel();
             });
             handle_server_request(
-                kind,
+                &harness_name,
+                ask_option_hint.as_deref(),
                 &method_owned,
                 &id,
                 &params,
@@ -1046,6 +1144,9 @@ fn dispatch_inbound(ctx: &ReaderContext, frame: Value, callbacks: &mut JoinSet<(
                 let mode = redact_token(&mode, ctx.secret.as_ref());
                 let _ = ctx.events_tx.try_send(HarnessEvent::ModeChanged { mode });
             }
+            ParsedSessionUpdate::Usage(usage) => {
+                let _ = ctx.events_tx.try_send(HarnessEvent::Usage(usage));
+            }
             ParsedSessionUpdate::Notice(message) => {
                 let message = redact_token(&message, ctx.secret.as_ref());
                 let _ = ctx.events_tx.try_send(HarnessEvent::Notice { message });
@@ -1057,7 +1158,8 @@ fn dispatch_inbound(ctx: &ReaderContext, frame: Value, callbacks: &mut JoinSet<(
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_server_request(
-    kind: HarnessKind,
+    harness_name: &str,
+    ask_option_hint: Option<&str>,
     method: &str,
     id: &Value,
     params: &Value,
@@ -1070,7 +1172,7 @@ async fn handle_server_request(
     let secret_str = secret.map(|t| t.expose()).filter(|s| !s.is_empty());
     match method {
         "session/request_permission" => {
-            let Some(parsed) = parse_permission_request(kind, params) else {
+            let Some(parsed) = parse_permission_request(harness_name, params) else {
                 out.fail(
                     id,
                     RpcError::params("invalid session/request_permission params"),
@@ -1082,7 +1184,12 @@ async fn handle_server_request(
                 Ok(clean) => bridge.decide(&clean, cancel).await,
                 Err(reason) => crate::permission::GateDecision::Reject(reason.to_owned()),
             };
-            let outcome = match PermissionBridge::pick_acp_option(&decision, parsed.options()) {
+            let outcome = PermissionBridge::pick_acp_option_with_hint(
+                &decision,
+                parsed.options(),
+                ask_option_hint,
+            );
+            let outcome = match outcome {
                 Some(option_id) => json!({ "outcome": "selected", "optionId": option_id }),
                 None => json!({ "outcome": "cancelled" }),
             };

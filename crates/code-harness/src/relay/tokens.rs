@@ -24,7 +24,7 @@ pub struct RelayScope {
     allow_agents: bool,
     mcp_sharing_enabled: bool,
     shared_mcp_servers: BTreeSet<String>,
-    enabled_harnesses: BTreeSet<HarnessKind>,
+    enabled_harnesses: BTreeSet<String>,
 }
 
 impl RelayScope {
@@ -43,7 +43,10 @@ impl RelayScope {
             allow_agents: true,
             mcp_sharing_enabled: true,
             shared_mcp_servers: BTreeSet::new(),
-            enabled_harnesses: HarnessKind::ALL.into_iter().collect(),
+            enabled_harnesses: HarnessKind::ALL
+                .into_iter()
+                .map(|k| k.as_str().to_owned())
+                .collect(),
         }
     }
 
@@ -76,7 +79,21 @@ impl RelayScope {
         mut self,
         harnesses: impl IntoIterator<Item = HarnessKind>,
     ) -> Self {
-        self.enabled_harnesses = harnesses.into_iter().collect();
+        self.enabled_harnesses = harnesses
+            .into_iter()
+            .map(|k| k.as_str().to_owned())
+            .collect();
+        self
+    }
+
+    pub fn with_enabled_harness_names(
+        mut self,
+        harnesses: impl IntoIterator<Item = String>,
+    ) -> Self {
+        self.enabled_harnesses = harnesses
+            .into_iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .collect();
         self
     }
 
@@ -117,7 +134,12 @@ impl RelayScope {
     }
 
     pub fn is_harness_enabled(&self, kind: HarnessKind) -> bool {
-        self.enabled_harnesses.contains(&kind)
+        self.is_harness_name_enabled(kind.as_str())
+    }
+
+    pub fn is_harness_name_enabled(&self, name: &str) -> bool {
+        self.enabled_harnesses
+            .contains(&name.trim().to_ascii_lowercase())
     }
 
     pub fn can_spawn_child(&self) -> bool {

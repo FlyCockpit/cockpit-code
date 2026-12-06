@@ -6,7 +6,6 @@ use crate::{
     types::RelayToken,
 };
 use code_acp::rpc::RpcError;
-use code_config::HarnessKind;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -30,14 +29,10 @@ pub async fn handle_approval_request(
                 .as_deref()
                 .map(|c| format!("Run {c}"))
                 .unwrap_or_else(|| "Codex command execution".into());
-            let req = HarnessActionRequest::new(
-                HarnessKind::Codex,
-                item_id,
-                HarnessActionKind::Execute,
-                title,
-            )
-            .with_command(command)
-            .with_raw_input(Some(params.clone()));
+            let req =
+                HarnessActionRequest::new("codex", item_id, HarnessActionKind::Execute, title)
+                    .with_command(command)
+                    .with_raw_input(Some(params.clone()));
             let decision = match req.sanitize_for_gate(secret) {
                 Ok(clean) => bridge.decide(&clean, cancel).await,
                 Err(reason) => GateDecision::Reject(reason.to_owned()),
@@ -59,14 +54,9 @@ pub async fn handle_approval_request(
             } else {
                 format!("Edit {}", paths.join(", "))
             };
-            let req = HarnessActionRequest::new(
-                HarnessKind::Codex,
-                item_id,
-                HarnessActionKind::Edit,
-                title,
-            )
-            .with_paths(paths)
-            .with_raw_input(Some(params.clone()));
+            let req = HarnessActionRequest::new("codex", item_id, HarnessActionKind::Edit, title)
+                .with_paths(paths)
+                .with_raw_input(Some(params.clone()));
             let decision = match req.sanitize_for_gate(secret) {
                 Ok(clean) => bridge.decide(&clean, cancel).await,
                 Err(reason) => GateDecision::Reject(reason.to_owned()),
@@ -89,13 +79,9 @@ pub async fn handle_approval_request(
                 .get("reason")
                 .and_then(Value::as_str)
                 .unwrap_or("Codex permission request");
-            let req = HarnessActionRequest::new(
-                HarnessKind::Codex,
-                item_id,
-                HarnessActionKind::Permissions,
-                reason,
-            )
-            .with_raw_input(Some(params.clone()));
+            let req =
+                HarnessActionRequest::new("codex", item_id, HarnessActionKind::Permissions, reason)
+                    .with_raw_input(Some(params.clone()));
             let decision = match req.sanitize_for_gate(secret) {
                 Ok(clean) => bridge.decide(&clean, cancel).await,
                 Err(reason) => GateDecision::Reject(reason.to_owned()),
@@ -122,7 +108,7 @@ pub async fn handle_approval_request(
                 .unwrap_or_else(|| format!("mcp-elicitation:{server}"));
             bridge.mark_gated(&id);
             let req = HarnessActionRequest::new(
-                HarnessKind::Codex,
+                "codex",
                 id,
                 HarnessActionKind::Mcp,
                 format!("MCP {server}: {message}"),

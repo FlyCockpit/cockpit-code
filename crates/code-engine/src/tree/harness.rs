@@ -4,17 +4,23 @@
 //! callbacks to `code-engine`, and handles mid-turn steering, interrupts, and
 //! cascading cancellation.
 
-use super::{harness_script, *};
+use super::{
+    harness_script,
+    harness_turn::{
+        ExternalReservationGuard, continue_external_harness, spawn_and_await_external_turn,
+    },
+    *,
+};
 use crate::{
     harness_api::{
         AdapterDownloadPrompt, ExternalActionKind, ExternalActionRequest, ExternalGateDecision,
-        ExternalHarnessCallbacks, ExternalHarnessEntry, ExternalHarnessEvent,
-        ExternalHarnessLaunchParams, NotGatedDedup, QueuedHarnessMessage, SharedMcpDescriptor,
+        ExternalHarnessCallbacks, ExternalHarnessEvent, ExternalHarnessLaunchParams, NotGatedDedup,
+        SharedMcpDescriptor,
     },
     tools::{PermissionGate, PreparedOperation, ToolBox},
 };
 use async_trait::async_trait;
-use code_config::{ConfigStore, HarnessKind};
+use code_config::ConfigStore;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -26,12 +32,29 @@ use tokio_util::sync::CancellationToken;
 const MAX_EXTERNAL_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_EXTERNAL_COMMAND_AUTH_BYTES: usize = 256 * 1024;
 
-/// Extract external harness kind from `task` or `agents` arguments (`agent` or `harness`).
-pub(crate) fn requested_harness_kind(args: &Value) -> Option<HarnessKind> {
-    args.get("harness")
-        .or_else(|| args.get("agent"))
-        .and_then(Value::as_str)
-        .and_then(HarnessKind::parse)
+/// Extract external harness name (built-in or configured custom ACP harness)
+/// from `task` or `agents` arguments (`harness` or `agent`).
+pub(crate) fn requested_harness_name(store: &ConfigStore, args: &Value) -> Option<String> {
+    if let Some(raw) = args.get("harness").and_then(Value::as_str) {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    let raw = args.get("agent").and_then(Value::as_str)?;
+    let normalized = raw.trim().to_ascii_lowercase();
+    if matches!(normalized.as_str(), "build" | "plan" | "explore") {
+        return None;
+    }
+    if store
+        .config()
+        .resolve_harness_by_name(&normalized)
+        .is_some()
+    {
+        Some(normalized)
+    } else {
+        None
+    }
 }
 
 /// Decoupled native subagent spawner closure injected by `tree::execute` so
@@ -360,7 +383,7 @@ impl EngineHarnessCallbacks {
             // `command = None` so static read-only command matchers cannot auto-approve it.
             let structured_cmd = req.command.clone().filter(|c| !c.trim().is_empty());
             let shell_args = json!({
-                "harness": req.harness.as_str(),
+                "harness": req.harness,
                 "title": req.title,
                 "command": structured_cmd,
                 "paths": req.paths,
@@ -842,7 +865,8 @@ impl EngineHarnessCallbacks {
                     (cwd, rem)
                 };
                 let task_call_id = format!("ext-agent-{}", Uuid::new_v4());
-                if let Some(kind) = requested_harness_kind(&arguments) {
+                let store_snap = self.config.lock().unwrap().clone();
+                if let Some(harness_name) = requested_harness_name(&store_snap, &arguments) {
                     start_external_harness_detached(
                         Arc::clone(&self.control),
                         Arc::clone(&self.config),
@@ -852,7 +876,7 @@ impl EngineHarnessCallbacks {
                         caller_agent_id.to_owned(),
                         caller_cwd,
                         caller_remaining,
-                        kind,
+                        harness_name,
                         arguments,
                         task_call_id,
                         cancel.clone(),
@@ -945,7 +969,7 @@ impl EngineHarnessCallbacks {
         package: &str,
         cancel: &CancellationToken,
     ) -> std::result::Result<bool, String> {
-        let reason = format!("Fall back to running `npx -y {package}` for Claude harness?");
+        let reason = format!("Fall back to running pinned package `{package}` via `npx`?");
         self.ask_explicit_approval(
             agent_id,
             "harness_npx_fallback",
@@ -1038,6 +1062,54 @@ impl EngineHarnessCallbacks {
                         },
                     );
                 }
+            }
+            ExternalHarnessEvent::Usage {
+                input_tokens,
+                output_tokens,
+                context_used,
+                context_window,
+                cost_usd,
+            } => {
+                let (session_id, provider, model) = {
+                    let j = self.control.journal.lock().unwrap();
+                    let sid = j.header.id.clone();
+                    let agent = j.agents.get(agent_id);
+                    let prov = agent
+                        .map(|a| a.agent.clone())
+                        .unwrap_or_else(|| "harness".into());
+                    let mdl = agent
+                        .and_then(|a| a.model.clone())
+                        .unwrap_or_else(|| format!("harness/{prov}"));
+                    (sid, prov, mdl)
+                };
+                self.control.emit_for(
+                    agent_id,
+                    EngineEvent::Usage {
+                        usage: crate::schema::UsageRecord {
+                            call_id: format!("ext-usage-{}", Uuid::new_v4()),
+                            session_id,
+                            agent_id: agent_id.to_owned(),
+                            provider,
+                            endpoint: "harness".into(),
+                            attempt: 1,
+                            input_estimate: None,
+                            model,
+                            kind: "agent".into(),
+                            tokens: crate::schema::Tokens {
+                                input_tokens: Some(input_tokens),
+                                output_tokens: Some(output_tokens),
+                                cache_read_tokens: None,
+                                cache_write_tokens: None,
+                                reasoning_tokens: None,
+                            },
+                            cost_usd,
+                            partial: false,
+                            context_used,
+                            context_window,
+                            quota: None,
+                        },
+                    },
+                );
             }
             ExternalHarnessEvent::Notice { message } => {
                 let _ = self.control.commit(
@@ -1214,7 +1286,7 @@ impl ExternalHarnessCallbacks for EngineHarnessCallbacks {
 /// Entry point from `tree::execute` when a `task` tool call targets an external harness.
 pub(crate) async fn start_external_harness(
     state: &State,
-    kind: HarnessKind,
+    harness_name: &str,
     args: &Value,
     task_call_id: &str,
     cancel: &CancellationToken,
@@ -1251,7 +1323,7 @@ pub(crate) async fn start_external_harness(
         state.agent_id.clone(),
         cwd,
         state.current_remaining_depth(),
-        kind,
+        harness_name.to_owned(),
         args,
         task_call_id,
         cancel,
@@ -1271,7 +1343,7 @@ fn start_external_harness_detached(
     parent_id: String,
     parent_cwd: PathBuf,
     parent_remaining: Option<usize>,
-    kind: HarnessKind,
+    harness_name: String,
     args: Value,
     task_call_id: String,
     cancel: CancellationToken,
@@ -1302,48 +1374,13 @@ fn start_external_harness_detached(
             parent_id,
             cwd,
             parent_remaining,
-            kind,
+            harness_name,
             &args,
             &task_call_id,
             &cancel,
         )
         .await
     })
-}
-
-struct ExternalReservationGuard {
-    control: Arc<Control>,
-    id: String,
-    run: Arc<AgentRun>,
-    entry: Option<Arc<ExternalHarnessEntry>>,
-    armed: bool,
-}
-
-impl Drop for ExternalReservationGuard {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let mut had_queue_items = false;
-        if let Some(entry) = self.entry.take() {
-            let drained = entry.force_deactivate();
-            had_queue_items = drained.iter().any(|m| m.source_queue_item_id.is_some());
-        }
-        let st = if self.run.cancel.is_cancelled() {
-            "killed"
-        } else {
-            "failed"
-        };
-        let _ = self.control.agent_status(&self.id, st);
-        *self.run.result.lock().unwrap() =
-            Some(Err(EngineError::bad("external harness launch aborted")));
-        self.run.done.notify_waiters();
-        self.control.changed.notify_waiters();
-        if had_queue_items {
-            self.control
-                .fallback_pending_user_queue_deliveries(&self.id);
-        }
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1357,7 +1394,7 @@ async fn start_external_harness_core(
     parent_id: String,
     cwd: PathBuf,
     parent_remaining: Option<usize>,
-    kind: HarnessKind,
+    harness_name: String,
     args: &Value,
     task_call_id: &str,
     cancel: &CancellationToken,
@@ -1394,10 +1431,15 @@ async fn start_external_harness_core(
         )));
     }
     let store_snapshot = config.lock().unwrap().clone();
-    if !store_snapshot.config().is_harness_enabled(kind) {
+    let normalized_harness = harness_name.trim().to_ascii_lowercase();
+    let resolved_cfg = control
+        .resolve_effective_harness(&normalized_harness)
+        .ok_or_else(|| {
+            EngineError::bad(format!("unknown external harness '{normalized_harness}'"))
+        })?;
+    if !resolved_cfg.is_enabled() {
         return Err(EngineError::bad(format!(
-            "external harness '{}' is disabled in configuration",
-            kind
+            "external harness '{normalized_harness}' is disabled"
         )));
     }
     let host = control.harness_host().ok_or_else(|| {
@@ -1408,34 +1450,39 @@ async fn start_external_harness_core(
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| EngineError::bad("prompt required"))?
         .to_owned();
+    let mut requested_model = args["model"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.strip_prefix(&format!("{normalized_harness}/"))
+                .unwrap_or(s)
+                .to_owned()
+        });
     let title = args["title"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(80).collect::<String>())
         .unwrap_or_else(|| {
-            let first = prompt.lines().next().unwrap_or(kind.as_str()).trim();
+            let first = prompt.lines().next().unwrap_or(&normalized_harness).trim();
             first.chars().take(80).collect()
         });
     let background = args["background"] == true;
     let child_remaining = parent_remaining.map(|d| d.saturating_sub(1));
 
-    let id = format!("{}-{}", kind.as_str(), Uuid::new_v4());
-    let agent = AgentRecord {
-        agent_id: id.clone(),
-        parent_id: Some(parent_id.clone()),
-        agent: kind.as_str().to_owned(),
-        model: Some(format!("harness/{}", kind.as_str())),
-        status: "running".into(),
-        created_at: sessions::now(),
-        stable_prompt: String::new(),
-    };
-    let (child_depth, max_depth, execution, run) = {
+    let id = format!("{normalized_harness}-{}", Uuid::new_v4());
+    let (child_depth, max_depth, agent, execution, run) = {
         let mut j = control.journal.lock().unwrap();
         if j.settings.exclusive.is_some() {
             return Err(EngineError::bad(
                 "external harnesses cannot be launched in exclusive mode",
             ));
+        }
+        if j.settings.disabled_providers.contains(&normalized_harness) {
+            return Err(EngineError::bad(format!(
+                "external harness '{normalized_harness}' is disabled in session model toggles"
+            )));
         }
         super::launch::check_capacity(&j, &parent_id, &store_snapshot)?;
         let mut policy = j
@@ -1449,6 +1496,90 @@ async fn start_external_harness_core(
             layer.validate()?;
             policy.push(layer);
         }
+        if !policy.is_empty() {
+            if let Some(ref m) = requested_model {
+                let candidate = format!("{normalized_harness}/{m}");
+                if !crate::subtree::permits(&policy, &candidate) {
+                    return Err(EngineError::bad(format!(
+                        "model '{candidate}' is not permitted by this agent's model policy"
+                    )));
+                }
+            } else {
+                let default_raw = control
+                    .harness_probes
+                    .lock()
+                    .unwrap()
+                    .default_model(&normalized_harness);
+                match default_raw {
+                    Some(m) => {
+                        let candidate = format!("{normalized_harness}/{m}");
+                        if !crate::subtree::permits(&policy, &candidate) {
+                            return Err(EngineError::bad(format!(
+                                "default model '{candidate}' for harness '{normalized_harness}' is not permitted by this agent's model policy; pass an explicit permitted model"
+                            )));
+                        }
+                        // Pin the policy-verified model explicitly at launch so the
+                        // harness cannot run a different live default model.
+                        requested_model = Some(m);
+                    }
+                    None => {
+                        return Err(EngineError::bad(format!(
+                            "this agent's model policy restricts allowed models; pass an explicit permitted model for harness '{normalized_harness}'"
+                        )));
+                    }
+                }
+            }
+        }
+        let harness_prefix = format!("{normalized_harness}/");
+        let has_disabled_harness_model = j
+            .settings
+            .disabled_models
+            .iter()
+            .any(|m| m.starts_with(&harness_prefix));
+        if requested_model.is_none() && has_disabled_harness_model {
+            let default_raw = control
+                .harness_probes
+                .lock()
+                .unwrap()
+                .default_model(&normalized_harness);
+            match default_raw {
+                Some(m) => {
+                    let full_id = format!("{normalized_harness}/{m}");
+                    if j.settings.disabled_models.contains(&full_id) {
+                        return Err(EngineError::bad(format!(
+                            "default model '{full_id}' is disabled in session model toggles; pass an explicit enabled model"
+                        )));
+                    }
+                    requested_model = Some(m);
+                }
+                None => {
+                    return Err(EngineError::bad(format!(
+                        "session model toggles disable models for harness '{normalized_harness}'; pass an explicit enabled model"
+                    )));
+                }
+            }
+        }
+        if let Some(ref m) = requested_model {
+            let full_id = format!("{normalized_harness}/{m}");
+            if j.settings.disabled_models.contains(&full_id) {
+                return Err(EngineError::bad(format!(
+                    "model '{full_id}' is disabled in session model toggles"
+                )));
+            }
+        }
+        let model_label = match &requested_model {
+            Some(m) => format!("{normalized_harness}/{m}"),
+            None => format!("harness/{normalized_harness}"),
+        };
+        let agent = AgentRecord {
+            agent_id: id.clone(),
+            parent_id: Some(parent_id.clone()),
+            agent: normalized_harness.clone(),
+            model: Some(model_label),
+            status: "running".into(),
+            created_at: sessions::now(),
+            stable_prompt: String::new(),
+        };
         let inherited_budget =
             crate::subtree::remaining(&j, &parent_id).map(|n| n.saturating_sub(1));
         let max_descendants = match args.get("maxDescendants") {
@@ -1520,7 +1651,7 @@ async fn start_external_harness_core(
         control.emit(EngineEvent::Committed { envelope: env1 });
         control.emit(EngineEvent::Committed { envelope: env2 });
         control.emit(EngineEvent::Committed { envelope: env3 });
-        (depth, max_d, execution, run)
+        (depth, max_d, agent, execution, run)
     };
     let run_cancel = run.cancel.clone();
     let mut reservation = ExternalReservationGuard {
@@ -1548,13 +1679,18 @@ async fn start_external_harness_core(
     );
     let shared_servers: Vec<String> = callbacks.shared_mcp_servers().into_iter().collect();
     let launch_params = ExternalHarnessLaunchParams {
-        kind,
+        harness: normalized_harness.clone(),
+        resolved_config: resolved_cfg,
+        model: requested_model,
         session_id: control.harness_session_key(),
         agent_id: id.clone(),
         cwd,
         depth: child_depth,
         max_depth,
         allow_user_queue: control.user_terminals_enabled(),
+        allow_agents: true,
+        allow_client_fs: true,
+        enabled_harnesses: control.enabled_harness_names(),
         config: store_snapshot,
         shared_mcp_servers: shared_servers,
     };
@@ -1603,315 +1739,67 @@ async fn start_external_harness_core(
         }
     };
 
+    // Re-check enablement and cancellation after async startup (e.g., adapter
+    // download confirmation or handshake) so a concurrent mid-session disable
+    // never slips a newly spawned child past the gate.
+    if run_cancel.is_cancelled() || !control.is_harness_enabled(&normalized_harness) {
+        handle.shutdown().await;
+        return Err(EngineError::bad(format!(
+            "external harness '{normalized_harness}' was disabled or cancelled during startup"
+        )));
+    }
+
+    let entry = control.external_harnesses.register_active(
+        id.clone(),
+        Arc::clone(&handle),
+        not_gated_dedup,
+    );
+    reservation.entry = Some(Arc::clone(&entry));
+
+    // Final post-registration check closes any narrow race between `is_harness_enabled`
+    // and `register_active` so `mark_draining` cannot miss this entry.
+    if run_cancel.is_cancelled()
+        || entry.is_draining()
+        || !control.is_harness_enabled(&normalized_harness)
+    {
+        let _ = entry.close();
+        if let Some(dead) = control.external_harnesses.take(&id) {
+            dead.shutdown().await;
+        }
+        return Err(EngineError::bad(format!(
+            "external harness '{normalized_harness}' was disabled or cancelled during startup"
+        )));
+    }
+
     let job_id = if background {
         match control.start_job(
             &parent_id,
             "task",
-            format!("{} ({})", kind.as_str(), execution.title),
+            format!("{normalized_harness} ({})", execution.title),
             Some(id.clone()),
             run_cancel.clone(),
             run.barrier.clone(),
         ) {
             Ok(job) => Some(job.id.clone()),
             Err(err) => {
-                handle.shutdown().await;
+                let _ = entry.close();
+                if let Some(dead) = control.external_harnesses.take(&id) {
+                    dead.shutdown().await;
+                }
                 return Err(err);
             }
         }
     } else {
         None
     };
-
-    let entry =
-        control
-            .external_harnesses
-            .register(id.clone(), Arc::clone(&handle), not_gated_dedup);
-    let _ = entry.try_begin_turn();
-    reservation.entry = Some(Arc::clone(&entry));
 
     reservation.armed = false;
     spawn_and_await_external_turn(
         control,
         id,
         parent_id,
-        Some(kind),
+        Some(normalized_harness),
         parent_tools,
-        run,
-        entry,
-        prompt,
-        job_id,
-        background,
-        cancel,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn spawn_and_await_external_turn(
-    control: Arc<Control>,
-    id: String,
-    parent_id: String,
-    kind: Option<HarnessKind>,
-    parent_tools: Option<&crate::tools::ToolBox>,
-    run: Arc<AgentRun>,
-    entry: Arc<ExternalHarnessEntry>,
-    prompt: String,
-    job_id: Option<String>,
-    background: bool,
-    cancel: &CancellationToken,
-) -> Result<String, EngineError> {
-    let finished = CancellationToken::new();
-    if let Some(tools) = parent_tools {
-        if !background {
-            tools.launched_child(&id);
-        }
-        tools.launched_run(finished.clone());
-    }
-
-    let initial = QueuedHarnessMessage {
-        text: prompt,
-        source_queue_item_id: None,
-    };
-    let task_handle = tokio::spawn(Arc::clone(&control).run_external_turn_task(
-        id.clone(),
-        parent_id.clone(),
-        Arc::clone(&run),
-        entry,
-        initial,
-        job_id.clone(),
-        finished,
-    ));
-    *run.task.lock().await = Some(task_handle);
-    run.done.notify_waiters();
-
-    if background {
-        let mut resp = json!({
-            "agentId": id,
-            "id": crate::ids::short(&id),
-            "jobId": job_id,
-            "status": "running",
-        });
-        if let Some(k) = kind {
-            resp["harness"] = json!(k.as_str());
-        }
-        return Ok(resp.to_string());
-    }
-
-    if let Some(tools) = parent_tools {
-        tools.wait_child(true);
-        if !tools.in_background() {
-            control.settle_wait_status(&parent_id)?;
-        }
-        let result = run
-            .wait_foreground(&control, &id, cancel, || tools.yield_to_question())
-            .await;
-        tools.wait_child(false);
-        if !tools.in_background() {
-            control.settle_wait_status(&parent_id)?;
-        }
-        return result.map(|v| v.to_string());
-    }
-
-    let result = run.wait(cancel).await?;
-    Ok(result.to_string())
-}
-
-async fn continue_external_harness(
-    state: &State,
-    target_id: &str,
-    args: &Value,
-    task_call_id: &str,
-    cancel: &CancellationToken,
-) -> Result<String, EngineError> {
-    if args.get("models").is_some() || args.get("maxDescendants").is_some() {
-        return Err(EngineError::bad(
-            "continuations retain their subtree policy and budget; set them on the original launch",
-        ));
-    }
-    let prompt = args["prompt"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| EngineError::bad("prompt required"))?
-        .to_owned();
-    let background = args["background"] == true;
-
-    let mut rollback_agent_id: Option<String> = None;
-    let cont_res: Result<
-        (
-            String,
-            Arc<ExternalHarnessEntry>,
-            Arc<AgentRun>,
-            AgentExecution,
-        ),
-        EngineError,
-    > = (|| {
-        let mut j = state.control.journal.lock().unwrap();
-        if j.settings.exclusive.is_some() {
-            return Err(EngineError::bad(
-                "external harnesses cannot be continued in exclusive mode",
-            ));
-        }
-        let resolved = j.resolve_agent_id(target_id)?;
-        let mut agent = j
-            .agents
-            .get(&resolved)
-            .cloned()
-            .ok_or_else(|| EngineError::bad("child not found"))?;
-        if agent.parent_id.as_deref() != Some(&state.agent_id) {
-            return Err(EngineError::bad(
-                "only the creating parent may continue a child",
-            ));
-        }
-        if !matches!(agent.status.as_str(), "done" | "failed") {
-            return Err(EngineError::bad(
-                "only done or failed children can continue; use message to steer a running child; killed children cannot continue",
-            ));
-        }
-        if j.finalizing.contains(&resolved) {
-            return Err(EngineError::bad(
-                "this child is finalizing; continuations are disabled",
-            ));
-        }
-        if !state.control.runtime.result_published(&resolved) {
-            return Err(EngineError::unavailable(
-                "child is still finishing; retry at the next boundary",
-            ));
-        }
-        super::launch::check_capacity(&j, &state.agent_id, &state.store)?;
-        let entry = state
-            .control
-            .external_harnesses
-            .get_entry(&resolved)
-            .ok_or_else(|| {
-                EngineError::bad(format!(
-                    "external harness child {resolved} is no longer running; start a new task"
-                ))
-            })?;
-        let mut execution = j
-            .executions
-            .get(&resolved)
-            .cloned()
-            .ok_or_else(|| EngineError::bad("child execution metadata unavailable"))?;
-        execution.launch_id = Uuid::new_v4().to_string();
-        execution.spawning_context = j.contexts.get(&state.agent_id).copied();
-        execution.task = prompt.clone();
-        execution.background = background;
-        let scope =
-            crate::scopes::task_scope(&j, &state.agent_id, &resolved, &execution.cwd, args)?;
-        // Claim turn ownership ONLY after all fallible preconditions succeed.
-        if !entry.try_begin_turn() {
-            return Err(EngineError::unavailable(
-                "child is still finishing; retry at the next boundary",
-            ));
-        }
-        let prev_agent = agent.clone();
-        agent.status = "running".into();
-        let journal_res: Result<(EventEnvelope, EventEnvelope, EventEnvelope), EngineError> =
-            (|| {
-                j.update_agent(agent.clone())?;
-                let env1 = j.append(
-                    &resolved,
-                    HistoryEvent::AgentStarted {
-                        agent: agent.clone(),
-                        execution: execution.clone(),
-                        task_call_id: Some(task_call_id.to_owned()),
-                    },
-                )?;
-                let env2 = j.append(&resolved, HistoryEvent::AgentScope { scope })?;
-                let env3 = j.append(
-                    &resolved,
-                    HistoryEvent::User {
-                        text: prompt.clone(),
-                        attachments: vec![],
-                    },
-                )?;
-                Ok((env1, env2, env3))
-            })();
-        let (env1, env2, env3) = match journal_res {
-            Ok(envs) => envs,
-            Err(err) => {
-                // Revert cleanly while `j` is still held — NEVER drop
-                // `ExternalReservationGuard` while holding `journal`.
-                let _ = j.update_agent(prev_agent);
-                let drained = entry.force_deactivate();
-                if drained.iter().any(|m| m.source_queue_item_id.is_some()) {
-                    rollback_agent_id = Some(resolved.clone());
-                }
-                return Err(err);
-            }
-        };
-        let run = AgentRun::new(state.agent_id.clone(), &CancellationToken::new());
-        state
-            .control
-            .runtime
-            .agents
-            .lock()
-            .unwrap()
-            .insert(resolved.clone(), Arc::clone(&run));
-        drop(j);
-        state
-            .control
-            .emit(EngineEvent::Committed { envelope: env1 });
-        state
-            .control
-            .emit(EngineEvent::Committed { envelope: env2 });
-        state
-            .control
-            .emit(EngineEvent::Committed { envelope: env3 });
-        state.control.emit(EngineEvent::AgentStarted {
-            agent,
-            execution: execution.clone(),
-            breadcrumb: state.control.breadcrumb(&resolved),
-            task_call_id: Some(task_call_id.to_owned()),
-        });
-        state.control.emit(EngineEvent::AgentStatus {
-            agent_id: resolved.clone(),
-            status: "running".into(),
-            question_id: None,
-            breadcrumb: state.control.breadcrumb(&resolved),
-        });
-        state.control.changed.notify_waiters();
-        Ok((resolved, entry, run, execution))
-    })();
-    let (resolved, entry, run, execution) = match cont_res {
-        Ok(v) => v,
-        Err(err) => {
-            if let Some(rid) = rollback_agent_id {
-                state.control.fallback_pending_user_queue_deliveries(&rid);
-            }
-            return Err(err);
-        }
-    };
-    // Armed strictly AFTER `journal` lock is released so drop rollback can never deadlock.
-    let mut reservation = ExternalReservationGuard {
-        control: Arc::clone(&state.control),
-        id: resolved.clone(),
-        run: Arc::clone(&run),
-        entry: Some(Arc::clone(&entry)),
-        armed: true,
-    };
-
-    let job_id = if background {
-        let job = state.control.start_job(
-            &state.agent_id,
-            "task",
-            format!("continue ({})", execution.title),
-            Some(resolved.clone()),
-            run.cancel.clone(),
-            run.barrier.clone(),
-        )?;
-        Some(job.id.clone())
-    } else {
-        None
-    };
-
-    reservation.armed = false;
-    spawn_and_await_external_turn(
-        Arc::clone(&state.control),
-        resolved,
-        state.agent_id.clone(),
-        None,
-        Some(&state.tools),
         run,
         entry,
         prompt,

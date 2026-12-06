@@ -30,7 +30,33 @@ fn every_config_key_has_an_entry_in_the_config_skill() {
     config
         .lsp
         .insert("<name>".into(), LspServerOverride::default());
-    config.set_harness_override("<name>", HarnessOverride::default());
+    config.harnesses_config_mut().set_globally_enabled(true);
+    let mut sample_harness = HarnessOverride {
+        enabled: Some(true),
+        path: Some("/usr/local/bin/example".into()),
+        adapter_path: Some("/usr/local/bin/adapter".into()),
+        auto_download_adapter: Some(true),
+        npx_fallback: Some(true),
+        startup_timeout_secs: Some(60),
+        protocol: Some("acp".into()),
+        command: Some("/usr/local/bin/custom-acp".into()),
+        args: Some(vec!["--acp".into()]),
+        write_text_file: Some(false),
+        models: vec!["model-1".into()],
+        mid_turn_steer: Some(false),
+        ask_permission_option: Some("allow_once".into()),
+        registry: Some(code_config::HarnessRegistryMeta {
+            id: "example".into(),
+            version: "1.0.0".into(),
+            distribution: "binary".into(),
+            sha256: Some("a".repeat(64)),
+            package: Some("@example/acp@1.0.0".into()),
+            url: Some("https://example.invalid/archive.tar.gz".into()),
+        }),
+        ..HarnessOverride::default()
+    };
+    sample_harness.env.insert("<VAR>".into(), "${VAR}".into());
+    config.set_harness_override("<name>", sample_harness);
     let mut expected = BTreeSet::new();
     keys(&serde_json::to_value(&config).unwrap(), "", &mut expected);
 

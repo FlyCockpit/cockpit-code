@@ -18,6 +18,9 @@ mod guidance;
 pub mod guidance_library;
 pub mod guidance_selector;
 pub mod harness_api;
+pub use tree::harness_probe::{
+    HarnessStatusView, persist_harness_to_config_json as tree_persist_harness,
+};
 mod helper_model;
 mod hex;
 mod http_client;
@@ -223,6 +226,7 @@ pub(crate) struct Control {
     harness_host: Mutex<Option<Arc<dyn harness_api::ExternalHarnessHost>>>,
     harness_instance_id: String,
     pub(crate) external_harnesses: harness_api::ExternalHarnessRegistry,
+    pub(crate) harness_probes: Mutex<tree::harness_probe::HarnessProbeState>,
 }
 /// Why an approval ends when the session switches to unattended.
 pub(crate) const UNATTENDED_DENIED: &str = "the session became unattended before the user answered";
@@ -759,6 +763,35 @@ impl Control {
     fn setting(&self, key: &str, value: serde_json::Value) -> Result<(), EngineError> {
         self.settings_batch(vec![(key.into(), value)])
     }
+    /// Atomically compute and commit a single setting update under the journal lock.
+    pub(crate) fn update_setting(
+        &self,
+        key: &str,
+        update: impl FnOnce(&sessions::SessionSettings) -> serde_json::Value,
+    ) -> Result<(), EngineError> {
+        let before = self.config.lock().unwrap().clone();
+        let result = {
+            let mut j = self.journal.lock().unwrap();
+            let value = update(&j.settings);
+            j.change_settings(vec![(key.into(), value)], |settings, k| {
+                setting_notices::known(settings, &before, k)
+            })
+        };
+        match result {
+            Ok(envelopes) => {
+                *self.exclusive_policy.lock().unwrap() =
+                    self.journal.lock().unwrap().settings.exclusive.clone();
+                for envelope in envelopes {
+                    self.emit(EngineEvent::Committed { envelope });
+                }
+                Ok(())
+            }
+            Err(e) => {
+                self.claimed(&e);
+                Err(e)
+            }
+        }
+    }
     fn settings_batch(&self, changes: Vec<(String, serde_json::Value)>) -> Result<(), EngineError> {
         let store = self.config.lock().unwrap().clone();
         self.settings_since(&store, changes)
@@ -1066,6 +1099,7 @@ impl Session {
             harness_host: Mutex::default(),
             harness_instance_id: Uuid::new_v4().to_string(),
             external_harnesses: harness_api::ExternalHarnessRegistry::default(),
+            harness_probes: Mutex::default(),
         });
         control.watch_reviewer_guidance(&cwd)?;
         control.restore_guidance_requests()?;
@@ -1167,6 +1201,8 @@ impl Session {
     /// Attach an external harness runtime (`code-harness`) to this session.
     pub fn set_harness_host(&self, host: Arc<dyn harness_api::ExternalHarnessHost>) {
         *self.control.harness_host.lock().unwrap() = Some(host);
+        self.control.ensure_harness_cache_loaded();
+        self.control.start_harness_probe(false);
     }
     pub fn id(&self) -> String {
         self.control.journal.lock().unwrap().header.id.clone()
@@ -1747,6 +1783,12 @@ impl Session {
         let is_send = matches!(&action, Action::Send(prompt, attachments) if !prompt.trim().is_empty() || !attachments.is_empty())
             || matches!(&action, Action::Queued);
         tokio::spawn(async move {
+            if is_send {
+                answer_waker
+                    .control
+                    .await_initial_harness_probe_if_needed(&cancel)
+                    .await;
+            }
             let result = {
                 let mut state = state.lock().await;
                 state.active_model = None;
@@ -2302,16 +2344,13 @@ impl State {
         }
         let overrides = self.tool_overrides();
         let mut definitions = tool_names::apply(definitions, &overrides).unwrap_or_default();
-        self.control
-            .shells()
-            .describe(&mut definitions, &tool_names::names(&overrides));
+        let names = tool_names::names(&overrides);
+        self.control.shells().describe(&mut definitions, &names);
         user_terminal::describe(&mut definitions);
+        self.control
+            .describe_harnesses_in_tools(&mut definitions, &names);
         if self.control.flat_mode() {
-            crate::flat::filter_tools(
-                &mut definitions,
-                self.agent_id != "root",
-                &tool_names::names(&overrides),
-            );
+            crate::flat::filter_tools(&mut definitions, self.agent_id != "root", &names);
         }
         definitions
     }
@@ -2388,7 +2427,8 @@ impl State {
         }
     }
     fn definitions(&self) -> Vec<tools::ToolDefinition> {
-        self.context_state
+        let mut defs = self
+            .context_state
             .frozen
             .as_ref()
             .and_then(|c| {
@@ -2400,7 +2440,10 @@ impl State {
                     .as_ref()
                     .map(|p| p.request.offered_tools.clone())
             })
-            .unwrap_or_else(|| self.native_definitions(&self.available_definitions()))
+            .unwrap_or_else(|| self.native_definitions(&self.available_definitions()));
+        self.control
+            .describe_harnesses_in_tools(&mut defs, &self.tool_names());
+        defs
     }
     fn current_remaining_depth(&self) -> Option<usize> {
         if self.control.flat_mode() {

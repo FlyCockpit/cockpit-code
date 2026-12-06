@@ -151,6 +151,14 @@ fn parse_fork(s: &str) -> Result<(String, Option<(u32, usize)>), String> {
 }
 
 /// Owns the engine session plus a config view for the model catalog.
+pub type HarnessResolveResult = Result<
+    (
+        code_engine::harness_api::ExternalRegistryPreview,
+        Option<String>,
+    ),
+    String,
+>;
+
 pub struct Engine {
     directories: Directories,
     store: ConfigStore,
@@ -167,6 +175,8 @@ pub struct Engine {
     /// The old default this conversation stays on (`set_default_model`).
     kept_model: Option<String>,
     model_selection: Option<std_mpsc::Receiver<Result<String, String>>>,
+    harness_resolve: Option<std_mpsc::Receiver<HarnessResolveResult>>,
+    harness_install: Option<std_mpsc::Receiver<Result<String, String>>>,
     /// Opting a switched-to session into private terminals failed.
     pub terminal_issue: Option<String>,
     harness_host: Option<std::sync::Arc<dyn code_engine::harness_api::ExternalHarnessHost>>,
@@ -272,6 +282,8 @@ impl Engine {
                 #[cfg(test)]
                 after_enqueue: None,
                 model_selection: None,
+                harness_resolve: None,
+                harness_install: None,
                 harness_host: launch.harness_host,
                 terminal_issue: terminal_issue
                     .map(|e| format!("private terminals unavailable: {}", e.message)),
@@ -583,9 +595,11 @@ impl Engine {
         self.directories.cache.join("attachments")
     }
 
-    /// Providers being discovered now.
+    /// Providers and external harnesses being discovered/probed now.
     pub fn discovering(&self) -> BTreeSet<String> {
-        self.session.discovering()
+        let mut set = self.session.discovering();
+        set.extend(self.session.harnesses_probing());
+        set
     }
 
     /// Ask the engine's usage cache to re-run every provider's usage
@@ -611,7 +625,111 @@ impl Engine {
 
     pub fn catalog(&self) -> Catalog {
         let exclusive = self.session.exclusive().map(|ex| ex.model);
-        catalog::build(&self.store, exclusive.as_deref(), &self.directories.config)
+        let harnesses = if self.harness_host.is_some() {
+            self.session.harness_statuses()
+        } else {
+            Vec::new()
+        };
+        catalog::build_with_harnesses(
+            &self.store,
+            exclusive.as_deref(),
+            &self.directories.config,
+            &harnesses,
+        )
+    }
+
+    pub fn harnesses_enabled(&self) -> bool {
+        self.session.harnesses_enabled()
+    }
+
+    pub fn harness_statuses(&self) -> Vec<code_engine::HarnessStatusView> {
+        self.session.harness_statuses()
+    }
+
+    pub fn harnesses_probing(&self) -> BTreeSet<String> {
+        self.session.harnesses_probing()
+    }
+
+    pub fn set_harnesses_enabled(&mut self, enabled: bool) -> Result<(), String> {
+        self.session.set_harnesses_enabled(enabled).map_err(err)
+    }
+
+    pub fn set_harness_enabled(&mut self, name: &str, enabled: bool) -> Result<(), String> {
+        self.session.set_harness_enabled(name, enabled).map_err(err)
+    }
+
+    pub fn refresh_harness_probes(&self, force: bool) {
+        self.session.refresh_harness_probes(force);
+    }
+
+    pub fn start_harness_registry_resolve(
+        &mut self,
+        agent_id: String,
+        alias: Option<String>,
+    ) -> Result<(), String> {
+        if self.harness_resolve.is_some() || self.harness_install.is_some() {
+            return Err("an ACP registry operation is already running".into());
+        }
+        let session = self.session.clone();
+        let (tx, rx) = std_mpsc::channel();
+        tokio::spawn(async move {
+            let res = session
+                .resolve_registry_harness(&agent_id)
+                .await
+                .map(|preview| (preview, alias))
+                .map_err(err);
+            let _ = tx.send(res);
+        });
+        self.harness_resolve = Some(rx);
+        Ok(())
+    }
+
+    pub fn poll_harness_registry_resolve(&mut self) -> Option<HarnessResolveResult> {
+        let rx = self.harness_resolve.as_ref()?;
+        let res = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std_mpsc::TryRecvError::Empty) => return None,
+            Err(std_mpsc::TryRecvError::Disconnected) => {
+                Err("ACP registry lookup cancelled".into())
+            }
+        };
+        self.harness_resolve = None;
+        Some(res)
+    }
+
+    pub fn start_harness_registry_install(
+        &mut self,
+        alias: Option<String>,
+        preview: code_engine::harness_api::ExternalRegistryPreview,
+    ) -> Result<(), String> {
+        if self.harness_install.is_some() {
+            return Err("an ACP registry installation is already running".into());
+        }
+        let session = self.session.clone();
+        let (tx, rx) = std_mpsc::channel();
+        tokio::spawn(async move {
+            let res = session
+                .install_registry_harness(alias.as_deref(), &preview)
+                .await
+                .map_err(err);
+            let _ = tx.send(res);
+        });
+        self.harness_install = Some(rx);
+        Ok(())
+    }
+
+    pub fn poll_harness_registry_install(&mut self) -> Option<Result<String, String>> {
+        let rx = self.harness_install.as_ref()?;
+        let res = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std_mpsc::TryRecvError::Empty) => return None,
+            Err(std_mpsc::TryRecvError::Disconnected) => {
+                Err("ACP registry installation cancelled".into())
+            }
+        };
+        self.harness_install = None;
+        self.store = self.session.configuration();
+        Some(res)
     }
 
     /// Write `defaultModel` to config.json and re-read it. A conversation
@@ -1559,36 +1677,14 @@ fn queue_effect(agent: &str, status: Option<&str>, class: QueueClass) -> &'stati
 }
 
 #[cfg(test)]
-pub(crate) mod test_support {
-    use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    pub(crate) fn engine_event(event: EngineEvent) -> Option<UiEvent> {
-        translate(event)
-    }
-
-    pub(crate) struct TestDir(pub PathBuf);
-
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    /// A new session on `directories`, opened like `Engine::start` does.
-    pub(crate) fn at(directories: Directories, cwd: PathBuf) -> (Engine, EventRx) {
-        let path = directories.config.join("config.json");
-        let mut config: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        if config["skills"].get("suggest").is_none() {
-            config["skills"]["suggest"] = serde_json::json!(false);
-            std::fs::write(&path, config.to_string()).unwrap();
-        }
-        let store = ConfigStore::load(directories.clone()).unwrap();
-        let session =
-            Session::create(store.clone(), cwd.clone(), SessionOptions::default()).unwrap();
-        let rx = subscribe(&session, cwd.clone());
-        let mut engine = Engine {
+impl Engine {
+    pub(super) fn for_test(
+        directories: Directories,
+        store: ConfigStore,
+        session: Session,
+        cwd: PathBuf,
+    ) -> Self {
+        Self {
             directories,
             store,
             session,
@@ -1598,398 +1694,17 @@ pub(crate) mod test_support {
             deferred_model: None,
             kept_model: None,
             model_selection: None,
+            harness_resolve: None,
+            harness_install: None,
             harness_host: None,
             terminal_issue: None,
             after_enqueue: None,
-        };
-        engine.discovery_updated();
-        (engine, rx)
-    }
-
-    /// A resumed session with a large completed journal and a small current one.
-    pub(crate) async fn paged_session(items: usize) -> (TestDir, Engine, EventRx) {
-        use std::io::Write;
-        let (dir, mut engine, _) = engine();
-        engine.rename("paged history").unwrap();
-        let id = engine.session_id();
-        engine.close().await;
-        let contexts = dir
-            .0
-            .join("data/sessions")
-            .join(&id)
-            .join("agents/root/contexts");
-        let mut sequence = 0;
-        let mut write_context = |number: u32, events: Vec<HistoryEvent>| {
-            let file = std::fs::File::create(contexts.join(format!("{number:04}.jsonl"))).unwrap();
-            let mut file = std::io::BufWriter::new(file);
-            for event in events {
-                sequence += 1;
-                let envelope = EventEnvelope {
-                    version: 1,
-                    id: format!("event-{sequence}"),
-                    session_id: id.clone(),
-                    agent_id: "root".into(),
-                    turn_id: None,
-                    attempt_id: None,
-                    sequence,
-                    ts: "2026-01-01T00:00:00Z".into(),
-                    words: None,
-                    event,
-                };
-                serde_json::to_writer(&mut file, &envelope).unwrap();
-                file.write_all(b"\n").unwrap();
-            }
-        };
-        let mut old: Vec<_> = (0..items)
-            .map(|i| HistoryEvent::User {
-                text: format!("history-{i:05}"),
-                attachments: vec![],
-            })
-            .collect();
-        old.push(HistoryEvent::Compaction {
-            summary: "saved summary".into(),
-        });
-        write_context(1, old);
-        let mut current = vec![HistoryEvent::Compaction {
-            summary: "saved summary".into(),
-        }];
-        current.extend((0..80).map(|i| HistoryEvent::User {
-            text: format!("current-{i:03}"),
-            attachments: vec![],
-        }));
-        write_context(2, current);
-        let directories = Directories {
-            config: dir.0.join("config"),
-            data: dir.0.join("data"),
-            cache: dir.0.join("cache"),
-        };
-        let (mut engine, _) = at(directories, dir.0.clone());
-        let rx = match engine.switch(Target::Resume(id)) {
-            Ok(rx) => rx,
-            Err(OpenError::Other(e)) => panic!("resume paged session: {e}"),
-            Err(OpenError::Locked(_)) => panic!("paged session is still locked"),
-        };
-        (dir, engine, rx)
-    }
-
-    pub(crate) fn engine() -> (TestDir, Engine, EventRx) {
-        engine_with(None)
-    }
-
-    /// An engine whose default model is a `sh` script over the messages file (`$1`).
-    pub(crate) fn engine_with(model: Option<&str>) -> (TestDir, Engine, EventRx) {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "code-tui-{}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT.fetch_add(1, Ordering::Relaxed),
-        ));
-        let directories = Directories {
-            config: path.join("config"),
-            data: path.join("data"),
-            cache: path.join("cache"),
-        };
-        std::fs::create_dir_all(&directories.config).unwrap();
-        std::fs::write(
-            directories.config.join("config.json"),
-            r#"{"skills":{"suggest":false}}"#,
-        )
-        .unwrap();
-        if let Some(script) = model {
-            let providers = directories.config.join("providers");
-            std::fs::create_dir_all(&providers).unwrap();
-            std::fs::write(
-                directories.config.join("config.json"),
-                r#"{"defaultModel":"p/m","permissions":{"mode":"yolo"},"skills":{"suggest":false}}"#,
-            )
-            .unwrap();
-            std::fs::write(
-                providers.join("p.json"),
-                serde_json::json!({"type":"command",
-                    "command":{"argv":["sh","-c",script,"sh","{messagesFile}"],"output":"jsonl"},
-                    "models":{"m":{"capabilities":{"output":["text"],"tools":true}}}})
-                .to_string(),
-            )
-            .unwrap();
         }
-        let (engine, _) = at(directories, path.clone());
-        let (_, rx) = mpsc::unbounded_channel();
-        (TestDir(path), engine, rx)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) mod test_support;
 
-    #[tokio::test]
-    async fn skill_suggestions_are_disabled_in_session_test_harnesses() {
-        for script in [None, Some("cat > /dev/null")] {
-            let (_dir, engine, _) = test_support::engine_with(script);
-            assert!(!engine.store.config().skills.suggest);
-        }
-    }
-
-    #[test]
-    fn queue_hints_describe_each_child_state() {
-        // Mutant: generic class hints promise delivery for a stopped or blocked child.
-        for class in [
-            QueueClass::NextTurn,
-            QueueClass::Steer,
-            QueueClass::Interrupt,
-        ] {
-            for status in ["done", "failed"] {
-                assert_eq!(
-                    queue_effect("child", Some(status), class),
-                    "starts its next turn"
-                );
-            }
-            assert_eq!(
-                queue_effect("child", Some("roadblocked"), class),
-                "sent when its parent continues it"
-            );
-            assert_eq!(
-                queue_effect("child", Some("killed"), class),
-                "not sent: it was stopped"
-            );
-        }
-        for status in ["running", "waiting", "compacting", "queued:context"] {
-            assert_eq!(
-                queue_effect("child", Some(status), QueueClass::NextTurn),
-                "sent when it finishes"
-            );
-        }
-        assert_eq!(
-            queue_effect("root", None, QueueClass::NextTurn),
-            "sent when the turn ends"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn permanent_mail_refusal_changes_the_queue_hint() {
-        // Mutant: the persistent queue hint ignores the engine's permanent refusal.
-        let (_dir, mut engine, _) = test_support::engine_with(Some(
-            r#"cat > /dev/null
-reason=end_turn
-if grep -q NESTED-CHILD "$1"; then
- echo '{"type":"text","delta":"child done"}'
-elif grep -q PARENT-TASK "$1" && ! grep -q tool_result "$1"; then
- reason=tool_use
- echo '{"type":"tool_call","id":"x","name":"task","arguments":{"agent":"explore","title":"child","prompt":"NESTED-CHILD"}}'
-elif grep -q ROOT-START "$1" && ! grep -q tool_result "$1"; then
- reason=tool_use
- echo '{"type":"tool_call","id":"c","name":"task","arguments":{"agent":"explore","title":"parent","prompt":"PARENT-TASK","maxDescendants":1}}'
-else echo '{"type":"text","delta":"done"}'; fi
- echo '{"type":"done","stopReason":"'"$reason"'"}'"#,
-        ));
-        engine.session.rename("refusal hints").unwrap();
-        let mut turn = engine.session.send("ROOT-START");
-        while turn.recv().await.is_some() {}
-        let id = engine
-            .agents()
-            .into_iter()
-            .find(|a| a.task == "NESTED-CHILD")
-            .unwrap()
-            .id;
-        engine
-            .queue_message(&id, "refused mail".into(), QueueClass::NextTurn)
-            .unwrap();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(20),
-            engine.session.wait_until_idle(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        for class in [
-            QueueClass::NextTurn,
-            QueueClass::Steer,
-            QueueClass::Interrupt,
-        ] {
-            let hint = engine.queue_effect(&id, class);
-            assert!(
-                hint.starts_with("not sent: ") && hint.contains("maxDescendants"),
-                "{hint}"
-            );
-            assert!(hint.contains("edit, delete or ask its parent"), "{hint}");
-        }
-        engine.close().await;
-    }
-
-    #[tokio::test]
-    async fn replay_leaves_finished_contexts_on_disk_and_reads_stable_pages() {
-        let (_dir, engine, _) = test_support::paged_session(205).await;
-        let replay = engine.replay();
-        assert_eq!(replay.older, [1]);
-        assert_eq!(replay.current.len(), 81);
-        let last = engine
-            .load_page("root", 1, None)
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
-        assert_eq!((last.part, last.of, last.items.len()), (2, 3, 5));
-        assert!(matches!(&last.items[0], ReplayItem::User(text, _) if text == "history-00200"));
-        let first = engine
-            .load_page("root", 1, Some(0))
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
-        assert_eq!(
-            (first.part, first.of, first.items.len()),
-            (0, 3, PAGE_ITEMS)
-        );
-        assert!(matches!(&first.items[0], ReplayItem::User(text, _) if text == "history-00000"));
-        assert!(
-            engine
-                .load_page("root", 99, None)
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn a_calls_updates_stay_on_its_page_and_pages_stay_small() {
-        let call = |id: &str| ReplayItem::ToolCall {
-            id: id.into(),
-            name: "script".into(),
-            args: serde_json::json!({}),
-        };
-        let result = |id: &str| ReplayItem::ToolResult {
-            id: id.into(),
-            output: String::new(),
-            is_error: false,
-            details: Default::default(),
-        };
-        let record = |n: usize| ReplayItem::ScriptCall {
-            parent: Some("job".into()),
-            call: ToolCall {
-                id: format!("inner-{n}"),
-                name: "read".into(),
-                arguments: serde_json::json!({}),
-                complete: true,
-            },
-            result: None,
-        };
-        let mut items = vec![call("job"), call("b"), result("job")];
-        // A background script reports while 10,000 other entries come in.
-        for i in 0..10_000 {
-            items.push(ReplayItem::Notice(format!("{i}")));
-            if i % 1000 == 0 {
-                items.push(record(i));
-            }
-        }
-        items.extend([
-            ReplayItem::Moved {
-                id: "b".into(),
-                reason: "steer".into(),
-            },
-            result("b"),
-        ]);
-        let total = items.len();
-        let pages = pages(items);
-        assert_eq!(pages.iter().map(Vec::len).sum::<usize>(), total);
-        assert!(pages.iter().all(|page| page.len() <= PAGE_ITEMS));
-        let updates = |page: &[ReplayItem]| {
-            page.iter()
-                .filter(|item| !matches!(item, ReplayItem::Notice(_)))
-                .count()
-        };
-        assert_eq!(updates(&pages[0]), 15);
-        assert!(pages[1..].iter().all(|page| updates(page) == 0));
-        // A script with very many calls, one inside another, takes several bounded rows.
-        let inner = |id: String, parent: &str| ReplayItem::ScriptCall {
-            parent: Some(parent.into()),
-            call: ToolCall {
-                id,
-                name: "read".into(),
-                arguments: serde_json::json!({}),
-                complete: true,
-            },
-            result: None,
-        };
-        let mut items = vec![call("a"), inner("b".into(), "a")];
-        for i in 0..5000 {
-            items.push(inner(format!("c{i}"), "b"));
-            items.push(inner(format!("c{i}"), "b"));
-        }
-        items.push(result("a"));
-        let parts = super::pages(items);
-        assert!(parts.len() > 50);
-        let mut ids = std::collections::HashSet::new();
-        for page in &parts {
-            assert!(page.len() <= 2 * PAGE_ITEMS);
-            assert!(matches!(&page[0], ReplayItem::ToolCall { id, .. } if id == "a"));
-            assert!(matches!(page.last(), Some(ReplayItem::ToolResult { id, .. }) if id == "a"));
-            for item in page {
-                if let ReplayItem::ScriptCall { parent, call, .. } = item {
-                    assert_eq!(parent.as_deref(), Some("a"));
-                    ids.insert(call.id.clone());
-                }
-            }
-        }
-        assert_eq!(ids.len(), 5001);
-        // A repeated id belongs to the latest call before it.
-        let again = super::pages(vec![call("x"), result("x"), call("x"), result("x")]);
-        assert!(matches!(again[0][1], ReplayItem::ToolResult { .. }));
-        assert!(super::pages(vec![]).is_empty());
-    }
-
-    #[tokio::test]
-    async fn empty_and_unreadable_journals_have_different_page_results() {
-        let (dir, engine, _) = test_support::paged_session(1).await;
-        let path = dir
-            .0
-            .join("data/sessions")
-            .join(engine.session_id())
-            .join("agents/root/contexts/0001.jsonl");
-        std::fs::write(&path, "").unwrap();
-        let empty = engine
-            .load_page("root", 1, None)
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
-        assert_eq!(empty.of, 0);
-        assert!(empty.items.is_empty());
-        std::fs::write(&path, "broken record\n").unwrap();
-        assert!(
-            engine
-                .load_page("root", 1, None)
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn queued_attachment_survives_composer_edit_and_replay() {
-        let assets = Path::new("/session/assets");
-        let item = code_engine::QueuedMessage {
-            id: 7,
-            agent: "root".into(),
-            text: "look here".into(),
-            attachments: vec![code_engine::schema::Attachment {
-                path: "image.png".into(),
-                name: "image.png".into(),
-                mime_type: "image/png".into(),
-                placeholder: None,
-            }],
-            class: code_config::QueueClass::NextTurn,
-        };
-        let queued = queued_view(item.clone(), assets);
-        let mut composer = crate::composer::Composer::default();
-        composer.set_wire(&queued.text);
-        assert!(composer.chip(1).is_none());
-        assert_eq!(composer.chip(0).unwrap().full, "/session/assets/image.png");
-        assert_eq!(composer.chip(0).unwrap().attach.as_deref(), Some("image"));
-        assert_eq!(
-            crate::paste::attachments(&composer.wire()),
-            crate::paste::attachments(&user_wire(&item.text, &item.attachments, assets))
-        );
-        composer.insert(" edited");
-        let wire = composer.wire();
-        composer.set_wire(&wire);
-        assert!(composer.chip(1).is_none());
-        assert_eq!(composer.chip(0).unwrap().full, "/session/assets/image.png");
-        assert!(composer.text().ends_with(" edited"));
-    }
-}
+#[cfg(test)]
+mod tests;

@@ -608,6 +608,9 @@ pub(super) fn translate(event: EngineEvent) -> Option<UiEvent> {
             title,
             kind: action_kind,
         },
+        EngineEvent::HarnessCapabilitiesUpdated { .. } | EngineEvent::HarnessesChanged => {
+            UiEvent::HarnessesUpdated
+        }
     })
 }
 

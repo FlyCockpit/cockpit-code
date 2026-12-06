@@ -79,6 +79,42 @@ fn main() {
                 }
             }
             "initialized" => {}
+            "model/list" => {
+                if let Some(id) = id {
+                    send_frame(
+                        &stdout,
+                        &json!({
+                            "id": id,
+                            "result": {
+                                "data": [
+                                    {
+                                        "id": "gpt-6.2-sol",
+                                        "model": "gpt-6.2-sol",
+                                        "displayName": "GPT-6.2-Sol",
+                                        "description": "Fast test codex model",
+                                        "hidden": false,
+                                        "isDefault": true,
+                                        "defaultReasoningEffort": "medium",
+                                        "supportedReasoningEfforts": [
+                                            { "reasoningEffort": "low" },
+                                            { "reasoningEffort": "medium" },
+                                            { "reasoningEffort": "high" }
+                                        ]
+                                    },
+                                    {
+                                        "id": "gpt-6.2-astra",
+                                        "model": "gpt-6.2-astra",
+                                        "displayName": "GPT-6.2-Astra",
+                                        "description": "Deep test codex model",
+                                        "hidden": false,
+                                        "isDefault": false
+                                    }
+                                ]
+                            }
+                        }),
+                    );
+                }
+            }
             "thread/start" => {
                 if let Some(mcp_cfg) = params
                     .get("config")

@@ -125,6 +125,7 @@ pub struct HarnessProcess {
     death_pipe_tx: Option<std::fs::File>,
     stderr_buf: Arc<Mutex<StderrBuffer>>,
     stderr_thread: Option<JoinHandle<()>>,
+    stderr_done: Option<std::sync::mpsc::Receiver<()>>,
     reaped: bool,
     group_cleaned: bool,
 }
@@ -188,9 +189,13 @@ impl HarnessProcess {
 
         let stderr_buf = Arc::new(Mutex::new(StderrBuffer::new(redact_secret)));
         let buf_clone = Arc::clone(&stderr_buf);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let stderr_thread = std::thread::Builder::new()
-            .name(format!("harness-stderr-{}", plan.kind()))
-            .spawn(move || drain_stderr(stderr, buf_clone))
+            .name(format!("harness-stderr-{}", plan.name()))
+            .spawn(move || {
+                drain_stderr(stderr, buf_clone);
+                let _ = done_tx.try_send(());
+            })
             .ok();
 
         let proc = Self {
@@ -200,6 +205,7 @@ impl HarnessProcess {
             death_pipe_tx: Some(death_pipe_tx),
             stderr_buf,
             stderr_thread,
+            stderr_done: Some(done_rx),
             reaped: false,
             group_cleaned: false,
         };
@@ -262,8 +268,10 @@ impl HarnessProcess {
         status
     }
 
-    /// Forcefully terminate the process group immediately.
-    pub fn kill_now(&mut self) {
+    /// Forcefully terminate the process group immediately with a bounded wait
+    /// for the stderr reader thread (so a detached grandchild holding stderr
+    /// open can never block teardown).
+    pub fn kill_now_bounded(&mut self, join_timeout: Duration) {
         #[cfg(unix)]
         {
             self.death_pipe_tx.take();
@@ -277,7 +285,12 @@ impl HarnessProcess {
             let _ = self.child.wait();
             self.reaped = true;
         }
-        self.join_stderr();
+        self.join_stderr_bounded(join_timeout);
+    }
+
+    /// Forcefully terminate the process group immediately.
+    pub fn kill_now(&mut self) {
+        self.kill_now_bounded(Duration::from_secs(2));
     }
 
     fn cleanup_group_after_exit(&mut self) {
@@ -293,9 +306,22 @@ impl HarnessProcess {
     }
 
     fn join_stderr(&mut self) {
-        if let Some(handle) = self.stderr_thread.take() {
-            let _ = handle.join();
+        self.join_stderr_bounded(Duration::from_secs(2));
+    }
+
+    fn join_stderr_bounded(&mut self, timeout: Duration) {
+        let Some(handle) = self.stderr_thread.take() else {
+            return;
+        };
+        if let Some(done_rx) = self.stderr_done.take()
+            && done_rx.recv_timeout(timeout).is_err()
+        {
+            // A detached descendant outside the process group still holds the
+            // stderr pipe open; detach the reader thread instead of hanging.
+            drop(handle);
+            return;
         }
+        let _ = handle.join();
     }
 }
 

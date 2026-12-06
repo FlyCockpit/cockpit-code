@@ -299,7 +299,7 @@ async fn relay_enforces_depth_limit_disabled_harnesses_user_queue_and_sharing_sw
         .resolve_launch_plan(HarnessKind::Grok, &cfg, &DenyConfirm)
         .await
         .unwrap_err();
-    assert!(matches!(err, HarnessError::Disabled(HarnessKind::Grok)));
+    assert!(matches!(err, HarnessError::Disabled(ref name) if name == "grok"));
 
     relay.shutdown().await;
 }

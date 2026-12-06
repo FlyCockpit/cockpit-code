@@ -18,7 +18,7 @@ pub const MAX_STDERR_TAIL_BYTES: usize = 32 * 1024;
 #[derive(Debug, Error)]
 pub enum HarnessError {
     #[error("harness '{0}' is disabled in configuration")]
-    Disabled(HarnessKind),
+    Disabled(String),
     #[error("harness binary not found: {0}")]
     BinaryNotFound(String),
     #[error("adapter installation required: {0}")]
@@ -137,7 +137,7 @@ pub enum SteerOutcome {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HarnessCapabilities {
-    kind: HarnessKind,
+    harness: String,
     agent_name: String,
     agent_version: Option<String>,
     steer_mode: SteerMode,
@@ -148,7 +148,7 @@ pub struct HarnessCapabilities {
 
 impl HarnessCapabilities {
     pub fn new(
-        kind: HarnessKind,
+        harness: impl Into<String>,
         agent_name: String,
         agent_version: Option<String>,
         steer_mode: SteerMode,
@@ -157,7 +157,7 @@ impl HarnessCapabilities {
         supports_client_fs_write: bool,
     ) -> Self {
         Self {
-            kind,
+            harness: harness.into(),
             agent_name,
             agent_version,
             steer_mode,
@@ -167,8 +167,12 @@ impl HarnessCapabilities {
         }
     }
 
-    pub fn kind(&self) -> HarnessKind {
-        self.kind
+    pub fn harness_name(&self) -> &str {
+        &self.harness
+    }
+
+    pub fn kind(&self) -> Option<HarnessKind> {
+        HarnessKind::parse(&self.harness)
     }
 
     pub fn agent_name(&self) -> &str {
@@ -289,8 +293,19 @@ impl NotGatedAction {
     }
 }
 
+/// Usage/context telemetry reported by an external harness.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub context_used: Option<u64>,
+    pub context_window: Option<u64>,
+    pub cost_usd: Option<f64>,
+}
+
 /// Structured streaming events emitted by a running external harness session.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HarnessEvent {
     TextDelta { text: String },
@@ -298,6 +313,7 @@ pub enum HarnessEvent {
     ToolCall(HarnessToolCall),
     NotGated(NotGatedAction),
     ModeChanged { mode: String },
+    Usage(HarnessUsage),
     Notice { message: String },
     TurnCompleted { stop_reason: String },
     Error { message: String },
@@ -336,19 +352,25 @@ impl TurnOutcome {
 /// Common launch parameters for starting a harness child session.
 #[derive(Clone, Debug)]
 pub struct HarnessLaunchRequest {
-    kind: HarnessKind,
+    harness: String,
     cwd: PathBuf,
     relay: Option<RelayConnectionInfo>,
     startup_timeout_secs: Option<u64>,
+    model: Option<String>,
 }
 
 impl HarnessLaunchRequest {
     pub fn new(kind: HarnessKind, cwd: PathBuf) -> Self {
+        Self::for_name(kind.as_str(), cwd)
+    }
+
+    pub fn for_name(harness: impl Into<String>, cwd: PathBuf) -> Self {
         Self {
-            kind,
+            harness: harness.into().trim().to_ascii_lowercase(),
             cwd,
             relay: None,
             startup_timeout_secs: None,
+            model: None,
         }
     }
 
@@ -362,8 +384,21 @@ impl HarnessLaunchRequest {
         self
     }
 
-    pub fn kind(&self) -> HarnessKind {
-        self.kind
+    pub fn with_model(mut self, model: Option<String>) -> Self {
+        self.model = model;
+        self
+    }
+
+    pub fn harness_name(&self) -> &str {
+        &self.harness
+    }
+
+    pub fn kind(&self) -> Option<HarnessKind> {
+        HarnessKind::parse(&self.harness)
+    }
+
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
     }
 
     pub fn cwd(&self) -> &PathBuf {

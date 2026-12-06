@@ -85,7 +85,7 @@ impl AcpPermissionOption {
 /// Normalized action request forwarded to cockpit-code's permission gate.
 #[derive(Clone, Debug)]
 pub struct HarnessActionRequest {
-    harness: HarnessKind,
+    harness: String,
     tool_call_id: String,
     kind: HarnessActionKind,
     title: String,
@@ -96,13 +96,13 @@ pub struct HarnessActionRequest {
 
 impl HarnessActionRequest {
     pub fn new(
-        harness: HarnessKind,
+        harness: impl Into<String>,
         tool_call_id: impl Into<String>,
         kind: HarnessActionKind,
         title: impl Into<String>,
     ) -> Self {
         Self {
-            harness,
+            harness: harness.into(),
             tool_call_id: tool_call_id.into(),
             kind,
             title: clip_untrusted_text(&title.into(), MAX_SUMMARY_BYTES),
@@ -136,8 +136,12 @@ impl HarnessActionRequest {
         self
     }
 
-    pub fn harness(&self) -> HarnessKind {
-        self.harness
+    pub fn harness(&self) -> &str {
+        &self.harness
+    }
+
+    pub fn harness_kind(&self) -> Option<HarnessKind> {
+        HarnessKind::parse(&self.harness)
     }
 
     pub fn tool_call_id(&self) -> &str {
@@ -200,7 +204,7 @@ impl HarnessActionRequest {
             return Err("refused permissions request containing relay bearer token");
         }
         Ok(Self {
-            harness: self.harness,
+            harness: self.harness.clone(),
             tool_call_id: redact_token(&self.tool_call_id, Some(tok)),
             kind: self.kind,
             title: redact_token(&self.title, Some(tok)),
@@ -384,6 +388,17 @@ impl PermissionBridge {
         decision: &GateDecision,
         options: &[AcpPermissionOption],
     ) -> Option<String> {
+        Self::pick_acp_option_with_hint(decision, options, None)
+    }
+
+    /// Variant of [`Self::pick_acp_option`] honoring an optional per-harness
+    /// `askPermissionOption` hint identifying which ACP option means "allow once /
+    /// keep asking every time".
+    pub fn pick_acp_option_with_hint(
+        decision: &GateDecision,
+        options: &[AcpPermissionOption],
+        ask_option_hint: Option<&str>,
+    ) -> Option<String> {
         let find_kind = |target: &str| {
             options
                 .iter()
@@ -392,7 +407,19 @@ impl PermissionBridge {
         };
         match decision {
             // Never escalate to `allow_always` inside the child harness.
-            GateDecision::AllowOnce | GateDecision::AllowAlways => find_kind("allow_once"),
+            GateDecision::AllowOnce | GateDecision::AllowAlways => {
+                if let Some(hint) = ask_option_hint.map(str::trim).filter(|s| !s.is_empty())
+                    && let Some(matched) = options.iter().find(|o| {
+                        (o.option_id().eq_ignore_ascii_case(hint)
+                            || o.name().eq_ignore_ascii_case(hint))
+                            && !o.kind().eq_ignore_ascii_case("allow_always")
+                            && !o.kind().to_ascii_lowercase().starts_with("reject")
+                    })
+                {
+                    return Some(matched.option_id().to_owned());
+                }
+                find_kind("allow_once")
+            }
             GateDecision::Reject(_) => {
                 find_kind("reject_once").or_else(|| find_kind("reject_always"))
             }
@@ -539,12 +566,7 @@ mod tests {
     }
 
     fn sample_req() -> HarnessActionRequest {
-        HarnessActionRequest::new(
-            HarnessKind::Claude,
-            "tc-1",
-            HarnessActionKind::Execute,
-            "Run ls",
-        )
+        HarnessActionRequest::new("claude", "tc-1", HarnessActionKind::Execute, "Run ls")
     }
 
     #[tokio::test]
@@ -699,25 +721,17 @@ mod tests {
         // A 12 KiB command (above 8 KiB display summary cap) preserves its full tail.
         let padding = "#".repeat(10 * 1024);
         let long_cmd = format!("echo ok\n{padding}\nrm -rf /");
-        let req = HarnessActionRequest::new(
-            HarnessKind::Claude,
-            "tc-long",
-            HarnessActionKind::Execute,
-            "run long",
-        )
-        .with_command(Some(long_cmd.clone()));
+        let req =
+            HarnessActionRequest::new("claude", "tc-long", HarnessActionKind::Execute, "run long")
+                .with_command(Some(long_cmd.clone()));
         assert_eq!(req.command(), Some(long_cmd.as_str()));
         assert!(!req.is_command_oversized());
 
         // Commands above MAX_COMMAND_AUTH_BYTES are rejected fail-closed before calling gate.
         let huge_cmd = "a".repeat(MAX_COMMAND_AUTH_BYTES + 1);
-        let huge_req = HarnessActionRequest::new(
-            HarnessKind::Claude,
-            "tc-huge",
-            HarnessActionKind::Execute,
-            "run huge",
-        )
-        .with_command(Some(huge_cmd));
+        let huge_req =
+            HarnessActionRequest::new("claude", "tc-huge", HarnessActionKind::Execute, "run huge")
+                .with_command(Some(huge_cmd));
         assert!(huge_req.is_command_oversized());
 
         let yolo = Arc::new(MockGate {
@@ -739,45 +753,32 @@ mod tests {
     fn sanitize_for_gate_rejects_secret_in_command_or_paths_and_redacts_metadata() {
         let tok = RelayToken::new("relay-secret-xyz".into());
 
-        let bad_cmd = HarnessActionRequest::new(
-            HarnessKind::Claude,
-            "tc-1",
-            HarnessActionKind::Execute,
-            "run",
-        )
-        .with_command(Some("echo relay-secret-xyz".into()));
+        let bad_cmd =
+            HarnessActionRequest::new("claude", "tc-1", HarnessActionKind::Execute, "run")
+                .with_command(Some("echo relay-secret-xyz".into()));
         assert!(bad_cmd.sanitize_for_gate(Some(&tok)).is_err());
 
-        let bad_path =
-            HarnessActionRequest::new(HarnessKind::Claude, "tc-2", HarnessActionKind::Read, "read")
-                .with_paths(vec!["dir/relay-secret-xyz.txt".into()]);
+        let bad_path = HarnessActionRequest::new("claude", "tc-2", HarnessActionKind::Read, "read")
+            .with_paths(vec!["dir/relay-secret-xyz.txt".into()]);
         assert!(bad_path.sanitize_for_gate(Some(&tok)).is_err());
 
-        let bad_cwd = HarnessActionRequest::new(
-            HarnessKind::Claude,
-            "tc-3",
-            HarnessActionKind::Execute,
-            "run",
-        )
-        .with_command(Some("ls".into()))
-        .with_raw_input(Some(serde_json::json!({
-            "cwd": "/tmp/relay-secret-xyz"
-        })));
+        let bad_cwd =
+            HarnessActionRequest::new("claude", "tc-3", HarnessActionKind::Execute, "run")
+                .with_command(Some("ls".into()))
+                .with_raw_input(Some(serde_json::json!({
+                    "cwd": "/tmp/relay-secret-xyz"
+                })));
         assert!(bad_cwd.sanitize_for_gate(Some(&tok)).is_err());
 
-        let bad_perms = HarnessActionRequest::new(
-            HarnessKind::Codex,
-            "tc-4",
-            HarnessActionKind::Permissions,
-            "grant",
-        )
-        .with_raw_input(Some(serde_json::json!({
-            "permissions": { "fileSystem": { "write": ["/tmp/relay-secret-xyz"] } }
-        })));
+        let bad_perms =
+            HarnessActionRequest::new("codex", "tc-4", HarnessActionKind::Permissions, "grant")
+                .with_raw_input(Some(serde_json::json!({
+                    "permissions": { "fileSystem": { "write": ["/tmp/relay-secret-xyz"] } }
+                })));
         assert!(bad_perms.sanitize_for_gate(Some(&tok)).is_err());
 
         let meta_leak = HarnessActionRequest::new(
-            HarnessKind::Claude,
+            "claude",
             "tc-relay-secret-xyz",
             HarnessActionKind::Execute,
             "Run relay-secret-xyz",

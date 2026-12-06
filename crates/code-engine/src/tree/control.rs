@@ -155,6 +155,12 @@ impl Control {
         let Some(entry) = self.external_harnesses.get_entry(agent_id) else {
             return Ok(false);
         };
+        let harness_name = entry.handle().harness_name().to_owned();
+        if entry.is_closed() || entry.is_draining() || !self.is_harness_enabled(&harness_name) {
+            return Err(EngineError::bad(format!(
+                "external harness '{harness_name}' is disabled or draining and cannot accept new messages"
+            )));
+        }
         if let Some(ref item_id) = source_queue_item_id {
             let mut pending = self.terminals.pending_resume_deliveries.lock().unwrap();
             let list = pending.entry(agent_id.to_owned()).or_default();
@@ -224,8 +230,12 @@ impl Control {
         if entry.is_active() {
             let control_bg = Arc::clone(self);
             let target = agent_id.to_owned();
+            let entry_bg = Arc::clone(&entry);
             let handle = entry.handle();
             tokio::spawn(async move {
+                if entry_bg.is_closed() || entry_bg.is_draining() {
+                    return;
+                }
                 match handle.steer(&msg.text).await {
                     Ok(crate::harness_api::ExternalHarnessSteerResult::InjectedMidTurn)
                     | Ok(crate::harness_api::ExternalHarnessSteerResult::QueuedForEndOfTurn) => {}
@@ -327,6 +337,12 @@ impl Control {
                     return Err(EngineError::bad(
                         "this child is finalizing; continuations are disabled",
                     ));
+                }
+                let harness_name = entry.handle().harness_name().to_owned();
+                if !self.is_harness_enabled_with_journal(&j, &harness_name) {
+                    return Err(EngineError::bad(format!(
+                        "external harness '{harness_name}' is disabled for this session"
+                    )));
                 }
                 let parent_id = agent.parent_id.clone().unwrap_or_else(|| "root".to_owned());
 
@@ -741,9 +757,16 @@ impl Control {
 
         if !failed_or_killed {
             entry_guard.on_unwind = None;
-            let arrived = entry.deactivate_and_take_arrived();
-            if !arrived.is_empty()
-                && let Err(err) = self.resume_idle_external_harness(&id, entry, arrived)
+            let outcome = entry.deactivate_and_take_arrived();
+            let disabled = !self.is_harness_enabled(entry.handle().harness_name());
+            if outcome.draining || disabled {
+                let _ = entry.close();
+                if let Some(dead) = self.external_harnesses.take(&id) {
+                    dead.shutdown().await;
+                }
+                self.fallback_pending_user_queue_deliveries(&id);
+            } else if !outcome.arrived.is_empty()
+                && let Err(err) = self.resume_idle_external_harness(&id, entry, outcome.arrived)
             {
                 self.emit_for(&id, EngineEvent::Error { error: err });
             }

@@ -195,6 +195,16 @@ impl App {
             (Some(c), None) => format!("${c:.2}"),
             _ => "—".into(),
         };
+        let draining = v["draining"].as_bool().unwrap_or(false);
+        let last = if draining {
+            if last.is_empty() {
+                "draining (disabled)".into()
+            } else {
+                format!("{last} · draining (disabled)")
+            }
+        } else {
+            last
+        };
         AgentRow {
             label: if id == "root" { "root".into() } else { label },
             title: s("title"),

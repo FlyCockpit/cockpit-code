@@ -21,17 +21,20 @@ use crate::{
     },
 };
 use async_trait::async_trait;
-use code_config::{HarnessKind, PermissionMode};
+use code_config::{HarnessKind, HarnessOverride, PermissionMode, ResolvedHarnessConfig};
 use code_engine::harness_api::{
     AdapterDownloadPrompt, ExternalActionKind, ExternalActionRequest, ExternalGateDecision,
-    ExternalHarnessCallbacks, ExternalHarnessEvent, ExternalHarnessHandle, ExternalHarnessHost,
-    ExternalHarnessLaunchParams, ExternalHarnessSteerResult, ExternalHarnessTurnResult,
+    ExternalHarnessCallbacks, ExternalHarnessCapability, ExternalHarnessEvent,
+    ExternalHarnessHandle, ExternalHarnessHost, ExternalHarnessLaunchParams,
+    ExternalHarnessModelInfo, ExternalHarnessSteerResult, ExternalHarnessTurnResult,
+    ExternalRegistryPreview,
 };
 use serde_json::Value;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
+    time::Duration,
 };
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -272,7 +275,7 @@ impl HarnessGate for EngineHarnessGate {
         cancel: &CancellationToken,
     ) -> GateDecision {
         let ext = ExternalActionRequest {
-            harness: req.harness(),
+            harness: req.harness().to_owned(),
             tool_call_id: req.tool_call_id().to_owned(),
             action_kind: map_action_kind(req.kind()),
             title: req.title().to_owned(),
@@ -382,7 +385,7 @@ impl AdapterConfirm for EngineAdapterConfirm {
 /// `interrupt_and_send` take `&HarnessSession` concurrently without blocking
 /// mid-turn `steer` or `cancel_turn` behind an active `prompt()`.
 struct ConcurrentHarnessHandle {
-    kind: HarnessKind,
+    harness_name: String,
     agent_id: String,
     session: Mutex<Option<Arc<HarnessSession>>>,
     revoker: Mutex<Option<RelayRevoker>>,
@@ -449,8 +452,8 @@ impl Drop for ConcurrentHarnessHandle {
 
 #[async_trait]
 impl ExternalHarnessHandle for ConcurrentHarnessHandle {
-    fn kind(&self) -> HarnessKind {
-        self.kind
+    fn harness_name(&self) -> &str {
+        &self.harness_name
     }
 
     async fn prompt(
@@ -491,6 +494,12 @@ impl ExternalHarnessHandle for ConcurrentHarnessHandle {
             SteerOutcome::InjectedMidTurn => Ok(ExternalHarnessSteerResult::InjectedMidTurn),
             SteerOutcome::QueuedForEndOfTurn => Ok(ExternalHarnessSteerResult::QueuedForEndOfTurn),
             SteerOutcome::Idle => Ok(ExternalHarnessSteerResult::Idle),
+        }
+    }
+
+    fn clear_queued_steers(&self) {
+        if let Some(session) = self.active_session() {
+            session.clear_queued_steers();
         }
     }
 
@@ -691,9 +700,9 @@ impl ExternalHarnessHost for HarnessHost {
             return Err("cancelled before launching external harness".into());
         }
         let cfg = params.config.config();
-        let resolved_cfg = cfg.resolve_harness(params.kind);
+        let resolved_cfg = params.resolved_config.clone();
         if !resolved_cfg.is_enabled() {
-            return Err(format!("external harness '{}' is disabled", params.kind));
+            return Err(format!("external harness '{}' is disabled", params.harness));
         }
 
         let (relay_server, relay_backend) = self.ensure_relay(&params.session_id).await?;
@@ -729,7 +738,6 @@ impl ExternalHarnessHost for HarnessHost {
             armed: true,
         };
 
-        let enabled_harnesses = cfg.enabled_harnesses();
         let mcp_sharing_enabled = cfg.is_mcp_sharing_enabled();
         let scope = RelayScope::new(
             params.session_id.clone(),
@@ -738,11 +746,12 @@ impl ExternalHarnessHost for HarnessHost {
         )
         .with_max_depth(params.max_depth)
         .with_allow_user_queue(params.allow_user_queue)
+        .with_allow_agents(params.allow_agents)
         .with_mcp_sharing(
             mcp_sharing_enabled,
             params.shared_mcp_servers.iter().cloned(),
         )
-        .with_enabled_harnesses(enabled_harnesses);
+        .with_enabled_harness_names(params.enabled_harnesses.iter().cloned());
 
         let lease = relay_server
             .issue_lease(scope)
@@ -767,7 +776,8 @@ impl ExternalHarnessHost for HarnessHost {
 
         let launcher = HarnessLauncher::new(params.config.directories().data)
             .map_err(|e| format!("failed to initialize harness launcher: {e}"))?;
-        let launch_req = HarnessLaunchRequest::new(params.kind, params.cwd.clone());
+        let launch_req = HarnessLaunchRequest::for_name(params.harness.clone(), params.cwd.clone())
+            .with_model(params.model.clone());
 
         let (events_tx, mut events_rx) = mpsc::channel::<HarnessEvent>(EVENT_CHANNEL_CAPACITY);
         let agent_for_pump = params.agent_id.clone();
@@ -796,24 +806,25 @@ impl ExternalHarnessHost for HarnessHost {
 
         let session = spawned.map_err(|err| err.to_string())?;
 
-        let cli_notice =
-            if !session.capabilities().supports_http_mcp() || params.kind == HarnessKind::Agy {
-                let shared: Vec<String> = if mcp_sharing_enabled {
-                    params.shared_mcp_servers.clone()
-                } else {
-                    Vec::new()
-                };
-                Some(non_acp_mcp_notice(&shared, params.allow_user_queue, true))
+        let cli_notice = if !session.capabilities().supports_http_mcp()
+            || HarnessKind::parse(&params.harness) == Some(HarnessKind::Agy)
+        {
+            let shared: Vec<String> = if mcp_sharing_enabled {
+                params.shared_mcp_servers.clone()
             } else {
-                None
+                Vec::new()
             };
+            Some(non_acp_mcp_notice(&shared, params.allow_user_queue, true))
+        } else {
+            None
+        };
 
         let revoker = spawn_guard.revoker.take();
         let event_pump = spawn_guard.event_pump.take();
         spawn_guard.armed = false;
 
         Ok(Arc::new(ConcurrentHarnessHandle {
-            kind: params.kind,
+            harness_name: params.harness,
             agent_id: params.agent_id,
             session: Mutex::new(Some(Arc::new(session))),
             revoker: Mutex::new(revoker),
@@ -836,6 +847,162 @@ impl ExternalHarnessHost for HarnessHost {
                 server.shutdown().await;
             }
         }
+    }
+
+    fn load_cached_capabilities(
+        &self,
+        cache_dir: &Path,
+    ) -> BTreeMap<String, ExternalHarnessCapability> {
+        crate::probe::HarnessProbeCache::load(cache_dir)
+            .into_iter_records()
+            .map(|(k, v)| (k, map_probe_to_engine(v)))
+            .collect()
+    }
+
+    fn save_cached_capabilities(
+        &self,
+        cache_dir: &Path,
+        entries: &BTreeMap<String, ExternalHarnessCapability>,
+    ) {
+        let _ = crate::probe::HarnessProbeCache::update_locked(cache_dir, |cache| {
+            for rec in entries.values() {
+                let incoming = map_engine_to_probe(rec);
+                if cache
+                    .get(&incoming.harness)
+                    .is_some_and(|existing| existing.checked_at_unix > incoming.checked_at_unix)
+                {
+                    continue;
+                }
+                cache.upsert(incoming);
+            }
+        });
+    }
+
+    fn config_fingerprint(&self, resolved: &ResolvedHarnessConfig) -> String {
+        crate::probe::config_fingerprint(resolved)
+    }
+
+    async fn probe_harness(
+        &self,
+        resolved: ResolvedHarnessConfig,
+        data_dir: PathBuf,
+        cwd: PathBuf,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> ExternalHarnessCapability {
+        let rec = crate::probe::probe_harness(&resolved, &data_dir, &cwd, timeout, cancel).await;
+        map_probe_to_engine(rec)
+    }
+
+    async fn resolve_registry_agent(
+        &self,
+        agent_id: &str,
+    ) -> std::result::Result<ExternalRegistryPreview, String> {
+        let client = crate::registry::RegistryClient::new().map_err(|e| e.to_string())?;
+        let plan = client
+            .resolve_agent(agent_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let summary = plan.confirmation_summary();
+        Ok(ExternalRegistryPreview {
+            agent_id: plan.agent_id,
+            name: plan.name,
+            version: plan.version,
+            description: plan.description,
+            distribution: plan.distribution.as_str().to_owned(),
+            archive_url: plan.archive_url,
+            package: plan.package,
+            sha256: plan.sha256,
+            binary_cmd: plan.binary_cmd,
+            args: plan.args,
+            env: plan.env,
+            summary,
+        })
+    }
+
+    async fn install_registry_agent(
+        &self,
+        data_dir: &Path,
+        preview: &ExternalRegistryPreview,
+    ) -> std::result::Result<HarnessOverride, String> {
+        let dist = match preview.distribution.as_str() {
+            "binary" => crate::registry::RegistryDistKind::Binary,
+            "npx" => crate::registry::RegistryDistKind::Npx,
+            "uvx" => crate::registry::RegistryDistKind::Uvx,
+            other => return Err(format!("unsupported registry distribution '{other}'")),
+        };
+        let plan = crate::registry::ResolvedRegistryInstall {
+            agent_id: preview.agent_id.clone(),
+            name: preview.name.clone(),
+            version: preview.version.clone(),
+            description: preview.description.clone(),
+            distribution: dist,
+            archive_url: preview.archive_url.clone(),
+            package: preview.package.clone(),
+            sha256: preview.sha256.clone(),
+            binary_cmd: preview.binary_cmd.clone(),
+            args: preview.args.clone(),
+            env: preview.env.clone(),
+        };
+        let client = crate::registry::RegistryClient::new().map_err(|e| e.to_string())?;
+        client
+            .install(data_dir, &plan)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn map_probe_to_engine(rec: crate::probe::HarnessProbeRecord) -> ExternalHarnessCapability {
+    ExternalHarnessCapability {
+        harness: rec.harness,
+        checked_at_unix: rec.checked_at_unix,
+        installed: rec.installed,
+        logged_in: rec.logged_in,
+        models: rec
+            .models
+            .into_iter()
+            .map(|m| ExternalHarnessModelInfo {
+                id: m.id,
+                name: m.name,
+                description: m.description,
+                efforts: m.efforts,
+                default_effort: m.default_effort,
+                is_default: m.is_default,
+            })
+            .collect(),
+        default_model: rec.default_model,
+        agent_name: rec.agent_name,
+        agent_version: rec.agent_version,
+        steer_mode: rec.steer_mode,
+        error: rec.error,
+        config_fingerprint: rec.config_fingerprint,
+    }
+}
+
+fn map_engine_to_probe(rec: &ExternalHarnessCapability) -> crate::probe::HarnessProbeRecord {
+    crate::probe::HarnessProbeRecord {
+        harness: rec.harness.clone(),
+        checked_at_unix: rec.checked_at_unix,
+        installed: rec.installed,
+        logged_in: rec.logged_in,
+        models: rec
+            .models
+            .iter()
+            .map(|m| crate::probe::ProbedHarnessModel {
+                id: m.id.clone(),
+                name: m.name.clone(),
+                description: m.description.clone(),
+                efforts: m.efforts.clone(),
+                default_effort: m.default_effort.clone(),
+                is_default: m.is_default,
+            })
+            .collect(),
+        default_model: rec.default_model.clone(),
+        agent_name: rec.agent_name.clone(),
+        agent_version: rec.agent_version.clone(),
+        steer_mode: rec.steer_mode.clone(),
+        error: rec.error.clone(),
+        config_fingerprint: rec.config_fingerprint.clone(),
     }
 }
 
@@ -871,6 +1038,13 @@ fn map_event(ev: HarnessEvent) -> ExternalHarnessEvent {
         },
         HarnessEvent::ModeChanged { mode } => ExternalHarnessEvent::Notice {
             message: format!("harness mode changed to {mode}"),
+        },
+        HarnessEvent::Usage(u) => ExternalHarnessEvent::Usage {
+            input_tokens: u.input_tokens,
+            output_tokens: u.output_tokens,
+            context_used: u.context_used,
+            context_window: u.context_window,
+            cost_usd: u.cost_usd,
         },
         HarnessEvent::Notice { message } => ExternalHarnessEvent::Notice { message },
         HarnessEvent::Error { message } => ExternalHarnessEvent::Error { message },

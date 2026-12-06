@@ -91,6 +91,10 @@ pub struct SessionSettings {
     /// Shared safety reviewer for the complete tree, defaulted from permissions.autoModel.
     pub safety_model: Option<String>,
     pub mcps: Option<BTreeSet<String>>,
+    /// Session-scoped override for global `harnesses.enabled`.
+    pub harnesses_enabled: Option<bool>,
+    /// Session-scoped per-harness enable/disable overrides (`<harness>` -> bool).
+    pub harness_toggles: BTreeMap<String, bool>,
     pub disabled_models: BTreeSet<String>,
     pub disabled_providers: BTreeSet<String>,
     pub compact_at: BTreeMap<String, f64>,
@@ -2919,8 +2923,15 @@ impl Journal {
                     // Capability policy is shared by the whole tree. Replay loads
                     // every agent record up front, so recipients are the agents
                     // already active here; later ones start from the new value.
-                    let shared =
-                        matches!(key.as_str(), "mode" | "safetyModel" | "mcps" | "exclusive");
+                    let shared = matches!(
+                        key.as_str(),
+                        "mode"
+                            | "safetyModel"
+                            | "mcps"
+                            | "exclusive"
+                            | "harnessesEnabled"
+                            | "harnessToggles"
+                    );
                     for agent in self.agents.values().filter(|a| {
                         a.agent_id == "root"
                             || (shared

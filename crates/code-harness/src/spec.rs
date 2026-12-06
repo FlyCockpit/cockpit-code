@@ -1,5 +1,6 @@
 //! Per-harness transport selection, launch specs, strict ask settings, and env hygiene.
 
+use crate::types::{HarnessError, Result};
 use code_config::{HarnessKind, ResolvedHarnessConfig};
 use serde_json::{Value, json};
 use std::{
@@ -39,6 +40,23 @@ pub const SCRUBBED_CLAUDE_ENV_VARS: &[&str] = &[
 /// explicitly setting `CLAUDE_CODE_EXECUTABLE` / `CLAUDE_AGENT_ACP_PROTOCOL`.
 pub const SCRUBBED_CLAUDE_PREFIXES: &[&str] = &["CLAUDE_CODE_"];
 
+/// Environment variables stripped from Copilot child harnesses so enclosing
+/// permissive flags cannot disable per-action ACP permission prompts.
+pub const SCRUBBED_COPILOT_ENV_VARS: &[&str] = &[
+    "COPILOT_ALLOW_ALL",
+    "GH_COPILOT_ALLOW_ALL",
+    "COPILOT_AUTO_APPROVE",
+];
+
+/// Pinned GitHub Copilot CLI ACP registry entry (`github-copilot-cli`).
+pub const COPILOT_REGISTRY_ID: &str = "github-copilot-cli";
+pub const COPILOT_VERSION: &str = "1.0.121";
+pub const COPILOT_NPX_PACKAGE: &str = "@github/copilot@1.0.121";
+pub const COPILOT_TARBALL_URL: &str =
+    "https://registry.npmjs.org/@github/copilot/-/copilot-1.0.121.tgz";
+pub const COPILOT_TARBALL_SHA256: &str =
+    "8430da28bec4d0a839d329f0412f290182d54f44c905806128099e3832c02bda";
+
 /// Environment variable prefixes scrubbed from every child harness before
 /// injecting its own session-specific values.
 pub const SCRUBBED_PREFIXES: &[&str] = &["COCKPIT_CODE_MCP_"];
@@ -49,13 +67,18 @@ pub const OPENCODE_ASK_ALL_CONFIG: &str = r#"{"permission":"ask"}"#;
 /// Resolved command, arguments, and environment to spawn one harness process.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaunchPlan {
-    kind: HarnessKind,
+    name: String,
+    kind: Option<HarnessKind>,
     transport: HarnessTransport,
     program: PathBuf,
     args: Vec<String>,
     env_set: BTreeMap<String, String>,
     env_remove: Vec<String>,
     env_remove_prefixes: Vec<String>,
+    write_text_file: bool,
+    mid_turn_steer_override: Option<bool>,
+    ask_permission_option: Option<String>,
+    model: Option<String>,
 }
 
 impl LaunchPlan {
@@ -66,13 +89,43 @@ impl LaunchPlan {
         args: Vec<String>,
     ) -> Self {
         Self {
-            kind,
+            name: kind.as_str().to_owned(),
+            kind: Some(kind),
             transport,
             program,
             args,
             env_set: BTreeMap::new(),
             env_remove: Vec::new(),
             env_remove_prefixes: SCRUBBED_PREFIXES.iter().map(|s| (*s).to_owned()).collect(),
+            write_text_file: advertise_fs_write(kind),
+            mid_turn_steer_override: None,
+            ask_permission_option: None,
+            model: None,
+        }
+    }
+
+    /// Create a launch plan for a custom ACP harness with safe defaults
+    /// (`write_text_file: false`, standard env scrubbing).
+    pub fn new_custom(name: impl Into<String>, program: PathBuf, args: Vec<String>) -> Self {
+        let mut removed: Vec<String> = SCRUBBED_CLAUDE_ENV_VARS
+            .iter()
+            .chain(SCRUBBED_COPILOT_ENV_VARS.iter())
+            .map(|s| (*s).to_owned())
+            .collect();
+        removed.push("OPENCODE_CONFIG_CONTENT".to_owned());
+        Self {
+            name: name.into(),
+            kind: None,
+            transport: HarnessTransport::Acp,
+            program,
+            args,
+            env_set: BTreeMap::new(),
+            env_remove: removed,
+            env_remove_prefixes: SCRUBBED_PREFIXES.iter().map(|s| (*s).to_owned()).collect(),
+            write_text_file: false,
+            mid_turn_steer_override: None,
+            ask_permission_option: None,
+            model: None,
         }
     }
 
@@ -96,7 +149,31 @@ impl LaunchPlan {
         self
     }
 
-    pub fn kind(&self) -> HarnessKind {
+    pub fn with_write_text_file(mut self, allow: bool) -> Self {
+        self.write_text_file = allow;
+        self
+    }
+
+    pub fn with_mid_turn_steer_override(mut self, steer: Option<bool>) -> Self {
+        self.mid_turn_steer_override = steer;
+        self
+    }
+
+    pub fn with_ask_permission_option(mut self, opt: Option<String>) -> Self {
+        self.ask_permission_option = opt;
+        self
+    }
+
+    pub fn with_model(mut self, model: Option<String>) -> Self {
+        self.model = model;
+        self
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn kind(&self) -> Option<HarnessKind> {
         self.kind
     }
 
@@ -123,15 +200,33 @@ impl LaunchPlan {
     pub fn env_remove_prefixes(&self) -> &[String] {
         &self.env_remove_prefixes
     }
+
+    pub fn write_text_file(&self) -> bool {
+        self.write_text_file
+    }
+
+    pub fn mid_turn_steer_override(&self) -> Option<bool> {
+        self.mid_turn_steer_override
+    }
+
+    pub fn ask_permission_option(&self) -> Option<&str> {
+        self.ask_permission_option.as_deref()
+    }
+
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
 }
 
 /// Transport protocol used for each built-in harness.
 pub const fn transport_for(kind: HarnessKind) -> HarnessTransport {
     match kind {
         HarnessKind::Codex => HarnessTransport::CodexAppServer,
-        HarnessKind::Agy | HarnessKind::Claude | HarnessKind::Grok | HarnessKind::Opencode => {
-            HarnessTransport::Acp
-        }
+        HarnessKind::Agy
+        | HarnessKind::Claude
+        | HarnessKind::Copilot
+        | HarnessKind::Grok
+        | HarnessKind::Opencode => HarnessTransport::Acp,
     }
 }
 
@@ -141,6 +236,7 @@ pub const fn default_binary_name(kind: HarnessKind) -> &'static str {
         HarnessKind::Agy => "agy",
         HarnessKind::Claude => "claude",
         HarnessKind::Codex => "codex",
+        HarnessKind::Copilot => "copilot",
         HarnessKind::Grok => "grok",
         HarnessKind::Opencode => "opencode",
     }
@@ -156,16 +252,21 @@ pub const fn advertise_fs_write(kind: HarnessKind) -> bool {
 
 /// Whether HTTP `mcpServers` should be sent in ACP `session/new` even when the
 /// harness omits `agentCapabilities.mcpCapabilities`.
-pub const fn send_http_mcp_without_capability(kind: HarnessKind) -> bool {
-    matches!(kind, HarnessKind::Agy)
+pub const fn send_http_mcp_without_capability(kind: Option<HarnessKind>) -> bool {
+    matches!(kind, Some(HarnessKind::Agy))
 }
 
 /// ACP `clientCapabilities` JSON sent in `initialize` for a given harness.
 pub fn client_capabilities_for(kind: HarnessKind) -> Value {
+    client_capabilities_with_write(advertise_fs_write(kind))
+}
+
+/// ACP `clientCapabilities` JSON for any launch plan (built-in or custom).
+pub fn client_capabilities_with_write(write_text_file: bool) -> Value {
     json!({
         "fs": {
             "readTextFile": true,
-            "writeTextFile": advertise_fs_write(kind),
+            "writeTextFile": write_text_file,
         },
         "terminal": false,
     })
@@ -173,9 +274,9 @@ pub fn client_capabilities_for(kind: HarnessKind) -> Value {
 
 /// Optional `_meta` object attached to ACP `session/new` to enforce strictest ask
 /// settings where the harness supports it.
-pub fn session_new_meta_for(kind: HarnessKind) -> Option<Value> {
+pub fn session_new_meta_for(kind: Option<HarnessKind>) -> Option<Value> {
     match kind {
-        HarnessKind::Claude => Some(json!({
+        Some(HarnessKind::Claude) => Some(json!({
             "claudeCode": {
                 "options": {
                     "settingSources": [],
@@ -192,12 +293,21 @@ pub const fn preferred_ask_mode(kind: HarnessKind) -> Option<&'static str> {
     match kind {
         HarnessKind::Agy | HarnessKind::Claude => Some("default"),
         HarnessKind::Grok => Some("ask"),
-        // OpenCode has no ACP ask mode; enforced via OPENCODE_CONFIG_CONTENT instead.
-        HarnessKind::Opencode | HarnessKind::Codex => None,
+        // OpenCode enforces ask via OPENCODE_CONFIG_CONTENT; Copilot defaults to
+        // per-action ACP permission prompts with `--acp`; Codex uses app-server.
+        HarnessKind::Opencode | HarnessKind::Codex | HarnessKind::Copilot => None,
     }
 }
 
-/// Build the launch plan for a native (non-adapter) harness.
+/// Preferred ACP `session/set_mode` target for a launch plan (built-in or custom).
+pub fn preferred_ask_mode_for_plan(plan: &LaunchPlan) -> Option<&str> {
+    if let Some(opt) = plan.ask_permission_option() {
+        return Some(opt);
+    }
+    plan.kind().and_then(preferred_ask_mode)
+}
+
+/// Build the launch plan for a native (non-adapter) built-in harness.
 ///
 /// For `HarnessKind::Claude`, callers pass the resolved adapter binary (or `npx`
 /// fallback command) via [`build_claude_launch_plan`].
@@ -205,7 +315,10 @@ pub fn build_native_launch_plan(
     config: &ResolvedHarnessConfig,
     resolved_binary: PathBuf,
 ) -> LaunchPlan {
-    match config.kind() {
+    let kind = config
+        .kind()
+        .expect("build_native_launch_plan requires a built-in harness");
+    let mut plan = match kind {
         HarnessKind::Agy => LaunchPlan::new(
             HarnessKind::Agy,
             HarnessTransport::Acp,
@@ -223,6 +336,13 @@ pub fn build_native_launch_plan(
                 "thread_unload_delay_secs=0".into(),
             ],
         ),
+        HarnessKind::Copilot => LaunchPlan::new(
+            HarnessKind::Copilot,
+            HarnessTransport::Acp,
+            resolved_binary,
+            vec!["--acp".into()],
+        )
+        .with_removed_env(SCRUBBED_COPILOT_ENV_VARS.iter().copied()),
         HarnessKind::Grok => LaunchPlan::new(
             HarnessKind::Grok,
             HarnessTransport::Acp,
@@ -246,7 +366,111 @@ pub fn build_native_launch_plan(
         .with_env("CLAUDE_AGENT_ACP_PROTOCOL", "v1")
         .with_removed_env(SCRUBBED_CLAUDE_ENV_VARS.iter().copied())
         .with_removed_env_prefixes(SCRUBBED_CLAUDE_PREFIXES.iter().copied()),
+    };
+    plan = plan
+        .with_write_text_file(config.write_text_file())
+        .with_mid_turn_steer_override(config.mid_turn_steer())
+        .with_ask_permission_option(config.ask_permission_option().map(ToOwned::to_owned));
+    apply_configured_env(plan, config.env())
+}
+
+/// Build the launch plan for GitHub Copilot CLI via verified local npm tarball.
+pub fn build_copilot_npx_launch_plan(npx_program: PathBuf, verified_tarball: &Path) -> LaunchPlan {
+    LaunchPlan::new(
+        HarnessKind::Copilot,
+        HarnessTransport::Acp,
+        npx_program,
+        vec![
+            "-y".into(),
+            "--package".into(),
+            verified_tarball.to_string_lossy().into_owned(),
+            "--".into(),
+            "copilot".into(),
+            "--acp".into(),
+        ],
+    )
+    .with_removed_env(SCRUBBED_COPILOT_ENV_VARS.iter().copied())
+}
+
+/// Build the launch plan for a custom ACP harness (`harnesses.<name>`).
+pub fn build_custom_acp_launch_plan(config: &ResolvedHarnessConfig) -> Result<LaunchPlan> {
+    let raw_cmd = config
+        .command()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            HarnessError::BinaryNotFound(format!(
+                "custom harness '{}' is missing a configured command",
+                config.name()
+            ))
+        })?;
+    let cmd_path = Path::new(raw_cmd);
+    let resolved_bin = if cmd_path.components().count() > 1 || cmd_path.is_absolute() {
+        find_executable(Some(cmd_path), raw_cmd)
+    } else {
+        find_executable(None, raw_cmd)
     }
+    .ok_or_else(|| {
+        HarnessError::BinaryNotFound(format!(
+            "custom harness '{}' executable '{raw_cmd}' not found or not executable",
+            config.name()
+        ))
+    })?;
+    let plan = LaunchPlan::new_custom(config.name(), resolved_bin, config.args().to_vec())
+        .with_write_text_file(config.write_text_file())
+        .with_mid_turn_steer_override(config.mid_turn_steer())
+        .with_ask_permission_option(config.ask_permission_option().map(ToOwned::to_owned));
+    Ok(apply_configured_env(plan, config.env()))
+}
+
+/// Apply user-configured `env` entries onto `plan` while refusing to re-inject
+/// scrubbed cockpit/Claude/Copilot/OpenCode bypass variables.
+pub fn apply_configured_env(
+    mut plan: LaunchPlan,
+    entries: &BTreeMap<String, String>,
+) -> LaunchPlan {
+    for (k, v) in entries {
+        if SCRUBBED_PREFIXES.iter().any(|prefix| k.starts_with(prefix))
+            || plan.env_remove_prefixes().iter().any(|p| k.starts_with(p))
+            || plan.env_remove().iter().any(|r| r == k)
+            || SCRUBBED_CLAUDE_ENV_VARS.contains(&k.as_str())
+            || SCRUBBED_COPILOT_ENV_VARS.contains(&k.as_str())
+            || k == "OPENCODE_CONFIG_CONTENT"
+        {
+            continue;
+        }
+        plan = plan.with_env(k.clone(), expand_env_vars(v));
+    }
+    plan
+}
+
+/// Expand `${VAR}` references against the host process environment without
+/// executing a shell. Unknown variables expand to empty string.
+pub fn expand_env_vars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find('}') {
+            let var = &after[..end];
+            if !var.is_empty() && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                if let Ok(val) = env::var(var) {
+                    out.push_str(&val);
+                }
+            } else {
+                out.push_str("${");
+                out.push_str(var);
+                out.push('}');
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Build the launch plan for Claude via `claude-agent-acp` (standalone binary or `npx`).
@@ -336,9 +560,10 @@ mod tests {
         let caps = client_capabilities_for(HarnessKind::Agy);
         assert_eq!(caps["fs"]["readTextFile"], true);
         assert_eq!(caps["fs"]["writeTextFile"], false);
-        assert!(send_http_mcp_without_capability(HarnessKind::Agy));
-        assert!(!send_http_mcp_without_capability(HarnessKind::Grok));
+        assert!(send_http_mcp_without_capability(Some(HarnessKind::Agy)));
+        assert!(!send_http_mcp_without_capability(Some(HarnessKind::Grok)));
         assert!(advertise_fs_write(HarnessKind::Claude));
+        assert!(advertise_fs_write(HarnessKind::Copilot));
     }
 
     #[test]
@@ -366,12 +591,40 @@ mod tests {
                 .iter()
                 .any(|k| k == "CLAUDE_CODE_SESSION_ID")
         );
-        let meta = session_new_meta_for(HarnessKind::Claude).unwrap();
+        let meta = session_new_meta_for(Some(HarnessKind::Claude)).unwrap();
         assert_eq!(
             meta["claudeCode"]["options"]["allowDangerouslySkipPermissions"],
             false
         );
         assert_eq!(meta["claudeCode"]["options"]["settingSources"], json!([]));
+    }
+
+    #[test]
+    fn copilot_uses_acp_and_scrubs_allow_all_env() {
+        let cfg = HarnessesConfig::default();
+        let cop = build_native_launch_plan(
+            &cfg.resolve(HarnessKind::Copilot),
+            PathBuf::from("/usr/local/bin/copilot"),
+        );
+        assert_eq!(cop.transport(), HarnessTransport::Acp);
+        assert_eq!(cop.args(), &["--acp"]);
+        assert!(cop.env_remove().iter().any(|k| k == "COPILOT_ALLOW_ALL"));
+        assert!(cop.env_remove().iter().any(|k| k == "GH_COPILOT_ALLOW_ALL"));
+
+        let tgz = PathBuf::from("/data/adapters/copilot/1.0.121/copilot.tgz");
+        let npx = build_copilot_npx_launch_plan(PathBuf::from("/usr/bin/npx"), &tgz);
+        assert_eq!(
+            npx.args(),
+            &[
+                "-y",
+                "--package",
+                "/data/adapters/copilot/1.0.121/copilot.tgz",
+                "--",
+                "copilot",
+                "--acp"
+            ]
+        );
+        assert!(npx.env_remove().iter().any(|k| k == "COPILOT_ALLOW_ALL"));
     }
 
     #[test]

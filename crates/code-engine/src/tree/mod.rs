@@ -261,7 +261,7 @@ pub(crate) fn definitions(remaining: Option<usize>, child: bool) -> Vec<ToolDefi
     ];
     {
         let _ = remaining;
-        defs.push(def("task", "Launch/continue bounded child work (native or external harness); tree mode defaults to foreground (background:false), waiting for its report. Task calls in one response start together, ahead of calls after the first, run in parallel and wait for all reports, those over the concurrency caps until a foreground sibling frees a slot; background:true returns a jobId at once for jobs. Use agents.show for a status snapshot, message for steering. Supply a short title/brief; model/effort inherit. New context:fresh|fork; continue a finished direct child with continue/prompt/context:auto|resume|fresh, preserving identity/model/cwd/policy/budget. Optional inherited models allow/deny and maxDescendants bound fan-out. Criteria are opt-in for multi-step work/proof; omit for trivial tasks. Children only create criteria when passed them and meet them with evidence; changes require owner approval. review:true runs only with acceptance/findings. A foreground child question returns its questionId: answer/escalate, then its report arrives as a message. Only long-running tree children use report {partial:true,text}; final assistant text finishes the task.", json!({"title":{"type":"string","description":"Required durable short task title, at most 80 characters; missing titles are filled from the brief with a warning."},"maxDescendants":{"type":"integer","minimum":0,"description":"Total descendant launches allowed in this subtree, including follow-ups. Inherited and consumed across every nested launch."},"models":{"type":"object","properties":{"allow":{"type":"array","items":string},"deny":{"type":"array","items":string}},"additionalProperties":false,"description":"Inherited provider/model glob policy. Allow layers intersect; deny patterns accumulate. Descendants and fallbacks cannot widen it."},"continue":string,"agent":{"type":"string","enum":["build","plan","explore","agy","claude","codex","grok","opencode"]},"harness":string,"model":string,"prompt":{"type":"string","description":"Short task brief or continuation. Only multi-step work or work needing proof needs structured acceptance or findings; trivial tasks just do the work."},"reasoningEffort":string,"context":{"type":"string","enum":["fresh","fork","auto","resume"]},"background":{"type":"boolean","description":"Set true to return immediately with jobId and collect with jobs. Omitted/false waits for the child report; task calls in one response run in parallel either way."},"cwd":string,"scope":{"type":"array","items":{"type":"string"},"description":"Write directories within parent scope; no active sibling overlap. Omitted inherits access without ownership; [] is read-only except sharedPaths. Relative to child cwd."},"subscribe":{"type":"array","items":{"type":"string"},"description":"Directories for batched other-agent and external change notices at boundaries; excludes known own writes. Relative to child cwd."},"acceptance":criteria("Optional parent-owned outcomes; evidence completes them, changes need owner approval. Omit for trivial tasks; check only when useful."),"findings":criteria("Optional parent-owned investigation areas. Record full findings via criteria.finding; met requires evidence and explicit unverified/notCovered lists ([] for none). Omit for trivial tasks."),"rejection":crate::goal::task_criteria_schema(),"nonGoals":crate::goal::task_criteria_schema(),"assumedScope":crate::goal::task_criteria_schema(),"review":{"type":"boolean","description":"Run an independent final panel only when acceptance or findings criteria exist."},"override":string}),json!(["prompt"])));
+        defs.push(def("task", "Launch/continue bounded child work (native or external harness); tree mode defaults to foreground (background:false), waiting for its report. Task calls in one response start together, ahead of calls after the first, run in parallel and wait for all reports, those over the concurrency caps until a foreground sibling frees a slot; background:true returns a jobId at once for jobs. Use agents.show for a status snapshot, message for steering. Supply a short title/brief; model/effort inherit. New context:fresh|fork; continue a finished direct child with continue/prompt/context:auto|resume|fresh, preserving identity/model/cwd/policy/budget. Optional inherited models allow/deny and maxDescendants bound fan-out. Criteria are opt-in for multi-step work/proof; omit for trivial tasks. Children only create criteria when passed them and meet them with evidence; changes require owner approval. review:true runs only with acceptance/findings. A foreground child question returns its questionId: answer/escalate, then its report arrives as a message. Only long-running tree children use report {partial:true,text}; final assistant text finishes the task.", json!({"title":{"type":"string","description":"Required durable short task title, at most 80 characters; missing titles are filled from the brief with a warning."},"maxDescendants":{"type":"integer","minimum":0,"description":"Total descendant launches allowed in this subtree, including follow-ups. Inherited and consumed across every nested launch."},"models":{"type":"object","properties":{"allow":{"type":"array","items":string},"deny":{"type":"array","items":string}},"additionalProperties":false,"description":"Inherited provider/model glob policy. Allow layers intersect; deny patterns accumulate. Descendants and fallbacks cannot widen it."},"continue":string,"agent":{"type":"string","enum":["build","plan","explore","agy","claude","codex","copilot","grok","opencode"]},"harness":string,"model":string,"prompt":{"type":"string","description":"Short task brief or continuation. Only multi-step work or work needing proof needs structured acceptance or findings; trivial tasks just do the work."},"reasoningEffort":string,"context":{"type":"string","enum":["fresh","fork","auto","resume"]},"background":{"type":"boolean","description":"Set true to return immediately with jobId and collect with jobs. Omitted/false waits for the child report; task calls in one response run in parallel either way."},"cwd":string,"scope":{"type":"array","items":{"type":"string"},"description":"Write directories within parent scope; no active sibling overlap. Omitted inherits access without ownership; [] is read-only except sharedPaths. Relative to child cwd."},"subscribe":{"type":"array","items":{"type":"string"},"description":"Directories for batched other-agent and external change notices at boundaries; excludes known own writes. Relative to child cwd."},"acceptance":criteria("Optional parent-owned outcomes; evidence completes them, changes need owner approval. Omit for trivial tasks; check only when useful."),"findings":criteria("Optional parent-owned investigation areas. Record full findings via criteria.finding; met requires evidence and explicit unverified/notCovered lists ([] for none). Omit for trivial tasks."),"rejection":crate::goal::task_criteria_schema(),"nonGoals":crate::goal::task_criteria_schema(),"assumedScope":crate::goal::task_criteria_schema(),"review":{"type":"boolean","description":"Run an independent final panel only when acceptance or findings criteria exist."},"override":string}),json!(["prompt"])));
     }
     defs.extend(crate::decisions::definitions(!child));
     if child {
@@ -385,20 +385,32 @@ pub(crate) fn execute<'a>(
                                 .control
                                 .external_harnesses
                                 .get(&id)
-                                .map(|h| h.kind())
+                                .map(|h| h.harness_name().to_owned())
                                 .or_else(|| {
-                                    j.agents
-                                        .get(&id)
-                                        .and_then(|a| code_config::HarnessKind::parse(&a.agent))
+                                    j.agents.get(&id).and_then(|a| {
+                                        if code_config::HarnessKind::parse(&a.agent).is_some()
+                                            || state
+                                                .store
+                                                .config()
+                                                .resolve_harness_by_name(&a.agent)
+                                                .is_some()
+                                        {
+                                            Some(a.agent.clone())
+                                        } else {
+                                            None
+                                        }
+                                    })
                                 })
                         })
                     }
                     None => None,
                 };
-                if let Some(kind) = harness::requested_harness_kind(args).or(continue_harness) {
+                if let Some(harness_name) =
+                    harness::requested_harness_name(&state.store, args).or(continue_harness)
+                {
                     harness::start_external_harness(
                         state,
-                        kind,
+                        &harness_name,
                         args,
                         &call.id,
                         cancel,
@@ -853,7 +865,9 @@ pub(crate) async fn resume_mail_child(
 mod batch;
 mod control;
 pub(crate) mod harness;
+pub(crate) mod harness_probe;
 mod harness_script;
+mod harness_turn;
 mod launch;
 pub(crate) use batch::Batch;
 

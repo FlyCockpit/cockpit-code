@@ -7,7 +7,8 @@ pub mod discovery;
 pub mod goal;
 pub mod harnesses;
 pub use harnesses::{
-    HarnessKind, HarnessOverride, HarnessesConfig, McpSharingConfig, ResolvedHarnessConfig,
+    HarnessKind, HarnessOverride, HarnessRegistryMeta, HarnessesConfig, McpSharingConfig,
+    ResolvedHarnessConfig, is_valid_custom_harness_name,
 };
 mod helper_models;
 mod login;
@@ -396,13 +397,49 @@ impl Config {
     pub fn resolve_harness(&self, kind: HarnessKind) -> ResolvedHarnessConfig {
         self.harnesses.resolve(kind)
     }
+    /// Resolve effective settings for a built-in or custom external harness by name.
+    pub fn resolve_harness_by_name(&self, name: &str) -> Option<ResolvedHarnessConfig> {
+        self.harnesses.resolve_name(name)
+    }
+    /// Whether external harnesses are globally enabled in config (`harnesses.enabled`).
+    pub fn are_harnesses_globally_enabled(&self) -> bool {
+        self.harnesses.is_globally_enabled()
+    }
     /// Whether the given built-in external harness is enabled.
     pub fn is_harness_enabled(&self, kind: HarnessKind) -> bool {
         self.harnesses.is_enabled(kind)
     }
+    /// Whether the given built-in or custom external harness is enabled.
+    pub fn is_harness_name_enabled(&self, name: &str) -> bool {
+        self.harnesses.is_name_enabled(name)
+    }
     /// All built-in external harnesses currently enabled in config.
     pub fn enabled_harnesses(&self) -> Vec<HarnessKind> {
         self.harnesses.enabled_kinds()
+    }
+    /// All known harness names (built-in + configured custom ACP harnesses).
+    pub fn all_harness_names(&self) -> Vec<String> {
+        self.harnesses.all_names()
+    }
+    /// All currently enabled harness names (built-in + custom).
+    pub fn enabled_harness_names(&self) -> Vec<String> {
+        self.harnesses.enabled_names()
+    }
+    /// Resolved settings for every known harness (built-in + custom).
+    pub fn resolved_harnesses(&self) -> Vec<ResolvedHarnessConfig> {
+        self.harnesses
+            .all_names()
+            .into_iter()
+            .filter_map(|name| self.harnesses.resolve_name(&name))
+            .collect()
+    }
+    /// Read-only access to the harnesses configuration.
+    pub fn harnesses_config(&self) -> &HarnessesConfig {
+        &self.harnesses
+    }
+    /// Mutable access to the harnesses configuration.
+    pub fn harnesses_config_mut(&mut self) -> &mut HarnessesConfig {
+        &mut self.harnesses
     }
     /// Whether sharing cockpit-code MCP servers with child external harnesses is enabled.
     pub fn is_mcp_sharing_enabled(&self) -> bool {

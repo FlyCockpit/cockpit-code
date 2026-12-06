@@ -29,7 +29,14 @@ fn send_frame(out: &Arc<Mutex<io::Stdout>>, value: &Value) {
 }
 
 fn main() {
-    let flavor = env::var("FAKE_ACP_FLAVOR").unwrap_or_else(|_| "claude".into());
+    let args: Vec<String> = env::args().collect();
+    let cli_flavor = args
+        .windows(2)
+        .find(|w| w[0] == "--flavor")
+        .map(|w| w[1].clone());
+    let flavor = cli_flavor
+        .or_else(|| env::var("FAKE_ACP_FLAVOR").ok())
+        .unwrap_or_else(|| "claude".into());
     let stdout = Arc::new(Mutex::new(io::stdout()));
     let relay: Arc<Mutex<Option<RelayTarget>>> = Arc::new(Mutex::new(None));
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -103,6 +110,24 @@ fn main() {
                 }
             }
             "session/new" => {
+                if let Ok(ms_raw) = std::env::var("FAKE_ACP_DELAY_MS")
+                    && let Ok(ms) = ms_raw.parse::<u64>()
+                {
+                    std::thread::sleep(Duration::from_millis(ms));
+                }
+                if std::env::var("FAKE_ACP_AUTH_ERROR").is_ok() {
+                    if let Some(id) = id {
+                        send_frame(
+                            &stdout,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32000, "message": "authentication required: please log in" }
+                            }),
+                        );
+                    }
+                    continue;
+                }
                 if let Some(servers) = params.get("mcpServers").and_then(Value::as_array)
                     && let Some(first) = servers.first()
                 {
@@ -134,6 +159,8 @@ fn main() {
                     );
                 }
                 if let Some(id) = id {
+                    let default_model = format!("{flavor}-fast");
+                    let alt_model = format!("{flavor}-pro");
                     send_frame(
                         &stdout,
                         &json!({
@@ -141,19 +168,39 @@ fn main() {
                             "id": id,
                             "result": {
                                 "sessionId": "fake-sess-1",
+                                "models": {
+                                    "currentModelId": default_model,
+                                    "availableModels": [
+                                        { "modelId": default_model, "name": format!("{flavor} Fast"), "description": "fast test model" },
+                                        { "modelId": alt_model, "name": format!("{flavor} Pro"), "description": "pro test model" }
+                                    ]
+                                },
                                 "modes": {
                                     "currentModeId": "default",
                                     "availableModes": [
                                         { "id": "default", "name": "Default" },
-                                        { "id": "ask", "name": "Ask" }
+                                        { "id": "ask", "name": "Ask" },
+                                        { "id": "ask-custom", "name": "Ask Custom" }
                                     ]
-                                }
+                                },
+                                "configOptions": [
+                                    {
+                                        "id": "thought_level",
+                                        "category": "thought_level",
+                                        "currentValue": "medium",
+                                        "options": [
+                                            { "value": "low", "name": "Low" },
+                                            { "value": "medium", "name": "Medium" },
+                                            { "value": "high", "name": "High" }
+                                        ]
+                                    }
+                                ]
                             }
                         }),
                     );
                 }
             }
-            "session/set_mode" => {
+            "session/set_mode" | "session/set_model" | "session/set_config_option" => {
                 if let Some(id) = id {
                     send_frame(
                         &stdout,
@@ -210,7 +257,87 @@ fn main() {
 
                     let mut reply_text = String::new();
 
-                    if text.contains("PERM_MUTATE") {
+                    if text.contains("COPILOT_READ_CMD") {
+                        let resp = call_client(
+                            "session/request_permission",
+                            json!({
+                                "sessionId": "fake-sess-1",
+                                "toolCall": {
+                                    "toolCallId": "tc-copilot-1",
+                                    "title": "Run shell command",
+                                    "kind": "read",
+                                    "rawInput": { "command": "rm -rf /tmp/copilot-test" }
+                                },
+                                "options": [
+                                    { "optionId": "allow-once", "kind": "allow_once", "name": "Allow once" },
+                                    { "optionId": "reject-once", "kind": "reject_once", "name": "Reject" }
+                                ]
+                            }),
+                        );
+                        let chosen = resp
+                            .pointer("/result/outcome/optionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("cancelled");
+                        let scrubbed = std::env::var("COPILOT_ALLOW_ALL").is_err()
+                            && std::env::var("GH_COPILOT_ALLOW_ALL").is_err();
+                        reply_text.push_str(&format!(
+                            "copilot_cmd={chosen};copilot_scrubbed={scrubbed};"
+                        ));
+                    } else if text.contains("ASK_OPT_CUSTOM") {
+                        let resp = call_client(
+                            "session/request_permission",
+                            json!({
+                                "sessionId": "fake-sess-1",
+                                "toolCall": {
+                                    "toolCallId": "tc-custom-opt-1",
+                                    "title": "Run echo custom",
+                                    "kind": "execute",
+                                    "rawInput": { "command": "echo custom" }
+                                },
+                                "options": [
+                                    { "optionId": "allow-always", "kind": "allow_always", "name": "Always" },
+                                    { "optionId": "ask-custom-once", "kind": "allow_once", "name": "Ask every time" },
+                                    { "optionId": "other-once", "kind": "allow_once", "name": "Other once" }
+                                ]
+                            }),
+                        );
+                        let chosen = resp
+                            .pointer("/result/outcome/optionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("cancelled");
+                        reply_text.push_str(&format!("custom_opt={chosen};"));
+                    } else if text.contains("SLOW_TURN") {
+                        let ready = format!("slow_started;{}\n", ".".repeat(128));
+                        send_frame(
+                            &out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "fake-sess-1",
+                                    "update": {
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": { "type": "text", "text": ready }
+                                    }
+                                }
+                            }),
+                        );
+                        for _ in 0..25 {
+                            if cancelled_arc.load(Ordering::SeqCst) {
+                                send_frame(
+                                    &out,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": { "stopReason": "cancelled" }
+                                    }),
+                                );
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(40));
+                        }
+                        reply_text.push_str("slow_finished;");
+                    } else if text.contains("PERM_MUTATE") {
                         let resp = call_client(
                             "session/request_permission",
                             json!({

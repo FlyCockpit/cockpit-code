@@ -33,6 +33,10 @@ const SKILLS: &[Bundled] = &[Bundled {
             include_str!("../skills/cockpit-code-config/references/command-providers.md"),
         ),
         (
+            "references/harnesses.md",
+            include_str!("../skills/cockpit-code-config/references/harnesses.md"),
+        ),
+        (
             "references/config-json.md",
             include_str!("../skills/cockpit-code-config/references/config-json.md"),
         ),

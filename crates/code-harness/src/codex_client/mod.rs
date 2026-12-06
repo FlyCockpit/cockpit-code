@@ -34,7 +34,6 @@ use code_acp::{
     codec::{CLIENT_MAX_FRAME_BYTES, LineReader},
     rpc::{Out, RpcError},
 };
-use code_config::HarnessKind;
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -77,6 +76,7 @@ pub struct CodexSession {
     secret: Option<RelayToken>,
     revoker: Option<RelayRevoker>,
     bridge: Arc<PermissionBridge>,
+    draining: std::sync::atomic::AtomicBool,
 }
 
 enum ApprovalDecisionCheck {
@@ -496,7 +496,7 @@ impl CodexSession {
         let mut session = Self {
             thread_id,
             capabilities: HarnessCapabilities::new(
-                HarnessKind::Codex,
+                "codex",
                 "codex app-server".into(),
                 None,
                 SteerMode::CodexTurnSteer,
@@ -520,9 +520,11 @@ impl CodexSession {
             secret,
             revoker,
             bridge,
+            draining: std::sync::atomic::AtomicBool::new(false),
         };
 
-        let hs = tokio::time::timeout(startup_timeout, session.handshake(cwd, relay)).await;
+        let hs = tokio::time::timeout(startup_timeout, session.handshake(cwd, relay, plan.model()))
+            .await;
         match hs {
             Ok(Ok(caps)) => Ok((session, caps)),
             Ok(Err(err)) => {
@@ -548,6 +550,7 @@ impl CodexSession {
         &mut self,
         cwd: &Path,
         relay: Option<&RelayConnectionInfo>,
+        model: Option<&str>,
     ) -> Result<HarnessCapabilities> {
         let init_res = self.out.request("initialize", initialize_params()).await;
         let user_agent = match init_res {
@@ -564,7 +567,7 @@ impl CodexSession {
             }
         };
         self.capabilities = HarnessCapabilities::new(
-            HarnessKind::Codex,
+            "codex",
             "codex app-server".into(),
             user_agent,
             SteerMode::CodexTurnSteer,
@@ -581,7 +584,7 @@ impl CodexSession {
 
         let thread_res = self
             .out
-            .request("thread/start", thread_start_params(cwd, relay))
+            .request("thread/start", thread_start_params(cwd, relay, model))
             .await
             .map_err(|e| {
                 HarnessError::Startup(format!(
@@ -835,7 +838,17 @@ impl CodexSession {
     }
 
     /// Native mid-turn steer via `turn/steer`.
+    pub fn clear_queued_steers(&self) {
+        self.draining
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     pub async fn steer(&self, text: &str) -> Result<SteerOutcome> {
+        if self.draining.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(HarnessError::Disabled(
+                "harness 'codex' is draining and cannot accept steers".into(),
+            ));
+        }
         let turn_id = match self
             .turn_mgr
             .lock()

@@ -323,8 +323,8 @@ impl AdapterManager {
 
         Err(HarnessError::AdapterUnavailable(format!(
             "ACP adapter for '{}' is not installed; confirm standalone download, set harnesses.{}.adapterPath, or confirm npx fallback",
-            config.kind(),
-            config.kind()
+            config.name(),
+            config.name()
         )))
     }
 

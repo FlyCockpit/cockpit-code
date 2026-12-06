@@ -100,6 +100,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "show or hide the terminal sidebar (ctrl+] types in it)",
     ),
     ("mcp", "MCP servers: enable, connection state, tools"),
+    (
+        "harnesses",
+        "external harnesses: enable/disable, probe status, /harnesses add <id>",
+    ),
     ("answer", "reply to pending questions and decisions"),
     (
         "ledger",
@@ -250,6 +254,11 @@ enum DialogPurpose {
     Panel(panels::PanelDialog),
     /// Close a private terminal with an optional note: its id.
     TerminalClose(String),
+    /// Confirm installing an ACP Registry harness (`preview`, optional custom alias).
+    HarnessInstall(
+        Box<code_engine::harness_api::ExternalRegistryPreview>,
+        Option<String>,
+    ),
 }
 
 enum ListPurpose {
@@ -257,6 +266,7 @@ enum ListPurpose {
     ForkAt(Vec<(u32, usize, String)>),
     Jobs,
     Mcp,
+    Harnesses,
 }
 
 enum Overlay {
@@ -970,6 +980,54 @@ impl App {
             match result {
                 Ok(id) => self.model_selected(id),
                 Err(error) => self.transcript.notice(Level::Error, error),
+            }
+        }
+        if let Some(result) = self.engine.poll_harness_registry_resolve() {
+            changed = true;
+            match result {
+                Ok((preview, alias)) => {
+                    let dialog = Dialog::new(
+                        format!(
+                            "Install ACP harness · {} v{}",
+                            preview.name, preview.version
+                        ),
+                        Body::Markdown(preview.summary.clone()),
+                        vec![
+                            DialogOption::new("install", "Install & enable")
+                                .key('y')
+                                .describe("verify sha256, add to config.json with safe defaults"),
+                            DialogOption::new("cancel", "Cancel").key('n'),
+                        ],
+                    )
+                    .select("cancel");
+                    self.overlay = Overlay::Dialog(
+                        Box::new(dialog),
+                        DialogPurpose::HarnessInstall(Box::new(preview), alias),
+                    );
+                }
+                Err(error) => self
+                    .transcript
+                    .notice(Level::Error, format!("ACP registry lookup failed: {error}")),
+            }
+        }
+        if let Some(result) = self.engine.poll_harness_registry_install() {
+            changed = true;
+            match result {
+                Ok(name) => {
+                    self.catalog = self.engine.catalog();
+                    self.transcript.notice(
+                        Level::Info,
+                        format!(
+                            "installed ACP harness '{name}' (permission gate on, writeTextFile off); probing models…"
+                        ),
+                    );
+                    if matches!(self.overlay, Overlay::List(_, ListPurpose::Harnesses)) {
+                        self.open_harnesses(Some(&name));
+                    }
+                }
+                Err(error) => self
+                    .transcript
+                    .notice(Level::Error, format!("ACP harness install failed: {error}")),
             }
         }
         if self.engine.retry_discovery() {
@@ -2284,6 +2342,7 @@ impl App {
             UiEvent::HarnessNotGated { title, kind } => self
                 .transcript
                 .notice(Level::Warn, format!("[not gated] {kind}: {title}")),
+            UiEvent::HarnessesUpdated => self.harnesses_updated(),
             UiEvent::DiscoveryUpdated => self.discovery_updated(),
             UiEvent::ContractChanged(agent) => {
                 if agent == "root" {
@@ -2576,6 +2635,7 @@ impl App {
             UiEvent::HarnessNotGated { title, kind } => {
                 tr.notice(Level::Warn, format!("[not gated] {kind}: {title}"))
             }
+            UiEvent::HarnessesUpdated => {}
             UiEvent::Error { kind, message } => tr.notice(
                 Level::Error,
                 match kind {
@@ -3292,6 +3352,201 @@ impl App {
         }
     }
 
+    fn harnesses_updated(&mut self) {
+        self.catalog = self.engine.catalog();
+        if let Overlay::Picker(p) = &mut self.overlay {
+            p.discovery_updated(self.engine.discovering(), self.catalog.clone());
+        } else if let Overlay::List(_, ListPurpose::Harnesses) = &self.overlay {
+            self.open_harnesses(None);
+        } else if matches!(self.overlay, Overlay::Agents(_)) {
+            self.refresh_panels();
+        }
+    }
+
+    fn open_harnesses(&mut self, select: Option<&str>) {
+        let rows = self.harness_rows();
+        let picker = ListPicker::new("External harnesses · this session", rows)
+            .select_id(select)
+            .with_keys(&[' ', 'r'])
+            .with_footer(
+                "↑↓ select · space/enter toggle · r probe refresh · /harnesses add <id> · esc close",
+            )
+            .with_empty("no external harnesses configured");
+        self.overlay = Overlay::List(Box::new(picker), ListPurpose::Harnesses);
+    }
+
+    fn harness_rows(&self) -> Vec<list::Row> {
+        let global_on = self.engine.harnesses_enabled();
+        let probing_count = self.engine.harnesses_probing().len();
+        let mut rows = vec![list::Row {
+            id: "__all__".into(),
+            label: format!(
+                "{} All external harnesses",
+                if global_on { "☑" } else { "☐" }
+            ),
+            alert: false,
+            detail: if probing_count > 0 {
+                format!(
+                    "{} · probing {probing_count}…",
+                    if global_on { "enabled" } else { "disabled" }
+                )
+            } else if global_on {
+                "enabled for this session".into()
+            } else {
+                "disabled for this session (new starts refused)".into()
+            },
+        }];
+        for h in self.engine.harness_statuses() {
+            let mut parts = Vec::new();
+            parts.push(if h.enabled {
+                "on".into()
+            } else if !global_on && h.per_harness_enabled {
+                "off (global)".into()
+            } else {
+                "off".into()
+            });
+            if h.probing {
+                parts.push("probing…".into());
+            } else if h.installed == Some(false) {
+                parts.push("not installed".into());
+            } else if h.logged_in == Some(false) {
+                parts.push("login required".into());
+            } else if h.logged_in == Some(true) {
+                parts.push(format!("ready · {} models", h.models.len()));
+            } else if !h.models.is_empty() {
+                parts.push(format!("{} models (cached)", h.models.len()));
+            }
+            if h.draining_children > 0 {
+                parts.push(format!("{} draining", h.draining_children));
+            } else if h.active_children > 0 {
+                parts.push(format!("{} running", h.active_children));
+            }
+            if let Some(ref e) = h.error
+                && !h.probing
+            {
+                parts.push(e.lines().next().unwrap_or_default().to_owned());
+            }
+            let kind_tag = if h.is_custom { " [custom]" } else { "" };
+            rows.push(list::Row {
+                id: h.name.clone(),
+                label: format!(
+                    "{} {}{}",
+                    if h.enabled { "☑" } else { "☐" },
+                    h.name,
+                    kind_tag
+                ),
+                alert: h.enabled && (h.installed == Some(false) || h.logged_in == Some(false)),
+                detail: parts.join(" · "),
+            });
+        }
+        rows
+    }
+
+    fn toggle_harness(&mut self, id: &str) {
+        if id == "__all__" {
+            let next = !self.engine.harnesses_enabled();
+            match self.engine.set_harnesses_enabled(next) {
+                Ok(()) => {
+                    self.catalog = self.engine.catalog();
+                    self.hint(if next {
+                        "external harnesses enabled for this session"
+                    } else {
+                        "external harnesses disabled (running children will finish current turn)"
+                    });
+                }
+                Err(e) => self.hint(e),
+            }
+            return;
+        }
+        let on = self
+            .engine
+            .harness_statuses()
+            .iter()
+            .find(|h| h.name == id)
+            .is_some_and(|h| h.per_harness_enabled);
+        let next = !on;
+        match self.engine.set_harness_enabled(id, next) {
+            Ok(()) => {
+                self.catalog = self.engine.catalog();
+                self.hint(format!(
+                    "harness {id} {}",
+                    if next {
+                        "enabled"
+                    } else {
+                        "disabled (running children finish current turn)"
+                    }
+                ));
+            }
+            Err(e) => self.hint(e),
+        }
+    }
+
+    fn harnesses_command(&mut self, arg: &str) {
+        let mut parts = arg.split_whitespace();
+        match parts.next() {
+            None => self.open_harnesses(None),
+            Some("refresh" | "probe") => {
+                self.engine.refresh_harness_probes(true);
+                self.hint("probing external harnesses in background…");
+            }
+            Some("enable" | "on") => match parts.next() {
+                None | Some("all") => match self.engine.set_harnesses_enabled(true) {
+                    Ok(()) => {
+                        self.catalog = self.engine.catalog();
+                        self.hint("external harnesses enabled for this session");
+                    }
+                    Err(e) => self.hint(e),
+                },
+                Some(name) => match self.engine.set_harness_enabled(name, true) {
+                    Ok(()) => {
+                        self.catalog = self.engine.catalog();
+                        self.hint(format!("harness {name} enabled for this session"));
+                    }
+                    Err(e) => self.hint(e),
+                },
+            },
+            Some("disable" | "off") => match parts.next() {
+                None | Some("all") => match self.engine.set_harnesses_enabled(false) {
+                    Ok(()) => {
+                        self.catalog = self.engine.catalog();
+                        self.hint(
+                            "external harnesses disabled (running children finish current turn)",
+                        );
+                    }
+                    Err(e) => self.hint(e),
+                },
+                Some(name) => match self.engine.set_harness_enabled(name, false) {
+                    Ok(()) => {
+                        self.catalog = self.engine.catalog();
+                        self.hint(format!(
+                            "harness {name} disabled (running children finish current turn)"
+                        ));
+                    }
+                    Err(e) => self.hint(e),
+                },
+            },
+            Some("add") => {
+                let Some(agent_id) = parts.next() else {
+                    self.hint("usage: /harnesses add <registry-id> [alias]");
+                    return;
+                };
+                let alias = parts.next().map(ToOwned::to_owned);
+                match self
+                    .engine
+                    .start_harness_registry_resolve(agent_id.to_owned(), alias)
+                {
+                    Ok(()) => self.hint(format!("looking up '{agent_id}' in ACP registry…")),
+                    Err(e) => self.hint(e),
+                }
+            }
+            Some(other) => {
+                self.hint(format!(
+                    "unknown /harnesses subcommand '{other}' (use: /harnesses, enable, disable, refresh, add <id>)"
+                ));
+            }
+        }
+    }
+
     fn open_job_output(&mut self, id: &str) {
         let Some(job) = self.tree.job(id).cloned() else {
             return;
@@ -3751,10 +4006,11 @@ impl App {
         let Overlay::List(_, purpose) = &self.overlay else {
             return;
         };
-        let (resume, jobs, mcp) = (
+        let (resume, jobs, mcp, harnesses) = (
             matches!(purpose, ListPurpose::Resume),
             matches!(purpose, ListPurpose::Jobs),
             matches!(purpose, ListPurpose::Mcp),
+            matches!(purpose, ListPurpose::Harnesses),
         );
         match action {
             list::Action::None if resume => self.resume_preview(),
@@ -3826,6 +4082,17 @@ impl App {
                     self.toggle_mcp(&id);
                     self.open_mcp(Some(&id));
                 }
+            }
+            list::Action::Key(' ') if harnesses => {
+                if let Some(id) = selected {
+                    self.toggle_harness(&id);
+                    self.open_harnesses(Some(&id));
+                }
+            }
+            list::Action::Key('r') if harnesses => {
+                self.engine.refresh_harness_probes(true);
+                self.hint("probing external harnesses in background…");
+                self.open_harnesses(selected.as_deref());
             }
             list::Action::Key(_) => {}
             list::Action::Choose(id) => {
@@ -4272,6 +4539,7 @@ impl App {
             "jobs" => self.open_jobs(None),
             "terminal" | "terminals" => self.term_toggle(),
             "mcp" => self.open_mcp(None),
+            "harnesses" | "harness" => self.harnesses_command(arg.trim()),
             "answer" => {
                 let mut any = false;
                 for p in &mut self.prompts {
@@ -4928,6 +5196,16 @@ impl App {
             // prompt reopens if the picker closes without one.
             DialogPurpose::Approval(_) if id == "model" => self.command("model", "safety"),
             DialogPurpose::Approval(_) if id == "manual" => self.set_mode(Mode::Manual),
+            DialogPurpose::HarnessInstall(preview, alias) => {
+                if id == "install" {
+                    match self.engine.start_harness_registry_install(alias, *preview) {
+                        Ok(()) => self.hint("installing ACP harness…"),
+                        Err(e) => self.transcript.notice(Level::Error, e),
+                    }
+                } else {
+                    self.hint("ACP harness installation cancelled");
+                }
+            }
             DialogPurpose::Approval(req) => {
                 let choice = match id {
                     "retry" => ApprovalChoice::Retry,
@@ -4968,6 +5246,10 @@ impl App {
                 // Enter or a click toggles; the picker stays open.
                 self.toggle_mcp(&id);
                 self.open_mcp(Some(&id));
+            }
+            ListPurpose::Harnesses => {
+                self.toggle_harness(&id);
+                self.open_harnesses(Some(&id));
             }
         }
     }

@@ -1,4 +1,5 @@
 mod doctor;
+mod harnesses_cli;
 mod init;
 mod login;
 mod mcp_cli;
@@ -119,6 +120,11 @@ enum Commands {
         #[command(subcommand)]
         command: mcp_cli::McpCommand,
     },
+    /// Manage built-in and custom ACP harnesses (`list`, `registry`, `add`, `enable`, `disable`, `probe`).
+    Harnesses {
+        #[command(subcommand)]
+        command: harnesses_cli::HarnessesCommand,
+    },
     /// View journaled guidance selections and reasons without inference.
     Guidance {
         /// Session id or unique id prefix.
@@ -227,6 +233,11 @@ async fn run(_drained: &mut bool) -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut store = ConfigStore::load(Directories::resolve()?)?;
     match &args.command {
+        Some(Commands::Harnesses { command }) => {
+            let cwd = args.cwd.clone().unwrap_or(std::env::current_dir()?);
+            harnesses_cli::run(command, &store, &cwd, args.json).await?;
+            return Ok(());
+        }
         Some(Commands::Discover { provider, refresh }) => {
             discover_providers(&mut store, provider.as_deref(), *refresh)?;
             return Ok(());

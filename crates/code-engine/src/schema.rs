@@ -1025,6 +1025,13 @@ pub enum EngineEvent {
         title: String,
         action_kind: String,
     },
+    /// Background startup capability probe finished for one or more external harnesses.
+    #[serde(rename_all = "camelCase")]
+    HarnessCapabilitiesUpdated {
+        probing: Vec<String>,
+    },
+    /// Session or config harness enable/disable state changed.
+    HarnessesChanged,
     #[serde(rename_all = "camelCase")]
     AgentFinished {
         agent_id: String,

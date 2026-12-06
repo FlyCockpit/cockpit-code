@@ -18,7 +18,84 @@ impl Directories {
     pub fn set_default_safety_model(&self, id: &str) -> Result<()> {
         self.rewrite(|text| with_auto_model(text, id))
     }
+    /// Set `harnesses.enabled` atomically, preserving symlink/owner/mode and
+    /// validating the candidate config before writing.
+    pub fn set_harnesses_enabled(&self, enabled: bool) -> Result<()> {
+        self.rewrite_json(|obj| {
+            let harnesses = obj
+                .entry("harnesses")
+                .or_insert_with(|| serde_json::json!({}));
+            let h_obj = harnesses
+                .as_object_mut()
+                .ok_or_else(|| "harnesses is not an object".to_owned())?;
+            h_obj.insert("enabled".into(), serde_json::json!(enabled));
+            Ok(())
+        })
+    }
+    /// Set `harnesses.<name>.enabled` atomically, preserving symlink/owner/mode
+    /// and validating the candidate config before writing.
+    pub fn set_harness_enabled(&self, name: &str, enabled: bool) -> Result<()> {
+        let key = name.trim().to_ascii_lowercase();
+        self.rewrite_json(|obj| {
+            let harnesses = obj
+                .entry("harnesses")
+                .or_insert_with(|| serde_json::json!({}));
+            let h_obj = harnesses
+                .as_object_mut()
+                .ok_or_else(|| "harnesses is not an object".to_owned())?;
+            let entry = h_obj.entry(key).or_insert_with(|| serde_json::json!({}));
+            let e_obj = entry
+                .as_object_mut()
+                .ok_or_else(|| "harness entry is not an object".to_owned())?;
+            e_obj.insert("enabled".into(), serde_json::json!(enabled));
+            Ok(())
+        })
+    }
+    /// Set or replace `harnesses.<name>` atomically, preserving symlink/owner/mode
+    /// and validating the complete candidate config before writing.
+    pub fn set_harness_override(&self, name: &str, override_cfg: &HarnessOverride) -> Result<()> {
+        let key = name.trim().to_ascii_lowercase();
+        let serialized = serde_json::to_value(override_cfg)
+            .map_err(|e| ConfigError::Invalid(format!("serialize harness entry: {e}")))?;
+        self.rewrite_json(|obj| {
+            let harnesses = obj
+                .entry("harnesses")
+                .or_insert_with(|| serde_json::json!({}));
+            let h_obj = harnesses
+                .as_object_mut()
+                .ok_or_else(|| "harnesses is not an object".to_owned())?;
+            h_obj.insert(key, serialized);
+            Ok(())
+        })
+    }
+    fn rewrite_json(
+        &self,
+        mutate: impl FnOnce(
+            &mut serde_json::Map<String, serde_json::Value>,
+        ) -> std::result::Result<(), String>,
+    ) -> Result<()> {
+        self.rewrite_checked(|text| {
+            let mut val: serde_json::Value = serde_json::from_str(text)
+                .map_err(|e| format!("invalid JSON/schema ({:?})", e.classify()))?;
+            let obj = val
+                .as_object_mut()
+                .ok_or_else(|| "config.json root must be a JSON object".to_owned())?;
+            mutate(obj)?;
+            let mut out = serde_json::to_string_pretty(&val)
+                .map_err(|e| format!("serialize config.json: {e}"))?;
+            out.push('\n');
+            Ok(out)
+        })
+    }
     fn rewrite(&self, change: impl FnOnce(&str) -> Option<String>) -> Result<()> {
+        self.rewrite_checked(|text| {
+            change(text).ok_or_else(|| "permissions is not an object".to_owned())
+        })
+    }
+    fn rewrite_checked(
+        &self,
+        change: impl FnOnce(&str) -> std::result::Result<String, String>,
+    ) -> Result<()> {
         // The whole configuration has to load, with its prompt files.
         load(&self.config)?;
         let path = self.config.join("config.json");
@@ -49,7 +126,10 @@ impl Directories {
             Err(e) => return Err(failed(e)),
         };
         let text = change(old.as_ref().map_or("{}\n", |(text, _)| text))
-            .ok_or_else(|| file_error(&path, "permissions is not an object"))?;
+            .map_err(|msg| file_error(&path, msg))?;
+        let candidate: Config = serde_json::from_str(&text)
+            .map_err(|e| file_error(&path, format!("invalid candidate config: {e}")))?;
+        candidate.validate().map_err(|e| file_error(&path, e))?;
         replace(&target, &text, old.map(|(_, meta)| meta)).map_err(failed)
     }
 }

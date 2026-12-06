@@ -5,8 +5,10 @@
 //! - `agy` (`agy acp`, native ACP v1; `writeTextFile` disabled)
 //! - `claude` (`claude-agent-acp`, pinned SHA-256 standalone binary or `npx`)
 //! - `codex` (`codex app-server --stdio`, native JSON-RPC with `approvalPolicy: "untrusted"`)
+//! - `copilot` (`copilot --acp`, native binary or pinned `@github/copilot@1.0.121` via `npx`)
 //! - `grok` (`grok agent --no-leader stdio`, native ACP v1)
 //! - `opencode` (`opencode acp` with `OPENCODE_CONFIG_CONTENT={"permission":"ask"}`)
+//! - Custom ACP harnesses configured under `harnesses.<name>` or installed from the ACP registry
 
 pub mod acp_client;
 pub mod adapter;
@@ -16,7 +18,9 @@ pub mod client_fs;
 pub mod codex_client;
 pub mod host;
 pub mod permission;
+pub mod probe;
 pub mod process;
+pub mod registry;
 pub mod relay;
 pub mod spec;
 pub mod types;
@@ -31,8 +35,9 @@ use crate::{
     permission::{HarnessGate, PermissionBridge},
     relay::RelayTokenLease,
     spec::{
-        HarnessTransport, LaunchPlan, advertise_fs_write, build_claude_launch_plan,
-        build_native_launch_plan, default_binary_name, find_executable, transport_for,
+        COPILOT_NPX_PACKAGE, HarnessTransport, LaunchPlan, apply_configured_env,
+        build_claude_launch_plan, build_copilot_npx_launch_plan, build_custom_acp_launch_plan,
+        build_native_launch_plan, default_binary_name, find_executable,
     },
     types::{
         HarnessCapabilities, HarnessError, HarnessEvent, HarnessLaunchRequest, Result,
@@ -63,7 +68,11 @@ impl HarnessSession {
         &self.capabilities
     }
 
-    pub fn kind(&self) -> HarnessKind {
+    pub fn harness_name(&self) -> &str {
+        self.capabilities().harness_name()
+    }
+
+    pub fn kind(&self) -> Option<HarnessKind> {
         self.capabilities().kind()
     }
 
@@ -78,6 +87,13 @@ impl HarnessSession {
         match &self.inner {
             SessionDriver::Acp(s) => s.steer(text).await,
             SessionDriver::Codex(s) => s.steer(text).await,
+        }
+    }
+
+    pub fn clear_queued_steers(&self) {
+        match &self.inner {
+            SessionDriver::Acp(s) => s.clear_queued_steers(),
+            SessionDriver::Codex(s) => s.clear_queued_steers(),
         }
     }
 
@@ -127,13 +143,15 @@ impl HarnessSession {
 /// Top-level unwired entry point that validates harness enablement, resolves
 /// binaries/adapters, connects ACP or Codex app-server, and binds the relay lease.
 pub struct HarnessLauncher {
+    data_dir: PathBuf,
     adapters: AdapterManager,
 }
 
 impl HarnessLauncher {
     pub fn new(data_dir: PathBuf) -> Result<Self> {
         Ok(Self {
-            adapters: AdapterManager::new(data_dir)?,
+            adapters: AdapterManager::new(data_dir.clone())?,
+            data_dir,
         })
     }
 
@@ -143,10 +161,14 @@ impl HarnessLauncher {
         resolved_cfg: &ResolvedHarnessConfig,
         confirm: &dyn AdapterConfirm,
     ) -> Result<LaunchPlan> {
-        let kind = resolved_cfg.kind();
         if !resolved_cfg.is_enabled() {
-            return Err(HarnessError::Disabled(kind));
+            return Err(HarnessError::Disabled(resolved_cfg.name().to_owned()));
         }
+
+        let Some(kind) = resolved_cfg.kind() else {
+            verify_managed_custom_artifact(&self.data_dir, resolved_cfg)?;
+            return build_custom_acp_launch_plan(resolved_cfg);
+        };
 
         if kind == HarnessKind::Claude {
             let claude_bin = find_executable(resolved_cfg.path(), default_binary_name(kind));
@@ -163,10 +185,70 @@ impl HarnessLauncher {
                 .adapters
                 .resolve(resolved_cfg, artifact.as_ref(), confirm, None)
                 .await?;
-            return Ok(build_claude_launch_plan(
-                adapter.program().to_path_buf(),
-                adapter.args().to_vec(),
-                claude_bin.as_deref(),
+            return Ok(apply_configured_env(
+                build_claude_launch_plan(
+                    adapter.program().to_path_buf(),
+                    adapter.args().to_vec(),
+                    claude_bin.as_deref(),
+                )
+                .with_write_text_file(resolved_cfg.write_text_file())
+                .with_mid_turn_steer_override(resolved_cfg.mid_turn_steer())
+                .with_ask_permission_option(
+                    resolved_cfg.ask_permission_option().map(ToOwned::to_owned),
+                ),
+                resolved_cfg.env(),
+            ));
+        }
+
+        if kind == HarnessKind::Copilot {
+            if let Some(bin) = find_executable(resolved_cfg.path(), default_binary_name(kind)) {
+                return Ok(build_native_launch_plan(resolved_cfg, bin));
+            }
+            if let Some(explicit) = resolved_cfg.path() {
+                return Err(HarnessError::BinaryNotFound(format!(
+                    "configured harnesses.copilot.path '{}' does not exist or is not executable",
+                    explicit.display()
+                )));
+            }
+            if let Some(adapter_path) = resolved_cfg.adapter_path() {
+                let bin = find_executable(Some(adapter_path), default_binary_name(kind))
+                    .ok_or_else(|| {
+                        HarnessError::BinaryNotFound(format!(
+                            "configured harnesses.copilot.adapterPath '{}' does not exist or is not executable",
+                            adapter_path.display()
+                        ))
+                    })?;
+                return Ok(build_native_launch_plan(resolved_cfg, bin));
+            }
+            if resolved_cfg.npx_fallback()
+                && let Some(npx) = find_executable(None, "npx")
+            {
+                let prompt_pkg = format!(
+                    "{COPILOT_NPX_PACKAGE} (sha256: {})",
+                    crate::spec::COPILOT_TARBALL_SHA256
+                );
+                if confirm.confirm_npx_fallback(&prompt_pkg).await? {
+                    let verified_tgz =
+                        crate::registry::verify_and_cache_pinned_copilot_tarball(&self.data_dir)
+                            .await?;
+                    return Ok(apply_configured_env(
+                        build_copilot_npx_launch_plan(npx, &verified_tgz)
+                            .with_write_text_file(resolved_cfg.write_text_file())
+                            .with_mid_turn_steer_override(resolved_cfg.mid_turn_steer())
+                            .with_ask_permission_option(
+                                resolved_cfg.ask_permission_option().map(ToOwned::to_owned),
+                            ),
+                        resolved_cfg.env(),
+                    ));
+                }
+                return Err(HarnessError::AdapterUnavailable(
+                    "GitHub Copilot CLI (`copilot`) not installed and npx fallback was declined"
+                        .into(),
+                ));
+            }
+            return Err(HarnessError::BinaryNotFound(
+                "'copilot' not found on PATH (install GitHub Copilot CLI or enable npxFallback)"
+                    .into(),
             ));
         }
 
@@ -179,6 +261,19 @@ impl HarnessLauncher {
                 ))
             })?;
         Ok(build_native_launch_plan(resolved_cfg, bin))
+    }
+
+    /// Resolve a [`LaunchPlan`] by harness name (built-in or custom ACP).
+    pub async fn resolve_launch_plan_by_name(
+        &self,
+        name: &str,
+        config: &HarnessesConfig,
+        confirm: &dyn AdapterConfirm,
+    ) -> Result<LaunchPlan> {
+        let resolved_cfg = config.resolve_name(name).ok_or_else(|| {
+            HarnessError::BinaryNotFound(format!("unknown harness '{name}' in configuration"))
+        })?;
+        self.resolve_launch_plan_for(&resolved_cfg, confirm).await
     }
 
     /// Resolve a [`LaunchPlan`] for `kind` under `config`, failing closed if the
@@ -204,6 +299,11 @@ impl HarnessLauncher {
         fs_gate: Arc<dyn FsGate>,
         events_tx: mpsc::Sender<HarnessEvent>,
     ) -> Result<HarnessSession> {
+        let effective_plan = if let Some(m) = request.model() {
+            plan.clone().with_model(Some(m.to_owned()))
+        } else {
+            plan.clone()
+        };
         let bridge = Arc::new(PermissionBridge::new(gate));
         let relay_info = relay_lease
             .as_ref()
@@ -212,32 +312,33 @@ impl HarnessLauncher {
         let revoker = relay_lease.as_ref().map(RelayTokenLease::revoker);
         let timeout = Duration::from_secs(request.startup_timeout_secs());
 
-        let (inner, capabilities) = match plan.transport() {
+        let (inner, capabilities) = match effective_plan.transport() {
             HarnessTransport::Acp => {
                 let client_fs = Arc::new(
                     ClientFsHandler::new(
                         request.cwd().clone(),
-                        advertise_fs_write(plan.kind()),
+                        effective_plan.write_text_file(),
                         fs_gate,
                     )
                     .with_secret(relay_info.map(|r| r.token().clone())),
                 );
                 // `agy` does not consume ACP `mcpServers`; provide the loopback
                 // relay env vars so it can reach shared MCP tools via `cockpit-code mcp`.
-                let extra_env: Vec<(String, String)> = if plan.kind() == HarnessKind::Agy {
-                    relay_info
-                        .map(cli_client::non_acp_env_pairs)
-                        .map(|pairs| pairs.into_iter().collect())
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
+                let extra_env: Vec<(String, String)> =
+                    if effective_plan.kind() == Some(HarnessKind::Agy) {
+                        relay_info
+                            .map(cli_client::non_acp_env_pairs)
+                            .map(|pairs| pairs.into_iter().collect())
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                 let extra_env_refs: Vec<(&str, &str)> = extra_env
                     .iter()
                     .map(|(k, v)| (k.as_str(), v.as_str()))
                     .collect();
                 let (acp, caps) = AcpSession::connect(
-                    plan,
+                    &effective_plan,
                     request.cwd(),
                     relay_info,
                     revoker,
@@ -252,7 +353,7 @@ impl HarnessLauncher {
             }
             HarnessTransport::CodexAppServer => {
                 let (codex, caps) = CodexSession::connect(
-                    plan,
+                    &effective_plan,
                     request.cwd(),
                     relay_info,
                     revoker,
@@ -286,7 +387,6 @@ impl HarnessLauncher {
         events_tx: mpsc::Sender<HarnessEvent>,
     ) -> Result<HarnessSession> {
         let plan = self.resolve_launch_plan_for(resolved_cfg, confirm).await?;
-        debug_assert_eq!(plan.transport(), transport_for(request.kind()));
         let effective_req = if request.startup_timeout_override().is_some() {
             request.clone()
         } else {
@@ -311,7 +411,12 @@ impl HarnessLauncher {
         fs_gate: Arc<dyn FsGate>,
         events_tx: mpsc::Sender<HarnessEvent>,
     ) -> Result<HarnessSession> {
-        let resolved_cfg = config.resolve(request.kind());
+        let resolved_cfg = config.resolve_name(request.harness_name()).ok_or_else(|| {
+            HarnessError::BinaryNotFound(format!(
+                "unknown harness '{}' in configuration",
+                request.harness_name()
+            ))
+        })?;
         self.launch_resolved(
             &resolved_cfg,
             request,
@@ -323,4 +428,39 @@ impl HarnessLauncher {
         )
         .await
     }
+}
+
+/// For registry-installed `npx`/`uvx` custom harnesses whose verified artifact
+/// lives under `<data_dir>/harnesses/`, re-verify the on-disk SHA-256 against
+/// `registry.sha256` before spawning.
+pub(crate) fn verify_managed_custom_artifact(
+    data_dir: &std::path::Path,
+    resolved_cfg: &ResolvedHarnessConfig,
+) -> Result<()> {
+    let Some(reg) = resolved_cfg.registry() else {
+        return Ok(());
+    };
+    let Some(expected_sha) = reg.sha256.as_deref() else {
+        return Ok(());
+    };
+    let harnesses_root = data_dir.join("harnesses");
+    let args = resolved_cfg.args();
+    let artifact_arg = match reg.distribution.as_str() {
+        "npx" => args
+            .windows(2)
+            .find(|w| w[0] == "--package")
+            .map(|w| w[1].as_str()),
+        "uvx" => args
+            .windows(2)
+            .find(|w| w[0] == "--from")
+            .map(|w| w[1].as_str()),
+        _ => None,
+    };
+    if let Some(raw_path) = artifact_arg {
+        let path = std::path::Path::new(raw_path);
+        if path.starts_with(&harnesses_root) {
+            crate::registry::verify_file_sha256(path, expected_sha)?;
+        }
+    }
+    Ok(())
 }

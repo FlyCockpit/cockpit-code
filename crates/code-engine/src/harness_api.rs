@@ -6,11 +6,14 @@
 //! drive external harnesses as first-class children in the agent tree.
 
 use async_trait::async_trait;
-use code_config::{ConfigStore, HarnessKind};
+use code_config::{ConfigStore, HarnessKind, HarnessOverride, ResolvedHarnessConfig};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -32,7 +35,7 @@ pub enum ExternalActionKind {
 /// Permission request originating from an external harness child.
 #[derive(Clone, Debug)]
 pub struct ExternalActionRequest {
-    pub harness: HarnessKind,
+    pub harness: String,
     pub tool_call_id: String,
     pub action_kind: ExternalActionKind,
     pub title: String,
@@ -90,6 +93,13 @@ pub enum ExternalHarnessEvent {
         title: String,
         kind: String,
     },
+    Usage {
+        input_tokens: u64,
+        output_tokens: u64,
+        context_used: Option<u64>,
+        context_window: Option<u64>,
+        cost_usd: Option<f64>,
+    },
     Notice {
         message: String,
     },
@@ -121,15 +131,78 @@ pub enum ExternalHarnessSteerResult {
 /// Parameters required to start one external harness child session.
 #[derive(Clone)]
 pub struct ExternalHarnessLaunchParams {
-    pub kind: HarnessKind,
+    pub harness: String,
+    pub resolved_config: ResolvedHarnessConfig,
+    pub model: Option<String>,
     pub session_id: String,
     pub agent_id: String,
     pub cwd: PathBuf,
     pub depth: usize,
     pub max_depth: Option<usize>,
     pub allow_user_queue: bool,
+    pub allow_agents: bool,
+    pub allow_client_fs: bool,
+    pub enabled_harnesses: Vec<String>,
     pub config: ConfigStore,
     pub shared_mcp_servers: Vec<String>,
+}
+
+/// One model discovered from an external harness probe or static config hints.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalHarnessModelInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+/// Startup capability probe status for one external harness.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalHarnessCapability {
+    pub harness: String,
+    pub checked_at_unix: u64,
+    pub installed: bool,
+    pub logged_in: bool,
+    #[serde(default)]
+    pub models: Vec<ExternalHarnessModelInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub config_fingerprint: String,
+}
+
+/// User-confirmable ACP Registry install preview returned before installing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalRegistryPreview {
+    pub agent_id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub distribution: String,
+    pub archive_url: Option<String>,
+    pub package: Option<String>,
+    pub sha256: Option<String>,
+    pub binary_cmd: Option<String>,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub summary: String,
 }
 
 /// Engine-side callbacks invoked by the external harness runtime for gating,
@@ -242,7 +315,11 @@ pub trait ExternalHarnessCallbacks: Send + Sync {
 /// Live handle to one spawned external harness child process/session.
 #[async_trait]
 pub trait ExternalHarnessHandle: Send + Sync {
-    fn kind(&self) -> HarnessKind;
+    fn harness_name(&self) -> &str;
+
+    fn kind(&self) -> Option<HarnessKind> {
+        HarnessKind::parse(self.harness_name())
+    }
 
     async fn prompt(
         &self,
@@ -251,6 +328,9 @@ pub trait ExternalHarnessHandle: Send + Sync {
     ) -> Result<ExternalHarnessTurnResult, String>;
 
     async fn steer(&self, text: &str) -> Result<ExternalHarnessSteerResult, String>;
+
+    /// Clear any queued end-of-turn steers (used when entering drain mode).
+    fn clear_queued_steers(&self) {}
 
     async fn cancel_turn(&self);
 
@@ -269,8 +349,8 @@ pub trait ExternalHarnessHandle: Send + Sync {
     async fn shutdown(&self);
 }
 
-/// Factory/manager injected into a `code_engine::Session` so it can spawn and
-/// clean up external harness children without creating a crate cycle.
+/// Factory/manager injected into a `code_engine::Session` so it can spawn,
+/// probe, install, and clean up external harnesses without creating a crate cycle.
 #[async_trait]
 pub trait ExternalHarnessHost: Send + Sync {
     async fn spawn_harness(
@@ -281,6 +361,56 @@ pub trait ExternalHarnessHost: Send + Sync {
     ) -> Result<Arc<dyn ExternalHarnessHandle>, String>;
 
     async fn shutdown_session(&self, session_id: &str);
+
+    fn load_cached_capabilities(
+        &self,
+        _cache_dir: &Path,
+    ) -> BTreeMap<String, ExternalHarnessCapability> {
+        BTreeMap::new()
+    }
+
+    fn save_cached_capabilities(
+        &self,
+        _cache_dir: &Path,
+        _entries: &BTreeMap<String, ExternalHarnessCapability>,
+    ) {
+    }
+
+    fn config_fingerprint(&self, resolved: &ResolvedHarnessConfig) -> String {
+        format!("{}:{}", resolved.name(), resolved.startup_timeout_secs())
+    }
+
+    async fn probe_harness(
+        &self,
+        resolved: ResolvedHarnessConfig,
+        _data_dir: PathBuf,
+        _cwd: PathBuf,
+        _timeout: Duration,
+        _cancel: &CancellationToken,
+    ) -> ExternalHarnessCapability {
+        ExternalHarnessCapability {
+            harness: resolved.name().to_owned(),
+            installed: false,
+            logged_in: false,
+            error: Some("harness host does not support probing".into()),
+            ..ExternalHarnessCapability::default()
+        }
+    }
+
+    async fn resolve_registry_agent(
+        &self,
+        _agent_id: &str,
+    ) -> Result<ExternalRegistryPreview, String> {
+        Err("ACP registry installation is unavailable in this host".into())
+    }
+
+    async fn install_registry_agent(
+        &self,
+        _data_dir: &Path,
+        _preview: &ExternalRegistryPreview,
+    ) -> Result<HarnessOverride, String> {
+        Err("ACP registry installation is unavailable in this host".into())
+    }
 }
 
 /// Queued next-turn message for an external harness child.
@@ -292,6 +422,7 @@ pub(crate) struct QueuedHarnessMessage {
 struct TurnQueueState {
     active: bool,
     closed: bool,
+    drain_after_turn: bool,
     turn_cancel: Option<CancellationToken>,
     pending_interrupt: Option<QueuedHarnessMessage>,
     next_turn: std::collections::VecDeque<QueuedHarnessMessage>,
@@ -345,6 +476,11 @@ impl NotGatedDedup {
     }
 }
 
+pub(crate) struct DeactivateOutcome {
+    pub(crate) draining: bool,
+    pub(crate) arrived: Vec<QueuedHarnessMessage>,
+}
+
 /// Per-node live external harness entry coordinating single-runner turn
 /// ownership, scoped per-turn interrupt cancellation, atomic `NextTurn` /
 /// `Interrupt` queueing, and lifecycle-bound `[not gated]` deduplication.
@@ -364,6 +500,7 @@ impl ExternalHarnessEntry {
             state: std::sync::Mutex::new(TurnQueueState {
                 active: false,
                 closed: false,
+                drain_after_turn: false,
                 turn_cancel: None,
                 pending_interrupt: None,
                 next_turn: std::collections::VecDeque::new(),
@@ -383,10 +520,10 @@ impl ExternalHarnessEntry {
         Arc::clone(&self.handle)
     }
 
-    /// Atomically claim turn ownership if the harness is idle and open.
+    /// Atomically claim turn ownership if the harness is idle, open, and not draining.
     pub(crate) fn try_begin_turn(&self) -> bool {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.active || st.closed {
+        if st.active || st.closed || st.drain_after_turn {
             return false;
         }
         st.active = true;
@@ -398,14 +535,42 @@ impl ExternalHarnessEntry {
         st.active && !st.closed
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed
+    }
+
+    pub(crate) fn is_draining(&self) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.drain_after_turn && !st.closed
+    }
+
+    /// Mark this entry to shut down as soon as its current turn completes (or
+    /// immediately if idle). Drops any queued follow-up turns and clears any
+    /// transport-buffered end-of-turn steers so they cannot execute after disablement.
+    pub(crate) fn mark_drain_after_turn(&self) -> (bool, Vec<QueuedHarnessMessage>) {
+        self.handle.clear_queued_steers();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.drain_after_turn = true;
+        let mut dropped = Vec::new();
+        if let Some(msg) = st.pending_interrupt.take() {
+            dropped.push(msg);
+        }
+        dropped.extend(st.next_turn.drain(..));
+        if !st.active {
+            st.closed = true;
+        }
+        (st.active, dropped)
+    }
+
     /// Atomically claim turn ownership for `batch` if idle, enqueue `batch` to
-    /// the active runner if active, or refuse if closed — under a single lock.
+    /// the active runner if active, or refuse if closed/draining — under a single lock.
     pub(crate) fn try_begin_or_enqueue_batch(
         &self,
         mut batch: Vec<QueuedHarnessMessage>,
     ) -> BatchAdmission {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.closed {
+        if st.closed || st.drain_after_turn {
             return BatchAdmission::Closed;
         }
         if st.active {
@@ -447,7 +612,7 @@ impl ExternalHarnessEntry {
         msg: QueuedHarnessMessage,
     ) -> InterruptAdmission {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.closed {
+        if st.closed || st.drain_after_turn {
             return InterruptAdmission::Closed(msg);
         }
         if !st.active {
@@ -471,7 +636,7 @@ impl ExternalHarnessEntry {
         msg: QueuedHarnessMessage,
     ) -> Result<(), QueuedHarnessMessage> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.active && !st.closed {
+        if st.active && !st.closed && !st.drain_after_turn {
             st.next_turn.push_back(msg);
             Ok(())
         } else {
@@ -482,7 +647,7 @@ impl ExternalHarnessEntry {
     /// Re-enqueue an unacknowledged message while the runner is active.
     pub(crate) fn requeue_while_active(&self, msg: QueuedHarnessMessage) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.active && !st.closed {
+        if st.active && !st.closed && !st.drain_after_turn {
             st.next_turn.push_back(msg);
         }
     }
@@ -490,7 +655,7 @@ impl ExternalHarnessEntry {
     /// Pop the next message (`(msg, is_interrupt)`) while keeping `active = true`.
     pub(crate) fn take_next_while_running(&self) -> Option<(QueuedHarnessMessage, bool)> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.closed {
+        if st.closed || st.drain_after_turn {
             return None;
         }
         if let Some(msg) = st.pending_interrupt.take() {
@@ -500,22 +665,27 @@ impl ExternalHarnessEntry {
     }
 
     /// Atomically clear `active = false` after the owning run has published its
-    /// terminal result, returning any messages that arrived during finalization.
-    pub(crate) fn deactivate_and_take_arrived(&self) -> Vec<QueuedHarnessMessage> {
+    /// terminal result, returning whether the entry entered drain/closed state
+    /// and any messages that arrived during finalization.
+    pub(crate) fn deactivate_and_take_arrived(&self) -> DeactivateOutcome {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.active = false;
         st.turn_cancel = None;
+        let draining = st.drain_after_turn || st.closed;
+        if draining {
+            st.closed = true;
+        }
         let mut arrived = Vec::new();
         if let Some(msg) = st.pending_interrupt.take() {
             arrived.push(msg);
         }
         arrived.extend(st.next_turn.drain(..));
-        arrived
+        DeactivateOutcome { draining, arrived }
     }
 
     /// Force-deactivate on cancellation, error, or drop, returning any unrun messages.
     pub(crate) fn force_deactivate(&self) -> Vec<QueuedHarnessMessage> {
-        self.deactivate_and_take_arrived()
+        self.deactivate_and_take_arrived().arrived
     }
 
     /// Permanently close this entry so no new turns or messages can be admitted,
@@ -558,6 +728,32 @@ impl ExternalHarnessRegistry {
             .store(false, std::sync::atomic::Ordering::Release);
     }
 
+    pub(crate) fn register_active(
+        &self,
+        id: String,
+        handle: Arc<dyn ExternalHarnessHandle>,
+        not_gated_dedup: Arc<std::sync::Mutex<NotGatedDedup>>,
+    ) -> Arc<ExternalHarnessEntry> {
+        let entry = Arc::new(ExternalHarnessEntry {
+            handle,
+            state: std::sync::Mutex::new(TurnQueueState {
+                active: true,
+                closed: false,
+                drain_after_turn: false,
+                turn_cancel: None,
+                pending_interrupt: None,
+                next_turn: std::collections::VecDeque::new(),
+            }),
+            not_gated_dedup,
+        });
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, Arc::clone(&entry));
+        entry
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn register(
         &self,
         id: String,
@@ -586,6 +782,76 @@ impl ExternalHarnessRegistry {
 
     pub(crate) fn has_any(&self) -> bool {
         !self.entries.lock().unwrap().is_empty()
+    }
+
+    /// Count active or live children per harness name, plus draining agent IDs.
+    pub(crate) fn live_summary(
+        &self,
+    ) -> (BTreeMap<String, usize>, std::collections::BTreeSet<String>) {
+        let map = self.entries.lock().unwrap();
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut draining = std::collections::BTreeSet::new();
+        for (agent_id, entry) in map.iter() {
+            *counts
+                .entry(entry.handle().harness_name().to_owned())
+                .or_insert(0) += 1;
+            if entry.is_draining() {
+                draining.insert(agent_id.clone());
+            }
+        }
+        (counts, draining)
+    }
+
+    pub(crate) fn is_agent_draining(&self, agent_id: &str) -> bool {
+        self.entries
+            .lock()
+            .unwrap()
+            .get(agent_id)
+            .is_some_and(|e| e.is_draining())
+    }
+
+    /// Mark all live children for `harness_filter` (`None` = all harnesses) to
+    /// drain after their current turn; idle children are removed immediately so
+    /// the caller can shut them down asynchronously.
+    /// Returns `(idle_handles_to_shutdown, draining_agent_ids, fallback_agent_ids)`.
+    pub(crate) fn mark_draining(
+        &self,
+        harness_filter: Option<&str>,
+    ) -> (
+        Vec<Arc<dyn ExternalHarnessHandle>>,
+        Vec<String>,
+        Vec<String>,
+    ) {
+        let filter_norm = harness_filter.map(|s| s.trim().to_ascii_lowercase());
+        let mut map = self.entries.lock().unwrap();
+        let mut idle_ids = Vec::new();
+        let mut draining_ids = Vec::new();
+        let mut fallback_ids = Vec::new();
+
+        for (agent_id, entry) in map.iter() {
+            if let Some(ref target) = filter_norm
+                && !entry.handle().harness_name().eq_ignore_ascii_case(target)
+            {
+                continue;
+            }
+            let (is_active, dropped) = entry.mark_drain_after_turn();
+            if dropped.iter().any(|m| m.source_queue_item_id.is_some()) {
+                fallback_ids.push(agent_id.clone());
+            }
+            if is_active {
+                draining_ids.push(agent_id.clone());
+            } else {
+                idle_ids.push(agent_id.clone());
+            }
+        }
+
+        let mut idle_handles = Vec::with_capacity(idle_ids.len());
+        for id in idle_ids {
+            if let Some(entry) = map.remove(&id) {
+                idle_handles.push(entry.handle());
+            }
+        }
+        (idle_handles, draining_ids, fallback_ids)
     }
 
     pub(crate) fn cancel_all(&self) {

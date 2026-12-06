@@ -273,8 +273,13 @@ pub(super) fn usage_of(
     out
 }
 
-/// The catalog of `snap`; under `/exclusive` only its `exclusive` model.
-pub(super) fn build(snap: &ConfigStore, exclusive: Option<&str>, config_dir: &Path) -> Catalog {
+/// The catalog of `snap` merged with probed external harness models.
+pub(super) fn build_with_harnesses(
+    snap: &ConfigStore,
+    exclusive: Option<&str>,
+    config_dir: &Path,
+    harnesses: &[code_engine::HarnessStatusView],
+) -> Catalog {
     let mut models = Vec::new();
     let toggles = ModelToggles::default();
     for (pid, provider, mid, m) in snap.models() {
@@ -344,7 +349,7 @@ pub(super) fn build(snap: &ConfigStore, exclusive: Option<&str>, config_dir: &Pa
     // Discovery failures are structured per provider; model
     // warnings ("{id}/{model}: Warning: …") are in the model description
     // already. Anything else is a skipped file.
-    let providers: Vec<ProviderView> = snap
+    let mut providers: Vec<ProviderView> = snap
         .providers()
         .map(|(id, p)| {
             let failure = snap.discovery_error(id);
@@ -372,6 +377,67 @@ pub(super) fn build(snap: &ConfigStore, exclusive: Option<&str>, config_dir: &Pa
             }
         })
         .collect();
+    for h in harnesses {
+        if !h.enabled {
+            continue;
+        }
+        // Do not shadow an explicit native provider with the same ID.
+        if snap.provider(&h.name).is_some() {
+            continue;
+        }
+        let provider_label = if h.is_custom {
+            format!("{} (custom harness)", h.name)
+        } else {
+            format!("{} (harness)", h.name)
+        };
+        let mut added = 0usize;
+        for m in &h.models {
+            let full_id = format!("{}/{}", h.name, m.id);
+            if exclusive.is_some_and(|ex| ex != full_id) {
+                continue;
+            }
+            models.push(ModelInfo {
+                id: full_id,
+                provider: h.name.clone(),
+                provider_label: provider_label.clone(),
+                label: m.name.clone(),
+                description: m.description.clone(),
+                context_window: None,
+                max_output: None,
+                efforts: m.efforts.clone(),
+                default_effort: m.default_effort.clone(),
+                input: vec!["text".into()],
+                output: vec!["text".into()],
+                tools: true,
+                benchmarks: Vec::new(),
+                cost: None,
+                provider_enabled: true,
+                subagent_capable: true,
+                chat_capable: false,
+                subscription: true,
+                context_unknown: true,
+            });
+            added += 1;
+        }
+        let warning = if h.probing {
+            None
+        } else if h.installed == Some(false) {
+            Some("not installed".into())
+        } else if h.logged_in == Some(false) {
+            Some(h.error.clone().unwrap_or_else(|| "login required".into()))
+        } else {
+            h.error.clone()
+        };
+        providers.push(ProviderView {
+            id: h.name.clone(),
+            label: provider_label,
+            enabled: true,
+            discovers: true,
+            models: added,
+            warning,
+            warning_detail: None,
+        });
+    }
     let mut errors = vec![];
     for e in snap.errors() {
         let (head, rest) = e.split_once(": ").unwrap_or(("", e));
@@ -432,7 +498,7 @@ mod tests {
             "eyes":{"capabilities":{"input":["text","image"]}},"blind":{}}}"#;
         std::fs::write(dirs.config.join("providers/p.json"), provider).unwrap();
         let store = ConfigStore::load(dirs.clone()).unwrap();
-        let catalog = build(&store, None, &dirs.config);
+        let catalog = build_with_harnesses(&store, None, &dirs.config, &[]);
         assert!(catalog.takes("image", &[]));
         assert!(catalog.takes("text", &[]));
         // A known helper that can't read the kind does not count.
@@ -441,7 +507,11 @@ mod tests {
         // One not discovered yet does: the engine waits for it.
         assert!(catalog.takes("audio", &[]));
         assert!(!catalog.takes("video", &[]));
-        assert!(!build(&store, Some("p/other"), &dirs.config).takes("image", &[]));
-        assert!(build(&store, Some("p/eyes"), &dirs.config).takes("image", &[]));
+        assert!(
+            !build_with_harnesses(&store, Some("p/other"), &dirs.config, &[]).takes("image", &[])
+        );
+        assert!(
+            build_with_harnesses(&store, Some("p/eyes"), &dirs.config, &[]).takes("image", &[])
+        );
     }
 }
