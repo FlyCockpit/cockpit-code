@@ -52,7 +52,7 @@ External harnesses let Cockpit Code drive other coding-agent CLIs over ACP v1 (o
 
 | Field | Default | Notes |
 |---|---|---|
-| `harnesses.enabled` | `true` | Global switch disabling all built-in and custom harnesses when `false`. |
+| `harnesses.enabled` | `true` | Global switch ("Allow external harnesses") disabling built-in and custom harnesses when `false`. |
 | `harnesses.<name>.enabled` | `true` | Per-harness enable/disable switch. |
 | `harnesses.<name>.path` | PATH lookup | Override executable path for a built-in harness. |
 | `harnesses.<name>.adapterPath` | managed binary | Override ACP adapter executable (`claude-agent-acp` / `copilot`). |

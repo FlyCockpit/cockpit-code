@@ -129,16 +129,52 @@ impl ListPicker {
             .find(|r| r.id == id)
             .map(|r| r.label.clone())
     }
-    /// Live rows (an unfiltered list): replace the rows when a label or
-    /// detail changed. True when they did.
+    #[cfg(test)]
+    pub fn scroll_offset(&self) -> usize {
+        self.scroll
+    }
+    #[cfg(test)]
+    pub fn is_pinned(&self) -> bool {
+        self.pinned
+    }
+    /// Live rows: replace the rows when any row changed, keeping selection
+    /// (by row id) and scroll offset intact. True when rows or selection changed.
     pub fn refresh_rows(&mut self, rows: Vec<Row>) -> bool {
-        let fresh: Vec<_> = rows.iter().map(|r| (&r.label, &r.detail)).collect();
-        let old: Vec<_> = self.rows.iter().map(|r| (&r.label, &r.detail)).collect();
-        if fresh != old {
-            self.rows = rows;
-            return true;
+        self.refresh_rows_selecting(rows, None)
+    }
+    /// Replace live rows while preserving the current selection (or moving to
+    /// `select` when provided) and keeping the current scroll offset.
+    pub fn refresh_rows_selecting(&mut self, rows: Vec<Row>, select: Option<&str>) -> bool {
+        let prev_id = self.selected_id();
+        let prev_selected = self.selected;
+        let prev_scroll = self.scroll;
+        let keep_id = select.map(str::to_owned).or_else(|| prev_id.clone());
+        let rows_changed = if self.filterable {
+            let changed = rows_differ(&self.all, &rows);
+            if changed {
+                self.all = rows;
+                self.refilter();
+            }
+            changed
+        } else {
+            let changed = rows_differ(&self.rows, &rows);
+            if changed {
+                self.rows = rows;
+            }
+            changed
+        };
+        let next_selected = keep_id
+            .as_deref()
+            .and_then(|id| self.rows.iter().position(|r| r.id == id))
+            .unwrap_or_else(|| self.selected.min(self.rows.len().saturating_sub(1)));
+        self.selected = next_selected;
+        let next_id = self.selected_id();
+        if select.is_some() && (next_selected != prev_selected || next_id != prev_id) {
+            self.pinned = false;
         }
-        false
+        let max_scroll = self.rows.len().saturating_sub(self.view.max(1));
+        self.scroll = prev_scroll.min(max_scroll);
+        rows_changed || next_selected != prev_selected || next_id != prev_id
     }
     /// Show `preview`'s lines for the selected row (its id, if any) under
     /// the list.
@@ -401,6 +437,13 @@ impl ListPicker {
             self.scroll,
         );
     }
+}
+
+fn rows_differ(a: &[Row], b: &[Row]) -> bool {
+    a.len() != b.len()
+        || a.iter().zip(b).any(|(x, y)| {
+            x.id != y.id || x.label != y.label || x.detail != y.detail || x.alert != y.alert
+        })
 }
 
 fn width_for(screen: Rect) -> u16 {

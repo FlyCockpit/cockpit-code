@@ -1026,7 +1026,7 @@ impl App {
                         ),
                     );
                     if matches!(self.overlay, Overlay::List(_, ListPurpose::Harnesses)) {
-                        self.open_harnesses(Some(&name));
+                        self.refresh_harnesses_list(Some(&name));
                     }
                 }
                 Err(error) => self
@@ -3360,10 +3360,19 @@ impl App {
         self.catalog = self.engine.catalog();
         if let Overlay::Picker(p) = &mut self.overlay {
             p.discovery_updated(self.engine.discovering(), self.catalog.clone());
-        } else if let Overlay::List(_, ListPurpose::Harnesses) = &self.overlay {
-            self.open_harnesses(None);
+        } else if matches!(self.overlay, Overlay::List(_, ListPurpose::Harnesses)) {
+            self.refresh_harnesses_list(None);
         } else if matches!(self.overlay, Overlay::Agents(_)) {
             self.refresh_panels();
+        }
+    }
+
+    fn refresh_harnesses_list(&mut self, select: Option<&str>) {
+        let rows = self.harness_rows();
+        if let Overlay::List(l, ListPurpose::Harnesses) = &mut self.overlay {
+            l.refresh_rows_selecting(rows, select);
+        } else {
+            self.open_harnesses(select);
         }
     }
 
@@ -3385,7 +3394,7 @@ impl App {
         let mut rows = vec![list::Row {
             id: "__all__".into(),
             label: format!(
-                "{} All external harnesses",
+                "{} Allow external harnesses",
                 if global_on { "☑" } else { "☐" }
             ),
             alert: false,
@@ -4090,15 +4099,19 @@ impl App {
             list::Action::Key(' ') if harnesses => {
                 if let Some(id) = selected {
                     self.toggle_harness(&id);
-                    self.open_harnesses(Some(&id));
+                    self.refresh_harnesses_list(Some(&id));
                 }
             }
             list::Action::Key('r') if harnesses => {
                 self.engine.refresh_harness_probes(true);
                 self.hint("probing external harnesses in background…");
-                self.open_harnesses(selected.as_deref());
+                self.refresh_harnesses_list(selected.as_deref());
             }
             list::Action::Key(_) => {}
+            list::Action::Choose(id) if harnesses => {
+                self.toggle_harness(&id);
+                self.refresh_harnesses_list(Some(&id));
+            }
             list::Action::Choose(id) => {
                 let Overlay::List(_, purpose) = std::mem::replace(&mut self.overlay, Overlay::None)
                 else {
@@ -5254,7 +5267,7 @@ impl App {
             }
             ListPurpose::Harnesses => {
                 self.toggle_harness(&id);
-                self.open_harnesses(Some(&id));
+                self.refresh_harnesses_list(Some(&id));
             }
         }
     }
@@ -7607,6 +7620,210 @@ mod login_tests {
             }
             assert_eq!(receiver.await.unwrap(), answer == Some("yes"));
             assert_eq!(cancel.is_cancelled(), answer.is_none());
+        }
+    }
+}
+
+#[cfg(test)]
+mod harnesses_ui_tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    fn render_text(app: &mut App, term: &mut Terminal<TestBackend>) -> String {
+        term.draw(|f| app.draw(f)).unwrap();
+        let buf = term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn drain_events(app: &mut App) {
+        while app.next_engine_event() {}
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn harnesses_top_row_says_allow_external_harnesses() {
+        let (_dir, engine, events) = crate::engine::test_support::engine();
+        let mut app = App::new(engine, events, None);
+        app.command("harnesses", "");
+        let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        let screen = render_text(&mut app, &mut term);
+        assert!(
+            screen.contains("Allow external harnesses"),
+            "expected 'Allow external harnesses' in:\n{screen}"
+        );
+        assert!(
+            !screen.contains("All external harnesses"),
+            "unexpected old wording in:\n{screen}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn harnesses_toggle_refresh_and_probe_update_keep_cursor_and_scroll() {
+        let (dir, engine, _) = crate::engine::test_support::engine();
+        drop(engine);
+        let dirs = code_config::Directories {
+            config: dir.0.join("config"),
+            data: dir.0.join("data"),
+            cache: dir.0.join("cache"),
+        };
+        let mut harnesses = serde_json::Map::new();
+        harnesses.insert("enabled".into(), serde_json::json!(true));
+        for idx in 1..=6 {
+            harnesses.insert(
+                format!("z-custom-{idx}"),
+                serde_json::json!({
+                    "enabled": true,
+                    "protocol": "acp",
+                    "command": "false"
+                }),
+            );
+        }
+        std::fs::write(
+            dirs.config.join("config.json"),
+            serde_json::json!({ "harnesses": harnesses }).to_string(),
+        )
+        .unwrap();
+        let (engine, events) = crate::engine::test_support::at(dirs, dir.0.clone());
+        let mut app = App::new(engine, events, None);
+        app.command("harnesses", "");
+
+        // Short terminal so the 13-row list must scroll.
+        let mut term = Terminal::new(TestBackend::new(100, 11)).unwrap();
+        let _ = render_text(&mut app, &mut term);
+
+        let down = Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let up = Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        let space = Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let refresh = Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+
+        // Scroll deep into the list, then step up once so the selected row sits
+        // inside the viewport (not on the bottom edge): reconstructing the
+        // picker would jump scroll to put the row back on the bottom edge.
+        for _ in 0..10 {
+            app.on_term(down.clone());
+            let _ = render_text(&mut app, &mut term);
+        }
+        app.on_term(up);
+        let _ = render_text(&mut app, &mut term);
+        let (target_id, expected_scroll) = match &app.overlay {
+            Overlay::List(l, ListPurpose::Harnesses) => (
+                l.selected_id().expect("selected harness"),
+                l.scroll_offset(),
+            ),
+            _ => panic!("expected harnesses list overlay"),
+        };
+        assert_ne!(target_id, "__all__");
+        assert!(
+            expected_scroll > 0,
+            "expected list to be scrolled, got scroll={expected_scroll}"
+        );
+
+        // Toggle off with Space and drain the resulting HarnessesUpdated event.
+        app.on_term(space);
+        tokio::task::yield_now().await;
+        drain_events(&mut app);
+        let _ = render_text(&mut app, &mut term);
+        let (sel_after_space, scroll_after_space) = match &app.overlay {
+            Overlay::List(l, ListPurpose::Harnesses) => (l.selected_id(), l.scroll_offset()),
+            _ => panic!("harnesses list closed after space toggle"),
+        };
+        assert_eq!(sel_after_space.as_deref(), Some(target_id.as_str()));
+        assert_eq!(scroll_after_space, expected_scroll);
+        assert!(
+            !app.engine
+                .harness_statuses()
+                .iter()
+                .any(|h| h.name == target_id && h.enabled)
+        );
+
+        // Toggle back on with Enter and drain the resulting HarnessesUpdated event.
+        app.on_term(enter);
+        tokio::task::yield_now().await;
+        drain_events(&mut app);
+        let _ = render_text(&mut app, &mut term);
+        let (sel_after_enter, scroll_after_enter) = match &app.overlay {
+            Overlay::List(l, ListPurpose::Harnesses) => (l.selected_id(), l.scroll_offset()),
+            _ => panic!("harnesses list closed after enter toggle"),
+        };
+        assert_eq!(sel_after_enter.as_deref(), Some(target_id.as_str()));
+        assert_eq!(scroll_after_enter, expected_scroll);
+        assert!(
+            app.engine
+                .harness_statuses()
+                .iter()
+                .any(|h| h.name == target_id && h.enabled)
+        );
+
+        // Mouse click on the same row toggles without jumping scroll.
+        let click_action = match &mut app.overlay {
+            Overlay::List(l, ListPurpose::Harnesses) => l.click(9),
+            _ => panic!("expected harnesses list overlay"),
+        };
+        app.list_action(click_action, Some(target_id.clone()));
+        tokio::task::yield_now().await;
+        drain_events(&mut app);
+        let _ = render_text(&mut app, &mut term);
+        let (sel_after_click, scroll_after_click) = match &app.overlay {
+            Overlay::List(l, ListPurpose::Harnesses) => (l.selected_id(), l.scroll_offset()),
+            _ => panic!("harnesses list closed after click toggle"),
+        };
+        assert_eq!(sel_after_click.as_deref(), Some(target_id.as_str()));
+        assert_eq!(scroll_after_click, expected_scroll);
+        assert!(
+            !app.engine
+                .harness_statuses()
+                .iter()
+                .any(|h| h.name == target_id && h.enabled)
+        );
+
+        // Refresh (`r`) keeps cursor and scroll.
+        app.on_term(refresh);
+        tokio::task::yield_now().await;
+        drain_events(&mut app);
+        let _ = render_text(&mut app, &mut term);
+        let (sel_after_refresh, scroll_after_refresh) = match &app.overlay {
+            Overlay::List(l, ListPurpose::Harnesses) => (l.selected_id(), l.scroll_offset()),
+            _ => panic!("harnesses list closed after refresh"),
+        };
+        assert_eq!(sel_after_refresh.as_deref(), Some(target_id.as_str()));
+        assert_eq!(scroll_after_refresh, expected_scroll);
+
+        // Wheel-pinned scroll stays pinned on background probe updates,
+        // and unpins when an explicit new selection replaces the same index.
+        if let Overlay::List(l, ListPurpose::Harnesses) = &mut app.overlay {
+            l.wheel(-2);
+            assert!(l.is_pinned());
+        }
+        let pinned_scroll = match &app.overlay {
+            Overlay::List(l, ListPurpose::Harnesses) => l.scroll_offset(),
+            _ => panic!("expected harnesses list overlay"),
+        };
+        app.on_engine(Some(UiEvent::HarnessesUpdated));
+        let _ = render_text(&mut app, &mut term);
+        match &app.overlay {
+            Overlay::List(l, ListPurpose::Harnesses) => {
+                assert_eq!(l.selected_id().as_deref(), Some(target_id.as_str()));
+                assert_eq!(l.scroll_offset(), pinned_scroll);
+                assert!(l.is_pinned());
+            }
+            _ => panic!("harnesses list closed after probe update"),
+        }
+        let mut replaced = app.harness_rows();
+        replaced[9].id = "z-inserted-at-same-index".into();
+        replaced[9].label = "☑ z-inserted-at-same-index".into();
+        if let Overlay::List(l, ListPurpose::Harnesses) = &mut app.overlay {
+            assert!(l.refresh_rows_selecting(replaced, Some("z-inserted-at-same-index")));
+            assert!(
+                !l.is_pinned(),
+                "explicit selection of a different row at the same index should unpin"
+            );
         }
     }
 }
