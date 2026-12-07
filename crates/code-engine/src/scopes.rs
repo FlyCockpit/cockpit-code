@@ -91,6 +91,9 @@ fn ancestor(j: &sessions::Journal, parent: &str, child: &str) -> bool {
     }
     false
 }
+pub(crate) fn is_ancestor(j: &sessions::Journal, parent: &str, child: &str) -> bool {
+    ancestor(j, parent, child)
+}
 fn depth(j: &sessions::Journal, id: &str) -> usize {
     let mut n = 0;
     let mut next = j.agents.get(id).and_then(|a| a.parent_id.as_deref());

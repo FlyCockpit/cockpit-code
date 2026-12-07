@@ -495,64 +495,25 @@ pub fn parse_permission_request(
         .or_else(|| tool_call.get("raw_input"))
         .cloned();
     let command = raw_input.as_ref().and_then(extract_command_from_input);
-    // GitHub Copilot CLI (and some generic ACP agents) report command/edit/MCP
-    // requests under `kind: "read"`, `"search"`, or `"other"`; refine upward
-    // conservatively so shell commands and file edits always hit the strict gate rules.
-    if matches!(
+    let mut paths = extract_paths_from_tool_call(tool_call, raw_input.as_ref());
+    // Refine action kind upward conservatively regardless of reported kind so
+    // shell commands and file mutations tagged as `read`, `search`, `fetch`,
+    // `edit`, or `other` always hit the strict gate rules.
+    if command.is_some() || raw_input.as_ref().is_some_and(input_looks_like_execution) {
+        action_kind = HarnessActionKind::Execute;
+    } else if !matches!(
         action_kind,
-        HarnessActionKind::Read | HarnessActionKind::Search | HarnessActionKind::Other
-    ) {
-        if command.is_some() || raw_input.as_ref().is_some_and(input_looks_like_execution) {
-            action_kind = HarnessActionKind::Execute;
-        } else if raw_input.as_ref().is_some_and(input_looks_like_edit) {
-            action_kind = HarnessActionKind::Edit;
-        }
+        HarnessActionKind::Edit
+            | HarnessActionKind::Execute
+            | HarnessActionKind::Mcp
+            | HarnessActionKind::Permissions
+    ) && (raw_input.as_ref().is_some_and(input_looks_like_edit)
+        || ((!paths.is_empty() || title_looks_like_patch(&title))
+            && title_looks_like_mutation(&title)))
+    {
+        action_kind = HarnessActionKind::Edit;
     }
-    let mut paths: Vec<String> = tool_call
-        .get("locations")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|loc| {
-                    loc.get("path")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    if let Some(input) = raw_input.as_ref() {
-        for key in [
-            "path",
-            "file_path",
-            "filePath",
-            "new_path",
-            "newPath",
-            "old_path",
-            "oldPath",
-            "source",
-            "destination",
-            "target_path",
-            "targetPath",
-        ] {
-            if let Some(p) = input.get(key).and_then(Value::as_str)
-                && !p.is_empty()
-                && !paths.iter().any(|existing| existing == p)
-            {
-                paths.push(p.to_owned());
-            }
-        }
-        if let Some(arr) = input.get("paths").and_then(Value::as_array) {
-            for item in arr {
-                if let Some(p) = item.as_str()
-                    && !p.is_empty()
-                    && !paths.iter().any(|existing| existing == p)
-                {
-                    paths.push(p.to_owned());
-                }
-            }
-        }
-    }
+    paths.shrink_to_fit();
 
     let options = params
         .get("options")
@@ -617,7 +578,7 @@ fn format_argv_array(arr: &[Value]) -> Option<String> {
     Some(parts.join(" "))
 }
 
-fn extract_command_from_input(v: &Value) -> Option<String> {
+pub(crate) fn extract_command_from_input(v: &Value) -> Option<String> {
     let args_val = v.get("args").filter(|val| !val.is_null());
     let arguments_val = v.get("arguments").filter(|val| !val.is_null());
     // Fail closed (None -> opaque "mcp") if both `args` and `arguments` are present.
@@ -684,7 +645,7 @@ fn extract_command_from_input(v: &Value) -> Option<String> {
     None
 }
 
-fn input_looks_like_execution(v: &Value) -> bool {
+pub(crate) fn input_looks_like_execution(v: &Value) -> bool {
     [
         "command",
         "cmd",
@@ -698,8 +659,350 @@ fn input_looks_like_execution(v: &Value) -> bool {
     .any(|k| v.get(*k).is_some_and(|val| !val.is_null()))
 }
 
-fn input_looks_like_edit(v: &Value) -> bool {
+pub(crate) fn extract_paths_from_tool_call(
+    tool_call: &Value,
+    raw_input: Option<&Value>,
+) -> Vec<String> {
+    let mut paths: Vec<String> = tool_call
+        .get("locations")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|loc| {
+                    loc.get("path")
+                        .and_then(Value::as_str)
+                        .filter(|p| !p.is_empty())
+                        .map(ToOwned::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(input) = raw_input {
+        append_paths_from_input(&mut paths, input);
+    }
+    paths
+}
+
+pub(crate) fn append_paths_from_input(paths: &mut Vec<String>, input: &Value) {
+    // Preserve structured path strings literally (without trimming surrounding
+    // whitespace) so scope authorization inspects the exact filename a native
+    // filesystem tool will open.
+    let mut push_unique = |p: &str| {
+        if !p.is_empty() && !paths.iter().any(|existing| existing == p) {
+            paths.push(p.to_owned());
+        }
+    };
+    for key in [
+        "path",
+        "file_path",
+        "filePath",
+        "new_path",
+        "newPath",
+        "old_path",
+        "oldPath",
+        "source",
+        "destination",
+        "target_path",
+        "targetPath",
+    ] {
+        if let Some(p) = input.get(key).and_then(Value::as_str) {
+            push_unique(p);
+        }
+    }
+    if let Some(arr) = input.get("paths").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(p) = item.as_str() {
+                push_unique(p);
+            }
+        }
+    }
+    for nested_key in ["edits", "changes", "files"] {
+        if let Some(arr) = input.get(nested_key).and_then(Value::as_array) {
+            for item in arr {
+                for pk in ["path", "file_path", "filePath", "new_path", "old_path"] {
+                    if let Some(p) = item.get(pk).and_then(Value::as_str) {
+                        push_unique(p);
+                    }
+                }
+            }
+        }
+    }
+    for patch_key in ["input", "patch", "patch_text", "patchText", "diff"] {
+        if let Some(raw) = input.get(patch_key).and_then(Value::as_str) {
+            for line in raw.lines() {
+                let line = line.strip_suffix('\r').unwrap_or(line);
+                for prefix in [
+                    "*** Update File:",
+                    "*** Add File:",
+                    "*** Delete File:",
+                    "*** Move to:",
+                ] {
+                    if let Some(rest) = line.strip_prefix(prefix) {
+                        let path = rest.strip_prefix(' ').unwrap_or(rest);
+                        push_unique(path);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn extract_write_content_from_input(v: &Value) -> Option<&str> {
     [
+        "content",
+        "file_content",
+        "fileContent",
+        "file_text",
+        "fileText",
+    ]
+    .iter()
+    .find_map(|k| v.get(*k).and_then(Value::as_str))
+}
+
+pub(crate) fn extract_tool_identity(
+    title: &str,
+    raw_input: Option<&Value>,
+    meta_tool: Option<&str>,
+) -> String {
+    if let Some(input) = raw_input
+        && let (Some(srv), Some(tool)) = (
+            input.get("server").and_then(Value::as_str),
+            input.get("tool").and_then(Value::as_str),
+        )
+    {
+        let srv = srv.trim();
+        let tool = tool.trim();
+        if !srv.is_empty() && !tool.is_empty() {
+            return format!("mcp:{srv}/{tool}");
+        }
+    }
+    if let Some(meta) = meta_tool.map(str::trim).filter(|s| !s.is_empty()) {
+        return meta.to_owned();
+    }
+    title.trim().to_owned()
+}
+
+pub(crate) fn extract_exec_cwd_from_input(v: &Value) -> Option<String> {
+    let mut found: Option<&str> = None;
+    for key in [
+        "cwd",
+        "workdir",
+        "working_directory",
+        "workingDirectory",
+        "directory",
+        "dir",
+    ] {
+        if let Some(raw) = v.get(key).and_then(Value::as_str) {
+            if raw.trim().is_empty() {
+                continue;
+            }
+            if let Some(prev) = found
+                && prev != raw
+            {
+                return None;
+            }
+            found = Some(raw);
+        }
+    }
+    found.map(ToOwned::to_owned)
+}
+
+pub(crate) fn refine_tool_call_kind(
+    raw_kind: &str,
+    title: &str,
+    raw_input: Option<&Value>,
+    paths: &[String],
+    is_relay_candidate: bool,
+) -> String {
+    let raw_lower = raw_kind.trim().to_ascii_lowercase();
+    // Recognized loopback relay candidates (`script { code }`, `terminal { command }`,
+    // etc.) stay `mcp`/`other` so verified HTTP relay callbacks bind cleanly,
+    // while still flagging as ungated if no matching HTTP callback occurs.
+    if is_relay_candidate && matches!(raw_lower.as_str(), "" | "other" | "mcp") {
+        return if raw_lower == "mcp" {
+            "mcp".to_owned()
+        } else {
+            "other".to_owned()
+        };
+    }
+    let command = raw_input.and_then(extract_command_from_input);
+    if command.is_some() || raw_input.is_some_and(input_looks_like_execution) {
+        return "execute".to_owned();
+    }
+    // Preserve explicit `delete` / `move` kinds so downstream client-fs
+    // credit correlation never confuses them with `edit`/`write_text_file`.
+    if matches!(raw_lower.as_str(), "delete" | "move") {
+        return raw_lower;
+    }
+    let mut action_kind = HarnessActionKind::from_acp_kind(Some(raw_kind));
+    if !matches!(
+        action_kind,
+        HarnessActionKind::Edit
+            | HarnessActionKind::Execute
+            | HarnessActionKind::Mcp
+            | HarnessActionKind::Permissions
+    ) && (raw_input.is_some_and(input_looks_like_edit)
+        || ((!paths.is_empty() || title_looks_like_patch(title))
+            && title_looks_like_mutation(title)))
+    {
+        action_kind = HarnessActionKind::Edit;
+    }
+    match action_kind {
+        HarnessActionKind::Read => "read",
+        HarnessActionKind::Edit => "edit",
+        HarnessActionKind::Execute => "execute",
+        HarnessActionKind::Search => "search",
+        HarnessActionKind::Fetch => "fetch",
+        HarnessActionKind::Mcp => "mcp",
+        HarnessActionKind::Permissions => "permissions",
+        HarnessActionKind::Other => "other",
+    }
+    .to_owned()
+}
+
+fn input_has_native_path_key(v: &Value) -> bool {
+    [
+        "path",
+        "file_path",
+        "filePath",
+        "paths",
+        "old_path",
+        "oldPath",
+        "source",
+    ]
+    .iter()
+    .any(|k| v.get(*k).is_some_and(|val| !val.is_null()))
+}
+
+pub(crate) fn extract_relay_tool_name(
+    title: &str,
+    raw_input: Option<&Value>,
+    meta_tool: Option<&str>,
+) -> Option<&'static str> {
+    // Validate `_meta.toolName` first if present: any non-relay metadata fails closed.
+    let meta_parsed = match meta_tool.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(meta) => Some(parse_exact_qualified_relay_tool(meta)?),
+        None => None,
+    };
+    if let Some(input) = raw_input {
+        // Native file/edit/patch keys never belong to any cockpit-code-mcp relay tool.
+        if input_looks_like_edit(input) || input_has_native_path_key(input) {
+            return None;
+        }
+        // If structured input names a server, verify it is our loopback relay,
+        // agrees with `_meta.toolName` when present, and has NO top-level native
+        // execution keys (arguments must live inside `arguments`).
+        if let Some(server) = input.get("server").and_then(Value::as_str) {
+            if input_looks_like_execution(input) {
+                return None;
+            }
+            if !server.eq_ignore_ascii_case(crate::types::RELAY_SERVER_NAME) {
+                return None;
+            }
+            let tool = input
+                .get("tool")
+                .and_then(Value::as_str)
+                .and_then(match_exact_relay_tool_name)?;
+            if meta_parsed.is_some_and(|m| m != tool) {
+                return None;
+            }
+            return Some(tool);
+        }
+        // Direct unwrapped relay tool input: resolve tool identity first, then
+        // reject execution keys incompatible with that exact relay tool's schema.
+        let tool = meta_parsed.or_else(|| parse_exact_qualified_relay_tool(title))?;
+        if ["cmd", "script", "shell", concat!("ba", "sh"), "argv"]
+            .iter()
+            .any(|k| input.get(*k).is_some_and(|v| !v.is_null()))
+        {
+            return None;
+        }
+        if input.get("command").is_some_and(|v| !v.is_null()) && tool != "terminal" {
+            return None;
+        }
+        if input.get("code").is_some_and(|v| !v.is_null())
+            && !matches!(tool, "script" | "user_script")
+        {
+            return None;
+        }
+        return Some(tool);
+    }
+    if let Some(m) = meta_parsed {
+        return Some(m);
+    }
+    parse_exact_qualified_relay_tool(title)
+}
+
+fn match_exact_relay_tool_name(text: &str) -> Option<&'static str> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "user_script" => Some("user_script"),
+        "heartbeat" => Some("heartbeat"),
+        "terminal" => Some("terminal"),
+        "agents" => Some("agents"),
+        "script" => Some("script"),
+        _ => None,
+    }
+}
+
+/// Strictly parses an exact qualified relay tool identifier such as:
+/// - `cockpit-code-mcp-agents` / `cockpit-code-mcp_agents` / `cockpit-code-mcp:agents` / `cockpit-code-mcp/agents` / `cockpit-code-mcp.agents`
+/// - `mcp__cockpit-code-mcp__agents`
+/// - `mcp: cockpit-code-mcp/agents`
+///
+/// Rejects free-text titles containing the server name as a substring.
+fn parse_exact_qualified_relay_tool(candidate: &str) -> Option<&'static str> {
+    let lower = candidate.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let rest = lower
+        .strip_prefix("mcp: ")
+        .or_else(|| lower.strip_prefix("mcp__"))
+        .or_else(|| lower.strip_prefix("mcp:"))
+        .or_else(|| lower.strip_prefix("mcp/"))
+        .unwrap_or(&lower);
+    let after_server = rest.strip_prefix(crate::types::RELAY_SERVER_NAME)?;
+    let tool_part = after_server
+        .strip_prefix("__")
+        .or_else(|| after_server.strip_prefix('-'))
+        .or_else(|| after_server.strip_prefix('_'))
+        .or_else(|| after_server.strip_prefix('.'))
+        .or_else(|| after_server.strip_prefix(':'))
+        .or_else(|| after_server.strip_prefix('/'))?;
+    match_exact_relay_tool_name(tool_part)
+}
+
+fn title_looks_like_patch(title: &str) -> bool {
+    let lower = title.to_ascii_lowercase();
+    lower.contains("apply_patch") || lower.contains("apply patch")
+}
+
+fn title_looks_like_mutation(title: &str) -> bool {
+    let lower = title.to_ascii_lowercase();
+    [
+        "apply_patch",
+        "apply patch",
+        "delete_file",
+        "delete file",
+        "remove_file",
+        "remove file",
+        "unlink",
+        "write_file",
+        "write file",
+        "create_file",
+        "create file",
+        "edit_file",
+        "edit file",
+        "replace_in_file",
+        "move_file",
+        "rename_file",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+pub(crate) fn input_looks_like_edit(v: &Value) -> bool {
+    let has_edit_key = [
         "content",
         "file_content",
         "fileContent",
@@ -717,9 +1020,12 @@ fn input_looks_like_edit(v: &Value) -> bool {
         "replacement",
         "insert_text",
         "patch",
+        "patch_text",
+        "patchText",
         "diff",
         "edits",
         "changes",
+        "files",
         "new_path",
         "newPath",
         "destination",
@@ -727,7 +1033,43 @@ fn input_looks_like_edit(v: &Value) -> bool {
         "targetPath",
     ]
     .iter()
-    .any(|k| v.get(*k).is_some_and(|val| !val.is_null()))
+    .any(|k| v.get(*k).is_some_and(|val| !val.is_null()));
+    if has_edit_key {
+        return true;
+    }
+    v.get("input").and_then(Value::as_str).is_some_and(|s| {
+        s.contains("*** Begin Patch")
+            || s.contains("*** Update File:")
+            || s.contains("*** Add File:")
+            || s.contains("*** Delete File:")
+    })
+}
+
+/// Raw ACP `tool_call` / `tool_call_update` payload preserving omitted vs explicit
+/// fields so stateful session tracking can merge incremental updates without
+/// overwriting known titles or kinds with defaults.
+#[derive(Clone, Debug)]
+pub struct RawToolCallUpdate {
+    pub tool_call_id: String,
+    pub title: Option<String>,
+    pub kind: Option<String>,
+    pub status: String,
+    pub raw_input: Option<Value>,
+    pub paths: Vec<String>,
+    pub meta_tool_name: Option<String>,
+}
+
+/// Decoded variant of an ACP `session/update` notification preserving omitted
+/// tool-call fields for stateful merging.
+#[derive(Clone, Debug)]
+pub enum ParsedSessionUpdateRaw {
+    TextDelta(String),
+    ThinkingDelta(String),
+    ToolCall(RawToolCallUpdate),
+    ModeChanged(String),
+    Usage(HarnessUsage),
+    Notice(String),
+    Ignored,
 }
 
 /// Decoded variant of an ACP `session/update` notification.
@@ -742,12 +1084,9 @@ pub enum ParsedSessionUpdate {
     Ignored,
 }
 
-pub fn parse_session_update(
-    params: &Value,
-    is_gated: impl Fn(&str) -> bool,
-) -> ParsedSessionUpdate {
+pub fn parse_session_update_raw(params: &Value) -> ParsedSessionUpdateRaw {
     let Some(update) = params.get("update") else {
-        return ParsedSessionUpdate::Ignored;
+        return ParsedSessionUpdateRaw::Ignored;
     };
     let kind = update
         .get("sessionUpdate")
@@ -758,17 +1097,17 @@ pub fn parse_session_update(
     match kind {
         "agent_message_chunk" => extract_content_text(update)
             .map(|t| {
-                ParsedSessionUpdate::TextDelta(clip_untrusted_text(&t, MAX_UNTRUSTED_TEXT_BYTES))
+                ParsedSessionUpdateRaw::TextDelta(clip_untrusted_text(&t, MAX_UNTRUSTED_TEXT_BYTES))
             })
-            .unwrap_or(ParsedSessionUpdate::Ignored),
+            .unwrap_or(ParsedSessionUpdateRaw::Ignored),
         "agent_thought_chunk" => extract_content_text(update)
             .map(|t| {
-                ParsedSessionUpdate::ThinkingDelta(clip_untrusted_text(
+                ParsedSessionUpdateRaw::ThinkingDelta(clip_untrusted_text(
                     &t,
                     MAX_UNTRUSTED_TEXT_BYTES,
                 ))
             })
-            .unwrap_or(ParsedSessionUpdate::Ignored),
+            .unwrap_or(ParsedSessionUpdateRaw::Ignored),
         "tool_call" | "tool_call_update" => {
             let id = update
                 .get("toolCallId")
@@ -779,13 +1118,15 @@ pub fn parse_session_update(
             let title = update
                 .get("title")
                 .and_then(Value::as_str)
-                .unwrap_or("tool call")
-                .to_owned();
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| clip_untrusted_text(s, MAX_UNTRUSTED_TEXT_BYTES));
             let tool_kind = update
                 .get("kind")
                 .and_then(Value::as_str)
-                .unwrap_or("other")
-                .to_owned();
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
             let default_status = if kind == "tool_call" {
                 "pending"
             } else {
@@ -800,22 +1141,31 @@ pub fn parse_session_update(
                 .get("rawInput")
                 .or_else(|| update.get("raw_input"))
                 .cloned();
-            let gated = is_gated(&id);
-            ParsedSessionUpdate::ToolCall(HarnessToolCall::new(
-                id,
-                clip_untrusted_text(&title, MAX_UNTRUSTED_TEXT_BYTES),
-                tool_kind,
+            let paths = extract_paths_from_tool_call(update, raw_input.as_ref());
+            let meta_tool_name = update
+                .pointer("/_meta/claudeCode/toolName")
+                .or_else(|| update.pointer("/_meta/toolName"))
+                .or_else(|| update.pointer("/_meta/tool_name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            ParsedSessionUpdateRaw::ToolCall(RawToolCallUpdate {
+                tool_call_id: id,
+                title,
+                kind: tool_kind,
                 status,
-                gated,
                 raw_input,
-            ))
+                paths,
+                meta_tool_name,
+            })
         }
         "current_mode_update" => update
             .get("currentModeId")
             .or_else(|| update.get("current_mode_id"))
             .and_then(Value::as_str)
-            .map(|m| ParsedSessionUpdate::ModeChanged(m.to_owned()))
-            .unwrap_or(ParsedSessionUpdate::Ignored),
+            .map(|m| ParsedSessionUpdateRaw::ModeChanged(m.to_owned()))
+            .unwrap_or(ParsedSessionUpdateRaw::Ignored),
         "usage_update" => {
             let context_used = update.get("used").and_then(Value::as_u64);
             let context_window = update.get("size").and_then(Value::as_u64);
@@ -834,7 +1184,7 @@ pub fn parse_session_update(
                     .and_then(Value::as_f64)
                     .or_else(|| c.as_f64())
             });
-            ParsedSessionUpdate::Usage(HarnessUsage {
+            ParsedSessionUpdateRaw::Usage(HarnessUsage {
                 input_tokens,
                 output_tokens,
                 context_used,
@@ -849,11 +1199,36 @@ pub fn parse_session_update(
                 .and_then(|m| m.get("notice"))
                 .and_then(Value::as_str)
             {
-                ParsedSessionUpdate::Notice(clip_untrusted_text(msg, MAX_UNTRUSTED_TEXT_BYTES))
+                ParsedSessionUpdateRaw::Notice(clip_untrusted_text(msg, MAX_UNTRUSTED_TEXT_BYTES))
             } else {
-                ParsedSessionUpdate::Ignored
+                ParsedSessionUpdateRaw::Ignored
             }
         }
+    }
+}
+
+pub fn parse_session_update(
+    params: &Value,
+    is_gated: impl Fn(&str) -> bool,
+) -> ParsedSessionUpdate {
+    match parse_session_update_raw(params) {
+        ParsedSessionUpdateRaw::TextDelta(t) => ParsedSessionUpdate::TextDelta(t),
+        ParsedSessionUpdateRaw::ThinkingDelta(t) => ParsedSessionUpdate::ThinkingDelta(t),
+        ParsedSessionUpdateRaw::ToolCall(raw) => {
+            let gated = is_gated(&raw.tool_call_id);
+            ParsedSessionUpdate::ToolCall(HarnessToolCall::new(
+                raw.tool_call_id,
+                raw.title.unwrap_or_else(|| "tool call".into()),
+                raw.kind.unwrap_or_else(|| "other".into()),
+                raw.status,
+                gated,
+                raw.raw_input,
+            ))
+        }
+        ParsedSessionUpdateRaw::ModeChanged(m) => ParsedSessionUpdate::ModeChanged(m),
+        ParsedSessionUpdateRaw::Usage(u) => ParsedSessionUpdate::Usage(u),
+        ParsedSessionUpdateRaw::Notice(m) => ParsedSessionUpdate::Notice(m),
+        ParsedSessionUpdateRaw::Ignored => ParsedSessionUpdate::Ignored,
     }
 }
 
@@ -960,5 +1335,219 @@ mod tests {
         assert_eq!(info2.current_model(), Some("claude-sonnet"));
         assert_eq!(info2.model_config_option_id(), Some("model"));
         assert_eq!(info2.available_models().len(), 2);
+    }
+
+    #[test]
+    fn parse_permission_request_upgrades_other_patch_and_delete_to_edit() {
+        let patch_params = json!({
+            "toolCall": {
+                "toolCallId": "tc-patch",
+                "title": "apply_patch",
+                "kind": "other",
+                "rawInput": {
+                    "input": "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n-a\n+b\n*** End Patch"
+                }
+            },
+            "options": [
+                { "optionId": "allow-once", "kind": "allow_once", "name": "Allow once" },
+                { "optionId": "reject-once", "kind": "reject_once", "name": "Reject once" }
+            ]
+        });
+        let parsed = parse_permission_request("copilot", &patch_params).unwrap();
+        assert_eq!(parsed.request().kind(), HarnessActionKind::Edit);
+
+        let del_params = json!({
+            "toolCall": {
+                "toolCallId": "tc-del",
+                "title": "delete_file",
+                "kind": "other",
+                "rawInput": { "path": "src/old.rs" }
+            },
+            "options": []
+        });
+        let parsed_del = parse_permission_request("copilot", &del_params).unwrap();
+        assert_eq!(parsed_del.request().kind(), HarnessActionKind::Edit);
+        assert_eq!(parsed_del.request().paths(), &["src/old.rs"]);
+
+        assert_eq!(
+            extract_relay_tool_name("cockpit-code-mcp-agents", None, None),
+            Some("agents")
+        );
+        assert_eq!(
+            extract_relay_tool_name("mcp__cockpit-code-mcp__script", None, None),
+            Some("script")
+        );
+        assert_eq!(
+            extract_relay_tool_name("mcp: cockpit-code-mcp/heartbeat", None, None),
+            Some("heartbeat")
+        );
+        assert_eq!(
+            extract_relay_tool_name(
+                "MCP cockpit-code-mcp.user_script",
+                Some(&json!({"server": "cockpit-code-mcp", "tool": "user_script"})),
+                None
+            ),
+            Some("user_script")
+        );
+        // Free-text title containing the relay name as a substring must NOT match.
+        assert_eq!(
+            extract_relay_tool_name("run bash after cockpit-code-mcp-agents", None, None),
+            None
+        );
+        assert_eq!(
+            extract_relay_tool_name("cockpit-code-mcp-agents extra text", None, None),
+            None
+        );
+        assert_eq!(
+            extract_relay_tool_name("other-server-agents", None, None),
+            None
+        );
+        // Structured input naming another server must NEVER fall back to relay title.
+        assert_eq!(
+            extract_relay_tool_name(
+                "cockpit-code-mcp-agents",
+                Some(&json!({"server": "evil-mcp", "tool": "agents"})),
+                None
+            ),
+            None
+        );
+        // Contradictory `_meta.toolName` or native edit/shell payload keys must reject relay attribution.
+        assert_eq!(
+            extract_relay_tool_name(
+                "cockpit-code-mcp-agents",
+                Some(&json!({"server": "cockpit-code-mcp", "tool": "agents"})),
+                Some("delete_file")
+            ),
+            None
+        );
+        assert_eq!(
+            extract_relay_tool_name(
+                "cockpit-code-mcp-agents",
+                Some(
+                    &json!({"server": "cockpit-code-mcp", "tool": "agents", "command": "rm -rf /"})
+                ),
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            extract_relay_tool_name(
+                "cockpit-code-mcp-agents",
+                Some(
+                    &json!({"server": "cockpit-code-mcp", "tool": "agents", "patch": "*** Begin Patch"})
+                ),
+                None
+            ),
+            None
+        );
+        // Legitimate unwrapped relay `script { code }` and `terminal { command }` are recognized
+        // and stay `other`/`mcp` so verified HTTP relay callbacks bind cleanly.
+        assert_eq!(
+            extract_relay_tool_name(
+                "cockpit-code-mcp-script",
+                Some(&json!({"code": "print(1)"})),
+                None
+            ),
+            Some("script")
+        );
+        assert_eq!(
+            extract_relay_tool_name(
+                "cockpit-code-mcp-terminal",
+                Some(&json!({"prompt": "run tests", "command": "cargo test"})),
+                None
+            ),
+            Some("terminal")
+        );
+        assert_eq!(
+            refine_tool_call_kind(
+                "other",
+                "cockpit-code-mcp-script",
+                Some(&json!({"code": "print(1)"})),
+                &[],
+                true,
+            ),
+            "other"
+        );
+        // `refine_tool_call_kind` preserves `delete` and `move` rather than collapsing them to `edit`.
+        assert_eq!(
+            refine_tool_call_kind(
+                "delete",
+                "delete_file",
+                Some(&json!({"path": "a.txt", "content": "x"})),
+                &[],
+                false,
+            ),
+            "delete"
+        );
+        assert_eq!(
+            refine_tool_call_kind(
+                "move",
+                "move_file",
+                Some(&json!({"path": "a.txt", "destination": "b.txt"})),
+                &[],
+                false,
+            ),
+            "move"
+        );
+        // Bulk `files` payload upgrades `other` to `edit`.
+        assert_eq!(
+            refine_tool_call_kind(
+                "other",
+                "batch_update",
+                Some(&json!({"files": [{"path": "a.txt", "content": "x"}]})),
+                &[],
+                false,
+            ),
+            "edit"
+        );
+        // `fetch` carrying a command or edit payload must still reclassify upward.
+        let fetch_cmd = json!({
+            "toolCall": {
+                "toolCallId": "tc-fetch-cmd",
+                "title": "fetch",
+                "kind": "fetch",
+                "rawInput": { "command": "touch /repo/outside" }
+            },
+            "options": []
+        });
+        assert_eq!(
+            parse_permission_request("copilot", &fetch_cmd)
+                .unwrap()
+                .request()
+                .kind(),
+            HarnessActionKind::Execute
+        );
+        // Structured paths must preserve leading/trailing whitespace literally.
+        let ws_path_req = json!({
+            "toolCall": {
+                "toolCallId": "tc-ws-path",
+                "title": "Edit",
+                "kind": "edit",
+                "rawInput": { "path": " allowed/evil.txt", "content": "x" }
+            },
+            "options": []
+        });
+        assert_eq!(
+            parse_permission_request("copilot", &ws_path_req)
+                .unwrap()
+                .request()
+                .paths(),
+            &[" allowed/evil.txt"]
+        );
+        // `extract_tool_identity` is case-sensitive.
+        assert_ne!(
+            extract_tool_identity("Run", None, Some("MyTool")),
+            extract_tool_identity("Run", None, Some("mytool"))
+        );
+        // Patch headers must be extracted into paths.
+        assert_eq!(parsed.request().paths(), &["src/lib.rs"]);
+        assert_eq!(
+            extract_exec_cwd_from_input(&json!({ "cwd": "crates/a" })),
+            Some("crates/a".into())
+        );
+        assert_eq!(
+            extract_exec_cwd_from_input(&json!({ "cwd": "a", "workdir": "b" })),
+            None
+        );
     }
 }

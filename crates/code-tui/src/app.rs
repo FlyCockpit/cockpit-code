@@ -2343,9 +2343,14 @@ impl App {
                 Level::Info,
                 "compacted while idle, while the provider cache was warm · the full history stays on disk",
             ),
-            UiEvent::HarnessNotGated { title, kind } => self
-                .transcript
-                .notice(Level::Warn, format!("[not gated] {kind}: {title}")),
+            UiEvent::HarnessNotGated {
+                title,
+                kind,
+                harness,
+            } => self.transcript.notice(
+                Level::Info,
+                code_engine::schema::format_harness_preapproved(harness.as_deref(), &kind, &title),
+            ),
             UiEvent::HarnessesUpdated => self.harnesses_updated(),
             UiEvent::DiscoveryUpdated => self.discovery_updated(),
             UiEvent::ContractChanged(agent) => {
@@ -2636,9 +2641,14 @@ impl App {
             UiEvent::ModelSwitched { from, to, reason } => {
                 tr.notice(Level::Warn, switch_text(&from, &to, &reason))
             }
-            UiEvent::HarnessNotGated { title, kind } => {
-                tr.notice(Level::Warn, format!("[not gated] {kind}: {title}"))
-            }
+            UiEvent::HarnessNotGated {
+                title,
+                kind,
+                harness,
+            } => tr.notice(
+                Level::Info,
+                code_engine::schema::format_harness_preapproved(harness.as_deref(), &kind, &title),
+            ),
             UiEvent::HarnessesUpdated => {}
             UiEvent::Error { kind, message } => tr.notice(
                 Level::Error,
@@ -5559,9 +5569,14 @@ fn fill(t: &mut Transcript, items: Vec<ReplayItem>, tree: &Tree, agent: &str) {
             }
             ReplayItem::Compacted(summary) => t.push(Kind::Compacted(summary)),
             ReplayItem::Notice(text) => t.notice(Level::Info, text),
-            ReplayItem::HarnessNotGated { title, kind } => {
-                t.notice(Level::Warn, format!("[not gated] {kind}: {title}"))
-            }
+            ReplayItem::HarnessNotGated {
+                title,
+                kind,
+                harness,
+            } => t.notice(
+                Level::Info,
+                code_engine::schema::format_harness_preapproved(harness.as_deref(), &kind, &title),
+            ),
             ReplayItem::Switched { from, to, reason } => {
                 t.notice(Level::Warn, switch_text(&from, &to, &reason))
             }
@@ -8204,5 +8219,30 @@ mod harnesses_ui_tests {
             app.engine.active_model().as_deref(),
             Some("harness:copilot/late-ready")
         );
+    }
+
+    #[tokio::test]
+    async fn harness_preapproved_notice_shows_harness_settings_wording() {
+        let (_dir, engine, events) = crate::engine::test_support::engine();
+        let mut app = App::new(engine, events, None);
+
+        app.on_engine(Some(UiEvent::HarnessNotGated {
+            title: "View .env".into(),
+            kind: "read".into(),
+            harness: Some("copilot".into()),
+        }));
+        let idx = app.transcript.len() - 1;
+        let last = app.transcript[idx].render(120, 0);
+        let rendered = last
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("approved by copilot settings — read: View .env"),
+            "expected 'approved by copilot settings' wording, got: {rendered}"
+        );
+        assert!(!rendered.contains("[not gated]"));
     }
 }

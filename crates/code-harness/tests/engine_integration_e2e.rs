@@ -1390,3 +1390,182 @@ async fn engine_custom_acp_harness_safe_defaults_and_copilot_sixth_builtin() {
 
     session.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn external_harness_security_scope_and_not_gated_attribution_inc1() {
+    let (_temp, work, store) = build_test_store(json!({
+        "permissions": { "mode": "yolo" },
+        "agents": { "sharedPaths": ["shared.txt"] },
+        "harnesses": {
+            "enabled": true,
+            "copilot": { "enabled": true, "path": fake_acp_bin() },
+            "agy": { "enabled": true, "path": fake_acp_bin() },
+            "claude": { "enabled": false },
+            "codex": { "enabled": false },
+            "grok": { "enabled": false },
+            "opencode": { "enabled": false }
+        }
+    }));
+    std::fs::create_dir_all(work.join("allowed_dir")).unwrap();
+    std::fs::write(work.join("note.txt"), "hello world").unwrap();
+    std::fs::write(work.join("shared.txt"), "shared").unwrap();
+    std::fs::write(work.join(".env"), "SECRET_KEY=demo").unwrap();
+
+    let host = HarnessHost::new();
+    let session = Session::create(
+        store,
+        work.clone(),
+        SessionOptions {
+            harness_host: Some(host),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    session.set_harness_probe_timings_for_test(Duration::from_millis(50), Duration::from_secs(3));
+
+    // 1) Read-only child (`scope: []`) in yolo mode:
+    //    - writeTextFile is disabled (`advertised_write=false`)
+    //    - gated mutating Execute (`touch`) is rejected
+    //    - gated statically read-only Execute (`ls`) is allowed
+    //    - gated MCP/Other is rejected
+    //    - gated client fs/read_text_file & verified cockpit-code-mcp relay produce ZERO false NotGated
+    //    - genuinely pre-approved native tool call completes cleanly with real title/kind/harness!
+    let ro_prompt = format!(
+        "TASK:{}",
+        json!({
+            "agent": "copilot",
+            "title": "ro-inc1-test",
+            "scope": [],
+            "prompt": "SEC_INC1_RO_SCOPE"
+        })
+    );
+    let (ro_out, ro_events, _) = run_turn_collect(&session, session.send(&ro_prompt), None).await;
+    assert!(
+        ro_out.contains("advertised_write=false;") && ro_out.contains("ro_flags=true;"),
+        "read-only child must disable writeTextFile and pass Copilot read-only launch flags, got: {ro_out}"
+    );
+    assert!(
+        ro_out.contains("exec_mut=reject-once;"),
+        "read-only child must reject mutating Execute even in yolo mode, got: {ro_out}"
+    );
+    assert!(
+        ro_out.contains("exec_ro=reject-once;"),
+        "read-only child must reject even `git diff` Execute fail-closed, got: {ro_out}"
+    );
+    assert!(
+        ro_out.contains("edit_shared=reject-once;"),
+        "read-only child must reject Edit on sharedPaths too, got: {ro_out}"
+    );
+    assert!(
+        ro_out.contains("mcp=reject-once"),
+        "read-only child must reject opaque MCP/Other under scope:[], got: {ro_out}"
+    );
+
+    let not_gated_events: Vec<(String, String, Option<String>)> = ro_events
+        .iter()
+        .filter_map(|e| match e {
+            EngineEvent::AgentEvent { event, .. } => match event.as_ref() {
+                EngineEvent::HarnessNotGated {
+                    title,
+                    action_kind,
+                    harness,
+                    ..
+                } => Some((title.clone(), action_kind.clone(), harness.clone())),
+                _ => None,
+            },
+            EngineEvent::HarnessNotGated {
+                title,
+                action_kind,
+                harness,
+                ..
+            } => Some((title.clone(), action_kind.clone(), harness.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        not_gated_events.len(),
+        1,
+        "expected exactly 1 HarnessNotGated (zero false positives for ClientFsHandler & verified relay), got: {not_gated_events:?}"
+    );
+    assert_eq!(not_gated_events[0].0, "View .env");
+    assert_eq!(not_gated_events[0].1, "read");
+    assert_eq!(not_gated_events[0].2.as_deref(), Some("copilot"));
+
+    // 2) Narrowed-scope child (`scope: ["allowed_dir"]`) in yolo mode:
+    let before_narrow_ids: std::collections::HashSet<String> =
+        session.agents().into_iter().map(|a| a.agent_id).collect();
+    let narrow_prompt = format!(
+        "TASK:{}",
+        json!({
+            "agent": "copilot",
+            "title": "narrow-inc1-test",
+            "scope": ["allowed_dir"],
+            "prompt": "SEC_INC1_NARROW_SCOPE"
+        })
+    );
+    let (narrow_out, _, _) = run_turn_collect(&session, session.send(&narrow_prompt), None).await;
+    assert!(
+        narrow_out.contains("advertised_write=true;") && narrow_out.contains("ro_flags=false;"),
+        "writable narrowed child keeps writeTextFile enabled and omits read-only deny flags, got: {narrow_out}"
+    );
+    assert!(
+        narrow_out.contains("exec_out=reject-once;"),
+        "narrowed child must reject Execute outside write scope, got: {narrow_out}"
+    );
+    assert!(
+        narrow_out.contains("exec_in=reject-once;"),
+        "narrowed child must reject unsandboxed Execute even with cwd inside allowed_dir, got: {narrow_out}"
+    );
+    assert!(
+        narrow_out.contains("edit_in=allow-once;"),
+        "narrowed child must allow explicit Edit inside write scope in yolo mode, got: {narrow_out}"
+    );
+    assert!(
+        narrow_out.contains("edit_out=reject-once;"),
+        "narrowed child must reject explicit Edit outside write scope, got: {narrow_out}"
+    );
+    assert!(
+        narrow_out.contains("other_out=reject-once"),
+        "narrowed child must reject opaque Other/MCP without proven in-scope paths, got: {narrow_out}"
+    );
+
+    // 3) Unsupported read-only harness (`agy` with `scope: []`) fails closed at launch.
+    let agy_ro_prompt = format!(
+        "TASK:{}",
+        json!({
+            "agent": "agy",
+            "title": "agy-ro-fail-closed",
+            "scope": [],
+            "prompt": "SEC_INC1_RO_SCOPE"
+        })
+    );
+    let (agy_ro_out, _, _) = run_turn_collect(&session, session.send(&agy_ro_prompt), None).await;
+    assert!(
+        agy_ro_out.contains("does not support verified launch-time read-only isolation"),
+        "unsupported read-only harness must fail closed, got: {agy_ro_out}"
+    );
+
+    // 4) Continuing the explicitly captured writable child with `scope: []`
+    //    refuses the read-only transition rather than reusing a live writable handle.
+    let writable_child_id = session
+        .agents()
+        .into_iter()
+        .find(|a| !before_narrow_ids.contains(&a.agent_id) && a.agent == "copilot")
+        .map(|a| a.agent_id)
+        .expect("explicitly launched writable child agent id");
+    let cont_ro_prompt = format!(
+        "TASK:{}",
+        json!({
+            "continue": writable_child_id,
+            "scope": [],
+            "prompt": "SEC_INC1_RO_SCOPE"
+        })
+    );
+    let (cont_ro_out, _, _) = run_turn_collect(&session, session.send(&cont_ro_prompt), None).await;
+    assert!(
+        cont_ro_out.contains("cannot change between read-only and writable scope"),
+        "continuing writable child with scope:[] must refuse live transition, got: {cont_ro_out}"
+    );
+
+    session.shutdown().await.unwrap();
+}

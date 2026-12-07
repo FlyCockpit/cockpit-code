@@ -562,6 +562,7 @@ pub(crate) struct Journal {
     pub local_commands: BTreeMap<String, VecDeque<String>>,
     pub wait_edges: BTreeMap<String, (String, String)>,
     pub scopes: BTreeMap<String, crate::scopes::AgentScope>,
+    scope_epoch: u64,
     pub scope_requests: BTreeMap<String, crate::scopes::ScopeRequest>,
     /// Latest revision journaled for each request's owner.
     pub scope_owner_records: BTreeMap<String, String>,
@@ -929,10 +930,39 @@ impl Journal {
     pub(crate) fn standing_permissions(&self) -> Vec<String> {
         self.ledger.standing()
     }
-    /// The changes of the ledger and the messages the user typed. A one-time
-    /// permission is checked against every message and answer when it is used.
-    pub(crate) fn approval_stamp(&self) -> (u64, u64) {
-        (self.ledger.changes(), self.user_words.len() as u64)
+    fn note_agent_scope_activity(&mut self, agent_id: &str, new_status: &str) {
+        let has_exclusive = self
+            .scopes
+            .get(agent_id)
+            .is_some_and(|s| s.exclusive && !s.paths.is_empty());
+        if !has_exclusive {
+            return;
+        }
+        let is_active = |s: &str| {
+            !matches!(
+                s,
+                "done" | "failed" | "roadblocked" | "killed" | "interrupted"
+            )
+        };
+        let prev_active = self
+            .agents
+            .get(agent_id)
+            .is_some_and(|a| !a.hidden() && is_active(&a.status));
+        let next_active = is_active(new_status);
+        if prev_active != next_active {
+            self.scope_epoch = self.scope_epoch.wrapping_add(1);
+        }
+    }
+
+    /// The changes of the ledger, the messages the user typed, and the active
+    /// scope/ownership epoch. A one-time permission or safety review is checked
+    /// against every change when it is used.
+    pub(crate) fn approval_stamp(&self) -> (u64, u64, u64) {
+        (
+            self.ledger.changes(),
+            self.user_words.len() as u64,
+            self.scope_epoch,
+        )
     }
     /// The project and global rules, as just loaded. `None` if nothing changed;
     /// else why a level newly cannot be read, if one newly cannot.
@@ -1281,6 +1311,7 @@ impl Journal {
             local_commands: BTreeMap::new(),
             wait_edges: BTreeMap::new(),
             scopes: BTreeMap::new(),
+            scope_epoch: 0,
             scope_requests: BTreeMap::new(),
             scope_owner_records: BTreeMap::new(),
             scope_resolution_notices: BTreeSet::new(),
@@ -1460,6 +1491,7 @@ impl Journal {
                 local_commands: BTreeMap::new(),
                 wait_edges: BTreeMap::new(),
                 scopes: BTreeMap::new(),
+                scope_epoch: 0,
                 scope_requests: BTreeMap::new(),
                 scope_owner_records: BTreeMap::new(),
                 scope_resolution_notices: BTreeSet::new(),
@@ -2975,6 +3007,7 @@ impl Journal {
                         next = self.agents.get(&parent).and_then(|a| a.parent_id.clone());
                     }
                 }
+                self.note_agent_scope_activity(&agent.agent_id, &agent.status);
                 self.agents.insert(agent.agent_id.clone(), agent.clone());
                 self.executions
                     .insert(agent.agent_id.clone(), execution.clone());
@@ -3027,7 +3060,11 @@ impl Journal {
                     ));
             }
             HistoryEvent::AgentScope { scope } => {
+                let hidden = self.agents.get(agent).is_some_and(AgentRecord::hidden);
                 self.scopes.insert(agent.into(), scope.clone());
+                if !hidden {
+                    self.scope_epoch = self.scope_epoch.wrapping_add(1);
+                }
             }
             HistoryEvent::ScopeRequest { request } => {
                 if agent == request.owner {
@@ -3084,6 +3121,7 @@ impl Journal {
                         _ => {}
                     }
                 }
+                self.note_agent_scope_activity(&agent.agent_id, &agent.status);
                 self.agents.insert(agent.agent_id.clone(), agent.clone());
             }
             HistoryEvent::Goal { contract } => {
@@ -3297,6 +3335,7 @@ impl Journal {
                 .join("agent.json"),
             &agent,
         )?;
+        self.note_agent_scope_activity(&agent.agent_id, &agent.status);
         self.agents.insert(agent.agent_id.clone(), agent);
         Ok(())
     }

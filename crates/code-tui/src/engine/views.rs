@@ -600,10 +600,11 @@ pub enum UiEvent {
         asker: String,
         summary: String,
     },
-    /// An external harness performed an action without requesting permission.
+    /// An external harness performed an action under its own pre-approval settings.
     HarnessNotGated {
         title: String,
         kind: String,
+        harness: Option<String>,
     },
     /// External harness capability check or session enable/disable state updated.
     HarnessesUpdated,
@@ -782,10 +783,11 @@ pub enum ReplayItem {
     },
     Compacted(String),
     Notice(String),
-    /// An external harness performed an action without requesting permission.
+    /// An external harness performed an action under its own pre-approval settings.
     HarnessNotGated {
         title: String,
         kind: String,
+        harness: Option<String>,
     },
     /// A backup model took over (from, to, reason).
     Switched {

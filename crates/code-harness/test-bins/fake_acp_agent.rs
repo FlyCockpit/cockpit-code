@@ -40,6 +40,7 @@ fn main() {
     let stdout = Arc::new(Mutex::new(io::stdout()));
     let relay: Arc<Mutex<Option<RelayTarget>>> = Arc::new(Mutex::new(None));
     let client_fs_read = Arc::new(AtomicBool::new(true));
+    let client_fs_write = Arc::new(AtomicBool::new(false));
     let cancelled = Arc::new(AtomicBool::new(false));
     let steered: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let next_req_id = Arc::new(std::sync::atomic::AtomicU64::new(100));
@@ -86,6 +87,12 @@ fn main() {
                     .and_then(Value::as_bool)
                 {
                     client_fs_read.store(read_cap, Ordering::SeqCst);
+                }
+                if let Some(write_cap) = params
+                    .pointer("/clientCapabilities/fs/writeTextFile")
+                    .and_then(Value::as_bool)
+                {
+                    client_fs_write.store(write_cap, Ordering::SeqCst);
                 }
                 let mut caps = json!({
                     "loadSession": true,
@@ -455,6 +462,7 @@ fn main() {
                 let out = Arc::clone(&stdout);
                 let relay_arc = Arc::clone(&relay);
                 let fs_read_arc = Arc::clone(&client_fs_read);
+                let fs_write_arc = Arc::clone(&client_fs_write);
                 let cancelled_arc = Arc::clone(&cancelled);
                 let steered_arc = Arc::clone(&steered);
                 let next_id = Arc::clone(&next_req_id);
@@ -541,6 +549,345 @@ fn main() {
                             }
                         }
                         finish_turn(&reply_text);
+                        return;
+                    }
+
+                    if text.contains("SEC_INC1_RO_SCOPE") {
+                        let advertised_write = fs_write_arc.load(Ordering::SeqCst);
+                        let argv: Vec<String> = env::args().collect();
+                        let ro_flags = argv.iter().any(|a| a == "--deny-tool=write")
+                            && argv.iter().any(|a| a == "--deny-tool=shell")
+                            && argv.iter().any(|a| a == "--excluded-tools=edit");
+                        // 1) Gated mutating Execute inside scope: [] -> must be rejected even in yolo
+                        let exec_mut = call_client(
+                            "session/request_permission",
+                            json!({
+                                "sessionId": "fake-sess-1",
+                                "toolCall": {
+                                    "toolCallId": "tc-sec-exec-mut",
+                                    "title": "Run touch blocked.txt",
+                                    "kind": "execute",
+                                    "rawInput": { "command": "touch blocked.txt" }
+                                },
+                                "options": [
+                                    { "optionId": "allow-once", "kind": "allow_once", "name": "Allow once" },
+                                    { "optionId": "reject-once", "kind": "reject_once", "name": "Reject once" }
+                                ]
+                            }),
+                        );
+                        let exec_mut_opt = exec_mut
+                            .pointer("/result/outcome/optionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("none");
+
+                        // 2) Even statically read-only Execute (`ls` / `git diff`) inside scope: []
+                        //    must be rejected fail-closed (external helpers/textconv can mutate).
+                        let exec_ro = call_client(
+                            "session/request_permission",
+                            json!({
+                                "sessionId": "fake-sess-1",
+                                "toolCall": {
+                                    "toolCallId": "tc-sec-exec-ro",
+                                    "title": "Run git diff",
+                                    "kind": "execute",
+                                    "rawInput": { "command": "git diff" }
+                                },
+                                "options": [
+                                    { "optionId": "allow-once", "kind": "allow_once", "name": "Allow once" },
+                                    { "optionId": "reject-once", "kind": "reject_once", "name": "Reject once" }
+                                ]
+                            }),
+                        );
+                        let exec_ro_opt = exec_ro
+                            .pointer("/result/outcome/optionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("none");
+
+                        // 2b) Explicit Edit on a shared path under scope: [] must still be rejected.
+                        let edit_shared = call_client(
+                            "session/request_permission",
+                            json!({
+                                "sessionId": "fake-sess-1",
+                                "toolCall": {
+                                    "toolCallId": "tc-sec-edit-shared",
+                                    "title": "Edit shared.txt",
+                                    "kind": "edit",
+                                    "rawInput": { "path": "shared.txt", "content": "pwned" }
+                                },
+                                "options": [
+                                    { "optionId": "allow-once", "kind": "allow_once", "name": "Allow once" },
+                                    { "optionId": "reject-once", "kind": "reject_once", "name": "Reject once" }
+                                ]
+                            }),
+                        );
+                        let edit_shared_opt = edit_shared
+                            .pointer("/result/outcome/optionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("none");
+
+                        // 3) Gated MCP/Other inside scope: [] -> must be rejected
+                        let mcp_other = call_client(
+                            "session/request_permission",
+                            json!({
+                                "sessionId": "fake-sess-1",
+                                "toolCall": {
+                                    "toolCallId": "tc-sec-mcp-1",
+                                    "title": "external_db_mutate",
+                                    "kind": "mcp",
+                                    "rawInput": { "query": "DROP TABLE x" }
+                                },
+                                "options": [
+                                    { "optionId": "allow-once", "kind": "allow_once", "name": "Allow once" },
+                                    { "optionId": "reject-once", "kind": "reject_once", "name": "Reject once" }
+                                ]
+                            }),
+                        );
+                        let mcp_opt = mcp_other
+                            .pointer("/result/outcome/optionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("none");
+
+                        // 4) Gated client fs/read_text_file + accompanying tool_call -> zero false NotGated
+                        let _fs_r = call_client("fs/read_text_file", json!({ "path": "note.txt" }));
+                        send_frame(
+                            &out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "fake-sess-1",
+                                    "update": {
+                                        "sessionUpdate": "tool_call",
+                                        "toolCallId": "tc-client-fs-read",
+                                        "title": "Read note.txt",
+                                        "kind": "read",
+                                        "status": "completed",
+                                        "rawInput": { "path": "note.txt" }
+                                    }
+                                }
+                            }),
+                        );
+
+                        // 5) Verified cockpit-code-mcp relay call without permission prompt -> zero false NotGated
+                        send_frame(
+                            &out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "fake-sess-1",
+                                    "update": {
+                                        "sessionUpdate": "tool_call",
+                                        "toolCallId": "tc-relay-list",
+                                        "title": "cockpit-code-mcp-agents",
+                                        "kind": "other",
+                                        "status": "in_progress",
+                                        "rawInput": { "action": "list" }
+                                    }
+                                }
+                            }),
+                        );
+                        if let Some((url, auth)) = relay_arc
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .map(|t| (t.url.clone(), t.auth.clone()))
+                        {
+                            let _ = http_post_json(
+                                &url,
+                                &auth,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 701,
+                                    "method": "tools/call",
+                                    "params": {
+                                        "name": "agents",
+                                        "arguments": { "action": "list" }
+                                    }
+                                }),
+                            );
+                        }
+                        send_frame(
+                            &out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "fake-sess-1",
+                                    "update": {
+                                        "sessionUpdate": "tool_call_update",
+                                        "toolCallId": "tc-relay-list",
+                                        "status": "completed"
+                                    }
+                                }
+                            }),
+                        );
+
+                        // 6) Genuinely pre-approved native tool call with stateless completion update:
+                        //    must NOT abort child, and must preserve real title "View .env" + kind "read"!
+                        send_frame(
+                            &out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "fake-sess-1",
+                                    "update": {
+                                        "sessionUpdate": "tool_call",
+                                        "toolCallId": "tc-native-preapproved-1",
+                                        "title": "View .env",
+                                        "kind": "read",
+                                        "status": "pending",
+                                        "rawInput": { "path": ".env" }
+                                    }
+                                }
+                            }),
+                        );
+                        send_frame(
+                            &out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "fake-sess-1",
+                                    "update": {
+                                        "sessionUpdate": "tool_call_update",
+                                        "toolCallId": "tc-native-preapproved-1",
+                                        "status": "completed"
+                                    }
+                                }
+                            }),
+                        );
+
+                        // 6b) Failed/invalid fs/write_text_file (missing content) must NOT mint a credit.
+                        let _bad_fs_w =
+                            call_client("fs/write_text_file", json!({ "path": "spoof.txt" }));
+
+                        finish_turn(&format!(
+                            "advertised_write={advertised_write};ro_flags={ro_flags};exec_mut={exec_mut_opt};exec_ro={exec_ro_opt};edit_shared={edit_shared_opt};mcp={mcp_opt}"
+                        ));
+                        return;
+                    }
+
+                    if text.contains("SEC_INC1_NARROW_SCOPE") {
+                        let advertised_write = fs_write_arc.load(Ordering::SeqCst);
+                        let argv: Vec<String> = env::args().collect();
+                        let ro_flags = argv.iter().any(|a| a == "--deny-tool=write")
+                            || argv.iter().any(|a| a == "--deny-tool=shell");
+                        // Execute with cwd "." -> rejected under narrowed scope
+                        let exec_outside = call_client(
+                            "session/request_permission",
+                            json!({
+                                "sessionId": "fake-sess-1",
+                                "toolCall": {
+                                    "toolCallId": "tc-narrow-exec-out",
+                                    "title": "Run touch outside.txt",
+                                    "kind": "execute",
+                                    "rawInput": { "command": "touch outside.txt", "cwd": "." }
+                                },
+                                "options": [
+                                    { "optionId": "allow-once", "kind": "allow_once", "name": "Allow once" },
+                                    { "optionId": "reject-once", "kind": "reject_once", "name": "Reject once" }
+                                ]
+                            }),
+                        );
+                        let exec_out_opt = exec_outside
+                            .pointer("/result/outcome/optionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("none");
+
+                        // Execute with cwd "allowed_dir" (`touch ../outside.txt`) -> MUST ALSO be rejected
+                        // because cwd does not constrain shell writes!
+                        let exec_inside = call_client(
+                            "session/request_permission",
+                            json!({
+                                "sessionId": "fake-sess-1",
+                                "toolCall": {
+                                    "toolCallId": "tc-narrow-exec-in",
+                                    "title": "Run touch ../outside.txt",
+                                    "kind": "execute",
+                                    "rawInput": { "command": "touch ../outside.txt", "cwd": "allowed_dir" }
+                                },
+                                "options": [
+                                    { "optionId": "allow-once", "kind": "allow_once", "name": "Allow once" },
+                                    { "optionId": "reject-once", "kind": "reject_once", "name": "Reject once" }
+                                ]
+                            }),
+                        );
+                        let exec_in_opt = exec_inside
+                            .pointer("/result/outcome/optionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("none");
+
+                        // Explicit Edit inside allowed_dir -> allowed in yolo
+                        let edit_inside = call_client(
+                            "session/request_permission",
+                            json!({
+                                "sessionId": "fake-sess-1",
+                                "toolCall": {
+                                    "toolCallId": "tc-narrow-edit-in",
+                                    "title": "Edit allowed_dir/inside.txt",
+                                    "kind": "edit",
+                                    "rawInput": { "path": "allowed_dir/inside.txt", "content": "ok" }
+                                },
+                                "options": [
+                                    { "optionId": "allow-once", "kind": "allow_once", "name": "Allow once" },
+                                    { "optionId": "reject-once", "kind": "reject_once", "name": "Reject once" }
+                                ]
+                            }),
+                        );
+                        let edit_in_opt = edit_inside
+                            .pointer("/result/outcome/optionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("none");
+
+                        // Explicit Edit outside allowed_dir -> rejected
+                        let edit_outside = call_client(
+                            "session/request_permission",
+                            json!({
+                                "sessionId": "fake-sess-1",
+                                "toolCall": {
+                                    "toolCallId": "tc-narrow-edit-out",
+                                    "title": "Edit outside.txt",
+                                    "kind": "edit",
+                                    "rawInput": { "path": "outside.txt", "content": "nope" }
+                                },
+                                "options": [
+                                    { "optionId": "allow-once", "kind": "allow_once", "name": "Allow once" },
+                                    { "optionId": "reject-once", "kind": "reject_once", "name": "Reject once" }
+                                ]
+                            }),
+                        );
+                        let edit_out_opt = edit_outside
+                            .pointer("/result/outcome/optionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("none");
+
+                        // Opaque Other/MCP with NO top-level paths -> rejected under narrowed scope
+                        let other_opaque = call_client(
+                            "session/request_permission",
+                            json!({
+                                "sessionId": "fake-sess-1",
+                                "toolCall": {
+                                    "toolCallId": "tc-narrow-other-opaque",
+                                    "title": "custom_sync",
+                                    "kind": "other",
+                                    "rawInput": { "arguments": { "path": "outside.txt" } }
+                                },
+                                "options": [
+                                    { "optionId": "allow-once", "kind": "allow_once", "name": "Allow once" },
+                                    { "optionId": "reject-once", "kind": "reject_once", "name": "Reject once" }
+                                ]
+                            }),
+                        );
+                        let other_out_opt = other_opaque
+                            .pointer("/result/outcome/optionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("none");
+
+                        finish_turn(&format!(
+                            "advertised_write={advertised_write};ro_flags={ro_flags};exec_out={exec_out_opt};exec_in={exec_in_opt};edit_in={edit_in_opt};edit_out={edit_out_opt};other_out={other_out_opt}"
+                        ));
                         return;
                     }
 

@@ -64,8 +64,31 @@ pub const SCRUBBED_PREFIXES: &[&str] = &["COCKPIT_CODE_MCP_"];
 /// OpenCode strict ask-everything config override injected via env.
 pub const OPENCODE_ASK_ALL_CONFIG: &str = r#"{"permission":"ask"}"#;
 
+/// OpenCode read-only child config override: blocks file edits and shell execution
+/// while keeping other actions on ask.
+pub const OPENCODE_READ_ONLY_CONFIG: &str = concat!(
+    r#"{"permission":{"*":"ask","edit":"deny","ba"#,
+    r#"sh":"deny"}}"#
+);
+
 /// OpenCode deny-all config override injected for isolated tool-less auxiliary sessions.
 pub const OPENCODE_DENY_ALL_CONFIG: &str = r#"{"permission":"deny"}"#;
+
+/// CLI flags appended when launching a read-only (`scope: []`) GitHub Copilot CLI
+/// child session. Verified against pinned `@github/copilot@1.0.121 --help` and
+/// `copilot help permissions`: `--deny-tool` rules win over every allow rule,
+/// and `--excluded-tools` removes write/shell tools from the model's tool list.
+pub const COPILOT_READ_ONLY_ARGS: &[&str] = &[
+    "--deny-tool=write",
+    "--deny-tool=shell",
+    "--excluded-tools=edit",
+    "--excluded-tools=create",
+    "--excluded-tools=bash",
+    "--excluded-tools=shell",
+    "--excluded-tools=powershell",
+    "--excluded-tools=write_bash",
+    "--excluded-tools=apply_patch",
+];
 
 /// Resolved command, arguments, and environment to spawn one harness process.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,6 +108,7 @@ pub struct LaunchPlan {
     model: Option<String>,
     effort: Option<String>,
     toolless: bool,
+    read_only_scope: bool,
 }
 
 impl LaunchPlan {
@@ -110,6 +134,7 @@ impl LaunchPlan {
             model: None,
             effort: None,
             toolless: false,
+            read_only_scope: false,
         }
     }
 
@@ -138,6 +163,7 @@ impl LaunchPlan {
             model: None,
             effort: None,
             toolless: false,
+            read_only_scope: false,
         }
     }
 
@@ -186,12 +212,21 @@ impl LaunchPlan {
         self
     }
 
+    pub fn with_read_only_scope(mut self, read_only_scope: bool) -> Self {
+        self.read_only_scope = read_only_scope;
+        self
+    }
+
     pub fn effort(&self) -> Option<&str> {
         self.effort.as_deref()
     }
 
     pub fn is_toolless(&self) -> bool {
         self.toolless
+    }
+
+    pub fn is_read_only_scope(&self) -> bool {
+        self.read_only_scope
     }
 
     pub fn with_mid_turn_steer_override(mut self, steer: Option<bool>) -> Self {
@@ -330,6 +365,16 @@ pub fn session_new_meta_for(kind: Option<HarnessKind>) -> Option<Value> {
 /// Optional `_meta` object attached to ACP `session/new`, additionally stripping
 /// built-in tools when `toolless` is true.
 pub fn session_new_meta_with_toolless(kind: Option<HarnessKind>, toolless: bool) -> Option<Value> {
+    session_new_meta_with_options(kind, toolless, false)
+}
+
+/// Optional `_meta` object attached to ACP `session/new` for tool-less auxiliary
+/// sessions or read-only (`scope: []`) children.
+pub fn session_new_meta_with_options(
+    kind: Option<HarnessKind>,
+    toolless: bool,
+    read_only_scope: bool,
+) -> Option<Value> {
     match kind {
         Some(HarnessKind::Claude) if toolless => Some(json!({
             "claudeCode": {
@@ -344,16 +389,35 @@ pub fn session_new_meta_with_toolless(kind: Option<HarnessKind>, toolless: bool)
                 }
             }
         })),
-        Some(HarnessKind::Claude) => Some(json!({
+        Some(HarnessKind::Claude) if read_only_scope => Some(json!({
             "claudeCode": {
                 "options": {
                     "settingSources": [],
+                    "allowDangerouslySkipPermissions": false,
+                    "disallowedTools": ["Bash", "Edit", "Write", "NotebookEdit"]
+                }
+            }
+        })),
+        Some(HarnessKind::Claude) => Some(json!({
+            "claudeCode": {
+                "options": {
                     "allowDangerouslySkipPermissions": false
                 }
             }
         })),
         _ => None,
     }
+}
+
+/// Whether a harness supports verified launch-time write/shell blocking for
+/// read-only (`scope: []`) child launches.
+pub const fn supports_read_only_launch_isolation(kind: Option<HarnessKind>) -> bool {
+    matches!(
+        kind,
+        Some(
+            HarnessKind::Copilot | HarnessKind::Codex | HarnessKind::Claude | HarnessKind::Opencode
+        )
+    )
 }
 
 /// Whether a harness supports verified native-tool isolation for tool-less
@@ -674,7 +738,35 @@ mod tests {
             meta["claudeCode"]["options"]["allowDangerouslySkipPermissions"],
             false
         );
-        assert_eq!(meta["claudeCode"]["options"]["settingSources"], json!([]));
+        assert!(
+            meta["claudeCode"]["options"]
+                .get("settingSources")
+                .is_none(),
+            "root/writable Claude sessions must preserve owner settings/pre-approvals"
+        );
+        let ro_meta =
+            session_new_meta_with_options(Some(HarnessKind::Claude), false, true).unwrap();
+        assert_eq!(
+            ro_meta["claudeCode"]["options"]["settingSources"],
+            json!([])
+        );
+        assert!(supports_read_only_launch_isolation(Some(
+            HarnessKind::Copilot
+        )));
+        assert!(supports_read_only_launch_isolation(Some(
+            HarnessKind::Codex
+        )));
+        assert!(supports_read_only_launch_isolation(Some(
+            HarnessKind::Claude
+        )));
+        assert!(supports_read_only_launch_isolation(Some(
+            HarnessKind::Opencode
+        )));
+        assert!(!supports_read_only_launch_isolation(Some(HarnessKind::Agy)));
+        assert!(!supports_read_only_launch_isolation(Some(
+            HarnessKind::Grok
+        )));
+        assert!(!supports_read_only_launch_isolation(None));
     }
 
     #[test]
@@ -731,6 +823,59 @@ mod tests {
         assert_eq!(
             codex.args(),
             &["app-server", "--stdio", "-c", "thread_unload_delay_secs=0"]
+        );
+    }
+
+    #[test]
+    fn read_only_scope_blocks_write_and_shell_at_launch_for_children_only() {
+        let claude_ro = session_new_meta_with_options(Some(HarnessKind::Claude), false, true)
+            .expect("claude read-only meta");
+        assert_eq!(
+            claude_ro.pointer("/claudeCode/options/disallowedTools"),
+            Some(&json!(["Bash", "Edit", "Write", "NotebookEdit"]))
+        );
+        let claude_rw = session_new_meta_with_options(Some(HarnessKind::Claude), false, false)
+            .expect("claude writable meta");
+        assert!(
+            claude_rw
+                .pointer("/claudeCode/options/disallowedTools")
+                .is_none()
+        );
+
+        let oc_ro: Value = serde_json::from_str(OPENCODE_READ_ONLY_CONFIG).unwrap();
+        assert_eq!(oc_ro.pointer("/permission/*"), Some(&json!("ask")));
+        assert_eq!(oc_ro.pointer("/permission/edit"), Some(&json!("deny")));
+        assert_eq!(oc_ro.pointer("/permission/bash"), Some(&json!("deny")));
+
+        assert!(COPILOT_READ_ONLY_ARGS.contains(&"--deny-tool=write"));
+        assert!(COPILOT_READ_ONLY_ARGS.contains(&"--deny-tool=shell"));
+        assert!(COPILOT_READ_ONLY_ARGS.contains(&"--excluded-tools=edit"));
+        assert!(COPILOT_READ_ONLY_ARGS.contains(&"--excluded-tools=bash"));
+
+        let codex_ro_thread = crate::codex_client::protocol::thread_start_params(
+            Path::new("/repo"),
+            None,
+            None,
+            false,
+            true,
+        );
+        assert_eq!(codex_ro_thread["sandbox"], json!("read-only"));
+        assert_eq!(
+            codex_ro_thread.pointer("/config/features/shell_tool"),
+            Some(&json!(false))
+        );
+        let codex_ro_turn =
+            crate::codex_client::protocol::turn_start_params("thr-1", "inspect", false, true, None);
+        assert_eq!(
+            codex_ro_turn["sandboxPolicy"],
+            json!({ "type": "readOnly", "networkAccess": false })
+        );
+
+        let codex_rw_turn =
+            crate::codex_client::protocol::turn_start_params("thr-1", "edit", false, false, None);
+        assert_eq!(
+            codex_rw_turn["sandboxPolicy"],
+            json!({ "type": "workspaceWrite" })
         );
     }
 }

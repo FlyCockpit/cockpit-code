@@ -407,7 +407,7 @@ impl Control {
         &self,
         ids: &[String],
         op: &super::PreparedOperation,
-        stamp: (u64, u64),
+        stamp: (u64, u64, u64),
     ) -> Result<(), OnceRefused> {
         let mut journal = self.journal.lock().unwrap();
         // The review did not see what changed since.

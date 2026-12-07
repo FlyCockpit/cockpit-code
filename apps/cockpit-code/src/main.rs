@@ -916,9 +916,19 @@ async fn consume(
             } if !json => match *event {
                 EngineEvent::ToolStart { call } => eprintln!("[{breadcrumb}] {}", call.name),
                 EngineEvent::HarnessNotGated {
-                    title, action_kind, ..
+                    title,
+                    action_kind,
+                    harness,
+                    ..
                 } => {
-                    eprintln!("[{breadcrumb}] [not gated] {action_kind}: {title}")
+                    eprintln!(
+                        "[{breadcrumb}] {}",
+                        code_engine::schema::format_harness_preapproved(
+                            harness.as_deref(),
+                            &action_kind,
+                            &title
+                        )
+                    )
                 }
                 EngineEvent::SafetyReview { phase, model, .. } if phase == "discovering" => {
                     eprintln!("[{breadcrumb}] Discovering safety model… ({model})")

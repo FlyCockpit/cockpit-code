@@ -184,6 +184,11 @@ pub struct ExternalHarnessLaunchParams {
     /// no MCP relay, no client-fs capabilities, and fail-closed rejection of
     /// every permission or filesystem request.
     pub toolless: bool,
+    /// When `true`, this child was launched with read-only write scope (`scope: []`):
+    /// launch the harness with write and shell tools blocked at the harness layer
+    /// (Copilot `--deny-tool`/`--excluded-tools`, Codex `readOnly` sandbox,
+    /// Claude/OpenCode write+shell deny, `writeTextFile: false`).
+    pub read_only_scope: bool,
     pub enabled_harnesses: Vec<String>,
     pub config: ConfigStore,
     pub shared_mcp_servers: Vec<String>,

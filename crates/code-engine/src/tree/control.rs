@@ -684,6 +684,7 @@ impl Control {
         entry: &crate::harness_api::ExternalHarnessEntry,
         items: &[(String, String, String)],
     ) {
+        let harness = Some(entry.handle().harness_name().to_owned());
         for (tc_id, title, action_kind) in items {
             if entry.mark_not_gated_recorded(tc_id) {
                 let _ = self.commit(
@@ -692,6 +693,7 @@ impl Control {
                         tool_call_id: tc_id.clone(),
                         title: title.clone(),
                         action_kind: action_kind.clone(),
+                        harness: harness.clone(),
                     },
                 );
                 self.emit_for(
@@ -700,6 +702,7 @@ impl Control {
                         tool_call_id: tc_id.clone(),
                         title: title.clone(),
                         action_kind: action_kind.clone(),
+                        harness: harness.clone(),
                     },
                 );
             }

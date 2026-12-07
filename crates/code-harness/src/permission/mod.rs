@@ -3,6 +3,9 @@
 //! cockpit-code's unified permission gate across all four modes, plus tracking
 //! of actions that executed without asking ("not gated").
 
+mod not_gated;
+pub use not_gated::{InputDigest, NotGatedTracker, canonical_json_digest, content_sha256};
+
 use crate::types::{
     NotGatedAction, RelayToken, clip_untrusted_text, redact_token, redact_token_json,
 };
@@ -10,10 +13,7 @@ use async_trait::async_trait;
 use code_config::{HarnessKind, PermissionMode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{
-    collections::{HashSet, VecDeque},
-    sync::Mutex,
-};
+use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
 const MAX_SUMMARY_BYTES: usize = 8 * 1024;
@@ -21,7 +21,6 @@ const MAX_SUMMARY_BYTES: usize = 8 * 1024;
 /// Commands larger than this are rejected (fail closed) rather than truncated so
 /// trailing malicious shell payload can never bypass policy inspection.
 pub const MAX_COMMAND_AUTH_BYTES: usize = 256 * 1024;
-const MAX_TRACKED_TOOL_CALLS: usize = 4096;
 
 /// High-level category of a harness action requesting permission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,7 +186,14 @@ impl HarnessActionRequest {
             return Err("refused action request containing relay bearer token");
         }
         if let Some(raw_obj) = self.raw_input.as_ref().and_then(Value::as_object) {
-            for key in ["cwd", "workdir", "workingDirectory", "working_directory"] {
+            for key in [
+                "cwd",
+                "workdir",
+                "workingDirectory",
+                "working_directory",
+                "directory",
+                "dir",
+            ] {
                 if let Some(val) = raw_obj.get(key)
                     && val.as_str().is_some_and(|s| s.contains(needle))
                 {
@@ -314,6 +320,62 @@ impl PermissionBridge {
         self.tracker.is_gated(tool_call_id)
     }
 
+    /// Record a verified loopback `cockpit-code-mcp` relay tool invocation for
+    /// this turn so accompanying harness `tool_call` notifications with matching
+    /// tool name and canonical arguments are not falsely flagged as ungated.
+    pub fn record_relay_call(&self, tool_name: &str, args: &Value) {
+        self.tracker.record_relay_call(tool_name, args);
+    }
+
+    /// Clear turn-scoped attribution credits (`relay_credits`, `client_fs_credits`,
+    /// `gated_signatures`, and any stale deferred relay queue) at the start of a
+    /// fresh turn so credits from an earlier turn cannot bleed into a later one.
+    pub fn clear_turn_credits(&self) {
+        self.tracker.clear_turn_credits();
+    }
+
+    /// Record a gated ACP `fs/read_text_file` or `fs/write_text_file` request
+    /// ONLY AFTER authorization and execution succeed, binding write credits to
+    /// the exact SHA-256 digest of the written content.
+    pub fn record_client_fs(
+        &self,
+        is_write: bool,
+        cwd: &Path,
+        path: &str,
+        content_digest: Option<[u8; 32]>,
+    ) {
+        self.tracker
+            .record_client_fs(is_write, cwd, path, content_digest);
+    }
+
+    /// Record a 1-shot signature for a gated `session/request_permission` call
+    /// so harnesses that emit a different `toolCallId` on permission requests vs
+    /// `tool_call` updates (such as Copilot CLI) still correlate accurately without
+    /// weakening action identity.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_gated_signature(
+        &self,
+        tool_call_id: &str,
+        tool_identity: &str,
+        kind: &str,
+        command: Option<&str>,
+        exec_cwd: Option<&str>,
+        cwd: &Path,
+        paths: &[String],
+        raw_input: Option<&Value>,
+    ) {
+        self.tracker.record_gated_signature(
+            tool_call_id,
+            tool_identity,
+            kind,
+            command,
+            exec_cwd,
+            cwd,
+            paths,
+            raw_input,
+        );
+    }
+
     pub fn observe_tool_call(
         &self,
         tool_call_id: &str,
@@ -323,6 +385,48 @@ impl PermissionBridge {
     ) -> Option<NotGatedAction> {
         self.tracker
             .observe_tool_call(tool_call_id, title, kind, status)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_tool_call_with_context(
+        &self,
+        tool_call_id: &str,
+        tool_identity: &str,
+        title: &str,
+        kind: &str,
+        status: &str,
+        command: Option<&str>,
+        exec_cwd: Option<&str>,
+        cwd: &Path,
+        paths: &[String],
+        paths_truncated: bool,
+        input_digest: InputDigest,
+        write_content_digest: Option<[u8; 32]>,
+        relay_tool: Option<&str>,
+        relay_args_digest: Option<[u8; 32]>,
+    ) -> Option<NotGatedAction> {
+        self.tracker.observe_tool_call_with_context(
+            tool_call_id,
+            tool_identity,
+            title,
+            kind,
+            status,
+            command,
+            exec_cwd,
+            cwd,
+            paths,
+            paths_truncated,
+            input_digest,
+            write_content_digest,
+            relay_tool,
+            relay_args_digest,
+        )
+    }
+
+    /// Flush any deferred relay-candidate tool calls that never reached a
+    /// terminal status or matched a verified relay call before turn end.
+    pub fn flush_deferred_not_gated(&self) -> Vec<NotGatedAction> {
+        self.tracker.flush_deferred_not_gated()
     }
 
     /// Evaluate a normalized harness action request under the active permission mode.
@@ -432,99 +536,6 @@ impl PermissionBridge {
             }
             GateDecision::Cancel => None,
         }
-    }
-}
-
-/// Bounded FIFO set keeping memory capped under unbounded harness tool streams.
-#[derive(Default)]
-struct BoundedIdSet {
-    set: HashSet<String>,
-    order: VecDeque<String>,
-}
-
-impl BoundedIdSet {
-    fn insert(&mut self, id: String) -> bool {
-        if !self.set.insert(id.clone()) {
-            return false;
-        }
-        self.order.push_back(id);
-        while self.order.len() > MAX_TRACKED_TOOL_CALLS {
-            if let Some(evicted) = self.order.pop_front() {
-                self.set.remove(&evicted);
-            }
-        }
-        true
-    }
-
-    fn contains(&self, id: &str) -> bool {
-        self.set.contains(id)
-    }
-}
-
-/// Tracks which harness `tool_call_id`s asked permission through cockpit-code's
-/// gate so any action observed in `tool_call` updates without a prior gate
-/// request is explicitly surfaced as `"not gated"`.
-#[derive(Default)]
-pub struct NotGatedTracker {
-    gated_ids: Mutex<BoundedIdSet>,
-    reported_not_gated: Mutex<BoundedIdSet>,
-}
-
-impl NotGatedTracker {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn mark_gated(&self, tool_call_id: &str) {
-        if !tool_call_id.is_empty() {
-            self.gated_ids
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(tool_call_id.to_owned());
-        }
-    }
-
-    pub fn is_gated(&self, tool_call_id: &str) -> bool {
-        self.gated_ids
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(tool_call_id)
-    }
-
-    /// Observe a tool call update; if it started/completed without asking our
-    /// gate, returns a [`NotGatedAction`] once per `tool_call_id`.
-    pub fn observe_tool_call(
-        &self,
-        tool_call_id: &str,
-        title: &str,
-        kind: &str,
-        status: &str,
-    ) -> Option<NotGatedAction> {
-        if tool_call_id.is_empty() {
-            return None;
-        }
-        // Only flag once execution is actually running or finished (not while still
-        // pending a permission prompt that may arrive right after the initial update).
-        let executed = matches!(
-            status.to_ascii_lowercase().as_str(),
-            "in_progress" | "completed" | "failed" | "running" | "done"
-        );
-        if !executed || self.is_gated(tool_call_id) {
-            return None;
-        }
-        let mut reported = self
-            .reported_not_gated
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if !reported.insert(tool_call_id.to_owned()) {
-            return None;
-        }
-        Some(NotGatedAction::new(
-            tool_call_id.to_owned(),
-            clip_untrusted_text(title, MAX_SUMMARY_BYTES),
-            kind.to_owned(),
-            "executed by harness without requesting cockpit-code approval".into(),
-        ))
     }
 }
 
@@ -662,33 +673,6 @@ mod tests {
             GateDecision::Reject("cred file".into())
         );
         assert_eq!(yolo_protected.asked.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn not_gated_tracker_flags_only_ungated_executions_once() {
-        let tracker = NotGatedTracker::new();
-        tracker.mark_gated("tc-gated");
-        assert!(
-            tracker
-                .observe_tool_call("tc-gated", "Read a", "read", "completed")
-                .is_none()
-        );
-        // Pending call is not flagged yet.
-        assert!(
-            tracker
-                .observe_tool_call("tc-raw", "Read b", "read", "pending")
-                .is_none()
-        );
-        // Running/completed ungated call is flagged once.
-        let flagged = tracker
-            .observe_tool_call("tc-raw", "Read b", "read", "completed")
-            .expect("should flag ungated call");
-        assert_eq!(flagged.tool_call_id(), "tc-raw");
-        assert!(
-            tracker
-                .observe_tool_call("tc-raw", "Read b", "read", "completed")
-                .is_none()
-        );
     }
 
     #[test]

@@ -371,6 +371,7 @@ pub struct HarnessLaunchRequest {
     model: Option<String>,
     effort: Option<String>,
     toolless: bool,
+    read_only_scope: bool,
 }
 
 impl HarnessLaunchRequest {
@@ -387,6 +388,7 @@ impl HarnessLaunchRequest {
             model: None,
             effort: None,
             toolless: false,
+            read_only_scope: false,
         }
     }
 
@@ -417,6 +419,15 @@ impl HarnessLaunchRequest {
 
     pub fn is_toolless(&self) -> bool {
         self.toolless
+    }
+
+    pub fn with_read_only_scope(mut self, read_only_scope: bool) -> Self {
+        self.read_only_scope = read_only_scope;
+        self
+    }
+
+    pub fn is_read_only_scope(&self) -> bool {
+        self.read_only_scope
     }
 
     pub fn harness_name(&self) -> &str {

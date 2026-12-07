@@ -653,6 +653,7 @@ impl Control {
             allow_agents: false,
             allow_client_fs: false,
             toolless: true,
+            read_only_scope: false,
             enabled_harnesses: Vec::new(),
             config: store_snapshot,
             shared_mcp_servers: Vec::new(),

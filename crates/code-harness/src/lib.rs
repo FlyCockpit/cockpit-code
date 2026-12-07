@@ -338,6 +338,20 @@ impl HarnessLauncher {
         fs_gate: Arc<dyn FsGate>,
         events_tx: mpsc::Sender<HarnessEvent>,
     ) -> Result<HarnessSession> {
+        let bridge = Arc::new(PermissionBridge::new(gate));
+        Self::launch_with_plan_and_bridge(plan, request, relay_lease, bridge, fs_gate, events_tx)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn launch_with_plan_and_bridge(
+        plan: &LaunchPlan,
+        request: &HarnessLaunchRequest,
+        relay_lease: Option<RelayTokenLease>,
+        bridge: Arc<PermissionBridge>,
+        fs_gate: Arc<dyn FsGate>,
+        events_tx: mpsc::Sender<HarnessEvent>,
+    ) -> Result<HarnessSession> {
         let mut effective_plan = plan.clone();
         if let Some(m) = request.model() {
             effective_plan = effective_plan.with_model(Some(m.to_owned()));
@@ -367,8 +381,29 @@ impl HarnessLauncher {
                     "--include-default-customizations=false".into(),
                 ]);
             }
+        } else if request.is_read_only_scope() {
+            if !crate::spec::supports_read_only_launch_isolation(effective_plan.kind()) {
+                return Err(HarnessError::PermissionDenied(format!(
+                    "harness '{}' does not support verified launch-time read-only isolation for scope: [] children",
+                    effective_plan.name()
+                )));
+            }
+            effective_plan = effective_plan
+                .with_read_only_scope(true)
+                .with_write_text_file(false);
+            if effective_plan.kind() == Some(HarnessKind::Copilot) {
+                effective_plan = effective_plan.with_extra_args(
+                    crate::spec::COPILOT_READ_ONLY_ARGS
+                        .iter()
+                        .map(|s| (*s).to_owned()),
+                );
+            } else if effective_plan.kind() == Some(HarnessKind::Opencode) {
+                effective_plan = effective_plan.with_env(
+                    "OPENCODE_CONFIG_CONTENT",
+                    crate::spec::OPENCODE_READ_ONLY_CONFIG,
+                );
+            }
         }
-        let bridge = Arc::new(PermissionBridge::new(gate));
         let relay_info = relay_lease
             .as_ref()
             .map(RelayTokenLease::info)
@@ -452,6 +487,30 @@ impl HarnessLauncher {
         fs_gate: Arc<dyn FsGate>,
         events_tx: mpsc::Sender<HarnessEvent>,
     ) -> Result<HarnessSession> {
+        let bridge = Arc::new(PermissionBridge::new(gate));
+        self.launch_resolved_with_bridge(
+            resolved_cfg,
+            request,
+            relay_lease,
+            confirm,
+            bridge,
+            fs_gate,
+            events_tx,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn launch_resolved_with_bridge(
+        &self,
+        resolved_cfg: &ResolvedHarnessConfig,
+        request: &HarnessLaunchRequest,
+        relay_lease: Option<RelayTokenLease>,
+        confirm: &dyn AdapterConfirm,
+        bridge: Arc<PermissionBridge>,
+        fs_gate: Arc<dyn FsGate>,
+        events_tx: mpsc::Sender<HarnessEvent>,
+    ) -> Result<HarnessSession> {
         let plan = self.resolve_launch_plan_for(resolved_cfg, confirm).await?;
         let effective_req = if request.startup_timeout_override().is_some() {
             request.clone()
@@ -460,7 +519,15 @@ impl HarnessLauncher {
                 .clone()
                 .with_startup_timeout_secs(resolved_cfg.startup_timeout_secs())
         };
-        Self::launch_with_plan(&plan, &effective_req, relay_lease, gate, fs_gate, events_tx).await
+        Self::launch_with_plan_and_bridge(
+            &plan,
+            &effective_req,
+            relay_lease,
+            bridge,
+            fs_gate,
+            events_tx,
+        )
+        .await
     }
 
     /// Full production launch path: enforces `HarnessesConfig`, propagates the

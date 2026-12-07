@@ -26,6 +26,7 @@ pub fn thread_start_params(
     relay: Option<&RelayConnectionInfo>,
     model: Option<&str>,
     toolless: bool,
+    read_only_scope: bool,
 ) -> Value {
     let mut params = Map::new();
     params.insert("cwd".into(), json!(cwd.to_string_lossy()));
@@ -58,25 +59,41 @@ pub fn thread_start_params(
             }),
         );
         params.insert("config".into(), Value::Object(cfg));
-    } else if let Some(info) = relay {
+    } else {
         let mut cfg = Map::new();
-        let (key, val) = codex_mcp_server_config(info);
-        cfg.insert(key, val);
-        params.insert("config".into(), Value::Object(cfg));
+        if let Some(info) = relay {
+            let (key, val) = codex_mcp_server_config(info);
+            cfg.insert(key, val);
+        }
+        if read_only_scope {
+            params.insert("sandbox".into(), json!("read-only"));
+            cfg.insert(
+                "features".into(),
+                json!({
+                    "shell_tool": false,
+                    "unified_exec": false,
+                }),
+            );
+        }
+        if !cfg.is_empty() {
+            params.insert("config".into(), Value::Object(cfg));
+        }
     }
     Value::Object(params)
 }
 
 /// Strictest ask-everything turn configuration: `approvalPolicy: "untrusted"`
 /// and `approvalsReviewer: "user"` so cockpit-code is always the judge.
-/// Tool-less auxiliary sessions force `sandboxPolicy: { "type": "readOnly" }`.
+/// Tool-less auxiliary sessions and read-only (`scope: []`) children force
+/// `sandboxPolicy: { "type": "readOnly", "networkAccess": false }`.
 pub fn turn_start_params(
     thread_id: &str,
     text: &str,
     toolless: bool,
+    read_only_scope: bool,
     effort: Option<&str>,
 ) -> Value {
-    let sandbox = if toolless {
+    let sandbox = if toolless || read_only_scope {
         json!({ "type": "readOnly", "networkAccess": false })
     } else {
         json!({ "type": "workspaceWrite" })

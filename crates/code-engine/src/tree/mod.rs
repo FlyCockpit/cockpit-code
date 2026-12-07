@@ -909,6 +909,7 @@ mod batch;
 mod control;
 pub(crate) mod harness;
 pub(crate) mod harness_aux;
+mod harness_gate;
 pub(crate) mod harness_probe;
 pub(crate) mod harness_root;
 mod harness_script;

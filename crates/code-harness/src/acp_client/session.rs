@@ -4,20 +4,23 @@
 
 use crate::{
     acp_client::parse::{
-        ParsedSessionUpdate, parse_initialize_result_for_plan, parse_new_session_result,
-        parse_permission_request, parse_session_update,
+        ParsedSessionUpdateRaw, RawToolCallUpdate, extract_command_from_input,
+        extract_exec_cwd_from_input, extract_relay_tool_name, extract_tool_identity,
+        extract_write_content_from_input, input_looks_like_edit, input_looks_like_execution,
+        parse_initialize_result_for_plan, parse_new_session_result, parse_permission_request,
+        parse_session_update_raw, refine_tool_call_kind,
     },
     client_fs::ClientFsHandler,
-    permission::PermissionBridge,
+    permission::{InputDigest, PermissionBridge, canonical_json_digest, content_sha256},
     process::HarnessProcess,
     relay::{RelayRevoker, acp_mcp_server_entry},
     spec::{
-        LaunchPlan, client_capabilities_with_fs, preferred_ask_mode, session_new_meta_with_toolless,
+        LaunchPlan, client_capabilities_with_fs, preferred_ask_mode, session_new_meta_with_options,
     },
     types::{
-        HarnessCapabilities, HarnessError, HarnessEvent, NotGatedAction, RelayConnectionInfo,
-        RelayToken, Result, SteerMode, SteerOutcome, TurnNotGatedBuffer, TurnOutcome,
-        TurnOutputSink, redact_token,
+        HarnessCapabilities, HarnessError, HarnessEvent, HarnessToolCall, NotGatedAction,
+        RELAY_SERVER_NAME, RelayConnectionInfo, RelayToken, Result, SteerMode, SteerOutcome,
+        TurnNotGatedBuffer, TurnOutcome, TurnOutputSink, redact_token,
     },
 };
 use code_acp::{
@@ -28,8 +31,8 @@ use code_config::HarnessKind;
 use code_engine::harness_api::{LiveSteerOutcome, LiveSteerReadiness};
 use serde_json::{Value, json};
 use std::{
-    collections::VecDeque,
-    path::Path,
+    collections::{HashMap, HashSet, VecDeque},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -82,6 +85,7 @@ pub struct AcpSession {
     turn_ready: Arc<Notify>,
     turn_not_gated: Arc<Mutex<TurnNotGatedBuffer>>,
     turn_output: Arc<Mutex<TurnOutputSink>>,
+    bridge: Arc<PermissionBridge>,
     prompt_lock: AsyncMutex<()>,
     reader_task: Option<JoinHandle<()>>,
     writer_task: Option<JoinHandle<()>>,
@@ -211,6 +215,7 @@ impl AcpSession {
 
         let reader_ctx = ReaderContext {
             harness_name: harness_name.clone(),
+            cwd: cwd.to_path_buf(),
             ask_option_hint,
             out: Arc::clone(&out),
             bridge: Arc::clone(&bridge),
@@ -219,6 +224,7 @@ impl AcpSession {
             turn_state: Arc::clone(&turn_state),
             turn_not_gated: Arc::clone(&turn_not_gated),
             turn_output: Arc::clone(&turn_output),
+            tool_calls: Mutex::new(ToolCallMetaCache::default()),
             session_cancel: session_cancel.clone(),
             secret: secret.clone(),
             callbacks_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CALLBACKS)),
@@ -304,6 +310,7 @@ impl AcpSession {
             turn_ready,
             turn_not_gated,
             turn_output,
+            bridge,
             prompt_lock: AsyncMutex::new(()),
             reader_task: Some(reader_task),
             writer_task: Some(writer_task),
@@ -376,7 +383,9 @@ impl AcpSession {
             "cwd": cwd.to_string_lossy(),
             "mcpServers": mcp_servers,
         });
-        if let Some(meta) = session_new_meta_with_toolless(self.kind, plan.is_toolless()) {
+        if let Some(meta) =
+            session_new_meta_with_options(self.kind, plan.is_toolless(), plan.is_read_only_scope())
+        {
             new_params["_meta"] = meta;
         }
         let new_res = self
@@ -524,6 +533,24 @@ impl AcpSession {
     /// (including synthetic overflow records) for lossless engine reconciliation
     /// on error or cancellation paths.
     pub fn take_pending_not_gated(&self) -> Vec<NotGatedAction> {
+        let deferred = self.bridge.flush_deferred_not_gated();
+        if !deferred.is_empty() {
+            let redacted: Vec<NotGatedAction> = {
+                let sink = self.turn_output.lock().unwrap_or_else(|e| e.into_inner());
+                deferred
+                    .into_iter()
+                    .map(|ng| sink.redact_not_gated(ng))
+                    .collect()
+            };
+            let mut buf = self
+                .turn_not_gated
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for ng in redacted {
+                buf.record(ng.clone());
+                let _ = self.events_tx.try_send(HarnessEvent::NotGated(ng));
+            }
+        }
         self.turn_not_gated
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -541,6 +568,7 @@ impl AcpSession {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.bridge.clear_turn_credits();
 
         // Single cancellation token covers the entire prompt + queued-steer + AGY-drain cycle.
         let op_cancel = cancel.child_token();
@@ -1190,8 +1218,331 @@ impl Drop for AcpSession {
     }
 }
 
+const MAX_CACHED_TOOL_CALL_META: usize = 1024;
+const MAX_PATHS_PER_TOOL_CALL: usize = 64;
+const MAX_PATH_BYTES: usize = 4096;
+const MAX_TITLE_BYTES: usize = 1024;
+const MAX_META_TOOL_BYTES: usize = 256;
+const MAX_CACHED_RAW_INPUT_BYTES: usize = 64 * 1024;
+const MAX_TOTAL_CACHE_BYTES: usize = 4 * 1024 * 1024;
+
+fn clip_cache_str(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
+struct BoundedRawInput {
+    value: Option<Value>,
+    digest: InputDigest,
+    write_digest: Option<[u8; 32]>,
+    bytes: usize,
+    looks_exec: bool,
+    looks_edit: bool,
+    dropped: bool,
+    relay_tool_from_input: Option<&'static str>,
+    relay_args_digest: Option<[u8; 32]>,
+}
+
+fn bounded_raw_input(val: Value, title: &str, meta_tool_name: Option<&str>) -> BoundedRawInput {
+    let digest = InputDigest::from_option(Some(&val));
+    let write_digest = extract_write_content_from_input(&val).map(content_sha256);
+    let looks_exec = extract_command_from_input(&val).is_some() || input_looks_like_execution(&val);
+    let looks_edit = input_looks_like_edit(&val);
+    let relay_tool_from_input = extract_relay_tool_name(title, Some(&val), meta_tool_name);
+    let relay_args_digest = if relay_tool_from_input.is_some() {
+        if val
+            .get("server")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case(RELAY_SERVER_NAME))
+            && let Some(args) = val.get("arguments")
+        {
+            canonical_json_digest(args)
+        } else if let InputDigest::Present(d) = digest {
+            Some(d)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let serialized_len = serde_json::to_vec(&val)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX);
+    if serialized_len <= MAX_CACHED_RAW_INPUT_BYTES {
+        BoundedRawInput {
+            value: Some(val),
+            digest,
+            write_digest,
+            bytes: serialized_len,
+            looks_exec,
+            looks_edit,
+            dropped: false,
+            relay_tool_from_input,
+            relay_args_digest,
+        }
+    } else {
+        BoundedRawInput {
+            value: None,
+            digest,
+            write_digest,
+            bytes: 0,
+            looks_exec,
+            looks_edit,
+            dropped: true,
+            relay_tool_from_input,
+            relay_args_digest,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct CachedToolCallMeta {
+    title: Option<String>,
+    kind: Option<String>,
+    raw_input: Option<Value>,
+    raw_input_bytes: usize,
+    raw_input_dropped: bool,
+    looks_exec: bool,
+    looks_edit: bool,
+    relay_tool_from_input: Option<&'static str>,
+    relay_args_digest: Option<[u8; 32]>,
+    input_digest: InputDigest,
+    write_content_digest: Option<[u8; 32]>,
+    paths: Vec<String>,
+    path_set: HashSet<String>,
+    paths_truncated: bool,
+    meta_tool_name: Option<String>,
+    approx_bytes: usize,
+}
+
+impl CachedToolCallMeta {
+    fn approx_bytes(&self) -> usize {
+        self.approx_bytes
+    }
+
+    fn recompute_bytes(&mut self) -> usize {
+        let mut total = self.title.as_ref().map_or(0, String::len)
+            + self.kind.as_ref().map_or(0, String::len)
+            + self.raw_input_bytes
+            + self.meta_tool_name.as_ref().map_or(0, String::len);
+        for p in &self.paths {
+            total = total.saturating_add(p.len().saturating_mul(2));
+        }
+        self.approx_bytes = total;
+        total
+    }
+
+    fn push_paths(&mut self, paths: impl IntoIterator<Item = String>) {
+        for p in paths {
+            if p.is_empty() {
+                continue;
+            }
+            if p.len() > MAX_PATH_BYTES {
+                self.paths_truncated = true;
+                continue;
+            }
+            if self.path_set.contains(&p) {
+                continue;
+            }
+            if self.paths.len() >= MAX_PATHS_PER_TOOL_CALL {
+                self.paths_truncated = true;
+                continue;
+            }
+            self.path_set.insert(p.clone());
+            self.paths.push(p);
+        }
+    }
+
+    fn seed_permission(
+        &mut self,
+        title: &str,
+        kind: &str,
+        paths: &[String],
+        raw_input: Option<&Value>,
+    ) -> (usize, usize) {
+        let old_bytes = self.approx_bytes;
+        let t = title.trim();
+        if !t.is_empty() && !t.eq_ignore_ascii_case("external harness tool call") {
+            self.title = Some(clip_cache_str(t, MAX_TITLE_BYTES));
+        }
+        let k = kind.trim();
+        if !k.is_empty() && (!k.eq_ignore_ascii_case("other") || self.kind.is_none()) {
+            self.kind = Some(clip_cache_str(k, 64));
+        }
+        if matches!(self.input_digest, InputDigest::Absent)
+            && let Some(ri) = raw_input
+        {
+            let cur_title = self.title.as_deref().unwrap_or(title);
+            let b = bounded_raw_input(ri.clone(), cur_title, self.meta_tool_name.as_deref());
+            self.raw_input = b.value;
+            self.raw_input_bytes = b.bytes;
+            self.raw_input_dropped = b.dropped;
+            self.looks_exec |= b.looks_exec;
+            self.looks_edit |= b.looks_edit;
+            self.relay_tool_from_input = b.relay_tool_from_input;
+            self.relay_args_digest = b.relay_args_digest;
+            self.input_digest = b.digest;
+            self.write_content_digest = b.write_digest;
+        }
+        self.push_paths(paths.iter().cloned());
+        let new_bytes = self.recompute_bytes();
+        (old_bytes, new_bytes)
+    }
+
+    fn merge_raw(&mut self, raw: RawToolCallUpdate) -> (MergedToolCall, usize, usize) {
+        let old_bytes = self.approx_bytes;
+        if let Some(title) = raw.title {
+            self.title = Some(clip_cache_str(&title, MAX_TITLE_BYTES));
+        }
+        if let Some(kind) = raw.kind {
+            self.kind = Some(clip_cache_str(&kind, 64));
+        }
+        if let Some(meta) = raw.meta_tool_name {
+            self.meta_tool_name = Some(clip_cache_str(&meta, MAX_META_TOOL_BYTES));
+            if self.raw_input_dropped {
+                let meta_ok = extract_relay_tool_name("", None, self.meta_tool_name.as_deref());
+                if meta_ok != self.relay_tool_from_input {
+                    self.relay_tool_from_input = None;
+                    self.relay_args_digest = None;
+                }
+            }
+        }
+        if let Some(raw_input) = raw.raw_input {
+            let cur_title = self.title.as_deref().unwrap_or("tool call");
+            let b = bounded_raw_input(raw_input, cur_title, self.meta_tool_name.as_deref());
+            self.raw_input = b.value;
+            self.raw_input_bytes = b.bytes;
+            self.raw_input_dropped = b.dropped;
+            self.looks_exec |= b.looks_exec;
+            self.looks_edit |= b.looks_edit;
+            self.relay_tool_from_input = b.relay_tool_from_input;
+            self.relay_args_digest = b.relay_args_digest;
+            self.input_digest = b.digest;
+            self.write_content_digest = b.write_digest;
+        }
+        self.push_paths(raw.paths);
+        let new_bytes = self.recompute_bytes();
+        let out = MergedToolCall {
+            title: self.title.clone().unwrap_or_else(|| "tool call".into()),
+            kind: self.kind.clone().unwrap_or_else(|| "other".into()),
+            raw_input: self.raw_input.clone(),
+            raw_input_dropped: self.raw_input_dropped,
+            looks_exec: self.looks_exec,
+            looks_edit: self.looks_edit,
+            relay_tool_from_input: self.relay_tool_from_input,
+            relay_args_digest: self.relay_args_digest,
+            input_digest: self.input_digest,
+            write_content_digest: self.write_content_digest,
+            paths: self.paths.clone(),
+            paths_truncated: self.paths_truncated,
+            meta_tool_name: self.meta_tool_name.clone(),
+        };
+        (out, old_bytes, new_bytes)
+    }
+}
+
+struct MergedToolCall {
+    title: String,
+    kind: String,
+    raw_input: Option<Value>,
+    raw_input_dropped: bool,
+    looks_exec: bool,
+    looks_edit: bool,
+    relay_tool_from_input: Option<&'static str>,
+    relay_args_digest: Option<[u8; 32]>,
+    input_digest: InputDigest,
+    write_content_digest: Option<[u8; 32]>,
+    paths: Vec<String>,
+    paths_truncated: bool,
+    meta_tool_name: Option<String>,
+}
+
+#[derive(Default)]
+struct ToolCallMetaCache {
+    map: HashMap<String, CachedToolCallMeta>,
+    order: VecDeque<String>,
+    total_bytes: usize,
+}
+
+impl ToolCallMetaCache {
+    fn evict_if_needed(&mut self, protect_id: &str) {
+        while self.order.len() > MAX_CACHED_TOOL_CALL_META
+            || (self.total_bytes > MAX_TOTAL_CACHE_BYTES && self.order.len() > 1)
+        {
+            if self.order.front().map(String::as_str) == Some(protect_id) {
+                if let Some(id) = self.order.pop_front() {
+                    self.order.push_back(id);
+                }
+                if self.order.len() <= 1 {
+                    break;
+                }
+            }
+            if let Some(old) = self.order.pop_front()
+                && let Some(removed) = self.map.remove(&old)
+            {
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(removed.approx_bytes().saturating_add(old.len()));
+            }
+        }
+    }
+
+    fn ensure_entry(&mut self, id: &str) {
+        if !self.map.contains_key(id) {
+            self.order.push_back(id.to_owned());
+            self.map
+                .insert(id.to_owned(), CachedToolCallMeta::default());
+            self.total_bytes = self.total_bytes.saturating_add(id.len());
+        }
+    }
+
+    fn seed_permission(
+        &mut self,
+        id: &str,
+        title: &str,
+        kind: &str,
+        paths: &[String],
+        raw_input: Option<&Value>,
+    ) {
+        if id.is_empty() {
+            return;
+        }
+        self.ensure_entry(id);
+        let entry = self.map.get_mut(id).expect("inserted above");
+        let (old_bytes, new_bytes) = entry.seed_permission(title, kind, paths, raw_input);
+        self.total_bytes = self
+            .total_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
+        self.evict_if_needed(id);
+    }
+
+    fn merge_update(&mut self, raw: RawToolCallUpdate) -> MergedToolCall {
+        if raw.tool_call_id.is_empty() {
+            return CachedToolCallMeta::default().merge_raw(raw).0;
+        }
+        let id = raw.tool_call_id.clone();
+        self.ensure_entry(&id);
+        let entry = self.map.get_mut(&id).expect("inserted above");
+        let (out, old_bytes, new_bytes) = entry.merge_raw(raw);
+        self.total_bytes = self
+            .total_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
+        self.evict_if_needed(&id);
+        out
+    }
+}
+
 struct ReaderContext {
     harness_name: String,
+    cwd: PathBuf,
     ask_option_hint: Option<String>,
     out: Arc<Out>,
     bridge: Arc<PermissionBridge>,
@@ -1200,6 +1551,7 @@ struct ReaderContext {
     turn_state: Arc<Mutex<TurnState>>,
     turn_not_gated: Arc<Mutex<TurnNotGatedBuffer>>,
     turn_output: Arc<Mutex<TurnOutputSink>>,
+    tool_calls: Mutex<ToolCallMetaCache>,
     session_cancel: CancellationToken,
     secret: Option<RelayToken>,
     callbacks_sem: Arc<Semaphore>,
@@ -1219,14 +1571,60 @@ fn dispatch_inbound(ctx: &ReaderContext, frame: Value, callbacks: &mut JoinSet<(
 
     if has_id {
         let id = frame["id"].clone();
-        if method == "session/request_permission"
-            && let Some(tc_id) = params
+        if method == "session/request_permission" {
+            if let Some(tc_id) = params
                 .get("toolCall")
                 .or_else(|| params.get("tool_call"))
                 .and_then(|tc| tc.get("toolCallId").or_else(|| tc.get("tool_call_id")))
                 .and_then(Value::as_str)
-        {
-            ctx.bridge.mark_gated(tc_id);
+            {
+                ctx.bridge.mark_gated(tc_id);
+            }
+            if let Some(parsed) = parse_permission_request(&ctx.harness_name, &params) {
+                let req = parsed.request();
+                let kind_str = match req.kind() {
+                    crate::permission::HarnessActionKind::Read => "read",
+                    crate::permission::HarnessActionKind::Edit => "edit",
+                    crate::permission::HarnessActionKind::Execute => "execute",
+                    crate::permission::HarnessActionKind::Search => "search",
+                    crate::permission::HarnessActionKind::Fetch => "fetch",
+                    crate::permission::HarnessActionKind::Mcp => "mcp",
+                    crate::permission::HarnessActionKind::Permissions => "permissions",
+                    crate::permission::HarnessActionKind::Other => "other",
+                };
+                let exec_cwd = req.raw_input().and_then(extract_exec_cwd_from_input);
+                let perm_meta_tool = params
+                    .get("toolCall")
+                    .or_else(|| params.get("tool_call"))
+                    .and_then(|tc| {
+                        tc.pointer("/_meta/claudeCode/toolName")
+                            .or_else(|| tc.pointer("/_meta/toolName"))
+                            .or_else(|| tc.pointer("/_meta/tool_name"))
+                            .and_then(Value::as_str)
+                    });
+                let tool_identity =
+                    extract_tool_identity(req.title(), req.raw_input(), perm_meta_tool);
+                ctx.bridge.record_gated_signature(
+                    req.tool_call_id(),
+                    &tool_identity,
+                    kind_str,
+                    req.command(),
+                    exec_cwd.as_deref(),
+                    &ctx.cwd,
+                    req.paths(),
+                    req.raw_input(),
+                );
+                ctx.tool_calls
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .seed_permission(
+                        req.tool_call_id(),
+                        req.title(),
+                        kind_str,
+                        req.paths(),
+                        req.raw_input(),
+                    );
+            }
         }
 
         let Ok(permit) = ctx.callbacks_sem.clone().try_acquire_owned() else {
@@ -1240,6 +1638,7 @@ fn dispatch_inbound(ctx: &ReaderContext, frame: Value, callbacks: &mut JoinSet<(
         let bridge = Arc::clone(&ctx.bridge);
         let client_fs = Arc::clone(&ctx.client_fs);
         let harness_name = ctx.harness_name.clone();
+        let cwd = ctx.cwd.clone();
         let ask_option_hint = ctx.ask_option_hint.clone();
         let cancel = ctx
             .turn_state
@@ -1261,6 +1660,7 @@ fn dispatch_inbound(ctx: &ReaderContext, frame: Value, callbacks: &mut JoinSet<(
             });
             handle_server_request(
                 &harness_name,
+                &cwd,
                 ask_option_hint.as_deref(),
                 &method_owned,
                 &id,
@@ -1278,8 +1678,8 @@ fn dispatch_inbound(ctx: &ReaderContext, frame: Value, callbacks: &mut JoinSet<(
     }
 
     if method == "session/update" {
-        match parse_session_update(&params, |id| ctx.bridge.is_gated(id)) {
-            ParsedSessionUpdate::TextDelta(text) => {
+        match parse_session_update_raw(&params) {
+            ParsedSessionUpdateRaw::TextDelta(text) => {
                 let (safe, truncated) = ctx
                     .turn_output
                     .lock()
@@ -1296,7 +1696,7 @@ fn dispatch_inbound(ctx: &ReaderContext, frame: Value, callbacks: &mut JoinSet<(
                     });
                 }
             }
-            ParsedSessionUpdate::ThinkingDelta(text) => {
+            ParsedSessionUpdateRaw::ThinkingDelta(text) => {
                 let (safe, truncated) = ctx
                     .turn_output
                     .lock()
@@ -1313,15 +1713,97 @@ fn dispatch_inbound(ctx: &ReaderContext, frame: Value, callbacks: &mut JoinSet<(
                     });
                 }
             }
-            ParsedSessionUpdate::ToolCall(raw_tc) => {
-                // Correlate against `PermissionBridge` using the private raw tool_call_id
-                // before redacting all outbound fields.
-                let raw_not_gated = ctx.bridge.observe_tool_call(
-                    raw_tc.tool_call_id(),
-                    raw_tc.title(),
-                    raw_tc.kind(),
-                    raw_tc.status(),
+            ParsedSessionUpdateRaw::ToolCall(raw_update) => {
+                let tool_call_id = raw_update.tool_call_id.clone();
+                let status = raw_update.status.clone();
+                let merged = ctx
+                    .tool_calls
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .merge_update(raw_update);
+                let title = merged.title;
+                let raw_input = merged.raw_input;
+                let paths = merged.paths;
+                // Candidates carrying any extracted native filesystem paths can
+                // never receive loopback relay attribution.
+                let has_native_paths = !paths.is_empty() || merged.paths_truncated;
+                let relay_tool = if has_native_paths {
+                    None
+                } else if merged.raw_input_dropped {
+                    // Use the pre-drop validated relay identity computed on the full rawInput.
+                    merged.relay_tool_from_input
+                } else {
+                    extract_relay_tool_name(
+                        &title,
+                        raw_input.as_ref(),
+                        merged.meta_tool_name.as_deref(),
+                    )
+                };
+                let mut kind = refine_tool_call_kind(
+                    &merged.kind,
+                    &title,
+                    raw_input.as_ref(),
+                    &paths,
+                    relay_tool.is_some(),
                 );
+                // Preserve execution/edit classification even when an oversized
+                // `rawInput` (> 64 KiB) was dropped from the metadata cache.
+                if relay_tool.is_none() {
+                    if merged.looks_exec {
+                        kind = "execute".to_owned();
+                    } else if merged.looks_edit
+                        && matches!(kind.as_str(), "read" | "search" | "fetch" | "other")
+                    {
+                        kind = "edit".to_owned();
+                    }
+                }
+                let command = raw_input.as_ref().and_then(extract_command_from_input);
+                let exec_cwd = raw_input.as_ref().and_then(extract_exec_cwd_from_input);
+                let tool_identity = extract_tool_identity(
+                    &title,
+                    raw_input.as_ref(),
+                    merged.meta_tool_name.as_deref(),
+                );
+                let relay_args_digest = if relay_tool.is_some() {
+                    if merged.raw_input_dropped {
+                        merged.relay_args_digest
+                    } else if let Some(input) = raw_input.as_ref()
+                        && input
+                            .get("server")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.eq_ignore_ascii_case(RELAY_SERVER_NAME))
+                        && let Some(args) = input.get("arguments")
+                    {
+                        canonical_json_digest(args)
+                    } else if let InputDigest::Present(d) = merged.input_digest {
+                        Some(d)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                // Correlate against `PermissionBridge` using the private raw tool_call_id
+                // and merged metadata before redacting all outbound fields.
+                let raw_not_gated = ctx.bridge.observe_tool_call_with_context(
+                    &tool_call_id,
+                    &tool_identity,
+                    &title,
+                    &kind,
+                    &status,
+                    command.as_deref(),
+                    exec_cwd.as_deref(),
+                    &ctx.cwd,
+                    &paths,
+                    merged.paths_truncated,
+                    merged.input_digest,
+                    merged.write_content_digest,
+                    relay_tool,
+                    relay_args_digest,
+                );
+                let gated = ctx.bridge.is_gated(&tool_call_id);
+                let raw_tc =
+                    HarnessToolCall::new(tool_call_id, title, kind, status, gated, raw_input);
                 let (tc, not_gated) = {
                     let sink = ctx.turn_output.lock().unwrap_or_else(|e| e.into_inner());
                     (
@@ -1338,18 +1820,18 @@ fn dispatch_inbound(ctx: &ReaderContext, frame: Value, callbacks: &mut JoinSet<(
                 }
                 let _ = ctx.events_tx.try_send(HarnessEvent::ToolCall(tc));
             }
-            ParsedSessionUpdate::ModeChanged(mode) => {
+            ParsedSessionUpdateRaw::ModeChanged(mode) => {
                 let mode = redact_token(&mode, ctx.secret.as_ref());
                 let _ = ctx.events_tx.try_send(HarnessEvent::ModeChanged { mode });
             }
-            ParsedSessionUpdate::Usage(usage) => {
+            ParsedSessionUpdateRaw::Usage(usage) => {
                 let _ = ctx.events_tx.try_send(HarnessEvent::Usage(usage));
             }
-            ParsedSessionUpdate::Notice(message) => {
+            ParsedSessionUpdateRaw::Notice(message) => {
                 let message = redact_token(&message, ctx.secret.as_ref());
                 let _ = ctx.events_tx.try_send(HarnessEvent::Notice { message });
             }
-            ParsedSessionUpdate::Ignored => {}
+            ParsedSessionUpdateRaw::Ignored => {}
         }
     }
 }
@@ -1357,6 +1839,7 @@ fn dispatch_inbound(ctx: &ReaderContext, frame: Value, callbacks: &mut JoinSet<(
 #[allow(clippy::too_many_arguments)]
 async fn handle_server_request(
     harness_name: &str,
+    cwd: &Path,
     ask_option_hint: Option<&str>,
     method: &str,
     id: &Value,
@@ -1417,7 +1900,10 @@ async fn handle_server_request(
                 .and_then(Value::as_u64)
                 .map(|n| n as usize);
             match client_fs.read_text_file(path, line, limit, cancel).await {
-                Ok(content) => out.respond(id, json!({ "content": content })),
+                Ok(content) => {
+                    bridge.record_client_fs(false, cwd, path, None);
+                    out.respond(id, json!({ "content": content }));
+                }
                 Err(err) => out.fail(id, RpcError::new(-32001, err.to_string())),
             }
         }
@@ -1443,7 +1929,10 @@ async fn handle_server_request(
                 return;
             }
             match client_fs.write_text_file(path, content, cancel).await {
-                Ok(()) => out.respond(id, json!({})),
+                Ok(()) => {
+                    bridge.record_client_fs(true, cwd, path, Some(content_sha256(content)));
+                    out.respond(id, json!({}));
+                }
                 Err(err) => out.fail(id, RpcError::new(-32001, err.to_string())),
             }
         }

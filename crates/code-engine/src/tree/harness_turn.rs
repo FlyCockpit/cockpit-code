@@ -215,8 +215,16 @@ pub(super) async fn continue_external_harness(
         execution.spawning_context = j.contexts.get(&state.agent_id).copied();
         execution.task = prompt.clone();
         execution.background = background;
+        let prev_eff = crate::scopes::effective(&j, &resolved);
+        let prev_read_only = prev_eff.paths.is_empty() && prev_eff.grants.is_empty();
         let scope =
             crate::scopes::task_scope(&j, &state.agent_id, &resolved, &execution.cwd, args)?;
+        let new_read_only = scope.paths.is_empty() && scope.grants.is_empty();
+        if new_read_only != prev_read_only {
+            return Err(EngineError::bad(
+                "cannot change between read-only and writable scope when continuing a live external harness child; start a fresh child instead",
+            ));
+        }
         if cancel.is_cancelled() || children_epoch_cancel.is_cancelled() {
             return Err(EngineError::cancelled());
         }

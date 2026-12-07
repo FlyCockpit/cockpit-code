@@ -5,7 +5,7 @@
 //! cascading cancellation.
 
 use super::{
-    harness_script,
+    harness_gate, harness_script,
     harness_turn::{
         ExternalReservationGuard, continue_external_harness, spawn_and_await_external_turn,
     },
@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     harness_api::{
-        AdapterDownloadPrompt, ExternalActionKind, ExternalActionRequest, ExternalGateDecision,
+        AdapterDownloadPrompt, ExternalActionRequest, ExternalGateDecision,
         ExternalHarnessCallbacks, ExternalHarnessEvent, ExternalHarnessLaunchParams, NotGatedDedup,
         SharedMcpDescriptor,
     },
@@ -30,7 +30,6 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 const MAX_EXTERNAL_OUTPUT_BYTES: usize = 256 * 1024;
-const MAX_EXTERNAL_COMMAND_AUTH_BYTES: usize = 256 * 1024;
 
 /// Extract external harness name (built-in or configured custom ACP harness)
 /// from `task` or `agents` arguments (`harness` or `agent`).
@@ -131,42 +130,37 @@ impl EngineHarnessCallbacks {
         command: Option<String>,
         shell: Option<&str>,
     ) -> PreparedOperation {
-        let call = ToolCall {
-            id: format!("ext-{}", Uuid::new_v4()),
-            name: tool_name.to_owned(),
+        harness_gate::build_op(
+            &self.control,
+            agent_id,
+            cwd,
+            tool_name,
             arguments,
-            complete: true,
-        };
-        let mut op = PreparedOperation::metadata(call, cwd.to_path_buf(), target);
-        op.agent_id = agent_id.to_owned();
-        op.breadcrumb = self.control.breadcrumb(agent_id);
-        if let Some(cmd) = command {
-            op.command = Some(cmd);
-        }
-        if let Some(sh) = shell {
-            op.shell = sh.to_owned();
-        }
-        let _ = op.locate(&self.control.spaces);
-        op
+            target,
+            command,
+            shell,
+        )
     }
 
-    fn has_restricted_write_scope(&self, agent_id: &str) -> bool {
+    fn harness_name_for(&self, agent_id: &str) -> Option<String> {
+        if let Some(h) = self.control.external_harnesses.get(agent_id) {
+            return Some(h.harness_name().to_owned());
+        }
+        if agent_id == "root" {
+            if let Some((prov, _)) = &self.root_identity {
+                return code_config::parse_harness_provider_key(prov)
+                    .or_else(|| Some(prov.clone()));
+            }
+            let j = self.control.journal.lock().unwrap();
+            return j
+                .settings
+                .model
+                .as_deref()
+                .and_then(code_config::parse_harness_model_id)
+                .map(|(h, _)| h);
+        }
         let j = self.control.journal.lock().unwrap();
-        let own_restricted = j.scopes.get(agent_id).is_some_and(|s| {
-            s.paths.is_empty() || s.exclusive || !s.paths.iter().any(|p| p == &j.header.cwd)
-        });
-        let sibling_exclusive = j.scopes.iter().any(|(id, s)| {
-            id != agent_id
-                && s.exclusive
-                && !s.paths.is_empty()
-                && j.agents.get(id).is_some_and(|a| {
-                    matches!(
-                        a.status.as_str(),
-                        "running" | "waiting" | "compacting" | "roadblocked"
-                    ) || a.status.starts_with("queued")
-                })
-        });
-        own_restricted || sibling_exclusive
+        j.agents.get(agent_id).map(|a| a.agent.clone())
     }
 
     async fn ask_explicit_approval(
@@ -177,112 +171,8 @@ impl EngineHarnessCallbacks {
         details: Value,
         cancel: &CancellationToken,
     ) -> std::result::Result<bool, String> {
-        if self.control.unattended() {
-            return Err(format!(
-                "cannot prompt for {tool} confirmation in unattended mode: {reason}"
-            ));
-        }
-        if cancel.is_cancelled() {
-            return Err("cancelled".into());
-        }
-        let id = Uuid::new_v4().to_string();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        struct ApprovalCleanupGuard {
-            control: Arc<Control>,
-            id: String,
-            clock_started: bool,
-        }
-        impl Drop for ApprovalCleanupGuard {
-            fn drop(&mut self) {
-                self.control.approvals.lock().unwrap().remove(&self.id);
-                if self.clock_started {
-                    self.control
-                        .goal_clock
-                        .lock()
-                        .unwrap()
-                        .resume(&format!("approval:{}", self.id));
-                }
-            }
-        }
-        self.control.approvals.lock().unwrap().insert(
-            id.clone(),
-            crate::PendingApproval {
-                decision: tx,
-                every_mode: false,
-                safety: None,
-                agent: agent_id.to_owned(),
-            },
-        );
-        let mut guard = ApprovalCleanupGuard {
-            control: Arc::clone(&self.control),
-            id: id.clone(),
-            clock_started: false,
-        };
-        if self.control.unattended() {
-            return Err(format!(
-                "cannot prompt for {tool} confirmation in unattended mode: {reason}"
-            ));
-        }
-        let request = ApprovalRequest {
-            call_id: format!("ext-confirm-{id}"),
-            parent_call_id: None,
-            id: id.clone(),
-            agent_id: agent_id.to_owned(),
-            breadcrumb: self.control.breadcrumb(agent_id),
-            job_id: None,
-            tool: tool.to_owned(),
-            target: None,
-            diff: None,
-            command: None,
-            requested: details.clone(),
-            resolved: details,
-            reason,
-            sidecar_verdict: None,
-            sidecar_reason: None,
-            sidecar_hint: None,
-            grant_key: None,
-            grant_scope: None,
-            safety_unavailable: false,
-        };
-        let _ = self.control.commit(
-            agent_id,
-            HistoryEvent::ApprovalRequested {
-                request: request.clone(),
-            },
-        );
-        self.control
-            .goal_clock
-            .lock()
-            .unwrap()
-            .wait(format!("approval:{id}"));
-        guard.clock_started = true;
-        self.control.emit(EngineEvent::ApprovalRequest { request });
-        let decision = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                return Err("cancelled while awaiting user confirmation".into());
-            }
-            res = rx => {
-                res.map_err(|_| "confirmation channel closed".to_owned())?
-            }
-        };
-        drop(guard);
-        let allowed = matches!(decision, ApprovalDecision::Once | ApprovalDecision::Session);
-        let _ = self.control.commit(
-            agent_id,
-            HistoryEvent::Approval {
-                id,
-                granted: allowed,
-                reason: if allowed {
-                    "confirmed by user".into()
-                } else {
-                    "declined by user".into()
-                },
-                verdict: None,
-                hint: None,
-            },
-        );
-        Ok(allowed)
+        harness_gate::ask_explicit_approval(&self.control, agent_id, tool, reason, details, cancel)
+            .await
     }
 
     async fn handle_authorize_action(
@@ -292,203 +182,7 @@ impl EngineHarnessCallbacks {
         req: ExternalActionRequest,
         cancel: &CancellationToken,
     ) -> ExternalGateDecision {
-        if cancel.is_cancelled() {
-            return ExternalGateDecision::Cancel;
-        }
-        let resolver = crate::paths::Resolver::new(cwd.to_path_buf());
-        let mut resolved_pairs: Vec<(String, PathBuf)> = Vec::with_capacity(req.paths.len());
-        for raw in &req.paths {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() || raw.contains('\0') || trimmed.starts_with('~') {
-                return ExternalGateDecision::Reject(format!("invalid harness path '{raw}'"));
-            }
-            match resolver.resolve_literal(raw) {
-                Ok(resolved) => resolved_pairs.push((raw.clone(), resolved)),
-                Err(err) => {
-                    return ExternalGateDecision::Reject(format!(
-                        "invalid harness path '{raw}': {err}"
-                    ));
-                }
-            }
-        }
-
-        let is_write_action = matches!(
-            req.action_kind,
-            ExternalActionKind::Edit | ExternalActionKind::Delete | ExternalActionKind::Move
-        );
-        if is_write_action {
-            if resolved_pairs.is_empty() && self.has_restricted_write_scope(agent_id) {
-                return ExternalGateDecision::Reject(
-                    "opaque write/delete action rejected under restricted agent write scope".into(),
-                );
-            }
-            for (_, resolved) in &resolved_pairs {
-                if self.control.write_scope_blocked(agent_id, resolved) {
-                    return ExternalGateDecision::Reject(format!(
-                        "write path '{}' is outside this agent's write scope",
-                        resolved.display()
-                    ));
-                }
-            }
-        }
-
-        if req
-            .command
-            .as_ref()
-            .is_some_and(|c| c.len() > MAX_EXTERNAL_COMMAND_AUTH_BYTES)
-        {
-            return ExternalGateDecision::Reject(format!(
-                "command exceeds maximum authorization size ({MAX_EXTERNAL_COMMAND_AUTH_BYTES} bytes)"
-            ));
-        }
-
-        if req.action_kind == ExternalActionKind::Execute {
-            // Inspect ALL working-directory aliases (`cwd`, `workdir`, `workingDirectory`,
-            // `working_directory`) without stopping early, failing closed on non-string,
-            // empty, NUL, tilde-prefixed (`~`), invalid, or conflicting directories,
-            // while keeping `shell_op.cwd` pinned to the agent's permission boundary.
-            let mut exec_cwd: Option<PathBuf> = None;
-            if let Some(raw_obj) = req.raw_input.as_ref().and_then(Value::as_object) {
-                for key in ["cwd", "workdir", "workingDirectory", "working_directory"] {
-                    if let Some(val) = raw_obj.get(key) {
-                        let Some(raw_dir) = val.as_str() else {
-                            return ExternalGateDecision::Reject(format!(
-                                "invalid non-string execute '{key}' field"
-                            ));
-                        };
-                        let trimmed = raw_dir.trim();
-                        if trimmed.is_empty() || raw_dir.contains('\0') || trimmed.starts_with('~')
-                        {
-                            return ExternalGateDecision::Reject(format!(
-                                "invalid execute '{key}' path '{raw_dir}'"
-                            ));
-                        }
-                        match resolver.resolve_literal(raw_dir) {
-                            Ok(resolved_dir) => {
-                                if let Some(prev) = &exec_cwd
-                                    && prev != &resolved_dir
-                                {
-                                    return ExternalGateDecision::Reject(format!(
-                                        "conflicting execute working directory in '{key}'"
-                                    ));
-                                }
-                                exec_cwd = Some(resolved_dir);
-                            }
-                            Err(err) => {
-                                return ExternalGateDecision::Reject(format!(
-                                    "invalid execute '{key}' path '{raw_dir}': {err}"
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-            // Never fall back to untrusted display `req.title` as `op.command`:
-            // if the structured command is absent, classify as opaque `"mcp"` with
-            // `command = None` so static read-only command matchers cannot auto-approve it.
-            let structured_cmd = req.command.clone().filter(|c| !c.trim().is_empty());
-            let shell_args = json!({
-                "harness": req.harness,
-                "title": req.title,
-                "command": structured_cmd,
-                "paths": req.paths,
-                "rawInput": req.raw_input,
-            });
-            let (tool_name, op_cmd, op_shell) = match structured_cmd {
-                Some(cmd) => ("shell", Some(cmd), None),
-                None => ("mcp", None, None),
-            };
-            let mut shell_op =
-                self.build_op(agent_id, cwd, tool_name, shell_args, None, op_cmd, op_shell);
-            if let Some(dir) = exec_cwd {
-                shell_op.execution_cwd = Some(dir);
-            }
-            if let Err(err) = self.gate.authorize(&shell_op, cancel).await {
-                if cancel.is_cancelled() {
-                    return ExternalGateDecision::Cancel;
-                }
-                return ExternalGateDecision::Reject(err.to_string());
-            }
-            for (raw, resolved) in resolved_pairs {
-                let path_op = self.build_op(
-                    agent_id,
-                    cwd,
-                    "read",
-                    json!({
-                        "harness": req.harness.as_str(),
-                        "title": req.title,
-                        "path": raw,
-                    }),
-                    Some(resolved),
-                    None,
-                    None,
-                );
-                if let Err(err) = self.gate.authorize(&path_op, cancel).await {
-                    if cancel.is_cancelled() {
-                        return ExternalGateDecision::Cancel;
-                    }
-                    return ExternalGateDecision::Reject(err.to_string());
-                }
-            }
-            return ExternalGateDecision::AllowOnce;
-        }
-
-        let tool_name = match req.action_kind {
-            ExternalActionKind::Execute => unreachable!(),
-            ExternalActionKind::Edit | ExternalActionKind::Delete | ExternalActionKind::Move => {
-                if resolved_pairs.is_empty() {
-                    "mcp"
-                } else {
-                    "write"
-                }
-            }
-            ExternalActionKind::Read | ExternalActionKind::Search => {
-                if resolved_pairs.is_empty() {
-                    "mcp"
-                } else {
-                    "read"
-                }
-            }
-            ExternalActionKind::Fetch => "web_fetch",
-            ExternalActionKind::Mcp
-            | ExternalActionKind::Permissions
-            | ExternalActionKind::Other => "mcp",
-        };
-
-        if resolved_pairs.is_empty() {
-            let args = json!({
-                "harness": req.harness.as_str(),
-                "title": req.title,
-                "command": req.command,
-                "rawInput": req.raw_input,
-            });
-            let op = self.build_op(agent_id, cwd, tool_name, args, None, None, None);
-            if let Err(err) = self.gate.authorize(&op, cancel).await {
-                if cancel.is_cancelled() {
-                    return ExternalGateDecision::Cancel;
-                }
-                return ExternalGateDecision::Reject(err.to_string());
-            }
-            return ExternalGateDecision::AllowOnce;
-        }
-
-        for (raw, resolved) in resolved_pairs {
-            let args = json!({
-                "harness": req.harness.as_str(),
-                "title": req.title,
-                "path": raw,
-                "paths": req.paths,
-                "rawInput": req.raw_input,
-            });
-            let op = self.build_op(agent_id, cwd, tool_name, args, Some(resolved), None, None);
-            if let Err(err) = self.gate.authorize(&op, cancel).await {
-                if cancel.is_cancelled() {
-                    return ExternalGateDecision::Cancel;
-                }
-                return ExternalGateDecision::Reject(err.to_string());
-            }
-        }
-        ExternalGateDecision::AllowOnce
+        harness_gate::authorize_action(&self.control, &self.gate, agent_id, cwd, req, cancel).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -502,40 +196,18 @@ impl EngineHarnessCallbacks {
         write_content: Option<&str>,
         cancel: &CancellationToken,
     ) -> std::result::Result<(), String> {
-        if write && self.control.write_scope_blocked(agent_id, path) {
-            return Err(format!(
-                "write path '{}' is outside this agent's write scope",
-                path.display()
-            ));
-        }
-        let tool_name = if write { "write" } else { "read" };
-        let args = if write {
-            let Some(proposed) = write_content else {
-                return Err("missing proposed content for client fs write authorization".into());
-            };
-            json!({
-                "path": path.display().to_string(),
-                "content": proposed,
-            })
-        } else {
-            json!({ "path": path.display().to_string() })
-        };
-        let mut op = self.build_op(
+        harness_gate::authorize_fs(
+            &self.control,
+            &self.gate,
             agent_id,
             cwd,
-            tool_name,
-            args,
-            Some(path.to_path_buf()),
-            None,
-            None,
-        );
-        if write && let Some(proposed) = write_content {
-            harness_script::attach_write_diff(&mut op, path, before_bytes, proposed).await?;
-        }
-        self.gate
-            .authorize(&op, cancel)
-            .await
-            .map_err(|e| e.to_string())
+            write,
+            path,
+            before_bytes,
+            write_content,
+            cancel,
+        )
+        .await
     }
 
     fn handle_commit_fs_write(
@@ -544,14 +216,7 @@ impl EngineHarnessCallbacks {
         path: &Path,
         action: Box<dyn FnOnce() -> std::result::Result<(), String> + Send + '_>,
     ) -> std::result::Result<(), String> {
-        let path_lock = crate::tools::path_barrier(path);
-        let _path_guard = path_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.gate
-            .commit_checked(
-                Some((agent_id, path)),
-                Box::new(|| action().map_err(|e| anyhow::anyhow!(e))),
-            )
-            .map_err(|e| e.to_string())
+        harness_gate::commit_fs_write(&self.gate, agent_id, path, action)
     }
 
     async fn handle_list_shared_mcp_tools(
@@ -624,6 +289,7 @@ impl EngineHarnessCallbacks {
         if !shared.contains(server) {
             return Err(format!("MCP server '{server}' is not shared or disabled"));
         }
+        harness_gate::check_shared_mcp_scope(&self.control, agent_id, server, tool)?;
         let op = self.build_op(
             agent_id,
             cwd,
@@ -637,6 +303,7 @@ impl EngineHarnessCallbacks {
             .authorize(&op, cancel)
             .await
             .map_err(|e| e.to_string())?;
+        harness_gate::check_shared_mcp_scope(&self.control, agent_id, server, tool)?;
         let res = self
             .control
             .mcp
@@ -1070,7 +737,10 @@ impl EngineHarnessCallbacks {
                     let output = if gated {
                         format!("{title} ({status})")
                     } else {
-                        format!("[not gated] {title} ({status})")
+                        let who = self
+                            .harness_name_for(agent_id)
+                            .unwrap_or_else(|| "harness".into());
+                        format!("[approved by {who} settings] {title} ({status})")
                     };
                     self.control.emit_for(
                         agent_id,
@@ -1095,12 +765,14 @@ impl EngineHarnessCallbacks {
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(&tool_call_id)
                 {
+                    let harness = self.harness_name_for(agent_id);
                     let _ = self.control.commit(
                         agent_id,
                         HistoryEvent::HarnessNotGated {
                             tool_call_id: tool_call_id.clone(),
                             title: title.clone(),
                             action_kind: kind.clone(),
+                            harness: harness.clone(),
                         },
                     );
                     self.control.emit_for(
@@ -1109,6 +781,7 @@ impl EngineHarnessCallbacks {
                             tool_call_id,
                             title,
                             action_kind: kind,
+                            harness,
                         },
                     );
                 }
@@ -1601,7 +1274,7 @@ async fn start_external_harness_core(
     let children_epoch_cancel = control.admit_child_epoch(Some(cancel))?;
 
     let id = format!("{normalized_harness}-{}", Uuid::new_v4());
-    let (child_depth, max_depth, agent, execution, run) = {
+    let (child_depth, max_depth, agent, execution, run, is_read_only_scope) = {
         let mut j = control.journal.lock().unwrap();
         if j.settings.exclusive.is_some() {
             return Err(EngineError::bad(
@@ -1716,6 +1389,7 @@ async fn start_external_harness_core(
             reasoning_effort: None,
         };
         let scope = crate::scopes::task_scope(&j, &parent_id, &id, &cwd, args)?;
+        let is_read_only_scope = scope.paths.is_empty() && scope.grants.is_empty();
         // Reserve `AgentRun` atomically inside the journal admission lock so a
         // concurrent `stop_subtree` or indeterminate-steer cascade can never miss
         // this child or let it proceed uncancelled.
@@ -1765,7 +1439,7 @@ async fn start_external_harness_core(
         control.emit(EngineEvent::Committed { envelope: env1 });
         control.emit(EngineEvent::Committed { envelope: env2 });
         control.emit(EngineEvent::Committed { envelope: env3 });
-        (depth, max_d, agent, execution, run)
+        (depth, max_d, agent, execution, run, is_read_only_scope)
     };
     let run_cancel = run.cancel.clone();
     let mut reservation = ExternalReservationGuard {
@@ -1795,7 +1469,11 @@ async fn start_external_harness_core(
     let shared_servers: Vec<String> = callbacks.shared_mcp_servers().into_iter().collect();
     let launch_params = ExternalHarnessLaunchParams {
         harness: normalized_harness.clone(),
-        resolved_config: resolved_cfg,
+        resolved_config: if is_read_only_scope {
+            resolved_cfg.with_write_text_file(false)
+        } else {
+            resolved_cfg
+        },
         model: requested_model.clone(),
         effort: None,
         session_id: control.harness_session_key(),
@@ -1807,6 +1485,7 @@ async fn start_external_harness_core(
         allow_agents: true,
         allow_client_fs: true,
         toolless: false,
+        read_only_scope: is_read_only_scope,
         enabled_harnesses: control.enabled_harness_names(),
         config: store_snapshot,
         shared_mcp_servers: shared_servers,

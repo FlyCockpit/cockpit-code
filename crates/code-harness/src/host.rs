@@ -8,7 +8,8 @@ use crate::{
     cli_client::non_acp_mcp_notice,
     client_fs::{FsGate, FsOperation},
     permission::{
-        GateDecision, HarnessActionKind, HarnessActionRequest, HarnessGate, SafetyVerdict,
+        GateDecision, HarnessActionKind, HarnessActionRequest, HarnessGate, PermissionBridge,
+        SafetyVerdict,
     },
     relay::{
         McpRelayServer, RelayRevoker,
@@ -55,6 +56,7 @@ struct AgentRelayEntry {
     cancel: CancellationToken,
     active_turn: Option<(u64, CancellationToken)>,
     callbacks: Weak<dyn ExternalHarnessCallbacks>,
+    bridge: Weak<PermissionBridge>,
 }
 
 struct SessionRelayBackend {
@@ -77,6 +79,7 @@ impl SessionRelayBackend {
         agent_id: &str,
         cwd: PathBuf,
         callbacks: &Arc<dyn ExternalHarnessCallbacks>,
+        bridge: &Arc<PermissionBridge>,
     ) -> CancellationToken {
         let token = self.session_cancel.child_token();
         let mut map = self.agents.lock().unwrap_or_else(|e| e.into_inner());
@@ -87,6 +90,7 @@ impl SessionRelayBackend {
                 cancel: token.clone(),
                 active_turn: None,
                 callbacks: Arc::downgrade(callbacks),
+                bridge: Arc::downgrade(bridge),
             },
         ) {
             prev.cancel.cancel();
@@ -95,6 +99,18 @@ impl SessionRelayBackend {
             }
         }
         token
+    }
+
+    fn record_relay_call(&self, agent_id: &str, tool_name: &str, args: &Value) {
+        let bridge = self
+            .agents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(agent_id)
+            .and_then(|e| e.bridge.upgrade());
+        if let Some(b) = bridge {
+            b.record_relay_call(tool_name, args);
+        }
     }
 
     fn begin_turn(&self, agent_id: &str, turn_cancel: CancellationToken) -> u64 {
@@ -241,6 +257,11 @@ impl RelayBackend for SessionRelayBackend {
             Ok(ctx) => ctx,
             Err(e) => return RelayToolResult::err(e),
         };
+        self.record_relay_call(
+            scope.agent_id(),
+            "script",
+            &serde_json::json!({ "code": code }),
+        );
         match cb
             .run_shared_script(scope.agent_id(), &cwd, code, &cancel)
             .await
@@ -255,6 +276,7 @@ impl RelayBackend for SessionRelayBackend {
             Ok(ctx) => ctx,
             Err(e) => return RelayToolResult::err(e),
         };
+        self.record_relay_call(scope.agent_id(), "terminal", &arguments);
         match cb
             .queue_terminal(scope.agent_id(), &cwd, arguments, &cancel)
             .await
@@ -269,6 +291,7 @@ impl RelayBackend for SessionRelayBackend {
             Ok(ctx) => ctx,
             Err(e) => return RelayToolResult::err(e),
         };
+        self.record_relay_call(scope.agent_id(), "user_script", &arguments);
         match cb
             .queue_user_script(scope.agent_id(), &cwd, arguments, &cancel)
             .await
@@ -283,6 +306,7 @@ impl RelayBackend for SessionRelayBackend {
             Ok(ctx) => ctx,
             Err(e) => return RelayToolResult::err(e),
         };
+        self.record_relay_call(scope.agent_id(), "agents", &arguments);
         match cb.manage_agents(scope.agent_id(), arguments, &cancel).await {
             Ok(text) => RelayToolResult::ok(text),
             Err(err) => RelayToolResult::err(err),
@@ -294,6 +318,7 @@ impl RelayBackend for SessionRelayBackend {
             Ok(ctx) => ctx,
             Err(e) => return RelayToolResult::err(e),
         };
+        self.record_relay_call(scope.agent_id(), "heartbeat", &arguments);
         match cb
             .manage_heartbeat(scope.agent_id(), arguments, &cancel)
             .await
@@ -992,13 +1017,45 @@ impl ExternalHarnessHost for HarnessHost {
             armed: true,
         };
 
+        let gate: Arc<dyn HarnessGate> = if params.toolless {
+            Arc::new(RejectAllHarnessGate {
+                agent_id: params.agent_id.clone(),
+                cwd: params.cwd.clone(),
+                callbacks: Arc::clone(&callbacks),
+            })
+        } else {
+            Arc::new(EngineHarnessGate {
+                agent_id: params.agent_id.clone(),
+                cwd: params.cwd.clone(),
+                callbacks: Arc::clone(&callbacks),
+            })
+        };
+        let bridge = Arc::new(PermissionBridge::new(gate));
+        let fs_gate: Arc<dyn FsGate> = if params.toolless {
+            Arc::new(RejectAllFsGate {
+                agent_id: params.agent_id.clone(),
+                cwd: params.cwd.clone(),
+                callbacks: Arc::clone(&callbacks),
+            })
+        } else {
+            Arc::new(EngineFsGate {
+                agent_id: params.agent_id.clone(),
+                cwd: params.cwd.clone(),
+                callbacks: Arc::clone(&callbacks),
+            })
+        };
+
         let mcp_sharing_enabled = !params.toolless && cfg.is_mcp_sharing_enabled();
         let (relay_backend, lease) = if params.toolless {
             (None, None)
         } else {
             let (relay_server, relay_backend) = self.ensure_relay(&params.session_id).await?;
-            let _agent_relay_cancel =
-                relay_backend.register_agent(&params.agent_id, params.cwd.clone(), &callbacks);
+            let _agent_relay_cancel = relay_backend.register_agent(
+                &params.agent_id,
+                params.cwd.clone(),
+                &callbacks,
+                &bridge,
+            );
             spawn_guard.backend = Some(Arc::clone(&relay_backend));
 
             let scope = RelayScope::new(
@@ -1021,33 +1078,6 @@ impl ExternalHarnessHost for HarnessHost {
             spawn_guard.revoker = Some(lease.revoker());
             (Some(relay_backend), Some(lease))
         };
-
-        let gate: Arc<dyn HarnessGate> = if params.toolless {
-            Arc::new(RejectAllHarnessGate {
-                agent_id: params.agent_id.clone(),
-                cwd: params.cwd.clone(),
-                callbacks: Arc::clone(&callbacks),
-            })
-        } else {
-            Arc::new(EngineHarnessGate {
-                agent_id: params.agent_id.clone(),
-                cwd: params.cwd.clone(),
-                callbacks: Arc::clone(&callbacks),
-            })
-        };
-        let fs_gate: Arc<dyn FsGate> = if params.toolless {
-            Arc::new(RejectAllFsGate {
-                agent_id: params.agent_id.clone(),
-                cwd: params.cwd.clone(),
-                callbacks: Arc::clone(&callbacks),
-            })
-        } else {
-            Arc::new(EngineFsGate {
-                agent_id: params.agent_id.clone(),
-                cwd: params.cwd.clone(),
-                callbacks: Arc::clone(&callbacks),
-            })
-        };
         let confirm = EngineAdapterConfirm {
             agent_id: params.agent_id.clone(),
             callbacks: Arc::clone(&callbacks),
@@ -1059,7 +1089,8 @@ impl ExternalHarnessHost for HarnessHost {
         let launch_req = HarnessLaunchRequest::for_name(params.harness.clone(), params.cwd.clone())
             .with_model(params.model.clone())
             .with_effort(params.effort.clone())
-            .with_toolless(params.toolless);
+            .with_toolless(params.toolless)
+            .with_read_only_scope(params.read_only_scope);
 
         let (events_tx, mut events_rx) = mpsc::channel::<HarnessEvent>(EVENT_CHANNEL_CAPACITY);
         let agent_for_pump = params.agent_id.clone();
@@ -1075,12 +1106,12 @@ impl ExternalHarnessHost for HarnessHost {
             _ = cancel.cancelled() => {
                 return Err("cancelled while launching external harness".into());
             }
-            res = launcher.launch_resolved(
+            res = launcher.launch_resolved_with_bridge(
                 &resolved_cfg,
                 &launch_req,
                 lease,
                 &confirm,
-                gate,
+                bridge,
                 fs_gate,
                 events_tx,
             ) => res,

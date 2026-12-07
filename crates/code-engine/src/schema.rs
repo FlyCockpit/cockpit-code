@@ -317,6 +317,8 @@ pub enum HistoryEvent {
         tool_call_id: String,
         title: String,
         action_kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness: Option<String>,
     },
     DecisionRecorded {
         record: crate::DecisionRecord,
@@ -1094,6 +1096,8 @@ pub enum EngineEvent {
         tool_call_id: String,
         title: String,
         action_kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness: Option<String>,
     },
     /// Background startup capability probe finished for one or more external harnesses.
     #[serde(rename_all = "camelCase")]
@@ -1472,6 +1476,17 @@ pub struct HeartbeatRecord {
     pub updated_at: String,
     #[serde(default)]
     pub end_reason: Option<String>,
+}
+
+/// Format a human-readable attribution message for an external harness action
+/// that ran under the user's harness pre-approval settings without prompting
+/// cockpit-code's permission gate.
+pub fn format_harness_preapproved(harness: Option<&str>, action_kind: &str, title: &str) -> String {
+    let who = harness
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("harness");
+    format!("approved by {who} settings — {action_kind}: {title}")
 }
 
 #[cfg(test)]

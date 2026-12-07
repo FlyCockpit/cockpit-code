@@ -874,7 +874,7 @@ enum Decided {
     Again,
 }
 /// The state of the approval ledger a review saw.
-type Stamp = (u64, u64);
+type Stamp = (u64, u64, u64);
 /// Call ids come from providers and may repeat across agents.
 /// A call of an agent, or of a private chat beside it.
 type CallKey = (String, String, String, bool);
@@ -1064,7 +1064,9 @@ impl SessionGate {
             shown_contract(&mut contract, &|t| j.shown_copy(agent, t));
             contract
         });
-        let mut context = json!({"action":op,"contract":contract,"latestMessage":latest,"latestMessageFrom":from,"approvalLedger":j.approval_context(agent, !op.in_chat)?,"scratch":self.control.spaces.scratch(),"tempDirs":self.control.spaces.temp(),"ownDirs":self.control.spaces.own(),"countsAsInside":op.in_space()});
+        let shared_paths = self.config.lock().unwrap().config().shared_paths.clone();
+        let agent_scope = agent_scope_context(j, agent, op.target.as_deref(), &shared_paths);
+        let mut context = json!({"action":op,"contract":contract,"latestMessage":latest,"latestMessageFrom":from,"approvalLedger":j.approval_context(agent, !op.in_chat)?,"scratch":self.control.spaces.scratch(),"tempDirs":self.control.spaces.temp(),"ownDirs":self.control.spaces.own(),"countsAsInside":op.in_space(),"agentScope":agent_scope});
         // A subagent's own history has only its parent's words.
         if op.agent_id != "root" {
             context["recentUserMessages"] = j.recent_words();
@@ -1896,4 +1898,58 @@ impl PermissionGate for SessionGate {
     ) -> crate::schema::UserActionReview {
         SessionGate::review_user_action(self, request, cancel).await
     }
+}
+
+fn agent_scope_context(
+    j: &crate::sessions::Journal,
+    agent: &str,
+    target: Option<&Path>,
+    shared_paths: &[String],
+) -> serde_json::Value {
+    let eff_scope = crate::scopes::effective(j, agent);
+    let read_only_scope =
+        agent != "root" && eff_scope.paths.is_empty() && eff_scope.grants.is_empty();
+    let sibling_exclusive_paths: Vec<PathBuf> = if agent == "root" {
+        Vec::new()
+    } else {
+        j.scopes
+            .iter()
+            .filter(|(id, s)| {
+                id.as_str() != agent
+                    && !crate::scopes::is_ancestor(j, id.as_str(), agent)
+                    && !crate::scopes::is_ancestor(j, agent, id.as_str())
+                    && s.exclusive
+                    && !s.paths.is_empty()
+                    && j.agents.get(id.as_str()).is_some_and(|a| {
+                        !matches!(
+                            a.status.as_str(),
+                            "done" | "failed" | "roadblocked" | "killed" | "interrupted"
+                        )
+                    })
+            })
+            .flat_map(|(_, s)| s.paths.iter())
+            .filter(|p| !eff_scope.grants.keys().any(|g| p.starts_with(g)))
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
+    let granted_paths: Vec<&PathBuf> = eff_scope.grants.keys().collect();
+    let target_blocked_by = target.and_then(|t| {
+        if read_only_scope {
+            Some("read_only_scope".to_owned())
+        } else {
+            crate::scopes::owner(j, agent, t, shared_paths)
+        }
+    });
+    let target_allowed_by_scope = target.map(|_| target_blocked_by.is_none());
+    json!({
+        "readOnly": read_only_scope,
+        "writePaths": eff_scope.paths,
+        "grantedPaths": granted_paths,
+        "exclusive": eff_scope.exclusive,
+        "siblingExclusivePaths": sibling_exclusive_paths,
+        "targetWriteAllowedByScope": target_allowed_by_scope,
+        "targetWriteBlockedByOwner": target_blocked_by,
+    })
 }

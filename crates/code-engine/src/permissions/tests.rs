@@ -1299,6 +1299,162 @@ fn session_grants_cover_absolute_paths_inside_a_root_with_separators() {
     assert!(!scoped_grant_covers(&command, &odd, &odd));
 }
 
+#[test]
+fn agent_scope_context_exposes_read_only_and_sibling_exclusive_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = code_config::Directories {
+        config: tmp.path().join("config"),
+        data: tmp.path().join("data"),
+        cache: tmp.path().join("cache"),
+    };
+    std::fs::create_dir_all(&dirs.config).unwrap();
+    std::fs::create_dir_all(&dirs.data).unwrap();
+    std::fs::create_dir_all(&dirs.cache).unwrap();
+    let cwd = tmp.path().join("repo");
+    std::fs::create_dir_all(cwd.join("crates/a")).unwrap();
+    std::fs::create_dir_all(cwd.join("crates/b")).unwrap();
+    let store = code_config::ConfigStore::load(dirs).unwrap();
+    let mut j = crate::sessions::Journal::create(
+        &store,
+        cwd.clone(),
+        crate::sessions::SessionSettings::default(),
+    )
+    .unwrap();
+    j.register(crate::sessions::AgentRecord {
+        agent_id: "ro-child".into(),
+        parent_id: Some("root".into()),
+        agent: "copilot".into(),
+        model: Some("harness:copilot/fast".into()),
+        status: "running".into(),
+        created_at: crate::sessions::now(),
+        stable_prompt: String::new(),
+    })
+    .unwrap();
+    j.scopes.insert(
+        "ro-child".into(),
+        crate::scopes::AgentScope {
+            paths: vec![],
+            exclusive: true,
+            grants: Default::default(),
+        },
+    );
+    j.register(crate::sessions::AgentRecord {
+        agent_id: "writer-b".into(),
+        parent_id: Some("root".into()),
+        agent: "build".into(),
+        model: None,
+        status: "running".into(),
+        created_at: crate::sessions::now(),
+        stable_prompt: String::new(),
+    })
+    .unwrap();
+    j.scopes.insert(
+        "writer-b".into(),
+        crate::scopes::AgentScope {
+            paths: vec![cwd.join("crates/b")],
+            exclusive: true,
+            grants: Default::default(),
+        },
+    );
+
+    j.register(crate::sessions::AgentRecord {
+        agent_id: "grandchild-b".into(),
+        parent_id: Some("writer-b".into()),
+        agent: "copilot".into(),
+        model: Some("harness:copilot/fast".into()),
+        status: "running".into(),
+        created_at: crate::sessions::now(),
+        stable_prompt: String::new(),
+    })
+    .unwrap();
+    j.scopes.insert(
+        "grandchild-b".into(),
+        crate::scopes::AgentScope {
+            paths: vec![cwd.join("crates/b")],
+            exclusive: true,
+            grants: Default::default(),
+        },
+    );
+    j.register(crate::sessions::AgentRecord {
+        agent_id: "writer-a".into(),
+        parent_id: Some("root".into()),
+        agent: "build".into(),
+        model: None,
+        status: "running".into(),
+        created_at: crate::sessions::now(),
+        stable_prompt: String::new(),
+    })
+    .unwrap();
+    j.scopes.insert(
+        "writer-a".into(),
+        crate::scopes::AgentScope {
+            paths: vec![cwd.join("crates/a")],
+            exclusive: true,
+            grants: Default::default(),
+        },
+    );
+
+    let root_ctx = agent_scope_context(&j, "root", None, &[]);
+    assert_eq!(root_ctx["readOnly"], false);
+    assert_eq!(root_ctx["siblingExclusivePaths"], json!([]));
+
+    let ro_ctx = agent_scope_context(&j, "ro-child", Some(&cwd.join("crates/a/f.rs")), &[]);
+    assert_eq!(ro_ctx["readOnly"], true);
+    assert_eq!(ro_ctx["writePaths"], json!([]));
+    assert_eq!(ro_ctx["targetWriteAllowedByScope"], false);
+    assert_eq!(
+        ro_ctx["siblingExclusivePaths"],
+        json!([cwd.join("crates/a"), cwd.join("crates/b")])
+    );
+
+    // Nested grandchild under `writer-b` must NOT receive ancestor `writer-b`'s
+    // scope in `siblingExclusivePaths`, while unrelated sibling `writer-a` IS included.
+    let gc_ctx = agent_scope_context(&j, "grandchild-b", Some(&cwd.join("crates/b/f.rs")), &[]);
+    assert_eq!(gc_ctx["readOnly"], false);
+    assert_eq!(gc_ctx["writePaths"], json!([cwd.join("crates/b")]));
+    assert_eq!(gc_ctx["targetWriteAllowedByScope"], true);
+    assert_eq!(
+        gc_ctx["siblingExclusivePaths"],
+        json!([cwd.join("crates/a")])
+    );
+
+    // Partial grant from the deepest exclusive holder (`grandchild-b`) marks targetWriteAllowedByScope=true.
+    j.scopes
+        .get_mut("writer-a")
+        .unwrap()
+        .grants
+        .insert(cwd.join("crates/b/sub"), "grandchild-b".into());
+    let partial_grant_ctx =
+        agent_scope_context(&j, "writer-a", Some(&cwd.join("crates/b/sub/ok.rs")), &[]);
+    assert_eq!(partial_grant_ctx["targetWriteAllowedByScope"], true);
+    assert_eq!(
+        partial_grant_ctx["targetWriteBlockedByOwner"],
+        serde_json::Value::Null
+    );
+    let outside_grant_ctx =
+        agent_scope_context(&j, "writer-a", Some(&cwd.join("crates/b/other.rs")), &[]);
+    assert_eq!(outside_grant_ctx["targetWriteAllowedByScope"], false);
+    assert_eq!(
+        outside_grant_ctx["targetWriteBlockedByOwner"],
+        json!("grandchild-b")
+    );
+
+    // Approval stamp must change when scope_epoch bumps via AgentScope event.
+    let stamp_before = j.approval_stamp();
+    j.append(
+        "writer-a",
+        crate::HistoryEvent::AgentScope {
+            scope: crate::scopes::AgentScope {
+                paths: vec![cwd.join("crates/a")],
+                exclusive: true,
+                grants: Default::default(),
+            },
+        },
+    )
+    .unwrap();
+    assert_ne!(j.approval_stamp(), stamp_before);
+}
+
 // The wsmp login credentials directory (credential_reads).
 #[path = "credential_tests.rs"]
 mod credential;

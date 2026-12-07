@@ -319,7 +319,7 @@ async fn the_call_an_improvement_leads_to_uses_what_the_improvement_rested_on() 
     assert!(s.session.approval_ledger()[0].used.is_some());
     // Stale: the ledger changed since the review.
     let ids = s.allows_once("child", "You may touch y once.").await;
-    let stale = (0, 0);
+    let stale = (0, 0, 0);
     let verdict = SafetyVerdict {
         one_time: Some(ids.clone()),
         ..verdict

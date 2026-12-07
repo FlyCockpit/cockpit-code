@@ -80,6 +80,7 @@ pub struct CodexSession {
     draining: std::sync::atomic::AtomicBool,
     live_steer_disabled: std::sync::atomic::AtomicBool,
     toolless: bool,
+    read_only_scope: bool,
     effort: Option<String>,
 }
 
@@ -563,6 +564,7 @@ impl CodexSession {
             draining: std::sync::atomic::AtomicBool::new(false),
             live_steer_disabled: std::sync::atomic::AtomicBool::new(false),
             toolless: plan.is_toolless(),
+            read_only_scope: plan.is_read_only_scope(),
             effort: plan.effort().map(ToOwned::to_owned),
         };
 
@@ -630,7 +632,7 @@ impl CodexSession {
             .out
             .request(
                 "thread/start",
-                thread_start_params(cwd, relay, model, self.toolless),
+                thread_start_params(cwd, relay, model, self.toolless, self.read_only_scope),
             )
             .await
             .map_err(|e| {
@@ -666,6 +668,24 @@ impl CodexSession {
     /// Drain any pending `[not gated]` audit records accumulated by this session
     /// for lossless engine reconciliation on error or cancellation paths.
     pub fn take_pending_not_gated(&self) -> Vec<NotGatedAction> {
+        let deferred = self.bridge.flush_deferred_not_gated();
+        if !deferred.is_empty() {
+            let redacted: Vec<NotGatedAction> = {
+                let sink = self.turn_output.lock().unwrap_or_else(|e| e.into_inner());
+                deferred
+                    .into_iter()
+                    .map(|ng| sink.redact_not_gated(ng))
+                    .collect()
+            };
+            let mut buf = self
+                .turn_not_gated
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for ng in redacted {
+                buf.record(ng.clone());
+                let _ = self.events_tx.try_send(HarnessEvent::NotGated(ng));
+            }
+        }
         self.turn_not_gated
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -687,6 +707,7 @@ impl CodexSession {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
+            self.bridge.clear_turn_credits();
         }
         let (done_tx, mut done_rx) = oneshot::channel::<String>();
         let turn_cancel = cancel.child_token();
@@ -735,7 +756,13 @@ impl CodexSession {
         let tid_str = self.thread_id();
         let start_fut = self.out.request(
             "turn/start",
-            turn_start_params(&tid_str, text, self.toolless, self.effort.as_deref()),
+            turn_start_params(
+                &tid_str,
+                text,
+                self.toolless,
+                self.read_only_scope,
+                self.effort.as_deref(),
+            ),
         );
         let start_res = tokio::select! {
             biased;
@@ -858,11 +885,7 @@ impl CodexSession {
                 message: "external harness output truncated at byte limit".into(),
             });
         }
-        let not_gated = self
-            .turn_not_gated
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain();
+        let not_gated = self.take_pending_not_gated();
         let status = redact_token(&status, self.secret.as_ref());
         turn_cancel.cancel();
         active_guard.completed = true;
@@ -1472,11 +1495,48 @@ fn apply_codex_notification(
                 BufferOutcome::Accepted => {
                     // Correlate against `PermissionBridge` with private raw tool_call_id
                     // before redacting all outbound fields.
-                    let raw_not_gated = bridge.observe_tool_call(
+                    let tool_identity = crate::acp_client::parse::extract_tool_identity(
+                        call.title(),
+                        call.raw_input(),
+                        None,
+                    );
+                    let relay_tool = crate::acp_client::parse::extract_relay_tool_name(
+                        call.title(),
+                        call.raw_input(),
+                        None,
+                    );
+                    let input_digest =
+                        crate::permission::InputDigest::from_option(call.raw_input());
+                    let relay_args_digest = if relay_tool.is_some() {
+                        call.raw_input()
+                            .and_then(|v| v.get("arguments"))
+                            .and_then(crate::permission::canonical_json_digest)
+                    } else {
+                        None
+                    };
+                    let raw_not_gated = bridge.observe_tool_call_with_context(
                         call.tool_call_id(),
+                        &tool_identity,
                         call.title(),
                         call.kind(),
                         call.status(),
+                        None,
+                        None,
+                        Path::new(""),
+                        &[],
+                        false,
+                        input_digest,
+                        None,
+                        relay_tool,
+                        relay_args_digest,
+                    );
+                    let call = crate::types::HarnessToolCall::new(
+                        call.tool_call_id().to_owned(),
+                        call.title().to_owned(),
+                        call.kind().to_owned(),
+                        call.status().to_owned(),
+                        bridge.is_gated(call.tool_call_id()),
+                        call.raw_input().cloned(),
                     );
                     let (call, not_gated) = {
                         let sink = turn_output.lock().unwrap_or_else(|e| e.into_inner());

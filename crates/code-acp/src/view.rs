@@ -334,11 +334,21 @@ impl View {
                 }
             }
             EngineEvent::HarnessNotGated {
-                title, action_kind, ..
+                title,
+                action_kind,
+                harness,
+                ..
             } if agent.is_some() => {
                 let (id, crumb) = agent.unwrap();
                 if let Some(task) = task_of(self, id) {
-                    let line = format!("{crumb} [not gated] {action_kind}: {}", clip(&title, 160));
+                    let line = format!(
+                        "{crumb} {}",
+                        code_engine::schema::format_harness_preapproved(
+                            harness.as_deref(),
+                            &action_kind,
+                            &clip(&title, 160),
+                        )
+                    );
                     self.note(out, sid, &task, line);
                 }
             }

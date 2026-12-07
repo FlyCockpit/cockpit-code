@@ -268,9 +268,16 @@ fn build_root_turn_prompt(
                     ));
                 }
                 HistoryEvent::HarnessNotGated {
-                    title, action_kind, ..
+                    title,
+                    action_kind,
+                    harness,
+                    ..
                 } => {
-                    recent_entries.push(format!("[not gated] {action_kind}: {title}"));
+                    recent_entries.push(crate::schema::format_harness_preapproved(
+                        harness.as_deref(),
+                        action_kind,
+                        title,
+                    ));
                 }
                 _ => {}
             }
@@ -670,6 +677,7 @@ pub(crate) async fn run_root_harness_turn(
                 allow_agents: max_depth != Some(0),
                 allow_client_fs: true,
                 toolless: false,
+                read_only_scope: false,
                 enabled_harnesses: control.enabled_harness_names(),
                 config: store_snapshot,
                 shared_mcp_servers: shared_servers,
@@ -1103,6 +1111,7 @@ pub(crate) async fn run_root_harness_turn(
     if let Ok(ref res) = turn_res {
         all_not_gated.extend(res.not_gated.iter().cloned());
     }
+    let harness = Some(handle.harness_name().to_owned());
     for (tool_call_id, title, action_kind) in all_not_gated {
         if entry.mark_not_gated_recorded(&tool_call_id) {
             let _ = control.commit(
@@ -1111,6 +1120,7 @@ pub(crate) async fn run_root_harness_turn(
                     tool_call_id: tool_call_id.clone(),
                     title: title.clone(),
                     action_kind: action_kind.clone(),
+                    harness: harness.clone(),
                 },
             );
             control.emit_for(
@@ -1119,6 +1129,7 @@ pub(crate) async fn run_root_harness_turn(
                     tool_call_id,
                     title,
                     action_kind,
+                    harness: harness.clone(),
                 },
             );
         }

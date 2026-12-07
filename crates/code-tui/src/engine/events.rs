@@ -94,10 +94,14 @@ pub(super) fn replay_items(
                 format!("answered: {}", serde_json::to_string(answers).unwrap()),
             )),
             HistoryEvent::HarnessNotGated {
-                title, action_kind, ..
+                title,
+                action_kind,
+                harness,
+                ..
             } => out.push(ReplayItem::HarnessNotGated {
                 title: title.clone(),
                 kind: action_kind.clone(),
+                harness: harness.clone(),
             }),
             HistoryEvent::ModelSwitch { from, to, reason } => out.push(ReplayItem::Switched {
                 from: from.clone(),
@@ -629,10 +633,14 @@ pub(super) fn translate(event: EngineEvent) -> Option<UiEvent> {
             ok: outcome.succeeded,
         },
         EngineEvent::HarnessNotGated {
-            title, action_kind, ..
+            title,
+            action_kind,
+            harness,
+            ..
         } => UiEvent::HarnessNotGated {
             title,
             kind: action_kind,
+            harness,
         },
         EngineEvent::HarnessCapabilitiesUpdated { .. } | EngineEvent::HarnessesChanged => {
             UiEvent::HarnessesUpdated

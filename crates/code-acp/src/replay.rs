@@ -73,10 +73,15 @@ pub fn replay(out: &Out, sid: &str, session: &Session) {
                     tool_call_id,
                     title,
                     action_kind,
+                    harness,
                 } => {
                     let msg = format!(
-                        "\n\n_[{crumb} [not gated] {action_kind}: {}]_\n\n",
-                        clip(title, 160)
+                        "\n\n_[{crumb} {}]_\n\n",
+                        code_engine::schema::format_harness_preapproved(
+                            harness.as_deref(),
+                            action_kind,
+                            &clip(title, 160),
+                        )
                     );
                     let _ = tool_call_id;
                     out.update(
