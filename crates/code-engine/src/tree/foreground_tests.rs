@@ -2,15 +2,20 @@
 //! the test alone decides the order in which parallel children act.
 use super::*;
 use code_config::QueueClass;
-use std::{io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
+use std::{io::Write, path::PathBuf};
 
 mod mail;
 
 const LIMIT: Duration = Duration::from_secs(30);
+// Publish request and reply via atomic temp-file renames instead of a FIFO:
+// on macOS (XNU fifo_open), a non-blocking writer that writes and closes before
+// the sleeping reader resumes leaves unread bytes stranded with fi_writers == 0.
 const ADAPTER: &str = r#"cat > /dev/null
 for a in ROOT-START KID-A KID-B KID-C; do grep -q $a "$1" && break; done
 n=1; while ! mkdir "$0/$a.$n" 2> /dev/null; do n=$((n + 1)); done
-cp "$1" "$0/$a.$n/request"; mkfifo "$0/$a.$n/reply"; cat "$0/$a.$n/reply""#;
+cp "$1" "$0/$a.$n/request.tmp" && mv "$0/$a.$n/request.tmp" "$0/$a.$n/request"
+while [ ! -f "$0/$a.$n/reply" ]; do sleep 0.01; done
+cat "$0/$a.$n/reply""#;
 
 /// Waits for a state another task publishes.
 async fn until<T>(what: &str, ready: impl FnMut() -> Option<T>) -> T {
@@ -35,7 +40,20 @@ async fn until_or<T>(
 /// One blocked model call of an agent.
 struct Call {
     request: Vec<Value>,
-    reply: std::fs::File,
+    dir: PathBuf,
+    reply: Vec<u8>,
+}
+impl Drop for Call {
+    fn drop(&mut self) {
+        if self.reply.is_empty() {
+            return;
+        }
+        let tmp = self.dir.join("reply.tmp");
+        let final_path = self.dir.join("reply");
+        if std::fs::write(&tmp, &self.reply).is_ok() {
+            let _ = std::fs::rename(&tmp, &final_path);
+        }
+    }
 }
 impl Call {
     fn tools(mut self, calls: &[(&str, &str, Value)]) {
@@ -129,32 +147,13 @@ impl Scene {
     /// Agent `agent`'s `n`th model call, once it is blocked on its answer.
     async fn call(&self, agent: &str, n: usize) -> Call {
         let dir = self.dir(agent, n);
-        let reply = until_or(
+        let request_path = dir.join("request");
+        let request = until_or(
             &format!("{agent} call {n}"),
             || self.seen(),
-            || {
-                // Non-blocking, the open fails until the agent reads; then it
-                // blocks, as a long reply may not fit in the pipe (small on macOS).
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .custom_flags(libc::O_NONBLOCK)
-                    .open(dir.join("reply"))
-                    .ok()
-                    .inspect(|file| {
-                        use std::os::fd::AsRawFd;
-                        let fd = file.as_raw_fd();
-                        // SAFETY: fcntl on a descriptor this File owns.
-                        let cleared = unsafe {
-                            let flags = libc::fcntl(fd, libc::F_GETFL);
-                            flags >= 0
-                                && libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) == 0
-                        };
-                        assert!(cleared, "{}", std::io::Error::last_os_error());
-                    })
-            },
+            || std::fs::read(&request_path).ok(),
         )
         .await;
-        let request = std::fs::read(dir.join("request")).unwrap();
         let request: Vec<Value> = serde_json::from_slice(&request).unwrap();
         // Like a provider without prefill, behind a wrapper that sends only these two
         // kinds as input.
@@ -165,7 +164,11 @@ impl Scene {
             )
         });
         assert_ne!(last.unwrap()["kind"], "assistant", "{agent} call {n}");
-        Call { request, reply }
+        Call {
+            request,
+            dir,
+            reply: Vec::new(),
+        }
     }
     /// The child whose task carries `marker`.
     fn child(&self, marker: &str) -> sessions::AgentRecord {
@@ -480,7 +483,7 @@ async fn a_message_goes_ahead_of_children_sharing_one_context_slot() {
     let first = until("a child's call", || {
         ["KID-A", "KID-B"]
             .into_iter()
-            .find(|kid| scene.dir(kid, 1).join("reply").exists())
+            .find(|kid| scene.dir(kid, 1).join("request").exists())
     })
     .await;
     let child = scene.call(first, 1).await;
