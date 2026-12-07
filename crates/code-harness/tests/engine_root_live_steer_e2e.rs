@@ -120,7 +120,7 @@ async fn matrix_01_acp_claude_root_live_steer_happy_path_and_idempotency_key() {
     let steer_log_tmp = tempfile::tempdir().unwrap();
     let steer_log = steer_log_tmp.path().join("claude_steer.log");
     let (_tmp, store, work) = make_env(json!({
-        "defaultModel": "claude/claude-opus-4-6",
+        "defaultModel": "harness:claude/claude-opus-4-6",
         "permissions": { "mode": "manual" },
         "harnesses": {
             "enabled": true,
@@ -247,7 +247,7 @@ async fn matrix_02_codex_root_live_steer_waits_for_turn_id_readiness_barrier() {
     let steer_log = barrier_dir.path().join("codex_steer.log");
 
     let (_tmp, store, work) = make_env(json!({
-        "defaultModel": "codex/gpt-6.2-sol",
+        "defaultModel": "harness:codex/gpt-6.2-sol",
         "permissions": { "mode": "manual" },
         "harnesses": {
             "enabled": true,
@@ -326,7 +326,7 @@ async fn matrix_03_custom_acp_method_not_found_demotes_and_latches_off() {
     let dir = tempfile::tempdir().unwrap();
     let steer_log = dir.path().join("custom_steer.log");
     let (_tmp, store, work) = make_env(json!({
-        "defaultModel": "myacp/myacp-fast",
+        "defaultModel": "harness:myacp/myacp-fast",
         "permissions": { "mode": "manual" },
         "harnesses": {
             "enabled": true,
@@ -467,9 +467,9 @@ async fn matrix_03_custom_acp_method_not_found_demotes_and_latches_off() {
 #[tokio::test]
 async fn matrix_04_non_live_harnesses_grok_opencode_agy_queue_next_turn_with_zero_steer_rpcs() {
     for (harness, flavor, model) in [
-        ("grok", "grok", "grok/grok-fast"),
-        ("opencode", "opencode", "opencode/opencode-fast"),
-        ("agy", "agy", "agy/agy-fast"),
+        ("grok", "grok", "harness:grok/grok-fast"),
+        ("opencode", "opencode", "harness:opencode/opencode-fast"),
+        ("agy", "agy", "harness:agy/agy-fast"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let steer_log = dir.path().join(format!("{harness}_steer.log"));
@@ -580,7 +580,7 @@ async fn matrix_06_indeterminate_steer_cancels_children_persists_across_resume_a
     let dir = tempfile::tempdir().unwrap();
     let child_sentinel = dir.path().join("never_created.sentinel");
     let (_tmp, store, work) = make_env(json!({
-        "defaultModel": "claude/claude-opus-4-6",
+        "defaultModel": "harness:claude/claude-opus-4-6",
         "permissions": { "mode": "manual" },
         "harnesses": {
             "enabled": true,
@@ -781,7 +781,7 @@ async fn matrix_06_indeterminate_steer_cancels_children_persists_across_resume_a
 #[tokio::test]
 async fn matrix_07_and_12_single_loop_permission_no_abba_deadlock_and_inflight_guard() {
     let (_tmp, store, work) = make_env(json!({
-        "defaultModel": "claude/claude-opus-4-6",
+        "defaultModel": "harness:claude/claude-opus-4-6",
         "permissions": { "mode": "manual" },
         "harnesses": {
             "enabled": true,
@@ -907,7 +907,7 @@ async fn matrix_08_concurrent_child_sees_inflight_root_steer_restriction_immedia
     let child_go = dir.path().join("child_go.sentinel");
 
     let (_tmp, store, work) = make_env(json!({
-        "defaultModel": "claude/claude-opus-4-6",
+        "defaultModel": "harness:claude/claude-opus-4-6",
         "permissions": { "mode": "unattended" },
         "harnesses": {
             "enabled": true,
@@ -1047,7 +1047,7 @@ async fn matrix_10_fifo_attachments_block_text_overtake() {
     let dir = tempfile::tempdir().unwrap();
     let steer_log = dir.path().join("att_steer.log");
     let (_tmp, store, work) = make_env(json!({
-        "defaultModel": "claude/claude-opus-4-6",
+        "defaultModel": "harness:claude/claude-opus-4-6",
         "permissions": { "mode": "manual" },
         "harnesses": {
             "enabled": true,
@@ -1145,7 +1145,7 @@ async fn matrix_11_interrupt_preempts_inflight_steer_without_stranding() {
     let steer_release = dir.path().join("int_steer.release");
 
     let (_tmp, store, work) = make_env(json!({
-        "defaultModel": "claude/claude-opus-4-6",
+        "defaultModel": "harness:claude/claude-opus-4-6",
         "permissions": { "mode": "manual" },
         "harnesses": {
             "enabled": true,
@@ -1245,7 +1245,7 @@ async fn matrix_05_codex_pre_dispatch_drain_race_zero_wire_bytes_no_false_indete
     let steer_log = dir.path().join("drain_steer.log");
 
     let (_tmp, store, work) = make_env(json!({
-        "defaultModel": "codex/gpt-6.2-sol",
+        "defaultModel": "harness:codex/gpt-6.2-sol",
         "permissions": { "mode": "manual" },
         "harnesses": {
             "enabled": true,
@@ -1309,7 +1309,7 @@ async fn matrix_05_codex_pre_dispatch_drain_race_zero_wire_bytes_no_false_indete
     let dir_b = tempfile::tempdir().unwrap();
     let steer_log_b = dir_b.path().join("drain_ready_steer.log");
     let (_tmp_b, store_b, work_b) = make_env(json!({
-        "defaultModel": "codex/gpt-6.2-sol",
+        "defaultModel": "harness:codex/gpt-6.2-sol",
         "permissions": { "mode": "manual" },
         "harnesses": {
             "enabled": true,
@@ -1381,7 +1381,7 @@ async fn matrix_05_codex_pre_dispatch_drain_race_zero_wire_bytes_no_false_indete
 #[tokio::test]
 async fn matrix_06b_codex_eof_indeterminate_never_replays_and_dismisses() {
     let (_tmp, store, work) = make_env(json!({
-        "defaultModel": "codex/gpt-6.2-sol",
+        "defaultModel": "harness:codex/gpt-6.2-sol",
         "permissions": { "mode": "manual" },
         "harnesses": {
             "enabled": true,

@@ -558,21 +558,30 @@ impl Engine {
     }
 
     /// Start model discovery in the background: providers that are due, or
-    /// every discovering provider when `force` (`/model` Ctrl+R). False when
-    /// nothing needs it. `UiEvent::DiscoveryUpdated` announces each result.
+    /// every discovering provider and enabled harness when `force` (`/model` Ctrl+R).
+    /// False when nothing needs it. `UiEvent::DiscoveryUpdated` / `UiEvent::HarnessesUpdated`
+    /// announce each result.
     pub fn discover(&mut self, force: bool) -> bool {
-        let targets: BTreeSet<String> = if force {
-            self.catalog()
+        if force {
+            let catalog = self.catalog();
+            let targets: BTreeSet<String> = catalog
                 .providers
-                .into_iter()
-                .filter(|p| p.discovers && p.enabled)
-                .map(|p| p.id)
-                .collect()
+                .iter()
+                .filter(|p| p.discovers && p.enabled && !p.is_harness)
+                .map(|p| p.id.clone())
+                .collect();
+            let has_harnesses = self.harness_host.is_some()
+                && catalog.providers.iter().any(|p| p.is_harness && p.enabled);
+            self.session.discover(&targets, true);
+            if has_harnesses {
+                self.session.refresh_harness_probes(true);
+            }
+            !targets.is_empty() || has_harnesses
         } else {
-            self.store.discovery_due()
-        };
-        self.session.discover(&targets, force);
-        !targets.is_empty()
+            let targets = self.store.discovery_due();
+            self.session.discover(&targets, false);
+            !targets.is_empty()
+        }
     }
 
     /// Run discovery again for failures whose retry time has come; true when
@@ -595,10 +604,15 @@ impl Engine {
         self.directories.cache.join("attachments")
     }
 
-    /// Providers and external harnesses being discovered/probed now.
+    /// Providers and external harnesses (`harness:<name>`) being discovered/probed now.
     pub fn discovering(&self) -> BTreeSet<String> {
         let mut set = self.session.discovering();
-        set.extend(self.session.harnesses_probing());
+        set.extend(
+            self.session
+                .harnesses_probing()
+                .into_iter()
+                .map(|h| code_config::harness_provider_key(&h)),
+        );
         set
     }
 
@@ -843,11 +857,11 @@ impl Engine {
             let _ = self.session.set_mode(mode);
         }
     }
-    pub fn subagent_disabled(&self, model_id: &str) -> bool {
-        self.settings().disabled_models.contains(model_id)
+    pub fn disabled_subagent_models(&self) -> BTreeSet<String> {
+        self.settings().disabled_models
     }
-    pub fn provider_subagent_disabled(&self, provider: &str) -> bool {
-        self.settings().disabled_providers.contains(provider)
+    pub fn disabled_subagent_providers(&self) -> BTreeSet<String> {
+        self.settings().disabled_providers
     }
     fn toggle(set: &mut BTreeSet<String>, key: &str) {
         if !set.remove(key) {
@@ -1729,6 +1743,15 @@ impl Engine {
             terminal_issue: None,
             after_enqueue: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_harness_host(
+        mut self,
+        host: std::sync::Arc<dyn code_engine::harness_api::ExternalHarnessHost>,
+    ) -> Self {
+        self.harness_host = Some(host);
+        self
     }
 }
 

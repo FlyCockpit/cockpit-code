@@ -3575,12 +3575,38 @@ impl App {
         self.overlay = Overlay::Pager(Box::new(Pager::new(title, id, &text)));
     }
 
+    fn status_model_label(&self) -> String {
+        let active = self.engine.active_model();
+        let info = active.as_deref().and_then(|id| self.catalog.get(id));
+        match (info, active.as_deref()) {
+            (Some(m), _) if m.is_harness => {
+                let harness = code_config::parse_harness_provider_key(&m.provider)
+                    .unwrap_or_else(|| m.provider.clone());
+                format!("{} ({harness} harness)", m.label)
+            }
+            (Some(m), _) => m.label.clone(),
+            (None, Some(id)) => match code_config::parse_harness_model_id(id) {
+                Some((harness, model)) => format!("{model} ({harness} harness)"),
+                None => id.to_string(),
+            },
+            (None, None) => "no model".into(),
+        }
+    }
+
     fn model_label(&self, model: Option<&str>) -> String {
         match model {
-            Some(m) => self.catalog.get(m).map_or_else(
-                || m.rsplit('/').next().unwrap_or(m).to_string(),
-                |i| i.label.clone(),
-            ),
+            Some(m) => match self.catalog.get(m) {
+                Some(i) if i.is_harness => {
+                    let harness = code_config::parse_harness_provider_key(&i.provider)
+                        .unwrap_or_else(|| i.provider.clone());
+                    format!("{} ({harness} harness)", i.label)
+                }
+                Some(i) => i.label.clone(),
+                None => match code_config::parse_harness_model_id(m) {
+                    Some((harness, name)) => format!("{name} ({harness} harness)"),
+                    None => m.rsplit('/').next().unwrap_or(m).to_string(),
+                },
+            },
             None => "default model".into(),
         }
     }
@@ -4401,20 +4427,8 @@ impl App {
                     self.scroll = None;
                     return;
                 }
-                let disabled_models = self
-                    .catalog
-                    .models
-                    .iter()
-                    .filter(|m| self.engine.subagent_disabled(&m.id))
-                    .map(|m| m.id.clone())
-                    .collect();
-                let disabled_providers = self
-                    .catalog
-                    .models
-                    .iter()
-                    .filter(|m| self.engine.provider_subagent_disabled(&m.provider))
-                    .map(|m| m.provider.clone())
-                    .collect();
+                let disabled_models = self.engine.disabled_subagent_models();
+                let disabled_providers = self.engine.disabled_subagent_providers();
                 let catalog = self.catalog.clone();
                 let active = self.engine.active_model();
                 let safety = self.engine.safety_model();
@@ -5331,24 +5345,30 @@ impl App {
     }
 
     fn model_selected(&mut self, id: String) {
-        let Some(m) = self.catalog.get(&id).cloned() else {
-            return;
-        };
-        // The meter's window changes with the model; an unknown-context
-        // model clears it until its provider reports one.
-        self.ctx_unknown = m.context_unknown;
-        self.ctx.1 = if m.context_unknown {
-            None
-        } else {
-            m.context_window
-        };
         let when = if self.running {
             " (from the next turn)"
         } else {
             ""
         };
-        self.transcript
-            .notice(Level::Info, format!("model → {} · {}{when}", m.label, m.id));
+        if let Some(m) = self.catalog.get(&id).cloned() {
+            // The meter's window changes with the model; an unknown-context
+            // model clears it until its provider reports one.
+            self.ctx_unknown = m.context_unknown;
+            self.ctx.1 = if m.context_unknown {
+                None
+            } else {
+                m.context_window
+            };
+            self.transcript
+                .notice(Level::Info, format!("model → {} · {}{when}", m.label, m.id));
+        } else if let Some((harness, model)) = code_config::parse_harness_model_id(&id) {
+            self.ctx_unknown = true;
+            self.ctx.1 = None;
+            self.transcript.notice(
+                Level::Info,
+                format!("model → {model} ({harness} harness) · {id}{when}"),
+            );
+        }
     }
 
     fn cycle_effort(&mut self) {
@@ -7825,5 +7845,364 @@ mod harnesses_ui_tests {
                 "explicit selection of a different row at the same index should unpin"
             );
         }
+    }
+
+    struct FakeProbeHarnessHost {
+        copilot_gate: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+        copilot_models: Vec<code_engine::harness_api::ExternalHarnessModelInfo>,
+        probe_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl code_engine::harness_api::ExternalHarnessHost for FakeProbeHarnessHost {
+        async fn spawn_harness(
+            &self,
+            _params: code_engine::harness_api::ExternalHarnessLaunchParams,
+            _callbacks: std::sync::Arc<dyn code_engine::harness_api::ExternalHarnessCallbacks>,
+            _cancel: &tokio_util::sync::CancellationToken,
+        ) -> Result<std::sync::Arc<dyn code_engine::harness_api::ExternalHarnessHandle>, String>
+        {
+            Err("not used in picker tests".into())
+        }
+
+        async fn shutdown_session(&self, _session_id: &str) {}
+
+        async fn probe_harness(
+            &self,
+            resolved: code_config::ResolvedHarnessConfig,
+            _data_dir: std::path::PathBuf,
+            _cwd: std::path::PathBuf,
+            _timeout: std::time::Duration,
+            _cancel: &tokio_util::sync::CancellationToken,
+        ) -> code_engine::harness_api::ExternalHarnessCapability {
+            let name = resolved.name().to_owned();
+            if name == "copilot" {
+                self.probe_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(gate) = &self.copilot_gate {
+                    let _permit = gate.acquire().await.unwrap();
+                }
+                return code_engine::harness_api::ExternalHarnessCapability {
+                    harness: name,
+                    installed: true,
+                    logged_in: true,
+                    models: self.copilot_models.clone(),
+                    default_model: self.copilot_models.first().map(|m| m.id.clone()),
+                    checked_at_unix: 1,
+                    config_fingerprint: self.config_fingerprint(&resolved),
+                    ..Default::default()
+                };
+            }
+            code_engine::harness_api::ExternalHarnessCapability {
+                harness: name,
+                installed: false,
+                logged_in: false,
+                checked_at_unix: 1,
+                config_fingerprint: self.config_fingerprint(&resolved),
+                ..Default::default()
+            }
+        }
+    }
+
+    fn write_copilot_provider_and_config(dirs: &code_config::Directories) {
+        std::fs::create_dir_all(dirs.config.join("providers")).unwrap();
+        std::fs::write(
+            dirs.config.join("providers/copilot.json"),
+            serde_json::json!({
+                "label": "GitHub Copilot (subscription)",
+                "type": "command",
+                "command": { "argv": ["false"], "output": "jsonl" },
+                "models": {
+                    "claude-sonnet-4.5": {
+                        "label": "Claude Sonnet 4.5",
+                        "capabilities": { "input": ["text"], "output": ["text"], "tools": true }
+                    },
+                    "gpt-4o": {
+                        "label": "GPT-4o",
+                        "capabilities": { "input": ["text"], "output": ["text"], "tools": true }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dirs.config.join("config.json"),
+            serde_json::json!({
+                "skills": { "suggest": false },
+                "harnesses": {
+                    "enabled": true,
+                    "agy": { "enabled": false },
+                    "claude": { "enabled": false },
+                    "codex": { "enabled": false },
+                    "grok": { "enabled": false },
+                    "opencode": { "enabled": false },
+                    "copilot": { "enabled": true }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    async fn wait_for_model_selection(app: &mut App) {
+        for _ in 0..100 {
+            if app.poll_background() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for async model selection");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn provider_named_copilot_and_copilot_harness_both_show_in_model_and_select_independently()
+     {
+        let (dir, engine, _) = crate::engine::test_support::engine();
+        drop(engine);
+        let dirs = code_config::Directories {
+            config: dir.0.join("config"),
+            data: dir.0.join("data"),
+            cache: dir.0.join("cache"),
+        };
+        write_copilot_provider_and_config(&dirs);
+        let host = std::sync::Arc::new(FakeProbeHarnessHost {
+            copilot_gate: None,
+            copilot_models: vec![
+                code_engine::harness_api::ExternalHarnessModelInfo {
+                    id: "claude-sonnet-4.5".into(),
+                    name: "Claude Sonnet 4.5".into(),
+                    description: "Copilot ACP harness Claude".into(),
+                    efforts: vec![],
+                    default_effort: None,
+                    is_default: true,
+                },
+                code_engine::harness_api::ExternalHarnessModelInfo {
+                    id: "gpt-5.4".into(),
+                    name: "GPT-5.4".into(),
+                    description: "Copilot ACP harness GPT".into(),
+                    efforts: vec![],
+                    default_effort: None,
+                    is_default: false,
+                },
+            ],
+            probe_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        });
+        let (engine, events) =
+            crate::engine::test_support::at_with_harness_host(dirs, dir.0.clone(), host);
+        let mut app = App::new(engine, events, None);
+
+        // Wait until the immediate probe completes.
+        for _ in 0..100 {
+            drain_events(&mut app);
+            if app
+                .engine
+                .catalog()
+                .get("harness:copilot/claude-sonnet-4.5")
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        app.catalog = app.engine.catalog();
+
+        // Open /model and verify BOTH native provider and harness sections render distinctly,
+        // with native providers first and external harnesses after.
+        app.command("model", "");
+        let mut term = Terminal::new(TestBackend::new(120, 28)).unwrap();
+        let screen = render_text(&mut app, &mut term);
+        let native_pos = screen
+            .find("GitHub Copilot (subscription)")
+            .expect("native provider section missing");
+        let harness_pos = screen
+            .find("copilot (harness)")
+            .expect("copilot harness section missing");
+        assert!(
+            native_pos < harness_pos,
+            "native provider must appear before external harness:\n{screen}"
+        );
+        assert!(
+            screen.contains("harness:copilot"),
+            "expected dim harness:copilot id in header:\n{screen}"
+        );
+        assert!(
+            screen.contains("GPT-5.4"),
+            "expected harness model:\n{screen}"
+        );
+
+        // Toggle subagent off for native provider `copilot` only -> `harness:copilot` stays enabled.
+        app.engine.toggle_subagent_provider("copilot").unwrap();
+        assert!(app.engine.disabled_subagent_providers().contains("copilot"));
+        assert!(
+            !app.engine
+                .disabled_subagent_providers()
+                .contains("harness:copilot")
+        );
+        app.engine
+            .toggle_subagent_provider("harness:copilot")
+            .unwrap();
+        assert!(
+            app.engine
+                .disabled_subagent_providers()
+                .contains("harness:copilot")
+        );
+        app.engine
+            .toggle_subagent_provider("harness:copilot")
+            .unwrap();
+        assert!(
+            !app.engine
+                .disabled_subagent_providers()
+                .contains("harness:copilot")
+        );
+
+        // Selecting native `copilot/claude-sonnet-4.5` activates native provider (no harness badge).
+        app.overlay = Overlay::None;
+        app.activate_model("copilot/claude-sonnet-4.5".into());
+        wait_for_model_selection(&mut app).await;
+        assert_eq!(
+            app.engine.active_model().as_deref(),
+            Some("copilot/claude-sonnet-4.5")
+        );
+        let status_native = render_text(&mut app, &mut term);
+        assert!(
+            status_native.contains("Claude Sonnet 4.5")
+                && !status_native.contains("(copilot harness)"),
+            "native status bar should not show harness badge:\n{status_native}"
+        );
+
+        // Selecting `harness:copilot/claude-sonnet-4.5` activates harness and shows badge in status bar.
+        app.activate_model("harness:copilot/claude-sonnet-4.5".into());
+        wait_for_model_selection(&mut app).await;
+        assert_eq!(
+            app.engine.active_model().as_deref(),
+            Some("harness:copilot/claude-sonnet-4.5")
+        );
+        let status_harness = render_text(&mut app, &mut term);
+        assert!(
+            status_harness.contains("Claude Sonnet 4.5 (copilot harness)"),
+            "expected harness badge in status bar:\n{status_harness}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn late_harness_probe_refreshes_open_model_picker_and_ctrl_r_reprobes() {
+        let (dir, engine, _) = crate::engine::test_support::engine();
+        drop(engine);
+        let dirs = code_config::Directories {
+            config: dir.0.join("config"),
+            data: dir.0.join("data"),
+            cache: dir.0.join("cache"),
+        };
+        write_copilot_provider_and_config(&dirs);
+        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let probe_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let host = std::sync::Arc::new(FakeProbeHarnessHost {
+            copilot_gate: Some(std::sync::Arc::clone(&gate)),
+            copilot_models: vec![
+                code_engine::harness_api::ExternalHarnessModelInfo {
+                    id: "late-ready".into(),
+                    name: "Late Ready Model".into(),
+                    description: String::new(),
+                    efforts: vec![],
+                    default_effort: None,
+                    is_default: true,
+                },
+                code_engine::harness_api::ExternalHarnessModelInfo {
+                    id: "late-disabled".into(),
+                    name: "Late Disabled Model".into(),
+                    description: String::new(),
+                    efforts: vec![],
+                    default_effort: None,
+                    is_default: false,
+                },
+            ],
+            probe_calls: std::sync::Arc::clone(&probe_calls),
+        });
+        let (engine, events) =
+            crate::engine::test_support::at_with_harness_host(dirs, dir.0.clone(), host);
+        let mut app = App::new(engine, events, None);
+
+        // Wait until the gated probe has started.
+        for _ in 0..100 {
+            if probe_calls.load(std::sync::atomic::Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(app.engine.discovering().contains("harness:copilot"));
+        assert!(!app.engine.discovering().contains("copilot"));
+
+        // Pre-disable one late-arriving harness model before `/model` opens.
+        app.engine
+            .toggle_subagent_model("harness:copilot/late-disabled")
+            .unwrap();
+
+        // Open `/model` while probe is still in flight.
+        app.command("model", "");
+        let mut term = Terminal::new(TestBackend::new(120, 28)).unwrap();
+        let before = render_text(&mut app, &mut term);
+        assert!(
+            before.contains("copilot (harness)") && before.contains("no models yet · discovering…"),
+            "expected probing harness section in open /model:\n{before}"
+        );
+        assert!(!before.contains("Late Ready Model"), "{before}");
+
+        // Release the probe and drain HarnessesUpdated into the open `/model` picker.
+        gate.add_permits(1);
+        for _ in 0..100 {
+            drain_events(&mut app);
+            if app.catalog.get("harness:copilot/late-ready").is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let after = render_text(&mut app, &mut term);
+        assert!(
+            after.contains("Late Ready Model") && after.contains("Late Disabled Model"),
+            "expected open /model picker to refresh with probed harness models:\n{after}"
+        );
+        // Pre-existing subagent toggle must apply to the newly-arrived model.
+        let disabled_line = after
+            .lines()
+            .find(|l| l.contains("Late Disabled Model"))
+            .expect("late-disabled row missing");
+        assert!(
+            disabled_line.contains('✗'),
+            "expected preserved ✗ toggle on late-disabled row: {disabled_line}"
+        );
+
+        // Ctrl+R in `/model` re-probes enabled harnesses cleanly.
+        let calls_before = probe_calls.load(std::sync::atomic::Ordering::SeqCst);
+        let ctrl_r = Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        app.on_term(ctrl_r);
+        for _ in 0..100 {
+            if probe_calls.load(std::sync::atomic::Ordering::SeqCst) > calls_before {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            probe_calls.load(std::sync::atomic::Ordering::SeqCst) > calls_before,
+            "Ctrl+R in /model must re-probe enabled external harnesses"
+        );
+        gate.add_permits(1);
+
+        // Filter to `late-ready` and press Enter to select the newly-probed harness model.
+        for c in "late-ready".chars() {
+            app.on_term(Event::Key(KeyEvent::new(
+                KeyCode::Char(c),
+                KeyModifiers::NONE,
+            )));
+        }
+        app.on_term(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        wait_for_model_selection(&mut app).await;
+        assert_eq!(
+            app.engine.active_model().as_deref(),
+            Some("harness:copilot/late-ready")
+        );
     }
 }

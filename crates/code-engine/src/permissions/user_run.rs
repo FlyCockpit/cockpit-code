@@ -50,7 +50,7 @@ impl SessionGate {
             if let Some(fallback) = self.harness_safety_fallback(&snapshot, id.as_deref()) {
                 match fallback {
                     Ok(native_id) => id = Some(native_id),
-                    Err((h, m)) => id = Some(format!("{h}/{m}")),
+                    Err((h, m)) => id = Some(code_config::harness_model_id(&h, &m)),
                 }
             }
         }

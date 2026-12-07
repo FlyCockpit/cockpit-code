@@ -132,6 +132,12 @@ pub(super) async fn start_child(
     // without passing an explicit native model: prefer a configured native cockpit model
     // permitted by `policy`; if the user has ONLY external harnesses, run through a separate
     // tool-less session of the same harness with full capacity/scope/tree registration.
+    // Canonicalize harness model IDs (`harness:<lowercase>/<trimmed>`) before
+    // `subtree::permits` and persistence so mixed-case or padded defaults/options
+    // can never bypass a lowercase `harness:<name>/*` policy deny.
+    if let Some((harness, model)) = state.control.parse_harness_model_id(&model_id) {
+        model_id = code_config::harness_model_id(&harness, &model);
+    }
     let mut toolless_fallback: Option<(String, String)> = None;
     if inherited_model && state.control.is_harness_model_id(&model_id) {
         if let Some(native_id) = state.control.pick_native_auxiliary_model_with_policy(
@@ -1242,7 +1248,7 @@ async fn launch_child(
         .as_deref()
         .and_then(|m| state.control.parse_harness_model_id(m))
     {
-        let full_id = format!("{harness_name}/{harness_model}");
+        let full_id = code_config::harness_model_id(&harness_name, &harness_model);
         state.control.validate_harness_model_selection(&full_id)?;
         if token.is_cancelled() {
             return Err(EngineError::cancelled());

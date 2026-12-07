@@ -153,8 +153,13 @@ impl Control {
                 .discovery_error(provider)
                 .map(|e| e.message.as_str())
                 .unwrap_or("provider did not advertise the requested model");
+            let hint = snapshot
+                .config()
+                .bare_harness_model_hint(id)
+                .map(|h| format!("; {h}"))
+                .unwrap_or_default();
             return Err(EngineError::bad(format!(
-                "model {id} unavailable after discovery for provider {provider}: {reason}"
+                "model {id} unavailable after discovery for provider {provider}: {reason}{hint}"
             )));
         }
         Ok(())

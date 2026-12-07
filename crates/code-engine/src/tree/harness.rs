@@ -1134,24 +1134,26 @@ impl EngineHarnessCallbacks {
                                 .control
                                 .external_harnesses
                                 .get("root")
-                                .map(|h| h.harness_name().to_owned())
+                                .map(|h| code_config::harness_provider_key(h.harness_name()))
                                 .or_else(|| {
-                                    root_model
-                                        .as_deref()
-                                        .and_then(|m| m.split_once('/').map(|(p, _)| p.to_owned()))
+                                    root_model.as_deref().and_then(|m| {
+                                        code_config::parse_harness_model_id(m)
+                                            .map(|(h, _)| code_config::harness_provider_key(&h))
+                                    })
                                 })
-                                .unwrap_or_else(|| "harness".into());
+                                .unwrap_or_else(|| "harness:unknown".into());
                             let mdl = root_model.unwrap_or_else(|| format!("{prov}/default"));
                             (sid, prov, mdl)
                         }
                     } else {
                         let agent = j.agents.get(agent_id);
-                        let prov = agent
+                        let raw_harness = agent
                             .map(|a| a.agent.clone())
-                            .unwrap_or_else(|| "harness".into());
+                            .unwrap_or_else(|| "unknown".into());
+                        let prov = code_config::harness_provider_key(&raw_harness);
                         let mdl = agent
                             .and_then(|a| a.model.clone())
-                            .unwrap_or_else(|| format!("harness/{prov}"));
+                            .unwrap_or_else(|| prov.clone());
                         (sid, prov, mdl)
                     }
                 };
@@ -1569,14 +1571,16 @@ async fn start_external_harness_core(
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| EngineError::bad("prompt required"))?
         .to_owned();
+    let harness_key = code_config::harness_provider_key(&normalized_harness);
     let mut requested_model = args["model"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| {
-            s.strip_prefix(&format!("{normalized_harness}/"))
-                .unwrap_or(s)
-                .to_owned()
+            code_config::parse_harness_model_id(s)
+                .filter(|(h, _)| h == &normalized_harness)
+                .map(|(_, m)| m)
+                .unwrap_or_else(|| s.to_owned())
         });
     let title = args["title"]
         .as_str()
@@ -1604,11 +1608,12 @@ async fn start_external_harness_core(
                 "external harnesses cannot be launched in exclusive mode",
             ));
         }
-        if j.settings.disabled_providers.contains(&normalized_harness) {
-            return Err(EngineError::bad(format!(
-                "external harness '{normalized_harness}' is disabled in session model toggles"
-            )));
-        }
+        control.check_harness_subagent_toggles_with_journal(
+            &j,
+            &normalized_harness,
+            requested_model.as_deref(),
+            true,
+        )?;
         super::launch::check_capacity(&j, &parent_id, &store_snapshot)?;
         let mut policy = j
             .executions
@@ -1623,7 +1628,7 @@ async fn start_external_harness_core(
         }
         if !policy.is_empty() {
             if let Some(ref m) = requested_model {
-                let candidate = format!("{normalized_harness}/{m}");
+                let candidate = code_config::harness_model_id(&normalized_harness, m);
                 if !crate::subtree::permits(&policy, &candidate) {
                     return Err(EngineError::bad(format!(
                         "model '{candidate}' is not permitted by this agent's model policy"
@@ -1637,7 +1642,7 @@ async fn start_external_harness_core(
                     .default_model(&normalized_harness);
                 match default_raw {
                     Some(m) => {
-                        let candidate = format!("{normalized_harness}/{m}");
+                        let candidate = code_config::harness_model_id(&normalized_harness, &m);
                         if !crate::subtree::permits(&policy, &candidate) {
                             return Err(EngineError::bad(format!(
                                 "default model '{candidate}' for harness '{normalized_harness}' is not permitted by this agent's model policy; pass an explicit permitted model"
@@ -1655,46 +1660,26 @@ async fn start_external_harness_core(
                 }
             }
         }
-        let harness_prefix = format!("{normalized_harness}/");
-        let has_disabled_harness_model = j
-            .settings
-            .disabled_models
-            .iter()
-            .any(|m| m.starts_with(&harness_prefix));
-        if requested_model.is_none() && has_disabled_harness_model {
-            let default_raw = control
+        // Pin the probed default model when known so continuation and queued-turn
+        // toggle checks validate the exact model the child actually launched with.
+        if requested_model.is_none()
+            && let Some(m) = control
                 .harness_probes
                 .lock()
                 .unwrap()
-                .default_model(&normalized_harness);
-            match default_raw {
-                Some(m) => {
-                    let full_id = format!("{normalized_harness}/{m}");
-                    if j.settings.disabled_models.contains(&full_id) {
-                        return Err(EngineError::bad(format!(
-                            "default model '{full_id}' is disabled in session model toggles; pass an explicit enabled model"
-                        )));
-                    }
-                    requested_model = Some(m);
-                }
-                None => {
-                    return Err(EngineError::bad(format!(
-                        "session model toggles disable models for harness '{normalized_harness}'; pass an explicit enabled model"
-                    )));
-                }
-            }
+                .default_model(&normalized_harness)
+        {
+            requested_model = Some(m);
         }
-        if let Some(ref m) = requested_model {
-            let full_id = format!("{normalized_harness}/{m}");
-            if j.settings.disabled_models.contains(&full_id) {
-                return Err(EngineError::bad(format!(
-                    "model '{full_id}' is disabled in session model toggles"
-                )));
-            }
-        }
+        control.check_harness_subagent_toggles_with_journal(
+            &j,
+            &normalized_harness,
+            requested_model.as_deref(),
+            false,
+        )?;
         let model_label = match &requested_model {
-            Some(m) => format!("{normalized_harness}/{m}"),
-            None => format!("harness/{normalized_harness}"),
+            Some(m) => code_config::harness_model_id(&normalized_harness, m),
+            None => harness_key.clone(),
         };
         let agent = AgentRecord {
             agent_id: id.clone(),
@@ -1811,7 +1796,7 @@ async fn start_external_harness_core(
     let launch_params = ExternalHarnessLaunchParams {
         harness: normalized_harness.clone(),
         resolved_config: resolved_cfg,
-        model: requested_model,
+        model: requested_model.clone(),
         effort: None,
         session_id: control.harness_session_key(),
         agent_id: id.clone(),
@@ -1872,10 +1857,12 @@ async fn start_external_harness_core(
         }
     };
 
-    // Re-check enablement and cancellation after async startup (e.g., adapter
-    // download confirmation or handshake) so a concurrent mid-session disable
-    // never slips a newly spawned child past the gate.
-    if run_cancel.is_cancelled() || !control.is_harness_enabled(&normalized_harness) {
+    // Re-check enablement, subagent toggles, and cancellation after async startup
+    // (e.g., adapter download confirmation or handshake) so a concurrent mid-session
+    // disable never slips a newly spawned child past the gate.
+    if run_cancel.is_cancelled()
+        || !control.is_harness_subagent_allowed(&normalized_harness, requested_model.as_deref())
+    {
         handle.shutdown().await;
         return Err(EngineError::bad(format!(
             "external harness '{normalized_harness}' was disabled or cancelled during startup"
@@ -1889,11 +1876,11 @@ async fn start_external_harness_core(
     );
     reservation.entry = Some(Arc::clone(&entry));
 
-    // Final post-registration check closes any narrow race between `is_harness_enabled`
-    // and `register_active` so `mark_draining` cannot miss this entry.
+    // Final post-registration check closes any narrow race between toggle/enablement
+    // checks and `register_active` so `mark_draining` cannot miss this entry.
     if run_cancel.is_cancelled()
         || entry.is_draining()
-        || !control.is_harness_enabled(&normalized_harness)
+        || !control.is_harness_subagent_allowed(&normalized_harness, requested_model.as_deref())
     {
         let _ = entry.close();
         if let Some(dead) = control.external_harnesses.take(&id) {

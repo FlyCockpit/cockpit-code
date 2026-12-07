@@ -34,7 +34,7 @@ struct Args {
     /// Attach a file to the -p prompt (repeatable; relative paths use the session cwd).
     #[arg(long = "attach", value_name = "FILE", requires = "prompt")]
     attachments: Vec<PathBuf>,
-    /// Model to use, as provider/model (overrides the configured default).
+    /// Model to use, as provider/model or harness:<name>/<model> (overrides the configured default).
     #[arg(long, global = true, value_name = "PROVIDER/MODEL", help_heading = SESSION_OPTIONS)]
     model: Option<String>,
     #[arg(

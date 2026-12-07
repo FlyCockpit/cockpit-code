@@ -38,11 +38,32 @@ impl Problem {
     }
 }
 
-/// Why `id` (`provider/model`) can't be used in `role`, if it can't.
+/// Why `id` (`provider/model` or `harness:<name>/<model>`) can't be used in `role`, if it can't.
 pub fn unresolved(store: &ConfigStore, id: &str, role: Role) -> Option<Problem> {
+    if let Some((harness, _)) = code_config::parse_harness_model_id(id) {
+        if !matches!(role, Role::Chat) {
+            return Some(Problem::Broken(
+                "external harnesses cannot be used as a safety model".into(),
+            ));
+        }
+        return match store.config().resolve_harness_by_name(&harness) {
+            None => Some(Problem::Broken(format!(
+                "external harness {harness} is not configured"
+            ))),
+            Some(h) if !h.is_enabled() => Some(Problem::Broken(format!(
+                "external harness {harness} is disabled"
+            ))),
+            Some(_) => None,
+        };
+    }
     let Some((provider_id, model)) = id.split_once('/') else {
         return Some(Problem::Broken("not in provider/model form".into()));
     };
+    let hint = matches!(role, Role::Chat)
+        .then(|| store.config().bare_harness_model_hint(id))
+        .flatten()
+        .map(|h| format!("; {h}"))
+        .unwrap_or_default();
     let file = format!("providers/{provider_id}.json");
     let provider = match store.provider(provider_id) {
         None if store.errors().iter().any(|e| e.contains(&file)) => {
@@ -51,20 +72,8 @@ pub fn unresolved(store: &ConfigStore, id: &str, role: Role) -> Option<Problem> 
             )));
         }
         None => {
-            let norm_harness = provider_id.trim().to_ascii_lowercase();
-            if matches!(role, Role::Chat)
-                && !norm_harness.is_empty()
-                && !model.trim().is_empty()
-                && store.provider(&norm_harness).is_none()
-                && store
-                    .config()
-                    .resolve_harness_by_name(&norm_harness)
-                    .is_some_and(|h| h.is_enabled())
-            {
-                return None;
-            }
             return Some(Problem::Broken(format!(
-                "provider {provider_id} is not configured (no {file})"
+                "provider {provider_id} is not configured (no {file}){hint}"
             )));
         }
         Some(provider) => provider,
@@ -86,10 +95,10 @@ pub fn unresolved(store: &ConfigStore, id: &str, role: Role) -> Option<Problem> 
     let Some((_, config)) = store.model(id) else {
         return Some(if provider.discovery().is_some() {
             Problem::Pending(format!(
-                "{model} is not in provider {provider_id}'s discovery cache; run `cockpit-code discover {provider_id}`"
+                "{model} is not in provider {provider_id}'s discovery cache; run `cockpit-code discover {provider_id}`{hint}"
             ))
         } else {
-            Problem::Broken(format!("provider {provider_id} has no model {model}"))
+            Problem::Broken(format!("provider {provider_id} has no model {model}{hint}"))
         });
     };
     match role {
@@ -157,16 +166,12 @@ pub fn check(store: &ConfigStore) -> Findings {
         .config()
         .default_model
         .as_deref()
-        .and_then(|id| id.split_once('/'))
-        .is_some_and(|(h, m)| {
-            let norm = h.trim().to_ascii_lowercase();
-            !norm.is_empty()
-                && !m.trim().is_empty()
-                && store.provider(&norm).is_none()
-                && store
-                    .config()
-                    .resolve_harness_by_name(&norm)
-                    .is_some_and(|cfg| cfg.is_enabled())
+        .and_then(code_config::parse_harness_model_id)
+        .is_some_and(|(h, _)| {
+            store
+                .config()
+                .resolve_harness_by_name(&h)
+                .is_some_and(|cfg| cfg.is_enabled())
         });
     if !has_chat_model && !discovers && !has_harness_default {
         findings.errors.push(if store.errors().is_empty() {
@@ -489,5 +494,60 @@ mod tests {
         assert_eq!(findings.warnings.len(), 2, "{findings:?}");
         assert!(findings.warnings[0].contains("cockpit-code discover c"));
         assert!(findings.warnings[1].starts_with("permissions.autoModel c/s"));
+    }
+
+    #[test]
+    fn canonical_harness_default_model_coexists_with_same_named_provider_and_bare_hints() {
+        let dir = TempDir::new("harness-collision");
+        let copilot_provider = provider("PATH", true);
+        // Canonical harness:copilot/... succeeds even when providers/copilot.json exists.
+        let ok = check(&store(
+            dir.path(),
+            r#"{"defaultModel":"harness:copilot/claude-sonnet-4.5"}"#,
+            &[("copilot", &copilot_provider)],
+        ));
+        assert!(ok.errors.is_empty(), "{ok:?}");
+
+        // Bare claude/... (no providers/claude.json) fails with a canonical harness hint.
+        let bare_missing = check(&store(
+            dir.path(),
+            r#"{"defaultModel":"claude/claude-opus-4-6"}"#,
+            &[("copilot", &copilot_provider)],
+        ));
+        assert!(
+            bare_missing
+                .errors
+                .iter()
+                .any(|e| e.contains("did you mean harness:claude/claude-opus-4-6?")),
+            "{bare_missing:?}"
+        );
+
+        // Bare copilot/<missing> (when providers/copilot.json exists) hints harness:copilot/<missing>.
+        let bare_colliding = check(&store(
+            dir.path(),
+            r#"{"defaultModel":"copilot/only-on-harness"}"#,
+            &[("copilot", &copilot_provider)],
+        ));
+        assert!(
+            bare_colliding
+                .errors
+                .iter()
+                .any(|e| e.contains("did you mean harness:copilot/only-on-harness?")),
+            "{bare_colliding:?}"
+        );
+
+        // External harnesses cannot be used as the safety model.
+        let bad_safety = check(&store(
+            dir.path(),
+            r#"{"defaultModel":"copilot/m","permissions":{"autoModel":"harness:copilot/m"}}"#,
+            &[("copilot", &copilot_provider)],
+        ));
+        assert!(
+            bad_safety
+                .errors
+                .iter()
+                .any(|e| e.contains("external harnesses cannot be used as a safety model")),
+            "{bad_safety:?}"
+        );
     }
 }

@@ -394,6 +394,13 @@ pub trait ExternalHarnessHandle: Send + Sync {
         false
     }
 
+    /// Whether this live harness session supports concurrent-prompt mid-turn
+    /// steering (`SteerMode::AcpConcurrentPrompt`, which injects a concurrent
+    /// `session/prompt` directly and never buffers into an internal ACP queue).
+    fn supports_concurrent_prompt_steer(&self) -> bool {
+        false
+    }
+
     /// Inspect current pre-dispatch readiness for confirmed live steering without
     /// writing any wire bytes.
     fn live_steer_readiness(&self) -> LiveSteerReadiness {

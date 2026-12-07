@@ -751,6 +751,11 @@ pub const WRITE_EDIT_PROMPT: &str = include_str!("../builtin/safety-write-edit.m
 
 /// Validate the session safety authority independently of subagent eligibility.
 pub(crate) fn validate_model(snapshot: &ConfigStore, id: &str) -> Result<(), EngineError> {
+    if code_config::parse_harness_model_id(id).is_some() {
+        return Err(EngineError::bad(
+            "external harnesses cannot be used as a safety model",
+        ));
+    }
     id.split_once('/')
         .ok_or_else(|| EngineError::bad("safety model must be provider/model"))?;
     let (_, entry) = snapshot
@@ -1134,7 +1139,7 @@ impl SessionGate {
             if let Some(fallback) = self.harness_safety_fallback(&snapshot, id.as_deref()) {
                 match fallback {
                     Ok(native_id) => id = Some(native_id),
-                    Err((h, m)) => id = Some(format!("{h}/{m}")),
+                    Err((h, m)) => id = Some(code_config::harness_model_id(&h, &m)),
                 }
             }
         }

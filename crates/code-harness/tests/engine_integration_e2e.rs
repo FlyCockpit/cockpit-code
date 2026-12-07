@@ -1218,7 +1218,9 @@ async fn engine_harness_startup_probe_cache_slow_timeout_and_auth_failure() {
         .map(|(id, _, _)| id)
         .collect();
     assert!(
-        initial_models.iter().any(|m| m == "slow-acp/hint-model"),
+        initial_models
+            .iter()
+            .any(|m| m == "harness:slow-acp/hint-model"),
         "static hints must be available immediately: {initial_models:?}"
     );
 
@@ -1239,7 +1241,7 @@ async fn engine_harness_startup_probe_cache_slow_timeout_and_auth_failure() {
             && session
                 .harness_models()
                 .iter()
-                .any(|(id, _, _)| id == "slow-acp/slow-fast")
+                .any(|(id, _, _)| id == "harness:slow-acp/slow-fast")
         {
             break;
         }

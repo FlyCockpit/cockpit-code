@@ -141,6 +141,40 @@ impl Control {
         session_tools::breadcrumb(&self.journal.lock().unwrap().agents, id)
     }
 
+    /// Re-validate exclusive mode, harness enablement, and canonical session
+    /// model/provider toggles for an existing external harness child.
+    fn check_external_child_admission(
+        &self,
+        agent_id: &str,
+        entry: &crate::harness_api::ExternalHarnessEntry,
+    ) -> Result<(), EngineError> {
+        let j = self.journal.lock().unwrap();
+        if j.settings.exclusive.is_some() {
+            return Err(EngineError::bad(
+                "external harnesses cannot run follow-up turns in exclusive mode",
+            ));
+        }
+        let harness_name = entry.handle().harness_name().to_owned();
+        if !self.is_harness_enabled_with_journal(&j, &harness_name) {
+            return Err(EngineError::bad(format!(
+                "external harness '{harness_name}' is disabled for this session"
+            )));
+        }
+        let child_model = entry.handle().model_name().map(str::to_owned).or_else(|| {
+            j.agents.get(agent_id).and_then(|a| {
+                a.model
+                    .as_deref()
+                    .and_then(|m| code_config::parse_harness_model_id(m).map(|(_, model)| model))
+            })
+        });
+        self.check_harness_subagent_toggles_with_journal(
+            &j,
+            &harness_name,
+            child_model.as_deref(),
+            false,
+        )
+    }
+
     /// Steer, queue for next turn, or interrupt a live external harness child node.
     /// Returns `Ok(true)` if `agent_id` is a live external harness (handled),
     /// or `Ok(false)` if it is a native cockpit-code agent.
@@ -161,11 +195,12 @@ impl Control {
             return Ok(false);
         };
         let harness_name = entry.handle().harness_name().to_owned();
-        if entry.is_closed() || entry.is_draining() || !self.is_harness_enabled(&harness_name) {
+        if entry.is_closed() || entry.is_draining() {
             return Err(EngineError::bad(format!(
                 "external harness '{harness_name}' is disabled or draining and cannot accept new messages"
             )));
         }
+        self.check_external_child_admission(agent_id, &entry)?;
         if let Some(ref item_id) = source_queue_item_id {
             let mut pending = self.terminals.pending_resume_deliveries.lock().unwrap();
             let list = pending.entry(agent_id.to_owned()).or_default();
@@ -219,9 +254,20 @@ impl Control {
             }
         }
 
-        // User-queue deliveries and `NextTurn` messages always route through the
-        // single turn runner so acknowledgement only happens after actual execution.
-        if class == code_config::QueueClass::NextTurn || msg.source_queue_item_id.is_some() {
+        // User-queue deliveries, `NextTurn` messages, and deferred `Steer` for
+        // harnesses without live mid-turn steering (anything other than confirmed
+        // live-steer harnesses or concurrent-prompt ACP sessions) always route
+        // through the engine's guarded outer turn loop so toggles are re-validated
+        // before each turn and user-queue acks happen only after actual execution.
+        let use_confirmed_live_steer =
+            entry.handle().supports_confirmed_live_steer() && !entry.is_live_steer_disabled();
+        let use_concurrent_prompt_steer =
+            !use_confirmed_live_steer && entry.handle().supports_concurrent_prompt_steer();
+        let can_live_steer_child = use_confirmed_live_steer || use_concurrent_prompt_steer;
+        if class == code_config::QueueClass::NextTurn
+            || msg.source_queue_item_id.is_some()
+            || !can_live_steer_child
+        {
             match entry.enqueue_next_turn_if_active(msg) {
                 Ok(()) => return Ok(true),
                 Err(idle_msg) => {
@@ -231,8 +277,8 @@ impl Control {
             }
         }
 
-        // Interactive `QueueClass::Steer`: try mid-turn steer if active, otherwise
-        // admit a tracked idle continuation.
+        // Interactive `QueueClass::Steer` for live-steering children: try mid-turn
+        // steer if active, otherwise admit a tracked idle continuation.
         if entry.is_active() {
             let control_bg = Arc::clone(self);
             let target = agent_id.to_owned();
@@ -242,13 +288,79 @@ impl Control {
                 if entry_bg.is_closed() || entry_bg.is_draining() {
                     return;
                 }
+                if let Err(err) = control_bg.check_external_child_admission(&target, &entry_bg) {
+                    control_bg.emit_for(&target, EngineEvent::Error { error: err });
+                    return;
+                }
+                if use_confirmed_live_steer {
+                    // Use `steer_live` (never `handle.steer`), so failed live steers
+                    // never queue internally inside `AcpSession::queued_steers` and
+                    // instead fall back through the engine-owned guarded turn queue.
+                    let steer_id = Uuid::new_v4().to_string();
+                    match handle.steer_live(&msg.text, &steer_id).await {
+                        crate::harness_api::LiveSteerOutcome::Accepted => {}
+                        crate::harness_api::LiveSteerOutcome::DefiniteRefusal {
+                            latch_session_off,
+                            ..
+                        } => {
+                            if latch_session_off {
+                                entry_bg.latch_live_steer_disabled();
+                            }
+                            if entry_bg.is_closed() || entry_bg.is_draining() {
+                                return;
+                            }
+                            match entry_bg.enqueue_next_turn_if_active(msg) {
+                                Ok(()) => {}
+                                Err(idle_msg) => {
+                                    if let Err(err) = control_bg.resume_idle_external_harness(
+                                        &target,
+                                        Arc::clone(&entry_bg),
+                                        vec![idle_msg],
+                                    ) {
+                                        control_bg
+                                            .emit_for(&target, EngineEvent::Error { error: err });
+                                    }
+                                }
+                            }
+                        }
+                        crate::harness_api::LiveSteerOutcome::TurnStarting => {
+                            if entry_bg.is_closed() || entry_bg.is_draining() {
+                                return;
+                            }
+                            match entry_bg.enqueue_next_turn_if_active(msg) {
+                                Ok(()) => {}
+                                Err(idle_msg) => {
+                                    if let Err(err) = control_bg.resume_idle_external_harness(
+                                        &target,
+                                        Arc::clone(&entry_bg),
+                                        vec![idle_msg],
+                                    ) {
+                                        control_bg
+                                            .emit_for(&target, EngineEvent::Error { error: err });
+                                    }
+                                }
+                            }
+                        }
+                        crate::harness_api::LiveSteerOutcome::Indeterminate { reason } => {
+                            control_bg.emit_for(
+                                &target,
+                                EngineEvent::Error {
+                                    error: EngineError::bad(reason),
+                                },
+                            );
+                        }
+                    }
+                    return;
+                }
+                // `agy` uses `SteerMode::AcpConcurrentPrompt`, which injects a
+                // concurrent prompt directly rather than queuing internally.
                 match handle.steer(&msg.text).await {
                     Ok(crate::harness_api::ExternalHarnessSteerResult::InjectedMidTurn)
                     | Ok(crate::harness_api::ExternalHarnessSteerResult::QueuedForEndOfTurn) => {}
                     Ok(crate::harness_api::ExternalHarnessSteerResult::Idle) => {
                         if let Err(err) = control_bg.resume_idle_external_harness(
                             &target,
-                            Arc::clone(&entry),
+                            Arc::clone(&entry_bg),
                             vec![msg],
                         ) {
                             control_bg.emit_for(&target, EngineEvent::Error { error: err });
@@ -416,6 +528,17 @@ impl Control {
                         "external harness '{harness_name}' is disabled for this session"
                     )));
                 }
+                let child_model = entry.handle().model_name().map(str::to_owned).or_else(|| {
+                    agent.model.as_deref().and_then(|m| {
+                        code_config::parse_harness_model_id(m).map(|(_, model)| model)
+                    })
+                });
+                self.check_harness_subagent_toggles_with_journal(
+                    &j,
+                    &harness_name,
+                    child_model.as_deref(),
+                    false,
+                )?;
                 let parent_id = agent.parent_id.clone().unwrap_or_else(|| "root".to_owned());
 
                 let deactivate_track = |has_q: &mut bool| {
@@ -656,10 +779,22 @@ impl Control {
         let mut current = initial;
         let mut last_completed: Option<(crate::harness_api::ExternalHarnessTurnResult, String)> =
             None;
+        let mut toggle_refused = false;
         let final_res: Result<
             Option<(crate::harness_api::ExternalHarnessTurnResult, String)>,
             String,
         > = loop {
+            // Re-validate harness enablement and canonical model/provider toggles
+            // before every turn (initial and queued follow-up / heartbeat) so toggles
+            // flipped while a previous turn was running cannot be bypassed.
+            if let Err(err) = self.check_external_child_admission(&id, &entry) {
+                if last_completed.is_some() {
+                    toggle_refused = true;
+                    self.emit_for(&id, EngineEvent::Error { error: err });
+                    break Ok(last_completed);
+                }
+                break Err(err.message);
+            }
             let prompt_text = if let Some((ref hb_id, expected_gen)) = current.heartbeat_meta {
                 let live_check = {
                     let mut j = self.journal.lock().unwrap();
@@ -936,6 +1071,8 @@ impl Control {
                     crate::schema::HeartbeatStatus::Ended,
                     "agent not resumable",
                 );
+                self.fallback_pending_user_queue_deliveries(&id);
+            } else if toggle_refused {
                 self.fallback_pending_user_queue_deliveries(&id);
             } else if !outcome.arrived.is_empty() {
                 let arrived_heartbeats: Vec<(String, String, u64)> = outcome

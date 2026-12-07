@@ -7,8 +7,9 @@ pub mod discovery;
 pub mod goal;
 pub mod harnesses;
 pub use harnesses::{
-    HarnessKind, HarnessOverride, HarnessRegistryMeta, HarnessesConfig, McpSharingConfig,
-    ResolvedHarnessConfig, is_valid_custom_harness_name,
+    HARNESS_MODEL_PREFIX, HarnessKind, HarnessOverride, HarnessRegistryMeta, HarnessesConfig,
+    McpSharingConfig, ResolvedHarnessConfig, harness_model_id, harness_provider_key,
+    is_valid_custom_harness_name, parse_harness_model_id, parse_harness_provider_key,
 };
 mod helper_models;
 mod login;
@@ -436,6 +437,11 @@ impl Config {
             .into_iter()
             .filter_map(|name| self.harnesses.resolve_name(&name))
             .collect()
+    }
+    /// Hint `did you mean harness:<name>/<model>?` when `id` is a bare
+    /// `<harness>/<model>` referencing a known external harness.
+    pub fn bare_harness_model_hint(&self, id: &str) -> Option<String> {
+        self.harnesses.bare_model_hint(id)
     }
     /// Read-only access to the harnesses configuration.
     pub fn harnesses_config(&self) -> &HarnessesConfig {

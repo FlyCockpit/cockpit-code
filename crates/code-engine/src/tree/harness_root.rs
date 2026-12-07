@@ -1,4 +1,4 @@
-//! External harness as the main/root session agent (`<harness>/<model>` via
+//! External harness as the main/root session agent (`harness:<harness>/<model>` via
 //! `/model`, `--model`, or `defaultModel`): turn execution, resumed-context
 //! seeding, non-suspending interrupt replacement, and lossless `[not gated]`
 //! reconciliation.
@@ -587,7 +587,7 @@ fn settle_live_steer(
     }
 }
 
-/// Drive one complete root turn using an external harness (`<harness>/<model>`).
+/// Drive one complete root turn using an external harness (`harness:<harness>/<model>`).
 pub(crate) async fn run_root_harness_turn(
     state: &mut State,
     harness_name: String,
@@ -597,7 +597,7 @@ pub(crate) async fn run_root_harness_turn(
     barrier: Arc<CommitBarrier>,
 ) -> Result<String, EngineError> {
     let control = Arc::clone(&state.control);
-    let full_model_id = format!("{harness_name}/{harness_model}");
+    let full_model_id = code_config::harness_model_id(&harness_name, &harness_model);
 
     control.await_initial_harness_probe_if_needed(cancel).await;
     if cancel.is_cancelled() {
@@ -650,7 +650,10 @@ pub(crate) async fn run_root_harness_turn(
                 session_cwd,
                 Arc::clone(&not_gated_dedup),
                 native_launcher,
-                Some((harness_name.clone(), full_model_id.clone())),
+                Some((
+                    code_config::harness_provider_key(&harness_name),
+                    full_model_id.clone(),
+                )),
             );
             let shared_servers: Vec<String> = callbacks.shared_mcp_servers().into_iter().collect();
             let launch_params = ExternalHarnessLaunchParams {
@@ -1383,7 +1386,7 @@ mod tests {
         std::fs::create_dir_all(&work).unwrap();
         std::fs::write(
             cfg_dir.join("config.json"),
-            r#"{"defaultModel":"claude/claude-opus-4-6","harnesses":{"enabled":true,"claude":{"enabled":true}}}"#,
+            r#"{"defaultModel":"harness:claude/claude-opus-4-6","harnesses":{"enabled":true,"claude":{"enabled":true}}}"#,
         )
         .unwrap();
         let store = ConfigStore::load(Directories {

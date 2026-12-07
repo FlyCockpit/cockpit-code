@@ -218,21 +218,102 @@ impl Control {
         !self.enabled_harness_names().is_empty()
     }
 
-    /// Whether a model ID (`<harness>/<model>`) refers to a known external harness.
-    pub(crate) fn is_harness_model_id(&self, model_id: &str) -> bool {
-        let Some((prefix, model)) = model_id.split_once('/') else {
-            return false;
-        };
-        let harness = prefix.trim().to_ascii_lowercase();
-        if harness.is_empty() || model.trim().is_empty() {
-            return false;
-        }
+    /// Split `harness:<harness>/<model>` when `id` targets a configured external harness.
+    pub(crate) fn parse_harness_model_id(&self, id: &str) -> Option<(String, String)> {
+        let (harness, model) = code_config::parse_harness_model_id(id)?;
         let store = self.config.lock().unwrap();
-        // Native configured providers take precedence if an explicit provider has the same ID.
-        if store.provider(&harness).is_some() {
+        store.config().resolve_harness_by_name(&harness)?;
+        Some((harness, model))
+    }
+
+    /// Whether a model ID (`harness:<harness>/<model>`) refers to a known external harness.
+    pub(crate) fn is_harness_model_id(&self, model_id: &str) -> bool {
+        self.parse_harness_model_id(model_id).is_some()
+    }
+
+    /// Validate that `harness` (and optional `model`) is allowed by the session's
+    /// `disabled_providers` and `disabled_models` toggles. Harness names compare
+    /// case-insensitively while model names preserve exact case.
+    ///
+    /// When `model` is `None` and any model for `harness` is disabled:
+    /// - if `allow_probe_default` is `true` (initial launch before pinning),
+    ///   validate against the current probed default (caller must pin it);
+    /// - if `allow_probe_default` is `false` (already-running or continuing child
+    ///   whose model was not pinned), fail closed instead of guessing from a later probe.
+    pub(crate) fn check_harness_subagent_toggles_with_journal(
+        &self,
+        j: &crate::sessions::Journal,
+        harness: &str,
+        model: Option<&str>,
+        allow_probe_default: bool,
+    ) -> Result<(), EngineError> {
+        let norm_harness = harness.trim().to_ascii_lowercase();
+        if j.settings.disabled_providers.iter().any(|p| {
+            code_config::parse_harness_provider_key(p).as_deref() == Some(norm_harness.as_str())
+        }) {
+            return Err(EngineError::bad(format!(
+                "external harness '{norm_harness}' is disabled in session model toggles"
+            )));
+        }
+        if let Some(m) = model.map(str::trim).filter(|m| !m.is_empty()) {
+            let full_id = code_config::harness_model_id(&norm_harness, m);
+            if j.settings.disabled_models.iter().any(|d| {
+                code_config::parse_harness_model_id(d)
+                    .is_some_and(|(h, dm)| h == norm_harness && dm == m)
+            }) {
+                return Err(EngineError::bad(format!(
+                    "model '{full_id}' is disabled in session model toggles"
+                )));
+            }
+        } else {
+            let has_disabled_harness_model = j.settings.disabled_models.iter().any(|d| {
+                code_config::parse_harness_model_id(d).is_some_and(|(h, _)| h == norm_harness)
+            });
+            if has_disabled_harness_model {
+                if !allow_probe_default {
+                    return Err(EngineError::bad(format!(
+                        "session model toggles disable models for harness '{norm_harness}'; start a new task with an explicit enabled model"
+                    )));
+                }
+                let default_raw = self
+                    .harness_probes
+                    .lock()
+                    .unwrap()
+                    .default_model(&norm_harness);
+                match default_raw {
+                    Some(m) => {
+                        let full_id = code_config::harness_model_id(&norm_harness, &m);
+                        if j.settings.disabled_models.iter().any(|d| {
+                            code_config::parse_harness_model_id(d)
+                                .is_some_and(|(h, dm)| h == norm_harness && dm == m)
+                        }) {
+                            return Err(EngineError::bad(format!(
+                                "default model '{full_id}' is disabled in session model toggles; pass an explicit enabled model"
+                            )));
+                        }
+                    }
+                    None => {
+                        return Err(EngineError::bad(format!(
+                            "session model toggles disable models for harness '{norm_harness}'; pass an explicit enabled model"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `harness` (and optional `model`) is currently enabled AND permitted
+    /// by session subagent model/provider toggles (used to re-check after async startup).
+    pub(crate) fn is_harness_subagent_allowed(&self, harness: &str, model: Option<&str>) -> bool {
+        let j = self.journal.lock().unwrap();
+        if j.settings.exclusive.is_some() {
             return false;
         }
-        store.config().resolve_harness_by_name(&harness).is_some()
+        self.is_harness_enabled_with_journal(&j, harness)
+            && self
+                .check_harness_subagent_toggles_with_journal(&j, harness, model, false)
+                .is_ok()
     }
 
     /// Load persistent capability cache into memory once (synchronously, zero network/spawn).
@@ -517,7 +598,7 @@ impl Control {
         out
     }
 
-    /// Return all known `<harness>/<model>` entries for enabled harnesses.
+    /// Return all known `harness:<harness>/<model>` entries for enabled harnesses.
     pub(crate) fn enabled_harness_models(&self) -> Vec<(String, String, ExternalHarnessModelInfo)> {
         let mut out = Vec::new();
         for status in self.harness_statuses() {
@@ -525,7 +606,7 @@ impl Control {
                 continue;
             }
             for m in status.models {
-                let full_id = format!("{}/{}", status.name, m.id);
+                let full_id = code_config::harness_model_id(&status.name, &m.id);
                 out.push((full_id, status.name.clone(), m));
             }
         }
@@ -616,7 +697,7 @@ impl Session {
         self.control.harness_probes.lock().unwrap().probing_names()
     }
 
-    /// All `<harness>/<model>` entries offered by currently enabled harnesses.
+    /// All `harness:<harness>/<model>` entries offered by currently enabled harnesses.
     pub fn harness_models(&self) -> Vec<(String, String, ExternalHarnessModelInfo)> {
         self.control.enabled_harness_models()
     }

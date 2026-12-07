@@ -707,6 +707,11 @@ impl ExternalHarnessHandle for ConcurrentHarnessHandle {
             .is_some_and(|session| session.supports_confirmed_live_steer())
     }
 
+    fn supports_concurrent_prompt_steer(&self) -> bool {
+        self.active_session()
+            .is_some_and(|session| session.supports_concurrent_prompt_steer())
+    }
+
     fn live_steer_readiness(&self) -> code_engine::harness_api::LiveSteerReadiness {
         match self.active_session() {
             Some(session) => session.live_steer_readiness(),

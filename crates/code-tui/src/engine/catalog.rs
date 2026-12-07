@@ -43,7 +43,7 @@ pub struct ModelInfo {
     pub subagent_capable: bool,
     /// Text output only, or text plus media: usable as the chat model.
     pub chat_capable: bool,
-    /// Model backed by an external coding harness (`<harness>/<model>`).
+    /// Model backed by an external coding harness (`harness:<harness>/<model>`).
     pub is_harness: bool,
     /// Billed by subscription (`billing: subscription`).
     pub subscription: bool,
@@ -58,7 +58,9 @@ pub struct ProviderView {
     pub id: String,
     pub label: String,
     pub enabled: bool,
-    /// A command provider with model discovery.
+    /// Backed by an external coding harness (`harness:<name>`).
+    pub is_harness: bool,
+    /// A command provider with model discovery (or an external harness).
     pub discovers: bool,
     /// How many models it has, static or discovered.
     pub models: usize,
@@ -79,6 +81,18 @@ impl ProviderView {
         })
     }
     fn why_no_models(&self) -> String {
+        if self.is_harness {
+            return if !self.enabled {
+                "disabled; enable it in /harnesses or config.json".into()
+            } else if let Some(failure) = self.failure() {
+                format!("{failure}; run `cockpit-code harnesses probe --refresh` for details")
+            } else if self.models > 0 {
+                format!("{} models, none usable in this session", self.models)
+            } else {
+                "no models discovered; run `/harnesses refresh` or `cockpit-code harnesses probe --refresh`"
+                    .into()
+            };
+        }
         let refresh = format!("`cockpit-code provider discover {} --refresh`", self.id);
         if !self.enabled {
             "disabled; set \"enabled\": true in the file to use it".into()
@@ -162,7 +176,9 @@ impl Catalog {
             (false, _) => format!("No models available. Provider files found in {dir}{via}:"),
         }];
         lines.extend(self.providers.iter().map(|p| {
-            let name = if p.label == p.id {
+            let name = if p.is_harness {
+                p.label.clone()
+            } else if p.label == p.id {
                 format!("{}.json", p.id)
             } else {
                 format!("{}.json ({})", p.id, p.label)
@@ -360,6 +376,7 @@ pub(super) fn build_with_harnesses(
                 id: id.clone(),
                 label: p.label.clone().unwrap_or_else(|| id.clone()),
                 enabled: p.enabled,
+                is_harness: false,
                 discovers: p.discovery().is_some(),
                 models: snap.models().filter(|(pid, ..)| *pid == id).count(),
                 warning: failure.map(|e| e.message.clone()),
@@ -384,10 +401,7 @@ pub(super) fn build_with_harnesses(
         if !h.enabled {
             continue;
         }
-        // Do not shadow an explicit native provider with the same ID.
-        if snap.provider(&h.name).is_some() {
-            continue;
-        }
+        let provider_key = code_config::harness_provider_key(&h.name);
         let provider_label = if h.is_custom {
             format!("{} (custom harness)", h.name)
         } else {
@@ -395,13 +409,13 @@ pub(super) fn build_with_harnesses(
         };
         let mut added = 0usize;
         for m in &h.models {
-            let full_id = format!("{}/{}", h.name, m.id);
+            let full_id = code_config::harness_model_id(&h.name, &m.id);
             if exclusive.is_some_and(|ex| ex != full_id) {
                 continue;
             }
             models.push(ModelInfo {
                 id: full_id,
-                provider: h.name.clone(),
+                provider: provider_key.clone(),
                 provider_label: provider_label.clone(),
                 label: m.name.clone(),
                 description: m.description.clone(),
@@ -433,9 +447,10 @@ pub(super) fn build_with_harnesses(
             h.error.clone()
         };
         providers.push(ProviderView {
-            id: h.name.clone(),
+            id: provider_key,
             label: provider_label,
             enabled: true,
+            is_harness: true,
             discovers: true,
             models: added,
             warning,

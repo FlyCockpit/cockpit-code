@@ -1473,20 +1473,24 @@ impl Session {
         }
         let snapshot = self.config.lock().unwrap().clone();
         let settings = self.settings();
-        if self.control.is_harness_model_id(&id) {
-            self.control.validate_harness_model_selection(&id)?;
-        } else if !discovery::pending_model(&snapshot, &id) {
-            // Synchronous constructors/settings may select a model while its
-            // provider is loading. Every inference boundary awaits readiness.
-            build_model(
-                &snapshot,
-                &SessionSettings {
-                    model: Some(id.clone()),
-                    effort: None,
-                    ..settings
-                },
-            )?;
-        }
+        let id = if code_config::parse_harness_model_id(&id).is_some() {
+            let (harness, model) = self.control.validate_harness_model_selection(&id)?;
+            code_config::harness_model_id(&harness, &model)
+        } else {
+            if !discovery::pending_model(&snapshot, &id) {
+                // Synchronous constructors/settings may select a model while its
+                // provider is loading. Every inference boundary awaits readiness.
+                build_model(
+                    &snapshot,
+                    &SessionSettings {
+                        model: Some(id.clone()),
+                        effort: None,
+                        ..settings
+                    },
+                )?;
+            }
+            id
+        };
         let mut switched = false;
         self.control.choose_model(switch, || {
             self.control.settings_batch(vec![
@@ -1518,7 +1522,7 @@ impl Session {
             .or(snapshot.config().default_model.as_ref())
             .cloned();
         let (harness_id, normalized_effort) = if let Some(ref id) = id
-            && self.control.is_harness_model_id(id)
+            && code_config::parse_harness_model_id(id).is_some()
         {
             self.control
                 .validate_harness_effort(id, effort.as_deref())?;
@@ -2233,15 +2237,25 @@ impl ModelSource {
         let (p, m) = id
             .split_once('/')
             .ok_or_else(|| EngineError::bad("model must be provider/model"))?;
-        let provider = snapshot
-            .provider(p)
-            .ok_or_else(|| EngineError::bad(format!("provider {p} is not configured")))?;
+        let provider = snapshot.provider(p).ok_or_else(|| {
+            let hint = snapshot
+                .config()
+                .bare_harness_model_hint(id)
+                .map(|h| format!("; {h}"))
+                .unwrap_or_default();
+            EngineError::bad(format!("provider {p} is not configured{hint}"))
+        })?;
         let (provider, mut config) = match &self.frozen {
             Some((config, caching)) => (provider.with_caching(caching.clone()), config.clone()),
             None => {
-                let (provider, config) = snapshot
-                    .model(id)
-                    .ok_or_else(|| EngineError::bad(format!("model {id} is not configured")))?;
+                let (provider, config) = snapshot.model(id).ok_or_else(|| {
+                    let hint = snapshot
+                        .config()
+                        .bare_harness_model_hint(id)
+                        .map(|h| format!("; {h}"))
+                        .unwrap_or_default();
+                    EngineError::bad(format!("model {id} is not configured{hint}"))
+                })?;
                 (provider.clone(), config.clone())
             }
         };

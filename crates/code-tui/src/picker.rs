@@ -196,7 +196,7 @@ impl Picker {
     fn rebuild(&mut self) {
         let keep = self.current().map(|m| m.id.clone());
         let needle = self.filter.text().to_lowercase();
-        let mut idx: Vec<usize> = (0..self.catalog.models.len())
+        let idx: Vec<usize> = (0..self.catalog.models.len())
             .filter(|&i| {
                 needle.is_empty() || {
                     let m = &self.catalog.models[i];
@@ -227,7 +227,19 @@ impl Picker {
                 .filter_map(|m| bench(m, k))
                 .reduce(|a, b| if (a > b) == higher { a } else { b })
         };
-        idx.sort_by(|&a, &b| {
+        let cmp_models = |a: usize, b: usize| {
+            let (ma, mb) = (&self.catalog.models[a], &self.catalog.models[b]);
+            match &sort_key {
+                None => ma.label.to_lowercase().cmp(&mb.label.to_lowercase()),
+                Some(k) => {
+                    cmp_values(bench(ma, k), bench(mb, k)).then_with(|| ma.label.cmp(&mb.label))
+                }
+            }
+        };
+        let (mut native_idx, mut harness_idx): (Vec<usize>, Vec<usize>) = idx
+            .into_iter()
+            .partition(|&i| !self.catalog.models[i].is_harness);
+        native_idx.sort_by(|&a, &b| {
             let (ma, mb) = (&self.catalog.models[a], &self.catalog.models[b]);
             let by_provider = if ma.provider == mb.provider {
                 std::cmp::Ordering::Equal
@@ -235,16 +247,15 @@ impl Picker {
                 cmp_values(best(&ma.provider), best(&mb.provider))
                     .then_with(|| ma.provider.cmp(&mb.provider))
             };
-            by_provider.then_with(|| match &sort_key {
-                None => ma.label.to_lowercase().cmp(&mb.label.to_lowercase()),
-                Some(k) => {
-                    cmp_values(bench(ma, k), bench(mb, k)).then_with(|| ma.label.cmp(&mb.label))
-                }
-            })
+            by_provider.then_with(|| cmp_models(a, b))
+        });
+        harness_idx.sort_by(|&a, &b| {
+            let (ma, mb) = (&self.catalog.models[a], &self.catalog.models[b]);
+            ma.provider.cmp(&mb.provider).then_with(|| cmp_models(a, b))
         });
         self.rows.clear();
         let mut last = None;
-        for i in idx {
+        for i in native_idx {
             let p = &self.catalog.models[i].provider;
             if last.as_ref() != Some(p) {
                 self.rows.push(Row::Header(p.clone()));
@@ -252,14 +263,42 @@ impl Picker {
             }
             self.rows.push(Row::Model(i));
         }
-        // Discovering providers with no models yet still show, with their
-        // state, so a failed or pending discovery is visible.
+        // Native discovering providers with no models yet stay in the native group.
         if needle.is_empty() {
             for p in &self.catalog.providers {
-                if p.discovers && !self.catalog.models.iter().any(|m| m.provider == p.id) {
+                if !p.is_harness
+                    && p.discovers
+                    && !self.catalog.models.iter().any(|m| m.provider == p.id)
+                {
                     self.rows.push(Row::Header(p.id.clone()));
                     self.rows.push(Row::Empty(p.id.clone()));
                 }
+            }
+        }
+        // All enabled external harnesses are grouped after native providers,
+        // sorted alphabetically by harness name.
+        let mut harness_providers: BTreeSet<String> = harness_idx
+            .iter()
+            .map(|&i| self.catalog.models[i].provider.clone())
+            .collect();
+        if needle.is_empty() {
+            for p in &self.catalog.providers {
+                if p.is_harness && p.discovers {
+                    harness_providers.insert(p.id.clone());
+                }
+            }
+        }
+        for hp in harness_providers {
+            self.rows.push(Row::Header(hp.clone()));
+            let mut had_model = false;
+            for &i in &harness_idx {
+                if self.catalog.models[i].provider == hp {
+                    self.rows.push(Row::Model(i));
+                    had_model = true;
+                }
+            }
+            if !had_model {
+                self.rows.push(Row::Empty(hp));
             }
         }
         self.selected = keep
@@ -1104,5 +1143,99 @@ mod tests {
         // Provider b's file was removed: the selection falls back to the first model.
         picker.discovery_updated(BTreeSet::new(), catalog(vec![model("a", "m")]));
         assert_eq!(picker.current().map(|m| m.id.as_str()), Some("a/m"));
+    }
+
+    #[test]
+    fn native_providers_appear_before_alphabetically_grouped_harnesses() {
+        let mut harness_copilot = model("harness:copilot", "gpt-5.4");
+        harness_copilot.provider_label = "copilot (harness)".into();
+        harness_copilot.is_harness = true;
+        let mut harness_agy = model("harness:agy", "gemini");
+        harness_agy.provider_label = "agy (harness)".into();
+        harness_agy.is_harness = true;
+
+        let cat = Catalog {
+            models: vec![model("z-native", "m"), harness_copilot, harness_agy],
+            providers: vec![
+                crate::engine::ProviderView {
+                    id: "z-native".into(),
+                    label: "Z Native".into(),
+                    enabled: true,
+                    is_harness: false,
+                    discovers: false,
+                    models: 1,
+                    warning: None,
+                    warning_detail: None,
+                },
+                crate::engine::ProviderView {
+                    id: "m-pending".into(),
+                    label: "M Pending".into(),
+                    enabled: true,
+                    is_harness: false,
+                    discovers: true,
+                    models: 0,
+                    warning: None,
+                    warning_detail: None,
+                },
+                crate::engine::ProviderView {
+                    id: "harness:claude".into(),
+                    label: "claude (harness)".into(),
+                    enabled: true,
+                    is_harness: true,
+                    discovers: true,
+                    models: 0,
+                    warning: Some("not installed".into()),
+                    warning_detail: None,
+                },
+                crate::engine::ProviderView {
+                    id: "harness:copilot".into(),
+                    label: "copilot (harness)".into(),
+                    enabled: true,
+                    is_harness: true,
+                    discovers: true,
+                    models: 1,
+                    warning: None,
+                    warning_detail: None,
+                },
+                crate::engine::ProviderView {
+                    id: "harness:agy".into(),
+                    label: "agy (harness)".into(),
+                    enabled: true,
+                    is_harness: true,
+                    discovers: true,
+                    models: 1,
+                    warning: None,
+                    warning_detail: None,
+                },
+            ],
+            ..Catalog::default()
+        };
+        let picker = Picker::new(
+            cat,
+            None,
+            BTreeSet::new(),
+            BTreeSet::new(),
+            None,
+            Purpose::Use,
+            BTreeSet::new(),
+        );
+        let headers: Vec<&str> = picker
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::Header(p) => Some(p.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            headers,
+            vec![
+                "z-native",
+                "m-pending",
+                "harness:agy",
+                "harness:claude",
+                "harness:copilot",
+            ]
+        );
     }
 }

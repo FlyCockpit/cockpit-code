@@ -97,6 +97,13 @@ impl HarnessSession {
         }
     }
 
+    pub fn supports_concurrent_prompt_steer(&self) -> bool {
+        match &self.inner {
+            SessionDriver::Acp(s) => s.supports_concurrent_prompt_steer(),
+            SessionDriver::Codex(_) => false,
+        }
+    }
+
     pub fn live_steer_readiness(&self) -> code_engine::harness_api::LiveSteerReadiness {
         match &self.inner {
             SessionDriver::Acp(s) => s.live_steer_readiness(),

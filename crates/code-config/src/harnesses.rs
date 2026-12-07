@@ -82,6 +82,49 @@ impl FromStr for HarnessKind {
     }
 }
 
+/// Canonical prefix for external-harness provider keys (`harness:<name>`)
+/// and model IDs (`harness:<name>/<model>`).
+pub const HARNESS_MODEL_PREFIX: &str = "harness:";
+
+/// Canonical provider/section/toggle key for an external harness (`harness:<name>`).
+pub fn harness_provider_key(harness: &str) -> String {
+    format!(
+        "{HARNESS_MODEL_PREFIX}{}",
+        harness.trim().to_ascii_lowercase()
+    )
+}
+
+/// Canonical model ID for an external harness model (`harness:<name>/<model>`).
+pub fn harness_model_id(harness: &str, model: &str) -> String {
+    format!("{}/{}", harness_provider_key(harness), model.trim())
+}
+
+/// Parse a canonical external-harness provider key (`harness:<name>`),
+/// returning the normalized lowercase harness name.
+pub fn parse_harness_provider_key(key: &str) -> Option<String> {
+    let (prefix, rest) = key.trim().split_once(':')?;
+    if !prefix.eq_ignore_ascii_case("harness") {
+        return None;
+    }
+    let harness = rest.trim().to_ascii_lowercase();
+    if harness.is_empty() || harness.contains('/') {
+        return None;
+    }
+    Some(harness)
+}
+
+/// Parse a canonical external-harness model ID (`harness:<name>/<model>`),
+/// returning `(normalized_harness_name, model)`.
+pub fn parse_harness_model_id(id: &str) -> Option<(String, String)> {
+    let (provider_key, model) = id.split_once('/')?;
+    let harness = parse_harness_provider_key(provider_key)?;
+    let model = model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    Some((harness, model.to_owned()))
+}
+
 /// Validate a custom ACP harness identifier (`harnesses.<name>`).
 pub fn is_valid_custom_harness_name(name: &str) -> bool {
     if name.is_empty() || name.len() > MAX_HARNESS_NAME_LEN {
@@ -397,6 +440,26 @@ impl HarnessesConfig {
         self.overrides.remove(name)
     }
 
+    /// If `id` is a bare `<harness>/<model>` string naming a built-in or
+    /// configured custom harness (missing the canonical `harness:` prefix),
+    /// return a hint pointing to `harness:<harness>/<model>`.
+    pub fn bare_model_hint(&self, id: &str) -> Option<String> {
+        if parse_harness_model_id(id).is_some() {
+            return None;
+        }
+        let (prefix, model) = id.split_once('/')?;
+        let harness = prefix.trim().to_ascii_lowercase();
+        let model = model.trim();
+        if harness.is_empty() || model.is_empty() {
+            return None;
+        }
+        self.resolve_name(&harness)?;
+        Some(format!(
+            "did you mean {}?",
+            harness_model_id(&harness, model)
+        ))
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         for (name, entry) in &self.overrides {
             let builtin = HarnessKind::parse(name).filter(|k| k.as_str() == name);
@@ -653,5 +716,51 @@ mod tests {
         }))
         .unwrap();
         assert!(bad_timeout.validate().is_err());
+    }
+
+    #[test]
+    fn canonical_harness_model_ids_and_bare_hints() {
+        assert_eq!(harness_provider_key("Copilot"), "harness:copilot");
+        assert_eq!(
+            harness_model_id("Copilot", "claude-sonnet-4.5"),
+            "harness:copilot/claude-sonnet-4.5"
+        );
+        assert_eq!(
+            parse_harness_provider_key("harness:copilot"),
+            Some("copilot".into())
+        );
+        assert_eq!(
+            parse_harness_provider_key("HARNESS:Claude"),
+            Some("claude".into())
+        );
+        assert_eq!(parse_harness_provider_key("copilot"), None);
+        assert_eq!(parse_harness_provider_key("harness:"), None);
+        assert_eq!(
+            parse_harness_model_id("harness:copilot/openrouter/gpt-5"),
+            Some(("copilot".into(), "openrouter/gpt-5".into()))
+        );
+        assert_eq!(parse_harness_model_id("copilot/gpt-5"), None);
+        assert_eq!(parse_harness_model_id("harness:copilot/"), None);
+
+        let cfg: Config = serde_json::from_value(serde_json::json!({
+            "harnesses": {
+                "my-acp": { "protocol": "acp", "command": "/opt/bin/my-acp" }
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            cfg.bare_harness_model_hint("copilot/claude-sonnet-4.5")
+                .as_deref(),
+            Some("did you mean harness:copilot/claude-sonnet-4.5?")
+        );
+        assert_eq!(
+            cfg.bare_harness_model_hint("my-acp/fast-1").as_deref(),
+            Some("did you mean harness:my-acp/fast-1?")
+        );
+        assert_eq!(
+            cfg.bare_harness_model_hint("harness:copilot/claude-sonnet-4.5"),
+            None
+        );
+        assert_eq!(cfg.bare_harness_model_hint("openai/gpt-5"), None);
     }
 }

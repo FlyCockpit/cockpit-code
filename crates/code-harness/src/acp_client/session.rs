@@ -923,6 +923,12 @@ impl AcpSession {
                 .live_steer_disabled
     }
 
+    /// Whether this live ACP session uses concurrent-prompt mid-turn steering
+    /// (`SteerMode::AcpConcurrentPrompt`), which never uses `queued_steers`.
+    pub fn supports_concurrent_prompt_steer(&self) -> bool {
+        self.capabilities.steer_mode() == SteerMode::AcpConcurrentPrompt
+    }
+
     /// Inspect current pre-dispatch readiness for confirmed live steering without
     /// writing any wire bytes.
     pub fn live_steer_readiness(&self) -> LiveSteerReadiness {

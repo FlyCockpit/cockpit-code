@@ -269,7 +269,7 @@ pub(crate) fn is_valid_handoff(text: &str) -> bool {
     valid(text)
 }
 
-/// Compact a session whose active root model is an external harness (`<harness>/<model>`).
+/// Compact a session whose active root model is an external harness (`harness:<harness>/<model>`).
 /// Uses a configured native cockpit model to draft the compaction summary when available;
 /// falls back to a separate tool-less session of the same harness (with a UI notice)
 /// when the user has only external harnesses configured.

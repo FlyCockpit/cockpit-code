@@ -97,7 +97,7 @@ At session startup, Cockpit Code loads cached probe records from `CACHE/harnesse
 
 ## Using an external harness as the main agent
 
-Select any enabled harness model (`<harness>/<model>`, e.g. `agy/gemini-4-neon-high`, `claude/claude-opus-4-6`, `codex/gpt-6.2-sol`) via `/model`, `--model <harness>/<model>`, or `defaultModel` in `config.json`:
+Select any enabled harness model (`harness:<harness>/<model>`, e.g. `harness:agy/gemini-4-neon-high`, `harness:claude/claude-opus-4-6`, `harness:codex/gpt-6.2-sol`, `harness:copilot/claude-sonnet-4.5`) via `/model`, `--model harness:<harness>/<model>`, or `defaultModel` in `config.json`. Native providers keep bare `<provider>/<model>` IDs (even when a provider file has the same name as a harness, such as `providers/copilot.json`):
 
 - The harness becomes the root agent of the session over ACP v1 (or Codex `app-server`).
 - Cockpit-native tools (`script`, `agents`, `heartbeat`, shared MCP servers, and in interactive frontends `terminal` and `user_script`) are exposed to it over the loopback MCP relay (`cockpit-code-mcp`, or `cockpit-code mcp` CLI for non-ACP harnesses). `terminal` and `user_script` follow all `code-uscript` availability rules and are never offered in headless `-p` or ACP server mode.

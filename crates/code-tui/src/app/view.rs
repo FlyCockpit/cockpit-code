@@ -1003,10 +1003,7 @@ impl App {
         let t = theme();
         let sep = Span::styled(" │ ", Style::default().fg(t.rule));
         let info = self.active_info();
-        let model = info
-            .map(|m| m.label.clone())
-            .or_else(|| self.engine.active_model())
-            .unwrap_or_else(|| "no model".into());
+        let model = self.status_model_label();
         let effort = match (self.engine.effort(), info) {
             (Some(e), _) => e,
             (None, Some(m)) if !m.efforts.is_empty() => m

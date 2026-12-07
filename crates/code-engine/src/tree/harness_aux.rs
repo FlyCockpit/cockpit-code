@@ -212,7 +212,7 @@ impl Drop for ToollessHandleGuard {
 
 impl Control {
     /// If the currently selected root model (`settings.model` or `config.default_model`)
-    /// is an external harness model (`<harness>/<model>`), returns `(harness_name, model_name)`.
+    /// is an external harness model (`harness:<harness>/<model>`), returns `(harness_name, model_name)`.
     pub(crate) fn active_root_harness_model(&self) -> Option<(String, String)> {
         let settings_model = self.journal.lock().unwrap().settings.model.clone();
         let selected = settings_model
@@ -281,33 +281,28 @@ impl Control {
         self.changed.notify_waiters();
     }
 
-    /// Split `<harness>/<model>` when `id` targets a configured external harness
-    /// (and is not shadowed by an explicit native provider).
-    pub(crate) fn parse_harness_model_id(&self, id: &str) -> Option<(String, String)> {
-        let (prefix, model) = id.split_once('/')?;
-        let harness = prefix.trim().to_ascii_lowercase();
-        let model = model.trim();
-        if harness.is_empty() || model.is_empty() {
-            return None;
-        }
-        let store = self.config.lock().unwrap();
-        if store.provider(&harness).is_some() {
-            return None;
-        }
-        store.config().resolve_harness_by_name(&harness)?;
-        Some((harness, model.to_owned()))
-    }
-
-    /// Validate that `<harness>/<model>` can be selected as the session's root model.
+    /// Validate that `harness:<harness>/<model>` can be selected as the session's root model.
     pub(crate) fn validate_harness_model_selection(
         &self,
         model_id: &str,
     ) -> Result<(String, String), EngineError> {
-        let (harness, model) = self.parse_harness_model_id(model_id).ok_or_else(|| {
+        let (harness, model) = code_config::parse_harness_model_id(model_id).ok_or_else(|| {
             EngineError::bad(format!(
-                "unknown external harness model '{model_id}'; expected <harness>/<model>"
+                "unknown external harness model '{model_id}'; expected harness:<harness>/<model>"
             ))
         })?;
+        let known = self
+            .config
+            .lock()
+            .unwrap()
+            .config()
+            .resolve_harness_by_name(&harness)
+            .is_some();
+        if !known {
+            return Err(EngineError::bad(format!(
+                "unknown external harness '{harness}'"
+            )));
+        }
         let j = self.journal.lock().unwrap();
         if j.settings.exclusive.is_some() {
             return Err(EngineError::bad(
@@ -319,25 +314,7 @@ impl Control {
                 "external harness '{harness}' is disabled for this session"
             )));
         }
-        if j.settings
-            .disabled_providers
-            .iter()
-            .any(|p| p.eq_ignore_ascii_case(&harness))
-        {
-            return Err(EngineError::bad(format!(
-                "external harness '{harness}' is disabled in session model toggles"
-            )));
-        }
-        let full_id = format!("{harness}/{model}");
-        if j.settings
-            .disabled_models
-            .iter()
-            .any(|m| m.eq_ignore_ascii_case(&full_id))
-        {
-            return Err(EngineError::bad(format!(
-                "model '{full_id}' is disabled in session model toggles"
-            )));
-        }
+        self.check_harness_subagent_toggles_with_journal(&j, &harness, Some(&model), false)?;
         Ok((harness, model))
     }
 
@@ -368,14 +345,15 @@ impl Control {
             .and_then(|c| c.models.iter().find(|m| m.id == model))
             .map(|m| m.efforts.clone())
             .unwrap_or_default();
+        let full_id = code_config::harness_model_id(&harness, &model);
         if advertised.is_empty() {
             return Err(EngineError::bad(format!(
-                "external harness model '{harness}/{model}' does not advertise configurable reasoning efforts"
+                "external harness model '{full_id}' does not advertise configurable reasoning efforts"
             )));
         }
         if !advertised.iter().any(|e| e == effort) {
             return Err(EngineError::bad(format!(
-                "effort '{effort}' is not supported by '{harness}/{model}'; supported: {}",
+                "effort '{effort}' is not supported by '{full_id}'; supported: {}",
                 advertised.join(", ")
             )));
         }
@@ -421,7 +399,7 @@ impl Control {
         };
         let harness = entry.handle().harness_name().to_owned();
         let model = entry.handle().model_name().unwrap_or_default().to_owned();
-        let full = format!("{harness}/{model}");
+        let full = code_config::harness_model_id(&harness, &model);
         if self.validate_harness_model_selection(&full).is_ok() {
             return;
         }
@@ -579,7 +557,7 @@ impl Control {
         user_prompt: &str,
         cancel: &CancellationToken,
     ) -> Result<String, EngineError> {
-        let full_id = format!("{harness_name}/{model_name}");
+        let full_id = code_config::harness_model_id(harness_name, model_name);
         self.validate_harness_model_selection(&full_id)?;
         let host = self.harness_host().ok_or_else(|| {
             EngineError::bad("external harness runtime is not attached to this session")
@@ -618,7 +596,7 @@ impl Control {
         let store_snapshot = self.config.lock().unwrap().clone();
         let aux_agent_id = format!("aux-{}", Uuid::new_v4());
         let usage_control = Arc::clone(self);
-        let usage_harness = harness_name.to_owned();
+        let usage_harness = code_config::harness_provider_key(harness_name);
         let usage_model = full_id.clone();
         let tool_attempt_seen = Arc::new(AtomicBool::new(false));
         let aux_cancel = cancel.child_token();

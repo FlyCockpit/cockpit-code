@@ -15,6 +15,23 @@ impl Drop for TestDir {
 
 /// A new session on `directories`, opened like `Engine::start` does.
 pub(crate) fn at(directories: Directories, cwd: PathBuf) -> (Engine, EventRx) {
+    at_with_options(directories, cwd, None)
+}
+
+/// A new session on `directories` with an injected external harness host.
+pub(crate) fn at_with_harness_host(
+    directories: Directories,
+    cwd: PathBuf,
+    host: std::sync::Arc<dyn code_engine::harness_api::ExternalHarnessHost>,
+) -> (Engine, EventRx) {
+    at_with_options(directories, cwd, Some(host))
+}
+
+fn at_with_options(
+    directories: Directories,
+    cwd: PathBuf,
+    harness_host: Option<std::sync::Arc<dyn code_engine::harness_api::ExternalHarnessHost>>,
+) -> (Engine, EventRx) {
     let path = directories.config.join("config.json");
     let mut config: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -23,9 +40,20 @@ pub(crate) fn at(directories: Directories, cwd: PathBuf) -> (Engine, EventRx) {
         std::fs::write(&path, config.to_string()).unwrap();
     }
     let store = ConfigStore::load(directories.clone()).unwrap();
-    let session = Session::create(store.clone(), cwd.clone(), SessionOptions::default()).unwrap();
+    let session = Session::create(
+        store.clone(),
+        cwd.clone(),
+        SessionOptions {
+            harness_host: harness_host.clone(),
+            ..SessionOptions::default()
+        },
+    )
+    .unwrap();
     let rx = subscribe(&session, cwd.clone());
     let mut engine = Engine::for_test(directories, store, session, cwd);
+    if let Some(host) = harness_host {
+        engine = engine.with_harness_host(host);
+    }
     engine.discovery_updated();
     (engine, rx)
 }

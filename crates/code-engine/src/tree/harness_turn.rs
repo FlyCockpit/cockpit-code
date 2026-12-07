@@ -194,6 +194,18 @@ pub(super) async fn continue_external_harness(
                 "external harness '{harness_name}' is disabled for this session"
             )));
         }
+        let child_model = entry.handle().model_name().map(str::to_owned).or_else(|| {
+            agent
+                .model
+                .as_deref()
+                .and_then(|m| code_config::parse_harness_model_id(m).map(|(_, model)| model))
+        });
+        state.control.check_harness_subagent_toggles_with_journal(
+            &j,
+            &harness_name,
+            child_model.as_deref(),
+            false,
+        )?;
         let mut execution = j
             .executions
             .get(&resolved)

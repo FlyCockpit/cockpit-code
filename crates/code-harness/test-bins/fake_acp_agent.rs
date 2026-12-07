@@ -108,6 +108,9 @@ fn main() {
                         caps["mcpCapabilities"] = json!({ "http": true, "sse": false });
                     }
                 }
+                if std::env::var("FAKE_ACP_ADVERTISE_STEERING").is_ok() {
+                    meta["steering"] = json!({ "supported": true });
+                }
                 if let Some(id) = id {
                     send_frame(
                         &stdout,
@@ -329,6 +332,14 @@ fn main() {
             }
             "session/prompt" => {
                 let text = extract_prompt_text(&params);
+                if let Ok(log_path) = env::var("FAKE_ACP_PROMPT_LOG")
+                    && let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&log_path)
+                {
+                    let _ = writeln!(f, "{}", text.replace('\n', "\\n"));
+                }
                 // If already inside a waiting turn and this is `agy` concurrent prompt steer:
                 if flavor == "agy" && text.starts_with("STEER:") {
                     steered.lock().unwrap().push(text);
