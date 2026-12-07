@@ -2,17 +2,173 @@
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum NormalizedTurnStatus {
+pub(super) enum NormalizedTurnStatus {
     Done,
     Cancelled,
     Failed,
 }
 
-fn normalize_external_stop_reason(raw: &str) -> NormalizedTurnStatus {
+pub(super) fn normalize_external_stop_reason(raw: &str) -> NormalizedTurnStatus {
     match raw.trim().to_ascii_lowercase().as_str() {
         "cancelled" | "canceled" | "interrupted" => NormalizedTurnStatus::Cancelled,
         "failed" | "error" | "aborted" => NormalizedTurnStatus::Failed,
         _ => NormalizedTurnStatus::Done,
+    }
+}
+
+/// Maximum bounded denial-recovery follow-up prompts sent on the same live
+/// harness session when the harness aborts a turn immediately after a tool
+/// permission/scope denial (e.g., Copilot CLI returning `stopReason: "cancelled"`).
+pub(super) const MAX_DENIAL_RECOVERY_ATTEMPTS: usize = 2;
+
+fn should_attempt_denial_recovery(
+    outcome: &crate::harness_api::ExternalHarnessTurnResult,
+    cancelled: bool,
+    attempts_used: usize,
+) -> bool {
+    if cancelled || attempts_used >= MAX_DENIAL_RECOVERY_ATTEMPTS || outcome.denials.is_empty() {
+        return false;
+    }
+    match normalize_external_stop_reason(&outcome.stop_reason) {
+        NormalizedTurnStatus::Cancelled => true,
+        NormalizedTurnStatus::Done => outcome.text.trim().is_empty(),
+        NormalizedTurnStatus::Failed => false,
+    }
+}
+
+/// True when a completed turn (after any bounded recovery attempts) still ended
+/// as a post-denial abort — either `stopReason: "cancelled"` or an empty
+/// `end_turn` — without cockpit-code cancelling the turn.
+fn is_exhausted_denial_abort(
+    outcome: &crate::harness_api::ExternalHarnessTurnResult,
+    cancelled: bool,
+) -> bool {
+    if cancelled || outcome.denials.is_empty() {
+        return false;
+    }
+    match normalize_external_stop_reason(&outcome.stop_reason) {
+        NormalizedTurnStatus::Cancelled => true,
+        NormalizedTurnStatus::Done => outcome.text.trim().is_empty(),
+        NormalizedTurnStatus::Failed => false,
+    }
+}
+
+fn format_denial_recovery_prompt(denials: &[crate::harness_api::ExternalHarnessDenial]) -> String {
+    let mut lines = Vec::with_capacity(denials.len());
+    for d in denials {
+        let reason = d.reason.trim();
+        if reason.is_empty() {
+            lines.push(format!("- [{}] {}", d.kind, d.title));
+        } else {
+            lines.push(format!("- [{}] {}: {}", d.kind, d.title, reason));
+        }
+    }
+    format!(
+        "One or more tool actions in your previous turn were denied by cockpit-code's permission or write-scope policy (the turn was NOT cancelled by the user):\n{}\n\nDo NOT retry those denied actions. Continue your task using only allowed read/tool operations, or respond clearly summarizing what you completed and what was blocked by policy.",
+        lines.join("\n")
+    )
+}
+
+pub(super) fn fallback_denial_report(
+    denials: &[crate::harness_api::ExternalHarnessDenial],
+    partial_text: &str,
+) -> String {
+    let mut lines = Vec::with_capacity(denials.len());
+    for d in denials {
+        let reason = d.reason.trim();
+        if reason.is_empty() {
+            lines.push(format!("- [{}] {}", d.kind, d.title));
+        } else {
+            lines.push(format!("- [{}] {}: {}", d.kind, d.title, reason));
+        }
+    }
+    let summary = format!(
+        "External harness stopped after permission/scope denial(s):\n{}",
+        lines.join("\n")
+    );
+    let trimmed = partial_text.trim();
+    if trimmed.is_empty() {
+        summary
+    } else {
+        format!("{trimmed}\n\n{summary}")
+    }
+}
+
+/// Shared bounded denial-recovery accumulator used by both root (`harness_root`)
+/// and child (`control`) external harness turn loops so both preserve full
+/// interrupt, steering, cancellation, and audit reconciliation invariants.
+pub(super) struct DenialRecoveryState {
+    prompt: String,
+    attempts: usize,
+    accumulated_text: String,
+    accumulated_denials: Vec<crate::harness_api::ExternalHarnessDenial>,
+    exhausted_denial_abort: bool,
+}
+
+impl DenialRecoveryState {
+    pub(super) fn new(initial_prompt: String) -> Self {
+        Self {
+            prompt: initial_prompt,
+            attempts: 0,
+            accumulated_text: String::new(),
+            accumulated_denials: Vec::new(),
+            exhausted_denial_abort: false,
+        }
+    }
+
+    pub(super) fn prompt(&self) -> &str {
+        &self.prompt
+    }
+
+    /// True if the final attempt ended as an unrecovered post-denial abort
+    /// (either `stopReason: "cancelled"` or an empty final attempt after
+    /// denials), preserved independently of any earlier partial display text.
+    pub(super) fn exhausted_denial_abort(&self) -> bool {
+        self.exhausted_denial_abort
+    }
+
+    /// Inspect `outcome` from the current prompt step. Returns `true` when a
+    /// bounded recovery follow-up should run on the same live harness session
+    /// (updating `self.prompt()`), or `false` after merging all accumulated
+    /// text and denials into `outcome`.
+    pub(super) fn advance_or_finish(
+        &mut self,
+        outcome: &mut crate::harness_api::ExternalHarnessTurnResult,
+        allow_retry: bool,
+    ) -> bool {
+        if allow_retry && should_attempt_denial_recovery(outcome, false, self.attempts) {
+            self.attempts += 1;
+            self.prompt = format_denial_recovery_prompt(&outcome.denials);
+            self.accumulated_denials
+                .extend(std::mem::take(&mut outcome.denials));
+            let trimmed = outcome.text.trim();
+            if !trimmed.is_empty() {
+                if !self.accumulated_text.is_empty() {
+                    self.accumulated_text.push_str("\n\n");
+                }
+                self.accumulated_text.push_str(trimmed);
+            }
+            return true;
+        }
+        if !self.accumulated_denials.is_empty() {
+            let mut merged = std::mem::take(&mut self.accumulated_denials);
+            merged.extend(std::mem::take(&mut outcome.denials));
+            outcome.denials = merged;
+        }
+        // Classify the FINAL attempt BEFORE prepending earlier partial text so
+        // pre-denial text from attempt 0 can never mask an exhausted empty
+        // `end_turn` or `cancelled` final attempt.
+        self.exhausted_denial_abort = is_exhausted_denial_abort(outcome, false);
+        if !self.accumulated_text.is_empty() {
+            let prefix = std::mem::take(&mut self.accumulated_text);
+            let tail = outcome.text.trim();
+            if tail.is_empty() {
+                outcome.text = prefix;
+            } else {
+                outcome.text = format!("{prefix}\n\n{tail}");
+            }
+        }
+        false
     }
 }
 
@@ -780,11 +936,20 @@ impl Control {
         };
 
         let mut current = initial;
-        let mut last_completed: Option<(crate::harness_api::ExternalHarnessTurnResult, String)> =
-            None;
+        let mut last_completed: Option<(
+            crate::harness_api::ExternalHarnessTurnResult,
+            String,
+            bool,
+            usize,
+        )> = None;
         let mut toggle_refused = false;
         let final_res: Result<
-            Option<(crate::harness_api::ExternalHarnessTurnResult, String)>,
+            Option<(
+                crate::harness_api::ExternalHarnessTurnResult,
+                String,
+                bool,
+                usize,
+            )>,
             String,
         > = loop {
             // Re-validate harness enablement and canonical model/provider toggles
@@ -857,18 +1022,52 @@ impl Control {
                 current.text.clone()
             };
 
-            let turn_cancel = run.cancel.child_token();
-            let turn_epoch = self.heartbeat_epoch();
-            let turn_barrier = Arc::new(crate::tools::CommitBarrier::linked(Arc::clone(
-                &run.barrier,
-            )));
-            self.harness_turn_barriers
-                .set(&id, Some(Arc::clone(&turn_barrier)));
-            entry.set_active_turn_context(Some(turn_cancel.clone()), Some(turn_epoch));
-            let turn_res = entry.handle().prompt(&prompt_text, &turn_cancel).await;
-            turn_barrier.revoke();
-            self.harness_turn_barriers.revoke_and_clear(&id);
-            entry.set_active_turn_context(None, None);
+            let (turn_res, turn_exhausted_denial, turn_not_gated_count) = {
+                let mut recovery = DenialRecoveryState::new(prompt_text);
+                let mut seen_not_gated_ids: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                loop {
+                    let turn_cancel = run.cancel.child_token();
+                    let turn_epoch = self.heartbeat_epoch();
+                    let turn_barrier = Arc::new(crate::tools::CommitBarrier::linked(Arc::clone(
+                        &run.barrier,
+                    )));
+                    self.harness_turn_barriers
+                        .set(&id, Some(Arc::clone(&turn_barrier)));
+                    entry.set_active_turn_context(Some(turn_cancel.clone()), Some(turn_epoch));
+                    let step_res = entry.handle().prompt(recovery.prompt(), &turn_cancel).await;
+                    turn_barrier.revoke();
+                    self.harness_turn_barriers.revoke_and_clear(&id);
+                    entry.set_active_turn_context(None, None);
+
+                    match step_res {
+                        Ok(mut outcome) => {
+                            let allow_retry = !run.cancel.is_cancelled()
+                                && !entry.has_pending_interrupt()
+                                && !entry.is_draining();
+                            if recovery.advance_or_finish(&mut outcome, allow_retry) {
+                                let mut retry_ng = std::mem::take(&mut outcome.not_gated);
+                                retry_ng.extend(entry.handle().take_pending_not_gated());
+                                if !retry_ng.is_empty() {
+                                    self.reconcile_external_not_gated(&id, &entry, &retry_ng);
+                                    for item in retry_ng {
+                                        seen_not_gated_ids.insert(item.0);
+                                    }
+                                }
+                                continue;
+                            }
+                            for item in &outcome.not_gated {
+                                seen_not_gated_ids.insert(item.0.clone());
+                            }
+                            let count = seen_not_gated_ids.len();
+                            break (Ok(outcome), recovery.exhausted_denial_abort(), count);
+                        }
+                        Err(err) => {
+                            break (Err(err), false, seen_not_gated_ids.len());
+                        }
+                    }
+                }
+            };
 
             // Losslessly reconcile any buffered `[not gated]` actions (including
             // synthetic overflow records) on error/cancel paths where `TurnOutcome`
@@ -882,7 +1081,7 @@ impl Control {
                 break match turn_res {
                     Ok(outcome) => {
                         let text = self.commit_external_turn_outcome(&id, &entry, &outcome);
-                        Ok(Some((outcome, text)))
+                        Ok(Some((outcome, text, false, turn_not_gated_count)))
                     }
                     Err(err) => Err(err),
                 };
@@ -896,15 +1095,17 @@ impl Control {
                     let mut acked_current = false;
                     if let Ok(outcome) = turn_res {
                         let norm = normalize_external_stop_reason(&outcome.stop_reason);
+                        let exhausted_denial = !run.cancel.is_cancelled() && turn_exhausted_denial;
+                        let cleanly_done = norm == NormalizedTurnStatus::Done && !exhausted_denial;
                         if !outcome.not_gated.is_empty()
-                            || (!outcome.text.is_empty() && norm == NormalizedTurnStatus::Done)
+                            || (!outcome.text.is_empty() && cleanly_done)
                         {
                             let text = self.commit_external_turn_outcome(&id, &entry, &outcome);
-                            if norm == NormalizedTurnStatus::Done {
-                                last_completed = Some((outcome, text));
+                            if cleanly_done {
+                                last_completed = Some((outcome, text, false, turn_not_gated_count));
                             }
                         }
-                        if norm == NormalizedTurnStatus::Done {
+                        if cleanly_done {
                             acked_current = true;
                             if let Some(ref item_id) = current.source_queue_item_id {
                                 self.ack_user_queue_delivery(&id, item_id);
@@ -920,16 +1121,22 @@ impl Control {
                 match turn_res {
                     Ok(outcome) => {
                         let norm = normalize_external_stop_reason(&outcome.stop_reason);
+                        let exhausted_denial = !run.cancel.is_cancelled() && turn_exhausted_denial;
                         let text = self.commit_external_turn_outcome(&id, &entry, &outcome);
-                        if norm == NormalizedTurnStatus::Done {
+                        if norm == NormalizedTurnStatus::Done && !exhausted_denial {
                             if let Some(ref item_id) = current.source_queue_item_id {
                                 self.ack_user_queue_delivery(&id, item_id);
                             }
-                            last_completed = Some((outcome, text));
+                            last_completed = Some((outcome, text, false, turn_not_gated_count));
                             current = next_msg;
                             continue;
                         }
-                        break Ok(Some((outcome, text)));
+                        break Ok(Some((
+                            outcome,
+                            text,
+                            exhausted_denial,
+                            turn_not_gated_count,
+                        )));
                     }
                     Err(err) => break Err(err),
                 }
@@ -938,64 +1145,91 @@ impl Control {
             break match turn_res {
                 Ok(outcome) => {
                     let norm = normalize_external_stop_reason(&outcome.stop_reason);
+                    let exhausted_denial = !run.cancel.is_cancelled() && turn_exhausted_denial;
                     let text = self.commit_external_turn_outcome(&id, &entry, &outcome);
                     if norm == NormalizedTurnStatus::Done
+                        && !exhausted_denial
                         && let Some(ref item_id) = current.source_queue_item_id
                     {
                         self.ack_user_queue_delivery(&id, item_id);
                     }
-                    Ok(Some((outcome, text)))
+                    Ok(Some((
+                        outcome,
+                        text,
+                        exhausted_denial,
+                        turn_not_gated_count,
+                    )))
                 }
                 Err(err) => Err(err),
             };
         };
 
         let (status, result_val, report_text) = match final_res {
-            Ok(Some((outcome, text))) => {
+            Ok(Some((outcome, text, exhausted_denial, not_gated_count))) => {
                 let norm = normalize_external_stop_reason(&outcome.stop_reason);
-                let st = if run.cancel.is_cancelled() || norm == NormalizedTurnStatus::Cancelled {
+                let exhausted_denial = !run.cancel.is_cancelled() && exhausted_denial;
+                let st = if run.cancel.is_cancelled() {
                     "killed"
-                } else if norm == NormalizedTurnStatus::Failed {
+                } else if norm == NormalizedTurnStatus::Failed
+                    || norm == NormalizedTurnStatus::Cancelled
+                    || exhausted_denial
+                {
+                    // Never mislabel a harness-initiated abort (such as a post-denial
+                    // `stopReason: "cancelled"` or exhausted empty `end_turn`) as
+                    // `"killed"` or `"done"` when cockpit-code did not cancel this child.
                     "failed"
                 } else {
                     "done"
                 };
+                let report_out = if st == "failed" && !outcome.denials.is_empty() {
+                    fallback_denial_report(&outcome.denials, &text)
+                } else {
+                    text.clone()
+                };
                 if st == "failed" {
+                    let err_msg = if !outcome.denials.is_empty() {
+                        format!(
+                            "external harness turn aborted ({}) after {} permission denial(s): {}",
+                            outcome.stop_reason,
+                            outcome.denials.len(),
+                            outcome
+                                .denials
+                                .iter()
+                                .map(|d| format!("{}: {}", d.title, d.reason))
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        )
+                    } else {
+                        format!(
+                            "external harness turn ended with status '{}'",
+                            outcome.stop_reason
+                        )
+                    };
                     let _ = self.commit(
                         &id,
                         HistoryEvent::TurnError {
-                            error: EngineError::bad(format!(
-                                "external harness turn ended with status '{}'",
-                                outcome.stop_reason
-                            )),
+                            error: EngineError::bad(err_msg.clone()),
                         },
                     );
+                    (st.to_owned(), Err(EngineError::bad(err_msg)), report_out)
                 } else {
                     let _ = self.commit(
                         &id,
                         HistoryEvent::AgentReport {
-                            report: text.clone(),
+                            report: report_out.clone(),
                             transcript: String::new(),
                         },
                     );
+                    let val = json!({
+                        "agentId": id,
+                        "id": crate::ids::short(&id),
+                        "status": st,
+                        "stopReason": outcome.stop_reason,
+                        "report": report_out,
+                        "notGatedCount": not_gated_count,
+                    });
+                    (st.to_owned(), Ok(val), report_out)
                 }
-                let val = json!({
-                    "agentId": id,
-                    "id": crate::ids::short(&id),
-                    "status": st,
-                    "stopReason": outcome.stop_reason,
-                    "report": text,
-                    "notGatedCount": outcome.not_gated.len(),
-                });
-                let res = if st == "failed" {
-                    Err(EngineError::bad(format!(
-                        "external harness turn failed ({})",
-                        outcome.stop_reason
-                    )))
-                } else {
-                    Ok(val)
-                };
-                (st.to_owned(), res, text)
             }
             Ok(None) => {
                 let st = if run.cancel.is_cancelled() {

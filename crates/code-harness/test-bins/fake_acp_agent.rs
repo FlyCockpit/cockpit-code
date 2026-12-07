@@ -43,6 +43,8 @@ fn main() {
     let client_fs_write = Arc::new(AtomicBool::new(false));
     let cancelled = Arc::new(AtomicBool::new(false));
     let steered: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let denial_state: Arc<Mutex<(String, usize, String)>> =
+        Arc::new(Mutex::new((String::new(), 0, String::new())));
     let next_req_id = Arc::new(std::sync::atomic::AtomicU64::new(100));
     let pending_replies: Arc<
         Mutex<std::collections::HashMap<u64, std::sync::mpsc::Sender<Value>>>,
@@ -465,6 +467,7 @@ fn main() {
                 let fs_write_arc = Arc::clone(&client_fs_write);
                 let cancelled_arc = Arc::clone(&cancelled);
                 let steered_arc = Arc::clone(&steered);
+                let denial_arc = Arc::clone(&denial_state);
                 let next_id = Arc::clone(&next_req_id);
                 let pending = Arc::clone(&pending_replies);
                 std::thread::spawn(move || {
@@ -1607,6 +1610,131 @@ fn main() {
                             );
                         }
                         return;
+                    }
+
+                    if text.contains("INC3_DENIAL_RECOVERY_SUCCEEDS")
+                        || text.contains("INC3_DENIAL_RECOVERY_EXHAUSTED")
+                    {
+                        let mode = if text.contains("INC3_DENIAL_RECOVERY_EXHAUSTED") {
+                            "exhaust"
+                        } else {
+                            "recover"
+                        };
+                        let resp = call_client(
+                            "session/request_permission",
+                            json!({
+                                "sessionId": "fake-sess-1",
+                                "toolCall": {
+                                    "toolCallId": "tc-inc3-deny-1",
+                                    "title": "Run touch blocked.txt",
+                                    "kind": "execute",
+                                    "rawInput": { "command": "touch blocked.txt" }
+                                },
+                                "options": [
+                                    { "optionId": "reject-always-id", "kind": "reject_always", "name": "Reject always" },
+                                    { "optionId": "reject-once-inferred", "name": "Deny once" },
+                                    { "optionId": "allow-once-id", "kind": "allow_once", "name": "Allow once" }
+                                ]
+                            }),
+                        );
+                        let opt = resp
+                            .pointer("/result/outcome/optionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("none");
+                        let meta_reason = resp
+                            .pointer("/result/_meta/reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        send_frame(
+                            &out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "fake-sess-1",
+                                    "update": {
+                                        "sessionUpdate": "tool_call",
+                                        "toolCallId": "tc-inc3-read-1",
+                                        "title": "Inspect README.md",
+                                        "kind": "read",
+                                        "status": "completed",
+                                        "rawInput": { "path": "README.md" }
+                                    }
+                                }
+                            }),
+                        );
+                        *denial_arc.lock().unwrap() = (
+                            mode.to_owned(),
+                            0,
+                            format!("opt={opt};reason={meta_reason}"),
+                        );
+                        if let Some(id) = id.as_ref() {
+                            send_frame(
+                                &out,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "stopReason": "cancelled" }
+                                }),
+                            );
+                        }
+                        return;
+                    }
+
+                    if text.contains("denied by cockpit-code") {
+                        let (mode, count, meta) = {
+                            let mut st = denial_arc.lock().unwrap();
+                            st.1 += 1;
+                            (st.0.clone(), st.1, st.2.clone())
+                        };
+                        if mode == "recover" {
+                            finish_turn(&format!(
+                                "RECOVERED_AFTER_DENIAL: {meta}; recovery_count={count}"
+                            ));
+                            return;
+                        }
+                        if mode == "exhaust" {
+                            let _ = call_client(
+                                "session/request_permission",
+                                json!({
+                                    "sessionId": "fake-sess-1",
+                                    "toolCall": {
+                                        "toolCallId": format!("tc-inc3-deny-retry-{count}"),
+                                        "title": "Run touch blocked.txt",
+                                        "kind": "execute",
+                                        "rawInput": { "command": "touch blocked.txt" }
+                                    },
+                                    "options": [
+                                        { "optionId": "reject-once-id", "kind": "reject_once", "name": "Reject once" }
+                                    ]
+                                }),
+                            );
+                            send_frame(
+                                &out,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "fake-sess-1",
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": { "type": "text", "text": format!("ABORT_COUNT={count}") }
+                                        }
+                                    }
+                                }),
+                            );
+                            if let Some(id) = id.as_ref() {
+                                send_frame(
+                                    &out,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": { "stopReason": "cancelled" }
+                                    }),
+                                );
+                            }
+                            return;
+                        }
                     }
 
                     if text.contains("WAIT_CANCEL") {

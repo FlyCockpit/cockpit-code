@@ -320,6 +320,43 @@ pub enum HistoryEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         harness: Option<String>,
     },
+    /// Permission decision evaluated for an external harness action or client-fs request.
+    /// Replay/audit only; never sent to a native model request.
+    #[serde(rename_all = "camelCase")]
+    HarnessPermission {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        tool_call_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness: Option<String>,
+        action_kind: String,
+        title: String,
+        /// `"allow"`, `"reject"`, or `"cancel"`.
+        decision: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        paths: Vec<String>,
+    },
+    /// Tool call lifecycle update observed from an external harness.
+    /// Replay/audit only; never sent to a native model request.
+    #[serde(rename_all = "camelCase")]
+    HarnessToolCall {
+        tool_call_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness: Option<String>,
+        title: String,
+        action_kind: String,
+        status: String,
+        gated: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw_input: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+        #[serde(default)]
+        is_error: bool,
+    },
     DecisionRecorded {
         record: crate::DecisionRecord,
     },
@@ -1487,6 +1524,30 @@ pub fn format_harness_preapproved(harness: Option<&str>, action_kind: &str, titl
         .filter(|s| !s.is_empty())
         .unwrap_or("harness");
     format!("approved by {who} settings — {action_kind}: {title}")
+}
+
+/// Format a human-readable notice for a persisted external-harness permission
+/// decision (primarily rejections surfaced in `/resume`, ACP replay, and resumed context).
+pub fn format_harness_permission(
+    harness: Option<&str>,
+    action_kind: &str,
+    title: &str,
+    decision: &str,
+    reason: Option<&str>,
+) -> String {
+    let who = harness
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("harness");
+    let verb = match decision {
+        "allow" => "allowed",
+        "cancel" => "cancelled",
+        _ => "denied",
+    };
+    match reason.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(why) => format!("{verb} {who} {action_kind}: {title} ({why})"),
+        None => format!("{verb} {who} {action_kind}: {title}"),
+    }
 }
 
 #[cfg(test)]

@@ -518,4 +518,45 @@ pub(crate) mod tests {
             suggestion.frame = "FRAME_TEXT".into();
         }
     }
+
+    #[test]
+    fn harness_permission_and_tool_call_events_are_skipped_on_every_wire() {
+        let perm = HistoryEvent::HarnessPermission {
+            tool_call_id: "tc-perm-1".into(),
+            harness: Some("copilot".into()),
+            action_kind: "execute".into(),
+            title: "SECRET_PERM_TITLE".into(),
+            decision: "reject".into(),
+            reason: Some("SECRET_PERM_REASON".into()),
+            command: Some("rm -rf /".into()),
+            paths: vec!["a.txt".into()],
+        };
+        let tool = HistoryEvent::HarnessToolCall {
+            tool_call_id: "tc-tool-1".into(),
+            harness: Some("copilot".into()),
+            title: "SECRET_TOOL_TITLE".into(),
+            action_kind: "read".into(),
+            status: "completed".into(),
+            gated: true,
+            raw_input: Some(json!({ "path": "Cargo.toml" })),
+            output: Some("SECRET_TOOL_OUTPUT".into()),
+            is_error: false,
+        };
+        assert!(!rendered(&perm));
+        assert!(!rendered(&tool));
+        for wire in WIRES {
+            let model = model(wire, false);
+            let actual = prepare(
+                &model,
+                &[user("typed"), perm.clone(), tool.clone(), reply("ok")],
+            );
+            let expected = prepare(&model, &[user("typed"), reply("ok")]);
+            assert_eq!(actual.body, expected.body, "{wire}");
+            let body = String::from_utf8(actual.body).unwrap();
+            assert!(!body.contains("SECRET_PERM_TITLE"), "{wire}");
+            assert!(!body.contains("SECRET_PERM_REASON"), "{wire}");
+            assert!(!body.contains("SECRET_TOOL_TITLE"), "{wire}");
+            assert!(!body.contains("SECRET_TOOL_OUTPUT"), "{wire}");
+        }
+    }
 }

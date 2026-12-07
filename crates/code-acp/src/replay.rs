@@ -35,6 +35,7 @@ pub fn replay(out: &Out, sid: &str, session: &Session) {
     }
     events.sort_by_key(|(_, _, e)| e.sequence);
     let mut calls: HashMap<String, (String, Vec<Value>)> = HashMap::new();
+    let mut harness_calls_started: HashSet<String> = HashSet::new();
     let mut context = None;
     let mut spoke = false;
     let mut suggestions = HashSet::new();
@@ -194,6 +195,70 @@ pub fn replay(out: &Out, sid: &str, session: &Session) {
                     out.update(sid, json!({"sessionUpdate":"tool_call", "toolCallId":call.id,
                         "title":mapping::tool_title(&call.name,&call.arguments,Some(&cwd)),
                         "kind":mapping::tool_kind(&call.name), "status":"in_progress", "rawInput":call.arguments}));
+                }
+            }
+            HistoryEvent::HarnessPermission {
+                harness,
+                action_kind,
+                title,
+                decision,
+                reason,
+                ..
+            } if decision == "reject" => {
+                let clipped_reason = reason.as_deref().map(|r| clip(r, 240));
+                let msg = format!(
+                    "\n\n_[{}]_\n\n",
+                    code_engine::schema::format_harness_permission(
+                        harness.as_deref(),
+                        action_kind,
+                        &clip(title, 160),
+                        decision,
+                        clipped_reason.as_deref(),
+                    )
+                );
+                out.update(
+                    sid,
+                    json!({"sessionUpdate":"agent_message_chunk","content":text_block(&msg)}),
+                );
+            }
+            HistoryEvent::HarnessToolCall {
+                tool_call_id,
+                title,
+                action_kind,
+                status,
+                raw_input,
+                output,
+                is_error,
+                ..
+            } => {
+                let is_start = matches!(status.as_str(), "pending" | "in_progress");
+                if harness_calls_started.insert(tool_call_id.clone()) {
+                    out.update(
+                        sid,
+                        json!({
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": tool_call_id,
+                            "title": clip(title, 160),
+                            "kind": action_kind,
+                            "status": if is_start { status.as_str() } else { "in_progress" },
+                            "rawInput": raw_input,
+                        }),
+                    );
+                }
+                if !is_start {
+                    let text_out = output
+                        .as_deref()
+                        .map(|o| clip(o, 4096))
+                        .unwrap_or_else(|| format!("{} ({status})", clip(title, 160)));
+                    out.update(
+                        sid,
+                        json!({
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": tool_call_id,
+                            "status": if *is_error { "failed" } else { "completed" },
+                            "content": [mapping::text_content(&text_out)],
+                        }),
+                    );
                 }
             }
             // The leading summary of a later context.

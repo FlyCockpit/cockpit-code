@@ -4,6 +4,7 @@
 //! reconciliation.
 
 use super::harness::{EngineHarnessCallbacks, NativeChildSpawner};
+use super::harness_turn::{build_root_turn_prompt, capture_root_system_instructions};
 use crate::{
     Control, QueuedMessage, State,
     harness_api::{
@@ -12,30 +13,18 @@ use crate::{
     },
     queue::RootSteerClaim,
     schema::{
-        Attachment, CompletionStatus, EngineError, EngineEvent, HistoryEvent, IndeterminateSteer,
+        CompletionStatus, EngineError, EngineEvent, HistoryEvent, IndeterminateSteer,
         RootSteerStatus, RootSteerTransition,
     },
     tools::CommitBarrier,
 };
 use std::{
     future::Future,
-    io::Read,
-    path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
-
-/// Maximum UTF-8 bytes included in a resumed-context preamble when spawning a
-/// fresh root external harness process onto a session with prior history.
-const MAX_RESUMED_CONTEXT_BYTES: usize = 24 * 1024;
-
-/// Maximum UTF-8 bytes kept from a single historical turn in the resumed preamble.
-const MAX_RESUMED_ENTRY_BYTES: usize = 3072;
-
-/// Maximum UTF-8 bytes inlined from a single text attachment for an external harness.
-const MAX_ATTACHMENT_INLINE_BYTES: usize = 8 * 1024;
 
 /// Bound for a confirmed live mid-turn steer RPC (`_session/steering` / `turn/steer`).
 const ROOT_LIVE_STEER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -45,267 +34,6 @@ const STEER_DRAIN_GRACE: Duration = Duration::from_secs(1);
 
 /// Bound for joining an active `cancel_turn` RPC before releasing or retiring the handle.
 const CANCEL_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
-
-fn clip_utf8(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &text[..end])
-}
-
-fn resolve_attachment_path(att_path: &str, assets_dir: &Path) -> Option<PathBuf> {
-    let raw = Path::new(att_path);
-    if raw.is_absolute() {
-        return None;
-    }
-    let mut comps = raw.components();
-    let only = comps.next()?;
-    if comps.next().is_some() {
-        return None;
-    }
-    match only {
-        std::path::Component::Normal(file) => Some(assets_dir.join(file)),
-        _ => None,
-    }
-}
-
-fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
-    if file.metadata().ok()?.len() > max_bytes as u64 {
-        return None;
-    }
-    let mut buf = Vec::new();
-    file.take(max_bytes as u64 + 1).read_to_end(&mut buf).ok()?;
-    if buf.len() > max_bytes {
-        return None;
-    }
-    String::from_utf8(buf).ok()
-}
-
-fn format_attachment_for_harness(att: &Attachment, assets_dir: &Path) -> String {
-    if let Some(placeholder) = &att.placeholder {
-        return format!(
-            "[Attached file '{}' ({}): {}]",
-            att.name, att.mime_type, placeholder
-        );
-    }
-    let resolved = resolve_attachment_path(&att.path, assets_dir);
-    let shown_path = resolved
-        .as_ref()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| att.path.clone());
-    let header = format!(
-        "[Attached file '{}' ({}) stored at {}]",
-        att.name, att.mime_type, shown_path
-    );
-    let is_text = att.mime_type.starts_with("text/")
-        || matches!(
-            att.mime_type.as_str(),
-            "application/json"
-                | "application/xml"
-                | "application/javascript"
-                | "application/x-yaml"
-                | "application/toml"
-        );
-    if is_text
-        && let Some(ref resolved_path) = resolved
-        && let Some(content) = read_bounded_utf8(resolved_path, MAX_ATTACHMENT_INLINE_BYTES)
-    {
-        return format!("{header}\n```\n{content}\n```");
-    }
-    header
-}
-
-/// Capture Cockpit's configured system instructions (`SessionOptions.system_prompt`
-/// and/or `config_dir/system.md`) so freshly spawned external root harnesses honor
-/// session-level system instructions.
-fn capture_root_system_instructions(state: &State) -> Option<String> {
-    let client_prompt = state
-        .control
-        .journal
-        .lock()
-        .unwrap()
-        .settings
-        .system_prompt
-        .clone();
-    let system_md_path = state.store.directories().config.join("system.md");
-    let system_md = std::fs::read_to_string(&system_md_path)
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-
-    let mut parts = Vec::new();
-    match client_prompt {
-        Some(cp) => match cp.mode() {
-            crate::context::ClientPromptMode::Override => {
-                parts.push(cp.text().to_owned());
-            }
-            crate::context::ClientPromptMode::Append => {
-                if let Some(md) = system_md {
-                    parts.push(md);
-                }
-                parts.push(cp.text().to_owned());
-            }
-        },
-        None => {
-            if let Some(md) = system_md {
-                parts.push(md);
-            }
-        }
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("\n\n"))
-    }
-}
-
-/// Build the current root turn's prompt from journal events added after the
-/// last non-notice `HistoryEvent::Assistant` or `HistoryEvent::Compaction`,
-/// plus an optional system-instructions preamble and compact resumed-context
-/// preamble when spawning a fresh root harness process.
-fn build_root_turn_prompt(
-    history: &[HistoryEvent],
-    assets_dir: &Path,
-    include_resumed_context: bool,
-    system_instructions: Option<&str>,
-) -> String {
-    // Split on the most recent real Assistant reply OR Compaction boundary.
-    // Including a Compaction event inside `prior` ensures a freshly spawned
-    // post-compaction root harness always receives the compacted summary.
-    let split_idx = history.iter().rposition(|e| match e {
-        HistoryEvent::Compaction { .. } => true,
-        HistoryEvent::Assistant { native_reason, .. } => native_reason != "notice",
-        _ => false,
-    });
-    let split = split_idx.map_or(0, |i| i + 1);
-    let prior = &history[..split];
-    let current = &history[split..];
-
-    let mut current_parts = Vec::new();
-    for ev in current {
-        match ev {
-            HistoryEvent::User { text, attachments } => {
-                let mut line = text.clone();
-                for att in attachments {
-                    let formatted = format_attachment_for_harness(att, assets_dir);
-                    if !line.is_empty() {
-                        line.push('\n');
-                    }
-                    line.push_str(&formatted);
-                }
-                if !line.trim().is_empty() {
-                    current_parts.push(line);
-                }
-            }
-            HistoryEvent::LocalCommand {
-                command, exit_code, ..
-            } => {
-                let status = exit_code
-                    .map(|c| format!("exited {c}"))
-                    .unwrap_or_else(|| "terminated".into());
-                current_parts.push(format!("[Local command `{command}` {status}]"));
-            }
-            HistoryEvent::SystemReminder { text } if !text.trim().is_empty() => {
-                current_parts.push(text.clone());
-            }
-            _ => {}
-        }
-    }
-    let current_text = if current_parts.is_empty() {
-        "Continue.".into()
-    } else {
-        current_parts.join("\n\n")
-    };
-
-    let mut sections = Vec::new();
-    if include_resumed_context
-        && let Some(sys) = system_instructions.filter(|s| !s.trim().is_empty())
-    {
-        sections.push(format!(
-            "[Cockpit system instructions]\n{sys}\n[End system instructions]"
-        ));
-    }
-
-    if include_resumed_context && !prior.is_empty() {
-        // Reserve and always include the latest compaction handoff independently
-        // of the recent-history budget so substantial post-compaction turns can
-        // never evict the handoff summary, constraints, or unfinished work.
-        let compaction_idx = prior
-            .iter()
-            .rposition(|e| matches!(e, HistoryEvent::Compaction { .. }));
-        let mut compaction_section: Option<String> = None;
-        let recent_start = match compaction_idx {
-            Some(idx) => {
-                if let HistoryEvent::Compaction { summary } = &prior[idx] {
-                    compaction_section = Some(format!("Compacted session summary:\n{summary}"));
-                }
-                idx + 1
-            }
-            None => 0,
-        };
-        let mut recent_entries = Vec::new();
-        for ev in &prior[recent_start..] {
-            match ev {
-                HistoryEvent::User { text, .. } if !text.trim().is_empty() => {
-                    recent_entries.push(format!(
-                        "User: {}",
-                        clip_utf8(text, MAX_RESUMED_ENTRY_BYTES)
-                    ));
-                }
-                HistoryEvent::Assistant {
-                    text,
-                    native_reason,
-                    ..
-                } if native_reason != "notice" && !text.trim().is_empty() => {
-                    recent_entries.push(format!(
-                        "Assistant: {}",
-                        clip_utf8(text, MAX_RESUMED_ENTRY_BYTES)
-                    ));
-                }
-                HistoryEvent::HarnessNotGated {
-                    title,
-                    action_kind,
-                    harness,
-                    ..
-                } => {
-                    recent_entries.push(crate::schema::format_harness_preapproved(
-                        harness.as_deref(),
-                        action_kind,
-                        title,
-                    ));
-                }
-                _ => {}
-            }
-        }
-        let mut kept = Vec::new();
-        let mut total = 0usize;
-        for entry in recent_entries.into_iter().rev() {
-            if total + entry.len() > MAX_RESUMED_CONTEXT_BYTES && !kept.is_empty() {
-                break;
-            }
-            total += entry.len() + 2;
-            kept.push(entry);
-        }
-        kept.reverse();
-        if let Some(summary_entry) = compaction_section {
-            kept.insert(0, summary_entry);
-        }
-        if !kept.is_empty() {
-            sections.push(format!(
-                "[Resumed cockpit-code session context — prior conversation history]\n{}\n[End resumed context]",
-                kept.join("\n\n")
-            ));
-        }
-    }
-
-    sections.push(current_text);
-    sections.join("\n\n")
-}
 
 /// Normalize external stop reasons across ACP and Codex `app-server`.
 fn classify_root_stop_reason(raw: &str) -> (&'static str, CompletionStatus, bool) {
@@ -822,21 +550,12 @@ pub(crate) async fn run_root_harness_turn(
         sys_instructions.as_deref(),
     );
 
-    let turn_cancel = cancel.child_token();
     let turn_epoch = control.heartbeat_epoch();
     control
         .harness_turn_barriers
         .set("root", Some(Arc::clone(&turn_barrier)));
-    entry.set_active_turn_context(Some(turn_cancel.clone()), Some(turn_epoch));
     let handle = entry.handle();
 
-    // Keep `prompt_fut` pinned across the entire turn so cancellation never
-    // prematurely drops the transport future while keeping `"root"` alive,
-    // and drive confirmed live mid-turn steering (where supported), non-suspending
-    // `Interrupt`, and joined `cancel_turn` futures concurrently inside `select!`.
-    let prompt_fut = handle.prompt(&prompt_text, &turn_cancel);
-    tokio::pin!(prompt_fut);
-    let mut cancel_forwarded = false;
     let mut interrupted_for_replacement = false;
     let mut flags = SteerTurnFlags {
         must_retire: false,
@@ -861,245 +580,282 @@ pub(crate) async fn run_root_harness_turn(
         });
         control.queue_changed();
     }
-    let mut pending_cancel: Option<CancelFut> = None;
-    let mut in_flight_steer: Option<InFlightSteer> = None;
 
+    // Keep `prompt_fut` pinned across every attempt (initial turn + bounded
+    // denial-recovery follow-ups) so root `Interrupt`, live mid-turn steering,
+    // and joined `cancel_turn` futures work identically during recovery too.
+    let mut recovery = super::control::DenialRecoveryState::new(prompt_text);
     let turn_res = loop {
-        let changed = control.changed.notified();
-        tokio::pin!(changed);
-        changed.as_mut().enable();
+        let turn_cancel = cancel.child_token();
+        entry.set_active_turn_context(Some(turn_cancel.clone()), Some(turn_epoch));
+        let step_prompt = recovery.prompt().to_owned();
+        let prompt_fut = handle.prompt(&step_prompt, &turn_cancel);
+        tokio::pin!(prompt_fut);
+        let mut cancel_forwarded = false;
+        let mut pending_cancel: Option<CancelFut> = None;
+        let mut in_flight_steer: Option<InFlightSteer> = None;
 
-        if !cancel_forwarded
-            && !interrupted_for_replacement
-            && flags.indeterminate_error.is_none()
-            && control.queue.lock().unwrap().has_root_interrupt()
-        {
-            interrupted_for_replacement = true;
-            arm_cancel(&turn_cancel, &handle, &mut pending_cancel);
-        }
+        let step_res = loop {
+            let changed = control.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
 
-        let mut waiting_for_turn_ready = false;
-        if in_flight_steer.is_none()
-            && !cancel_forwarded
-            && !interrupted_for_replacement
-            && flags.indeterminate_error.is_none()
-            && !flags.live_steer_disabled
-            && !entry.is_draining()
-            && control.queue.lock().unwrap().has_root_text_steer()
-        {
-            match handle.live_steer_readiness() {
-                LiveSteerReadiness::Unsupported => {
-                    flags.live_steer_disabled = true;
-                    entry.latch_live_steer_disabled();
-                    if control
-                        .queue
-                        .lock()
-                        .unwrap()
-                        .demote_root_steers_to_next_turn()
-                    {
-                        control.emit(EngineEvent::AgentMessage {
-                            from: "harness".into(),
-                            to: "root".into(),
-                            text: format!("queued: {harness_name} cannot take input mid-turn"),
-                            breadcrumb: control.breadcrumb("root"),
-                        });
-                        control.queue_changed();
-                    }
-                }
-                LiveSteerReadiness::Unavailable => {}
-                LiveSteerReadiness::TurnStarting => {
-                    waiting_for_turn_ready = true;
-                }
-                LiveSteerReadiness::Ready => {
-                    let claim = control.queue.lock().unwrap().claim_next_root_live_steer();
-                    if let RootSteerClaim::Claimed {
-                        queue_id,
-                        steer_id,
-                        message,
-                        words_already_committed,
-                        pending_delivery_steer_id,
-                    } = claim
-                    {
-                        let already_dispatched = control
-                            .journal
+            if !cancel_forwarded
+                && !interrupted_for_replacement
+                && flags.indeterminate_error.is_none()
+                && control.queue.lock().unwrap().has_root_interrupt()
+            {
+                interrupted_for_replacement = true;
+                arm_cancel(&turn_cancel, &handle, &mut pending_cancel);
+            }
+
+            let mut waiting_for_turn_ready = false;
+            if in_flight_steer.is_none()
+                && !cancel_forwarded
+                && !interrupted_for_replacement
+                && flags.indeterminate_error.is_none()
+                && !flags.live_steer_disabled
+                && !entry.is_draining()
+                && control.queue.lock().unwrap().has_root_text_steer()
+            {
+                match handle.live_steer_readiness() {
+                    LiveSteerReadiness::Unsupported => {
+                        flags.live_steer_disabled = true;
+                        entry.latch_live_steer_disabled();
+                        if control
+                            .queue
                             .lock()
                             .unwrap()
-                            .has_dispatched_steer(&steer_id);
-                        if already_dispatched {
-                            control
-                                .queue
+                            .demote_root_steers_to_next_turn()
+                        {
+                            control.emit(EngineEvent::AgentMessage {
+                                from: "harness".into(),
+                                to: "root".into(),
+                                text: format!("queued: {harness_name} cannot take input mid-turn"),
+                                breadcrumb: control.breadcrumb("root"),
+                            });
+                            control.queue_changed();
+                        }
+                    }
+                    LiveSteerReadiness::Unavailable => {}
+                    LiveSteerReadiness::TurnStarting => {
+                        waiting_for_turn_ready = true;
+                    }
+                    LiveSteerReadiness::Ready => {
+                        let claim = control.queue.lock().unwrap().claim_next_root_live_steer();
+                        if let RootSteerClaim::Claimed {
+                            queue_id,
+                            steer_id,
+                            message,
+                            words_already_committed,
+                            pending_delivery_steer_id,
+                        } = claim
+                        {
+                            let already_dispatched = control
+                                .journal
                                 .lock()
                                 .unwrap()
-                                .complete_root_live_steer(queue_id, &steer_id);
-                            control.queue_changed();
-                        } else {
-                            // Step 1: Durably record `RootSteer::Dispatched` + `UserWords`
-                            // and bump `approval_stamp()` BEFORE writing any wire bytes.
-                            // Permission callbacks for root and every child immediately see
-                            // these words without ever blocking on the steer RPC.
-                            // If this entry supersedes a prior durable `Refused`/`ResolvedResend`
-                            // record, retire that prior ID atomically in the same write.
-                            let commit_res = if let Some(prev_sid) = pending_delivery_steer_id {
+                                .has_dispatched_steer(&steer_id);
+                            if already_dispatched {
                                 control
-                                    .commit_with_transition_guarded(
-                                        "root",
-                                        HistoryEvent::RootSteer {
-                                            steer_id: steer_id.clone(),
-                                            status: RootSteerStatus::Dispatched,
-                                            text: message.text.clone(),
-                                            harness: harness_name.clone(),
-                                            reason: None,
-                                        },
-                                        None,
-                                        Some(RootSteerTransition {
-                                            steer_id: prev_sid,
-                                            status: RootSteerStatus::ResolvedDismiss,
-                                            reason: Some("superseded by live-steer retry".into()),
-                                        }),
-                                        None,
-                                    )
-                                    .map(|_| ())
+                                    .queue
+                                    .lock()
+                                    .unwrap()
+                                    .complete_root_live_steer(queue_id, &steer_id);
+                                control.queue_changed();
                             } else {
-                                let words = if words_already_committed {
-                                    None
-                                } else {
-                                    Some(
-                                        crate::user_words::typed(&message.text).unwrap_or_default(),
-                                    )
-                                };
-                                control
-                                    .commit_typed(
-                                        "root",
-                                        HistoryEvent::RootSteer {
-                                            steer_id: steer_id.clone(),
-                                            status: RootSteerStatus::Dispatched,
-                                            text: message.text.clone(),
-                                            harness: harness_name.clone(),
-                                            reason: None,
-                                        },
-                                        words,
-                                    )
-                                    .map(|_| ())
-                            };
-                            match commit_res {
-                                Err(err) => {
-                                    // Journal commit failed -> zero wire bytes written!
-                                    control.queue.lock().unwrap().release_root_live_steer(
-                                        queue_id, &steer_id, false, false, None,
-                                    );
-                                    flags.live_steer_disabled = true;
-                                    control.emit_for("root", EngineEvent::Error { error: err });
-                                    control.queue_changed();
-                                }
-                                Ok(_) => {
-                                    if !words_already_committed {
-                                        control.user_spoke();
-                                    }
-                                    *in_flight_meta.lock().unwrap_or_else(|e| e.into_inner()) =
-                                        Some(ActiveSteerMeta {
-                                            queue_id,
-                                            steer_id: steer_id.clone(),
-                                            text: message.text.clone(),
-                                            harness: harness_name.clone(),
-                                        });
-                                    let h = Arc::clone(&handle);
-                                    let text = message.text.clone();
-                                    let sid = steer_id.clone();
-                                    let fut: SteerFut = Box::pin(async move {
-                                        match tokio::time::timeout(
-                                            ROOT_LIVE_STEER_TIMEOUT,
-                                            h.steer_live(&text, &sid),
-                                        )
-                                        .await
-                                        {
-                                            Ok(outcome) => outcome,
-                                            Err(_) => LiveSteerOutcome::Indeterminate {
-                                                reason: format!(
-                                                    "mid-turn steer timed out after {}s",
-                                                    ROOT_LIVE_STEER_TIMEOUT.as_secs()
-                                                ),
+                                // Step 1: Durably record `RootSteer::Dispatched` + `UserWords`
+                                // and bump `approval_stamp()` BEFORE writing any wire bytes.
+                                // Permission callbacks for root and every child immediately see
+                                // these words without ever blocking on the steer RPC.
+                                // If this entry supersedes a prior durable `Refused`/`ResolvedResend`
+                                // record, retire that prior ID atomically in the same write.
+                                let commit_res = if let Some(prev_sid) = pending_delivery_steer_id {
+                                    control
+                                        .commit_with_transition_guarded(
+                                            "root",
+                                            HistoryEvent::RootSteer {
+                                                steer_id: steer_id.clone(),
+                                                status: RootSteerStatus::Dispatched,
+                                                text: message.text.clone(),
+                                                harness: harness_name.clone(),
+                                                reason: None,
                                             },
+                                            None,
+                                            Some(RootSteerTransition {
+                                                steer_id: prev_sid,
+                                                status: RootSteerStatus::ResolvedDismiss,
+                                                reason: Some(
+                                                    "superseded by live-steer retry".into(),
+                                                ),
+                                            }),
+                                            None,
+                                        )
+                                        .map(|_| ())
+                                } else {
+                                    let words = if words_already_committed {
+                                        None
+                                    } else {
+                                        Some(
+                                            crate::user_words::typed(&message.text)
+                                                .unwrap_or_default(),
+                                        )
+                                    };
+                                    control
+                                        .commit_typed(
+                                            "root",
+                                            HistoryEvent::RootSteer {
+                                                steer_id: steer_id.clone(),
+                                                status: RootSteerStatus::Dispatched,
+                                                text: message.text.clone(),
+                                                harness: harness_name.clone(),
+                                                reason: None,
+                                            },
+                                            words,
+                                        )
+                                        .map(|_| ())
+                                };
+                                match commit_res {
+                                    Err(err) => {
+                                        // Journal commit failed -> zero wire bytes written!
+                                        control.queue.lock().unwrap().release_root_live_steer(
+                                            queue_id, &steer_id, false, false, None,
+                                        );
+                                        flags.live_steer_disabled = true;
+                                        control.emit_for("root", EngineEvent::Error { error: err });
+                                        control.queue_changed();
+                                    }
+                                    Ok(_) => {
+                                        if !words_already_committed {
+                                            control.user_spoke();
                                         }
-                                    });
-                                    in_flight_steer = Some(InFlightSteer {
-                                        queue_id,
-                                        steer_id,
-                                        message,
-                                        fut,
-                                    });
+                                        *in_flight_meta.lock().unwrap_or_else(|e| e.into_inner()) =
+                                            Some(ActiveSteerMeta {
+                                                queue_id,
+                                                steer_id: steer_id.clone(),
+                                                text: message.text.clone(),
+                                                harness: harness_name.clone(),
+                                            });
+                                        let h = Arc::clone(&handle);
+                                        let text = message.text.clone();
+                                        let sid = steer_id.clone();
+                                        let fut: SteerFut = Box::pin(async move {
+                                            match tokio::time::timeout(
+                                                ROOT_LIVE_STEER_TIMEOUT,
+                                                h.steer_live(&text, &sid),
+                                            )
+                                            .await
+                                            {
+                                                Ok(outcome) => outcome,
+                                                Err(_) => LiveSteerOutcome::Indeterminate {
+                                                    reason: format!(
+                                                        "mid-turn steer timed out after {}s",
+                                                        ROOT_LIVE_STEER_TIMEOUT.as_secs()
+                                                    ),
+                                                },
+                                            }
+                                        });
+                                        in_flight_steer = Some(InFlightSteer {
+                                            queue_id,
+                                            steer_id,
+                                            message,
+                                            fut,
+                                        });
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
+
+            let ready_fut = handle.wait_live_steer_ready();
+            tokio::pin!(ready_fut);
+
+            tokio::select! {
+                biased;
+                _ = async { pending_cancel.as_mut().unwrap().as_mut().await }, if pending_cancel.is_some() => {
+                    pending_cancel = None;
+                }
+                outcome = async { in_flight_steer.as_mut().unwrap().fut.as_mut().await }, if in_flight_steer.is_some() => {
+                    let active = in_flight_steer.take().unwrap();
+                    settle_live_steer(
+                        &control,
+                        &entry,
+                        &handle,
+                        &harness_name,
+                        active,
+                        outcome,
+                        &turn_cancel,
+                        &mut pending_cancel,
+                        &mut flags,
+                        &in_flight_meta,
+                    );
+                }
+                res = &mut prompt_fut => break res,
+                _ = cancel.cancelled(), if !cancel_forwarded => {
+                    cancel_forwarded = true;
+                    arm_cancel(&turn_cancel, &handle, &mut pending_cancel);
+                }
+                _ = &mut ready_fut, if waiting_for_turn_ready => {}
+                _ = &mut changed => {}
+            }
+        };
+
+        // Settle any in-flight live steer under `STEER_DRAIN_GRACE` BEFORE joining
+        // `pending_cancel`, committing `Assistant`, or reusing/shutting down the handle.
+        if let Some(mut active) = in_flight_steer.take() {
+            let outcome = match tokio::time::timeout(STEER_DRAIN_GRACE, &mut active.fut).await {
+                Ok(outcome) => outcome,
+                Err(_) => LiveSteerOutcome::Indeterminate {
+                    reason: "mid-turn steer acknowledgement did not arrive before turn exit".into(),
+                },
+            };
+            settle_live_steer(
+                &control,
+                &entry,
+                &handle,
+                &harness_name,
+                active,
+                outcome,
+                &turn_cancel,
+                &mut pending_cancel,
+                &mut flags,
+                &in_flight_meta,
+            );
         }
 
-        let ready_fut = handle.wait_live_steer_ready();
-        tokio::pin!(ready_fut);
+        // Join any in-flight `cancel_turn` RPC before releasing the handle so it can
+        // never fire late into a subsequent reused turn; retire on timeout.
+        if let Some(cancel_fut) = pending_cancel.take()
+            && tokio::time::timeout(CANCEL_JOIN_TIMEOUT, cancel_fut)
+                .await
+                .is_err()
+        {
+            flags.must_retire = true;
+        }
 
-        tokio::select! {
-            biased;
-            _ = async { pending_cancel.as_mut().unwrap().as_mut().await }, if pending_cancel.is_some() => {
-                pending_cancel = None;
+        match step_res {
+            Ok(mut outcome) => {
+                let allow_retry = !cancel.is_cancelled()
+                    && !interrupted_for_replacement
+                    && flags.indeterminate_error.is_none()
+                    && !flags.must_retire
+                    && !entry.is_draining()
+                    && !control.queue.lock().unwrap().has_root_interrupt();
+                if recovery.advance_or_finish(&mut outcome, allow_retry) {
+                    let mut retry_ng = std::mem::take(&mut outcome.not_gated);
+                    retry_ng.extend(handle.take_pending_not_gated());
+                    if !retry_ng.is_empty() {
+                        control.reconcile_external_not_gated("root", &entry, &retry_ng);
+                    }
+                    continue;
+                }
+                break Ok(outcome);
             }
-            outcome = async { in_flight_steer.as_mut().unwrap().fut.as_mut().await }, if in_flight_steer.is_some() => {
-                let active = in_flight_steer.take().unwrap();
-                settle_live_steer(
-                    &control,
-                    &entry,
-                    &handle,
-                    &harness_name,
-                    active,
-                    outcome,
-                    &turn_cancel,
-                    &mut pending_cancel,
-                    &mut flags,
-                    &in_flight_meta,
-                );
-            }
-            res = &mut prompt_fut => break res,
-            _ = cancel.cancelled(), if !cancel_forwarded => {
-                cancel_forwarded = true;
-                arm_cancel(&turn_cancel, &handle, &mut pending_cancel);
-            }
-            _ = &mut ready_fut, if waiting_for_turn_ready => {}
-            _ = &mut changed => {}
+            Err(err) => break Err(err),
         }
     };
-
-    // Settle any in-flight live steer under `STEER_DRAIN_GRACE` BEFORE joining
-    // `pending_cancel`, committing `Assistant`, or reusing/shutting down the handle.
-    if let Some(mut active) = in_flight_steer.take() {
-        let outcome = match tokio::time::timeout(STEER_DRAIN_GRACE, &mut active.fut).await {
-            Ok(outcome) => outcome,
-            Err(_) => LiveSteerOutcome::Indeterminate {
-                reason: "mid-turn steer acknowledgement did not arrive before turn exit".into(),
-            },
-        };
-        settle_live_steer(
-            &control,
-            &entry,
-            &handle,
-            &harness_name,
-            active,
-            outcome,
-            &turn_cancel,
-            &mut pending_cancel,
-            &mut flags,
-            &in_flight_meta,
-        );
-    }
-
-    // Join any in-flight `cancel_turn` RPC before releasing the handle so it can
-    // never fire late into a subsequent reused turn; retire on timeout.
-    if let Some(cancel_fut) = pending_cancel.take()
-        && tokio::time::timeout(CANCEL_JOIN_TIMEOUT, cancel_fut)
-            .await
-            .is_err()
-    {
-        flags.must_retire = true;
-    }
 
     if let Some(b) = guard.turn_barrier.take() {
         b.revoke();
@@ -1111,28 +867,8 @@ pub(crate) async fn run_root_harness_turn(
     if let Ok(ref res) = turn_res {
         all_not_gated.extend(res.not_gated.iter().cloned());
     }
-    let harness = Some(handle.harness_name().to_owned());
-    for (tool_call_id, title, action_kind) in all_not_gated {
-        if entry.mark_not_gated_recorded(&tool_call_id) {
-            let _ = control.commit(
-                "root",
-                HistoryEvent::HarnessNotGated {
-                    tool_call_id: tool_call_id.clone(),
-                    title: title.clone(),
-                    action_kind: action_kind.clone(),
-                    harness: harness.clone(),
-                },
-            );
-            control.emit_for(
-                "root",
-                EngineEvent::HarnessNotGated {
-                    tool_call_id,
-                    title,
-                    action_kind,
-                    harness: harness.clone(),
-                },
-            );
-        }
+    if !all_not_gated.is_empty() {
+        control.reconcile_external_not_gated("root", &entry, &all_not_gated);
     }
 
     let outcome = entry.deactivate_and_take_arrived();
@@ -1187,6 +923,11 @@ pub(crate) async fn run_root_harness_turn(
                     Err(EngineError::bad(format!(
                         "root external harness '{harness_name}' ended with status '{}'",
                         res.stop_reason
+                    )))
+                } else if !interrupted_for_replacement && recovery.exhausted_denial_abort() {
+                    Err(EngineError::bad(super::control::fallback_denial_report(
+                        &res.denials,
+                        &res.text,
                     )))
                 } else {
                     match control.commit(
@@ -1318,6 +1059,7 @@ mod tests {
                     stop_reason: "end_turn".into(),
                     text: format!("mock_done:{text}"),
                     not_gated: vec![],
+                    denials: vec![],
                 });
             }
             let res = tokio::select! {
@@ -1325,6 +1067,7 @@ mod tests {
                     stop_reason: "end_turn".into(),
                     text: "mock_done".into(),
                     not_gated: vec![],
+                    denials: vec![],
                 }),
                 _ = cancel.cancelled() => Err("cancelled".into()),
             };
@@ -1359,6 +1102,7 @@ mod tests {
                 stop_reason: "end_turn".into(),
                 text: "mock_int".into(),
                 not_gated: vec![],
+                denials: vec![],
             })
         }
         async fn shutdown(&self) {

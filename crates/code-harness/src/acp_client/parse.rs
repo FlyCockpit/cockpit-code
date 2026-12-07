@@ -526,16 +526,18 @@ pub fn parse_permission_request(
                         .or_else(|| opt.get("option_id"))
                         .and_then(Value::as_str)?
                         .to_owned();
-                    let opt_kind = opt
-                        .get("kind")
-                        .and_then(Value::as_str)
-                        .unwrap_or("allow_once")
-                        .to_owned();
                     let name = opt
                         .get("name")
                         .and_then(Value::as_str)
                         .unwrap_or(&option_id)
                         .to_owned();
+                    let opt_kind = opt
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| infer_permission_option_kind(&option_id, &name));
                     Some(AcpPermissionOption::new(option_id, opt_kind, name))
                 })
                 .collect()
@@ -547,6 +549,103 @@ pub fn parse_permission_request(
         .with_paths(paths)
         .with_raw_input(raw_input);
     Some(ParsedPermissionRequest { request, options })
+}
+
+/// Infer an ACP permission option kind when the harness omits `options[].kind`.
+///
+/// Requires positive, unambiguous semantics and fails closed to `"unknown"` on
+/// any ambiguous or unscoped approval label (for example `"Allow"`,
+/// `"Allow for future requests"`, `"Allow this tool"`, `"Allow and do not ask again"`,
+/// or `"Do not allow"`) so one-shot approval or rejection can never escalate to a
+/// persistent grant. One-shot multi-word cues are matched strictly as adjacent
+/// tokens within a single source (`option_id` or `name`), never across them.
+pub(crate) fn infer_permission_option_kind(option_id: &str, name: &str) -> String {
+    let tokenize = |src: &str| -> Vec<String> {
+        let normalized = src.replace(['\'', '\u{2019}'], "");
+        normalized
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect()
+    };
+    let id_tokens = tokenize(option_id);
+    let name_tokens = tokenize(name);
+    let has_any = |needles: &[&str]| {
+        id_tokens
+            .iter()
+            .chain(name_tokens.iter())
+            .any(|t| needles.contains(&t.as_str()))
+    };
+    let has_one_shot_in = |toks: &[String]| {
+        toks.iter().any(|t| t == "once")
+            || toks.windows(2).any(|w| {
+                matches!(
+                    (w[0].as_str(), w[1].as_str()),
+                    ("this", "time") | ("one", "time") | ("single", "time") | ("single", "use")
+                )
+            })
+    };
+    let has_permanent = has_any(&[
+        "always",
+        "forever",
+        "permanent",
+        "permanently",
+        "session",
+        "future",
+        "never",
+        "all",
+        "again",
+        "remember",
+        "persist",
+        "persistent",
+        "conversation",
+        "project",
+        "workspace",
+        "directory",
+        "folder",
+        "repo",
+        "repository",
+        "global",
+        "trust",
+        "auto",
+        "every",
+    ]);
+    let has_one_shot = has_one_shot_in(&id_tokens) || has_one_shot_in(&name_tokens);
+    let has_reject = has_any(&[
+        "reject", "rejected", "deny", "denied", "decline", "declined", "disallow", "refuse",
+        "block", "forbid", "no", "not", "dont", "never",
+    ]);
+    let has_allow = has_any(&["allow", "accept", "approve", "permit", "grant", "yes"]);
+    if has_allow && has_reject {
+        return "unknown".into();
+    }
+    if has_reject {
+        if has_permanent {
+            return "reject_always".into();
+        }
+        let bare_reject = id_tokens.iter().chain(name_tokens.iter()).all(|t| {
+            matches!(
+                t.as_str(),
+                "reject" | "deny" | "decline" | "disallow" | "refuse" | "no"
+            )
+        });
+        return if has_one_shot || bare_reject {
+            "reject_once".into()
+        } else {
+            "unknown".into()
+        };
+    }
+    if has_allow {
+        if has_permanent {
+            return "allow_always".into();
+        }
+        return if has_one_shot {
+            "allow_once".into()
+        } else {
+            "unknown".into()
+        };
+    }
+    "unknown".into()
 }
 
 fn shell_quote_arg(arg: &str) -> String {
@@ -1548,6 +1647,61 @@ mod tests {
         assert_eq!(
             extract_exec_cwd_from_input(&json!({ "cwd": "a", "workdir": "b" })),
             None
+        );
+    }
+
+    #[test]
+    fn omitted_permission_option_kind_fails_closed_and_infers_safely() {
+        let params = json!({
+            "toolCall": {
+                "toolCallId": "tc-omitted-kind",
+                "title": "Run ls",
+                "kind": "execute",
+                "rawInput": { "command": "ls" }
+            },
+            "options": [
+                { "optionId": "opt-1", "name": "Opaque choice" },
+                { "optionId": "opt-2", "name": "Allow and do not ask again" },
+                { "optionId": "opt-3", "name": "Allow and don't ask again" },
+                { "optionId": "opt-4", "name": "Do not allow" },
+                { "optionId": "opt-5", "name": "Allow once forever" },
+                { "optionId": "opt-6", "name": "Allow for future requests" },
+                { "optionId": "opt-7", "name": "Allow this tool" },
+                { "optionId": "command", "name": "Allow this tool" },
+                { "optionId": "opt-8", "name": "Allow" },
+                { "optionId": "opt-9", "name": "Allow this time" },
+                { "optionId": "opt-10", "name": "Allow this command" },
+                { "optionId": "deny_once", "name": "Deny once" },
+                { "optionId": "deny_forever", "name": "Reject forever" },
+                { "optionId": "allow_session", "name": "Allow for session" },
+                { "optionId": "allow_once", "name": "Allow once" }
+            ]
+        });
+        let parsed = parse_permission_request("copilot", &params).unwrap();
+        let kinds: Vec<(&str, &str)> = parsed
+            .options()
+            .iter()
+            .map(|o| (o.option_id(), o.kind()))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ("opt-1", "unknown"),
+                ("opt-2", "unknown"),
+                ("opt-3", "unknown"),
+                ("opt-4", "unknown"),
+                ("opt-5", "allow_always"),
+                ("opt-6", "allow_always"),
+                ("opt-7", "unknown"),
+                ("command", "unknown"),
+                ("opt-8", "unknown"),
+                ("opt-9", "allow_once"),
+                ("opt-10", "unknown"),
+                ("deny_once", "reject_once"),
+                ("deny_forever", "reject_always"),
+                ("allow_session", "allow_always"),
+                ("allow_once", "allow_once"),
+            ]
         );
     }
 }

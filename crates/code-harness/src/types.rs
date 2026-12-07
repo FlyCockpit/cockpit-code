@@ -317,6 +317,31 @@ pub struct HarnessUsage {
     pub cost_usd: Option<f64>,
 }
 
+/// One permission denial recorded during an external harness turn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessDenial {
+    pub tool_call_id: String,
+    pub title: String,
+    pub kind: String,
+    pub reason: String,
+}
+
+/// Permission decision emitted on early harness-layer bypasses (such as relay
+/// token sanitization or oversized command rejection) that do not reach the
+/// engine's `authorize_action` callback.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessPermissionDecision {
+    pub tool_call_id: String,
+    pub title: String,
+    pub kind: String,
+    pub decision: String,
+    pub reason: Option<String>,
+    pub command: Option<String>,
+    pub paths: Vec<String>,
+}
+
 /// Structured streaming events emitted by a running external harness session.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -325,6 +350,7 @@ pub enum HarnessEvent {
     ThinkingDelta { text: String },
     ToolCall(HarnessToolCall),
     NotGated(NotGatedAction),
+    PermissionDecision(HarnessPermissionDecision),
     ModeChanged { mode: String },
     Usage(HarnessUsage),
     Notice { message: String },
@@ -373,6 +399,7 @@ pub struct TurnOutcome {
     stop_reason: String,
     text: String,
     not_gated: Vec<NotGatedAction>,
+    denials: Vec<HarnessDenial>,
 }
 
 impl TurnOutcome {
@@ -381,7 +408,13 @@ impl TurnOutcome {
             stop_reason,
             text,
             not_gated,
+            denials: Vec::new(),
         }
+    }
+
+    pub fn with_denials(mut self, denials: Vec<HarnessDenial>) -> Self {
+        self.denials = denials;
+        self
     }
 
     pub fn stop_reason(&self) -> &str {
@@ -394,6 +427,10 @@ impl TurnOutcome {
 
     pub fn not_gated(&self) -> &[NotGatedAction] {
         &self.not_gated
+    }
+
+    pub fn denials(&self) -> &[HarnessDenial] {
+        &self.denials
     }
 }
 

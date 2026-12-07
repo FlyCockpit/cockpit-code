@@ -3,8 +3,293 @@
 use super::*;
 use crate::harness_api::{ExternalHarnessEntry, QueuedHarnessMessage};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio_util::sync::CancellationToken;
+
+/// Maximum UTF-8 bytes included in a resumed-context preamble when spawning a
+/// fresh root external harness process onto a session with prior history.
+const MAX_RESUMED_CONTEXT_BYTES: usize = 24 * 1024;
+
+/// Maximum UTF-8 bytes kept from a single historical turn in the resumed preamble.
+const MAX_RESUMED_ENTRY_BYTES: usize = 3072;
+
+/// Maximum UTF-8 bytes inlined from a single text attachment for an external harness.
+const MAX_ATTACHMENT_INLINE_BYTES: usize = 8 * 1024;
+
+fn clip_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
+fn resolve_attachment_path(att_path: &str, assets_dir: &Path) -> Option<PathBuf> {
+    let raw = Path::new(att_path);
+    if raw.is_absolute() {
+        return None;
+    }
+    let mut comps = raw.components();
+    let only = comps.next()?;
+    if comps.next().is_some() {
+        return None;
+    }
+    match only {
+        std::path::Component::Normal(file) => Some(assets_dir.join(file)),
+        _ => None,
+    }
+}
+
+fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() > max_bytes as u64 {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes as u64 + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn format_attachment_for_harness(att: &Attachment, assets_dir: &Path) -> String {
+    if let Some(placeholder) = &att.placeholder {
+        return format!(
+            "[Attached file '{}' ({}): {}]",
+            att.name, att.mime_type, placeholder
+        );
+    }
+    let resolved = resolve_attachment_path(&att.path, assets_dir);
+    let shown_path = resolved
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| att.path.clone());
+    let header = format!(
+        "[Attached file '{}' ({}) stored at {}]",
+        att.name, att.mime_type, shown_path
+    );
+    let is_text = att.mime_type.starts_with("text/")
+        || matches!(
+            att.mime_type.as_str(),
+            "application/json"
+                | "application/xml"
+                | "application/javascript"
+                | "application/x-yaml"
+                | "application/toml"
+        );
+    if is_text
+        && let Some(ref resolved_path) = resolved
+        && let Some(content) = read_bounded_utf8(resolved_path, MAX_ATTACHMENT_INLINE_BYTES)
+    {
+        return format!("{header}\n```\n{content}\n```");
+    }
+    header
+}
+
+/// Capture Cockpit's configured system instructions (`SessionOptions.system_prompt`
+/// and/or `config_dir/system.md`) so freshly spawned external root harnesses honor
+/// session-level system instructions.
+pub(super) fn capture_root_system_instructions(state: &State) -> Option<String> {
+    let client_prompt = state
+        .control
+        .journal
+        .lock()
+        .unwrap()
+        .settings
+        .system_prompt
+        .clone();
+    let system_md_path = state.store.directories().config.join("system.md");
+    let system_md = std::fs::read_to_string(&system_md_path)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let mut parts = Vec::new();
+    match client_prompt {
+        Some(cp) => match cp.mode() {
+            crate::context::ClientPromptMode::Override => {
+                parts.push(cp.text().to_owned());
+            }
+            crate::context::ClientPromptMode::Append => {
+                if let Some(md) = system_md {
+                    parts.push(md);
+                }
+                parts.push(cp.text().to_owned());
+            }
+        },
+        None => {
+            if let Some(md) = system_md {
+                parts.push(md);
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n\n"))
+    }
+}
+
+/// Build the current root turn's prompt from journal events added after the
+/// last non-notice `HistoryEvent::Assistant` or `HistoryEvent::Compaction`,
+/// plus an optional system-instructions preamble and compact resumed-context
+/// preamble when spawning a fresh root harness process.
+pub(super) fn build_root_turn_prompt(
+    history: &[HistoryEvent],
+    assets_dir: &Path,
+    include_resumed_context: bool,
+    system_instructions: Option<&str>,
+) -> String {
+    let split_idx = history.iter().rposition(|e| match e {
+        HistoryEvent::Compaction { .. } => true,
+        HistoryEvent::Assistant { native_reason, .. } => native_reason != "notice",
+        _ => false,
+    });
+    let split = split_idx.map_or(0, |i| i + 1);
+    let prior = &history[..split];
+    let current = &history[split..];
+
+    let mut current_parts = Vec::new();
+    for ev in current {
+        match ev {
+            HistoryEvent::User { text, attachments } => {
+                let mut line = text.clone();
+                for att in attachments {
+                    let formatted = format_attachment_for_harness(att, assets_dir);
+                    if !line.is_empty() {
+                        line.push('\n');
+                    }
+                    line.push_str(&formatted);
+                }
+                if !line.trim().is_empty() {
+                    current_parts.push(line);
+                }
+            }
+            HistoryEvent::LocalCommand {
+                command, exit_code, ..
+            } => {
+                let status = exit_code
+                    .map(|c| format!("exited {c}"))
+                    .unwrap_or_else(|| "terminated".into());
+                current_parts.push(format!("[Local command `{command}` {status}]"));
+            }
+            HistoryEvent::SystemReminder { text } if !text.trim().is_empty() => {
+                current_parts.push(text.clone());
+            }
+            _ => {}
+        }
+    }
+    let current_text = if current_parts.is_empty() {
+        "Continue.".into()
+    } else {
+        current_parts.join("\n\n")
+    };
+
+    let mut sections = Vec::new();
+    if include_resumed_context
+        && let Some(sys) = system_instructions.filter(|s| !s.trim().is_empty())
+    {
+        sections.push(format!(
+            "[Cockpit system instructions]\n{sys}\n[End system instructions]"
+        ));
+    }
+
+    if include_resumed_context && !prior.is_empty() {
+        let compaction_idx = prior
+            .iter()
+            .rposition(|e| matches!(e, HistoryEvent::Compaction { .. }));
+        let mut compaction_section: Option<String> = None;
+        let recent_start = match compaction_idx {
+            Some(idx) => {
+                if let HistoryEvent::Compaction { summary } = &prior[idx] {
+                    compaction_section = Some(format!("Compacted session summary:\n{summary}"));
+                }
+                idx + 1
+            }
+            None => 0,
+        };
+        let mut recent_entries = Vec::new();
+        for ev in &prior[recent_start..] {
+            match ev {
+                HistoryEvent::User { text, .. } if !text.trim().is_empty() => {
+                    recent_entries.push(format!(
+                        "User: {}",
+                        clip_utf8(text, MAX_RESUMED_ENTRY_BYTES)
+                    ));
+                }
+                HistoryEvent::Assistant {
+                    text,
+                    native_reason,
+                    ..
+                } if native_reason != "notice" && !text.trim().is_empty() => {
+                    recent_entries.push(format!(
+                        "Assistant: {}",
+                        clip_utf8(text, MAX_RESUMED_ENTRY_BYTES)
+                    ));
+                }
+                HistoryEvent::HarnessNotGated {
+                    title,
+                    action_kind,
+                    harness,
+                    ..
+                } => {
+                    recent_entries.push(crate::schema::format_harness_preapproved(
+                        harness.as_deref(),
+                        action_kind,
+                        title,
+                    ));
+                }
+                HistoryEvent::HarnessPermission {
+                    harness,
+                    action_kind,
+                    title,
+                    decision,
+                    reason,
+                    ..
+                } if decision == "reject" => {
+                    recent_entries.push(crate::schema::format_harness_permission(
+                        harness.as_deref(),
+                        action_kind,
+                        title,
+                        decision,
+                        reason.as_deref(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let mut kept = Vec::new();
+        let mut total = 0usize;
+        for entry in recent_entries.into_iter().rev() {
+            if total + entry.len() > MAX_RESUMED_CONTEXT_BYTES && !kept.is_empty() {
+                break;
+            }
+            total += entry.len() + 2;
+            kept.push(entry);
+        }
+        kept.reverse();
+        if let Some(summary_entry) = compaction_section {
+            kept.insert(0, summary_entry);
+        }
+        if !kept.is_empty() {
+            sections.push(format!(
+                "[Resumed cockpit-code session context — prior conversation history]\n{}\n[End resumed context]",
+                kept.join("\n\n")
+            ));
+        }
+    }
+
+    sections.push(current_text);
+    sections.join("\n\n")
+}
 
 pub(super) struct ExternalReservationGuard {
     pub(super) control: Arc<Control>,

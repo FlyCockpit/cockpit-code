@@ -877,13 +877,14 @@ impl CodexSession {
             .finish_turn();
         final_outputs.emit(&self.events_tx);
         let not_gated = self.take_pending_not_gated();
+        let denials = self.bridge.take_turn_denials();
         let status = redact_token(&status, self.secret.as_ref());
         self.events_tx.emit(HarnessEvent::TurnCompleted {
             stop_reason: status.clone(),
         });
         turn_cancel.cancel();
         active_guard.completed = true;
-        Ok(TurnOutcome::new(status, text_out, not_gated))
+        Ok(TurnOutcome::new(status, text_out, not_gated).with_denials(denials))
     }
 
     fn fail_closed_buffer_overflow(&self) {
@@ -1267,6 +1268,7 @@ async fn dispatch_codex_inbound(ctx: &CodexReaderCtx, frame: Value, callbacks: &
         };
         let out = Arc::clone(&ctx.out);
         let bridge = Arc::clone(&ctx.bridge);
+        let events_tx = ctx.events_tx.clone();
         let turn_mgr = Arc::clone(&ctx.turn_mgr);
         let turn_id_ready = Arc::clone(&ctx.turn_id_ready);
         let session_cancel = ctx.session_cancel.clone();
@@ -1321,6 +1323,7 @@ async fn dispatch_codex_inbound(ctx: &CodexReaderCtx, frame: Value, callbacks: &
                 &method_owned,
                 &params,
                 &bridge,
+                &events_tx,
                 secret.as_ref(),
                 &combined,
             )

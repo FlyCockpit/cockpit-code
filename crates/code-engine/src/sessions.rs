@@ -2889,6 +2889,36 @@ impl Journal {
                 );
                 self.last_tools.insert(agent.into(), name.clone());
             }
+            HistoryEvent::HarnessToolCall {
+                title,
+                action_kind,
+                status,
+                is_error,
+                ..
+            } => {
+                let tool = format!("harness.{action_kind}");
+                let state = if *is_error {
+                    "failed"
+                } else if matches!(status.as_str(), "pending" | "in_progress") {
+                    "started"
+                } else {
+                    status.as_str()
+                };
+                let short_title: String = title.chars().take(60).collect();
+                self.last_actions
+                    .insert(agent.into(), format!("{tool} {state}: {short_title}"));
+                self.last_tools.insert(agent.into(), tool);
+            }
+            HistoryEvent::HarnessPermission {
+                action_kind,
+                title,
+                decision,
+                ..
+            } if decision == "reject" => {
+                let short_title: String = title.chars().take(60).collect();
+                self.last_actions
+                    .insert(agent.into(), format!("denied {action_kind}: {short_title}"));
+            }
             HistoryEvent::RootMailSuspended => {
                 self.root_mail_suspended = true;
             }

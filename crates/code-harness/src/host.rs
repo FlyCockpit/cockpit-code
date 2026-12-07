@@ -25,8 +25,8 @@ use async_trait::async_trait;
 use code_config::{HarnessKind, HarnessOverride, PermissionMode, ResolvedHarnessConfig};
 use code_engine::harness_api::{
     AdapterDownloadPrompt, ExternalActionKind, ExternalActionRequest, ExternalGateDecision,
-    ExternalHarnessCallbacks, ExternalHarnessCapability, ExternalHarnessEvent,
-    ExternalHarnessHandle, ExternalHarnessHost, ExternalHarnessLaunchParams,
+    ExternalHarnessCallbacks, ExternalHarnessCapability, ExternalHarnessDenial,
+    ExternalHarnessEvent, ExternalHarnessHandle, ExternalHarnessHost, ExternalHarnessLaunchParams,
     ExternalHarnessModelInfo, ExternalHarnessSteerResult, ExternalHarnessTurnResult,
     ExternalRegistryPreview,
 };
@@ -703,6 +703,16 @@ impl ExternalHarnessHandle for ConcurrentHarnessHandle {
                     )
                 })
                 .collect(),
+            denials: outcome
+                .denials()
+                .iter()
+                .map(|d| ExternalHarnessDenial {
+                    tool_call_id: d.tool_call_id.clone(),
+                    title: d.title.clone(),
+                    kind: d.kind.clone(),
+                    reason: d.reason.clone(),
+                })
+                .collect(),
         })
     }
 
@@ -818,6 +828,16 @@ impl ExternalHarnessHandle for ConcurrentHarnessHandle {
                         ng.title().to_owned(),
                         ng.kind().to_owned(),
                     )
+                })
+                .collect(),
+            denials: outcome
+                .denials()
+                .iter()
+                .map(|d| ExternalHarnessDenial {
+                    tool_call_id: d.tool_call_id.clone(),
+                    title: d.title.clone(),
+                    kind: d.kind.clone(),
+                    reason: d.reason.clone(),
                 })
                 .collect(),
         })
@@ -1325,6 +1345,15 @@ fn map_event(ev: HarnessEvent) -> ExternalHarnessEvent {
             tool_call_id: ng.tool_call_id().to_owned(),
             title: ng.title().to_owned(),
             kind: ng.kind().to_owned(),
+        },
+        HarnessEvent::PermissionDecision(p) => ExternalHarnessEvent::PermissionDecision {
+            tool_call_id: p.tool_call_id,
+            title: p.title,
+            kind: p.kind,
+            decision: p.decision,
+            reason: p.reason,
+            command: p.command,
+            paths: p.paths,
         },
         HarnessEvent::ModeChanged { mode } => ExternalHarnessEvent::Notice {
             message: format!("harness mode changed to {mode}"),

@@ -176,147 +176,48 @@ impl ClientFsHandler {
         limit: Option<usize>,
         cancel: &CancellationToken,
     ) -> Result<String> {
-        if cancel.is_cancelled() {
-            return Err(HarnessError::Cancelled);
-        }
-        if !self.allow_read {
-            if self.toolless {
-                let _ = self
-                    .gate
-                    .authorize_fs(FsOperation::Read, Path::new(raw_path), None, None, cancel)
-                    .await;
-            }
-            return Err(HarnessError::PermissionDenied(
-                "fs/read_text_file is disabled for this harness".into(),
-            ));
-        }
-        if let Some(secret_str) = self
-            .secret
-            .as_ref()
-            .map(|t| t.expose())
-            .filter(|s| !s.is_empty())
-            && raw_path.contains(secret_str)
-        {
-            return Err(HarnessError::PermissionDenied(
-                "refused client fs request containing relay bearer token".into(),
-            ));
-        }
-        let root_for_resolve = self.session_root.clone();
-        let raw_owned = raw_path.to_owned();
-        let (resolved, rel) = tokio::task::spawn_blocking(move || {
-            let resolved = resolve_contained_sync(&root_for_resolve, &raw_owned)?;
-            let rel = relative_components(&root_for_resolve, &resolved)?;
-            Ok::<_, HarnessError>((resolved, rel))
-        })
-        .await
-        .map_err(|_| HarnessError::Cancelled)??;
-
-        if cancel.is_cancelled() {
-            return Err(HarnessError::Cancelled);
-        }
-        self.gate
-            .authorize_fs(FsOperation::Read, &resolved, None, None, cancel)
-            .await?;
-        if cancel.is_cancelled() {
-            return Err(HarnessError::Cancelled);
-        }
-
-        #[cfg(unix)]
-        let root_fd = self.root_fd.clone().ok_or_else(|| {
-            HarnessError::PathViolation("session root directory descriptor unavailable".into())
-        })?;
-        #[cfg(not(unix))]
-        let root = self.session_root.clone();
-        let cancel_bg = cancel.clone();
-
-        tokio::task::spawn_blocking(move || {
-            if cancel_bg.is_cancelled() {
-                return Err(HarnessError::Cancelled);
-            }
-            #[cfg(unix)]
-            let file = open_readonly_from_root_fd(root_fd.0, &rel)?;
-            #[cfg(not(unix))]
-            let file = open_readonly_anchored_non_unix(&root, &rel)?;
-
-            let meta = file.metadata()?;
-            if !meta.is_file() {
-                return Err(HarnessError::PathViolation(
-                    "requested path is not a regular file".into(),
-                ));
-            }
-            if meta.len() > MAX_CLIENT_FS_BYTES as u64 {
-                return Err(HarnessError::PathViolation(format!(
-                    "file exceeds {MAX_CLIENT_FS_BYTES} byte client fs cap"
-                )));
-            }
-            let mut buf = Vec::new();
-            file.take(MAX_CLIENT_FS_BYTES as u64 + 1)
-                .read_to_end(&mut buf)?;
-            if buf.len() > MAX_CLIENT_FS_BYTES {
-                return Err(HarnessError::PathViolation(format!(
-                    "file exceeded {MAX_CLIENT_FS_BYTES} byte client fs cap while reading"
-                )));
-            }
-            let content = String::from_utf8(buf).map_err(|_| {
-                HarnessError::PathViolation("requested file is not valid UTF-8".into())
-            })?;
-            Ok(slice_lines(&content, line, limit))
-        })
-        .await
-        .map_err(|_| HarnessError::Cancelled)?
+        self.read_text_file_with_audit(raw_path, line, limit, cancel)
+            .await
+            .0
     }
 
-    /// Handle ACP `fs/write_text_file`. Refused immediately if `allow_write == false` (e.g. `agy`).
-    pub async fn write_text_file(
+    /// Variant of [`Self::read_text_file`] that also reports whether the request
+    /// reached `FsGate::authorize_fs` (so callers can audit pre-gate refusals
+    /// without duplicating engine-recorded permission history).
+    pub(crate) async fn read_text_file_with_audit(
         &self,
         raw_path: &str,
-        content: &str,
+        line: Option<usize>,
+        limit: Option<usize>,
         cancel: &CancellationToken,
-    ) -> Result<()> {
-        if !self.allow_write {
-            if self.toolless {
-                let _ = self
-                    .gate
-                    .authorize_fs(
-                        FsOperation::Write,
-                        Path::new(raw_path),
-                        None,
-                        Some(content),
-                        cancel,
-                    )
-                    .await;
-            }
-            return Err(HarnessError::PermissionDenied(
-                "fs/write_text_file is disabled for this harness".into(),
-            ));
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (raw_path, content, cancel);
-            return Err(HarnessError::PermissionDenied(
-                "fs/write_text_file requires Unix descriptor-anchored staging".into(),
-            ));
-        }
-        #[cfg(unix)]
-        {
+    ) -> (Result<String>, bool) {
+        let mut reached_gate = false;
+        let res = async {
             if cancel.is_cancelled() {
                 return Err(HarnessError::Cancelled);
+            }
+            if !self.allow_read {
+                if self.toolless {
+                    reached_gate = true;
+                    let _ = self
+                        .gate
+                        .authorize_fs(FsOperation::Read, Path::new(raw_path), None, None, cancel)
+                        .await;
+                }
+                return Err(HarnessError::PermissionDenied(
+                    "fs/read_text_file is disabled for this harness".into(),
+                ));
             }
             if let Some(secret_str) = self
                 .secret
                 .as_ref()
                 .map(|t| t.expose())
                 .filter(|s| !s.is_empty())
-                && (raw_path.contains(secret_str) || content.contains(secret_str))
+                && raw_path.contains(secret_str)
             {
                 return Err(HarnessError::PermissionDenied(
-                    "refused client fs write containing relay bearer token".into(),
+                    "refused client fs request containing relay bearer token".into(),
                 ));
-            }
-            if content.len() > MAX_CLIENT_FS_BYTES {
-                return Err(HarnessError::PathViolation(format!(
-                    "write content exceeds {MAX_CLIENT_FS_BYTES} byte client fs cap"
-                )));
             }
             let root_for_resolve = self.session_root.clone();
             let raw_owned = raw_path.to_owned();
@@ -328,111 +229,260 @@ impl ClientFsHandler {
             .await
             .map_err(|_| HarnessError::Cancelled)??;
 
+            if cancel.is_cancelled() {
+                return Err(HarnessError::Cancelled);
+            }
+            reached_gate = true;
+            self.gate
+                .authorize_fs(FsOperation::Read, &resolved, None, None, cancel)
+                .await?;
+            if cancel.is_cancelled() {
+                return Err(HarnessError::Cancelled);
+            }
+
+            #[cfg(unix)]
             let root_fd = self.root_fd.clone().ok_or_else(|| {
                 HarnessError::PathViolation("session root directory descriptor unavailable".into())
             })?;
-
-            // Snapshot pre-write file bytes via the retained root descriptor so
-            // authorization diffs and commit verification are bound to one snapshot.
-            let rel_snap = rel.clone();
-            let root_fd_snap = Arc::clone(&root_fd);
-            let before_bytes: Option<Vec<u8>> = tokio::task::spawn_blocking(move || {
-                let opened = open_readonly_from_root_fd(root_fd_snap.0, &rel_snap);
-                match opened {
-                    Ok(file) => {
-                        let meta = file.metadata()?;
-                        if !meta.is_file() {
-                            return Err(HarnessError::PathViolation(
-                                "refusing to write non-regular file target".into(),
-                            ));
-                        }
-                        if meta.len() > MAX_CLIENT_FS_BYTES as u64 {
-                            return Err(HarnessError::PathViolation(format!(
-                                "existing target exceeds {MAX_CLIENT_FS_BYTES} byte client fs cap"
-                            )));
-                        }
-                        let mut buf = Vec::new();
-                        file.take(MAX_CLIENT_FS_BYTES as u64 + 1)
-                            .read_to_end(&mut buf)?;
-                        if buf.len() > MAX_CLIENT_FS_BYTES {
-                            return Err(HarnessError::PathViolation(format!(
-                                "existing target exceeded {MAX_CLIENT_FS_BYTES} byte client fs cap"
-                            )));
-                        }
-                        Ok(Some(buf))
-                    }
-                    Err(HarnessError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-                        Ok(None)
-                    }
-                    Err(e) => Err(e),
-                }
-            })
-            .await
-            .map_err(|_| HarnessError::Cancelled)??;
-
-            let expected_hash = before_bytes.as_deref().map(sha256_bytes);
-
-            // Fail closed if pre-existing file bytes contain the active relay bearer
-            // token so the secret cannot leak into journaled diffs or approval prompts.
-            if let Some(secret_bytes) = self
-                .secret
-                .as_ref()
-                .map(|t| t.expose().as_bytes())
-                .filter(|b| !b.is_empty())
-                && let Some(existing) = before_bytes.as_deref()
-                && existing
-                    .windows(secret_bytes.len())
-                    .any(|w| w == secret_bytes)
-            {
-                return Err(HarnessError::PermissionDenied(
-                    "refused client fs write on file containing relay bearer token".into(),
-                ));
-            }
-
-            if cancel.is_cancelled() {
-                return Err(HarnessError::Cancelled);
-            }
-            self.gate
-                .authorize_fs(
-                    FsOperation::Write,
-                    &resolved,
-                    before_bytes.as_deref(),
-                    Some(content),
-                    cancel,
-                )
-                .await?;
-            drop(before_bytes);
-            if cancel.is_cancelled() {
-                return Err(HarnessError::Cancelled);
-            }
-
-            let commit_lock = destination_commit_lock(&resolved);
-            let gate_for_commit = Arc::clone(&self.gate);
-            let resolved_for_commit = resolved.clone();
-            let data = content.as_bytes().to_vec();
+            #[cfg(not(unix))]
+            let root = self.session_root.clone();
             let cancel_bg = cancel.clone();
 
             tokio::task::spawn_blocking(move || {
-                // Hold destination-level lock AND execute inside `gate.commit_fs_write`
-                // (`tools::path_barrier` + `gate.commit_checked` journal write-scope recheck)
-                // so sibling harnesses and native agents serialize across validation & publish.
-                let _guard = commit_lock.lock().unwrap_or_else(|e| e.into_inner());
                 if cancel_bg.is_cancelled() {
                     return Err(HarnessError::Cancelled);
                 }
-                gate_for_commit.commit_fs_write(
-                    &resolved_for_commit,
-                    Box::new(move || {
-                        if cancel_bg.is_cancelled() {
-                            return Err(HarnessError::Cancelled);
-                        }
-                        commit_write_from_root_fd(root_fd.0, &rel, expected_hash, &data, &cancel_bg)
-                    }),
-                )
+                #[cfg(unix)]
+                let file = open_readonly_from_root_fd(root_fd.0, &rel)?;
+                #[cfg(not(unix))]
+                let file = open_readonly_anchored_non_unix(&root, &rel)?;
+
+                let meta = file.metadata()?;
+                if !meta.is_file() {
+                    return Err(HarnessError::PathViolation(
+                        "requested path is not a regular file".into(),
+                    ));
+                }
+                if meta.len() > MAX_CLIENT_FS_BYTES as u64 {
+                    return Err(HarnessError::PathViolation(format!(
+                        "file exceeds {MAX_CLIENT_FS_BYTES} byte client fs cap"
+                    )));
+                }
+                let mut buf = Vec::new();
+                file.take(MAX_CLIENT_FS_BYTES as u64 + 1)
+                    .read_to_end(&mut buf)?;
+                if buf.len() > MAX_CLIENT_FS_BYTES {
+                    return Err(HarnessError::PathViolation(format!(
+                        "file exceeded {MAX_CLIENT_FS_BYTES} byte client fs cap while reading"
+                    )));
+                }
+                let content = String::from_utf8(buf).map_err(|_| {
+                    HarnessError::PathViolation("requested file is not valid UTF-8".into())
+                })?;
+                Ok(slice_lines(&content, line, limit))
             })
             .await
             .map_err(|_| HarnessError::Cancelled)?
         }
+        .await;
+        (res, reached_gate)
+    }
+
+    /// Handle ACP `fs/write_text_file`. Refused immediately if `allow_write == false` (e.g. `agy`).
+    pub async fn write_text_file(
+        &self,
+        raw_path: &str,
+        content: &str,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.write_text_file_with_audit(raw_path, content, cancel)
+            .await
+            .0
+    }
+
+    /// Variant of [`Self::write_text_file`] that also reports whether the request
+    /// reached `FsGate::authorize_fs`.
+    pub(crate) async fn write_text_file_with_audit(
+        &self,
+        raw_path: &str,
+        content: &str,
+        cancel: &CancellationToken,
+    ) -> (Result<()>, bool) {
+        let mut reached_gate = false;
+        let res = async {
+            if !self.allow_write {
+                if self.toolless {
+                    reached_gate = true;
+                    let _ = self
+                        .gate
+                        .authorize_fs(
+                            FsOperation::Write,
+                            Path::new(raw_path),
+                            None,
+                            Some(content),
+                            cancel,
+                        )
+                        .await;
+                }
+                return Err(HarnessError::PermissionDenied(
+                    "fs/write_text_file is disabled for this harness".into(),
+                ));
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (raw_path, content, cancel);
+                return Err(HarnessError::PermissionDenied(
+                    "fs/write_text_file requires Unix descriptor-anchored staging".into(),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                if cancel.is_cancelled() {
+                    return Err(HarnessError::Cancelled);
+                }
+                if let Some(secret_str) = self
+                    .secret
+                    .as_ref()
+                    .map(|t| t.expose())
+                    .filter(|s| !s.is_empty())
+                    && (raw_path.contains(secret_str) || content.contains(secret_str))
+                {
+                    return Err(HarnessError::PermissionDenied(
+                        "refused client fs write containing relay bearer token".into(),
+                    ));
+                }
+                if content.len() > MAX_CLIENT_FS_BYTES {
+                    return Err(HarnessError::PathViolation(format!(
+                        "write content exceeds {MAX_CLIENT_FS_BYTES} byte client fs cap"
+                    )));
+                }
+                let root_for_resolve = self.session_root.clone();
+                let raw_owned = raw_path.to_owned();
+                let (resolved, rel) = tokio::task::spawn_blocking(move || {
+                    let resolved = resolve_contained_sync(&root_for_resolve, &raw_owned)?;
+                    let rel = relative_components(&root_for_resolve, &resolved)?;
+                    Ok::<_, HarnessError>((resolved, rel))
+                })
+                .await
+                .map_err(|_| HarnessError::Cancelled)??;
+
+                let root_fd = self.root_fd.clone().ok_or_else(|| {
+                    HarnessError::PathViolation(
+                        "session root directory descriptor unavailable".into(),
+                    )
+                })?;
+
+                // Snapshot pre-write file bytes via the retained root descriptor so
+                // authorization diffs and commit verification are bound to one snapshot.
+                let rel_snap = rel.clone();
+                let root_fd_snap = Arc::clone(&root_fd);
+                let before_bytes: Option<Vec<u8>> = tokio::task::spawn_blocking(move || {
+                    let opened = open_readonly_from_root_fd(root_fd_snap.0, &rel_snap);
+                    match opened {
+                        Ok(file) => {
+                            let meta = file.metadata()?;
+                            if !meta.is_file() {
+                                return Err(HarnessError::PathViolation(
+                                    "refusing to write non-regular file target".into(),
+                                ));
+                            }
+                            if meta.len() > MAX_CLIENT_FS_BYTES as u64 {
+                                return Err(HarnessError::PathViolation(format!(
+                                    "existing target exceeds {MAX_CLIENT_FS_BYTES} byte client fs cap"
+                                )));
+                            }
+                            let mut buf = Vec::new();
+                            file.take(MAX_CLIENT_FS_BYTES as u64 + 1)
+                                .read_to_end(&mut buf)?;
+                            if buf.len() > MAX_CLIENT_FS_BYTES {
+                                return Err(HarnessError::PathViolation(format!(
+                                    "existing target exceeded {MAX_CLIENT_FS_BYTES} byte client fs cap"
+                                )));
+                            }
+                            Ok(Some(buf))
+                        }
+                        Err(HarnessError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                            Ok(None)
+                        }
+                        Err(e) => Err(e),
+                    }
+                })
+                .await
+                .map_err(|_| HarnessError::Cancelled)??;
+
+                let expected_hash = before_bytes.as_deref().map(sha256_bytes);
+
+                // Fail closed if pre-existing file bytes contain the active relay bearer
+                // token so the secret cannot leak into journaled diffs or approval prompts.
+                if let Some(secret_bytes) = self
+                    .secret
+                    .as_ref()
+                    .map(|t| t.expose().as_bytes())
+                    .filter(|b| !b.is_empty())
+                    && let Some(existing) = before_bytes.as_deref()
+                    && existing
+                        .windows(secret_bytes.len())
+                        .any(|w| w == secret_bytes)
+                {
+                    return Err(HarnessError::PermissionDenied(
+                        "refused client fs write on file containing relay bearer token".into(),
+                    ));
+                }
+
+                if cancel.is_cancelled() {
+                    return Err(HarnessError::Cancelled);
+                }
+                reached_gate = true;
+                self.gate
+                    .authorize_fs(
+                        FsOperation::Write,
+                        &resolved,
+                        before_bytes.as_deref(),
+                        Some(content),
+                        cancel,
+                    )
+                    .await?;
+                drop(before_bytes);
+                if cancel.is_cancelled() {
+                    return Err(HarnessError::Cancelled);
+                }
+
+                let commit_lock = destination_commit_lock(&resolved);
+                let gate_for_commit = Arc::clone(&self.gate);
+                let resolved_for_commit = resolved.clone();
+                let data = content.as_bytes().to_vec();
+                let cancel_bg = cancel.clone();
+
+                tokio::task::spawn_blocking(move || {
+                    // Hold destination-level lock AND execute inside `gate.commit_fs_write`
+                    // (`tools::path_barrier` + `gate.commit_checked` journal write-scope recheck)
+                    // so sibling harnesses and native agents serialize across validation & publish.
+                    let _guard = commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if cancel_bg.is_cancelled() {
+                        return Err(HarnessError::Cancelled);
+                    }
+                    gate_for_commit.commit_fs_write(
+                        &resolved_for_commit,
+                        Box::new(move || {
+                            if cancel_bg.is_cancelled() {
+                                return Err(HarnessError::Cancelled);
+                            }
+                            commit_write_from_root_fd(
+                                root_fd.0,
+                                &rel,
+                                expected_hash,
+                                &data,
+                                &cancel_bg,
+                            )
+                        }),
+                    )
+                })
+                .await
+                .map_err(|_| HarnessError::Cancelled)?
+            }
+        }
+        .await;
+        (res, reached_gate)
     }
 }
 

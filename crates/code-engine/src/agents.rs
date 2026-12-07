@@ -224,7 +224,80 @@ pub(crate) fn show(control: &Control, caller: &str, id: &str) -> Result<Value, E
                 .map(|a| crate::ids::short(&a.agent_id))
                 .collect::<Vec<_>>()
         );
-        value["recentCalls"]=json!(j.histories.get(&id).into_iter().flatten().rev().filter_map(|e|match e {HistoryEvent::ToolCall{call}|HistoryEvent::ScriptCall{call,..}=>Some(json!({"id":call.id,"name":call.name,"arguments":crate::tools::cap(&call.arguments.to_string())})),_=>None}).take(6).collect::<Vec<_>>());
+        value["recentCalls"] = json!(
+            j.histories
+                .get(&id)
+                .into_iter()
+                .flatten()
+                .rev()
+                .filter_map(|e| match e {
+                    HistoryEvent::ToolCall { call } | HistoryEvent::ScriptCall { call, .. } => {
+                        Some(json!({
+                            "id": call.id,
+                            "name": call.name,
+                            "arguments": crate::tools::cap(&call.arguments.to_string()),
+                        }))
+                    }
+                    HistoryEvent::HarnessToolCall {
+                        tool_call_id,
+                        title,
+                        action_kind,
+                        status,
+                        gated,
+                        raw_input,
+                        is_error,
+                        ..
+                    } => {
+                        let args_str = raw_input
+                            .as_ref()
+                            .map(|v| crate::tools::cap(&v.to_string()))
+                            .unwrap_or_default();
+                        Some(json!({
+                            "id": tool_call_id,
+                            "name": format!("harness.{action_kind}"),
+                            "title": title,
+                            "status": status,
+                            "gated": gated,
+                            "isError": is_error,
+                            "arguments": args_str,
+                        }))
+                    }
+                    _ => None,
+                })
+                .take(6)
+                .collect::<Vec<_>>()
+        );
+        value["recentPermissions"] = json!(
+            j.histories
+                .get(&id)
+                .into_iter()
+                .flatten()
+                .rev()
+                .filter_map(|e| match e {
+                    HistoryEvent::HarnessPermission {
+                        tool_call_id,
+                        harness,
+                        action_kind,
+                        title,
+                        decision,
+                        reason,
+                        command,
+                        paths,
+                    } => Some(json!({
+                        "toolCallId": tool_call_id,
+                        "harness": harness,
+                        "kind": action_kind,
+                        "title": title,
+                        "decision": decision,
+                        "reason": reason,
+                        "command": command,
+                        "paths": paths,
+                    })),
+                    _ => None,
+                })
+                .take(10)
+                .collect::<Vec<_>>()
+        );
         value["pendingQuestions"] = json!(
             j.questions
                 .values()

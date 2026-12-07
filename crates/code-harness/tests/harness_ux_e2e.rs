@@ -497,3 +497,402 @@ async fn acp_queued_steer_drains_deferred_not_gated_before_subturn_completion_in
 
     Arc::try_unwrap(session).ok().unwrap().shutdown().await;
 }
+
+const MOCK_TOOL_DRIVER_PY: &str = r#"#!/usr/bin/env python3
+import json, sys, uuid
+
+try:
+    sys.stdin.read()
+except Exception:
+    pass
+
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    msgs = json.load(f)
+
+non_notice = [m for m in msgs if isinstance(m, dict) and not m.get("notice")]
+last = non_notice[-1] if non_notice else {}
+if last.get("kind") == "tool_result":
+    out = str(last.get("output", ""))
+    print(json.dumps({"type": "text", "delta": out}))
+    print(json.dumps({"type": "done", "stopReason": "end_turn"}))
+    sys.exit(0)
+
+text = ""
+for m in reversed(non_notice):
+    if m.get("kind") == "user":
+        text = str(m.get("text", ""))
+        break
+
+if text.startswith("TASK:"):
+    args = json.loads(text[5:].splitlines()[0])
+    print(json.dumps({
+        "type": "tool_call",
+        "id": f"call-task-{uuid.uuid4().hex[:8]}",
+        "name": "task",
+        "arguments": args
+    }))
+    print(json.dumps({"type": "done", "stopReason": "tool_use"}))
+elif text.startswith("AGENTS:"):
+    args = json.loads(text[7:].splitlines()[0])
+    print(json.dumps({
+        "type": "tool_call",
+        "id": f"call-agents-{uuid.uuid4().hex[:8]}",
+        "name": "agents",
+        "arguments": args
+    }))
+    print(json.dumps({"type": "done", "stopReason": "tool_use"}))
+else:
+    print(json.dumps({"type": "text", "delta": f"reply:{text}"}))
+    print(json.dumps({"type": "done", "stopReason": "end_turn"}))
+"#;
+
+fn setup_mock_store(
+    tmp: &tempfile::TempDir,
+    config_json: serde_json::Value,
+) -> (ConfigStore, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let cfg_dir = tmp.path().join("config");
+    let data_dir = tmp.path().join("data");
+    let cache_dir = tmp.path().join("cache");
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(cfg_dir.join("providers")).unwrap();
+    std::fs::create_dir_all(cfg_dir.join("mcps")).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+
+    let driver = tmp.path().join("mock_tool_driver.py");
+    std::fs::write(&driver, MOCK_TOOL_DRIVER_PY).unwrap();
+    let mut perms = std::fs::metadata(&driver).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&driver, perms).unwrap();
+
+    std::fs::write(
+        cfg_dir.join("providers/p.json"),
+        json!({
+            "type": "command",
+            "command": {
+                "argv": ["python3", driver.to_string_lossy(), "{messagesFile}"],
+                "output": "jsonl"
+            },
+            "models": {
+                "m": {
+                    "contextWindow": 200000,
+                    "capabilities": { "output": ["text"], "tools": true }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    std::fs::write(
+        cfg_dir.join("config.json"),
+        serde_json::to_string_pretty(&config_json).unwrap(),
+    )
+    .unwrap();
+    let dirs = Directories {
+        config: cfg_dir,
+        data: data_dir,
+        cache: cache_dir,
+    };
+    (ConfigStore::load(dirs).unwrap(), work)
+}
+
+#[tokio::test]
+async fn acp_root_denial_recovery_and_journal_history_inc3() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, work) = setup_store(
+        &tmp,
+        json!({
+            "permissions": { "mode": "manual" },
+            "harnesses": {
+                "enabled": true,
+                "agy": { "enabled": false },
+                "claude": { "enabled": false },
+                "codex": { "enabled": false },
+                "grok": { "enabled": false },
+                "opencode": { "enabled": false },
+                "copilot": {
+                    "enabled": true,
+                    "path": fake_acp_bin(),
+                    "args": ["--flavor", "copilot"],
+                    "models": ["fake-copilot"]
+                }
+            }
+        }),
+    );
+
+    let host = HarnessHost::new();
+    let session = Session::create(
+        store,
+        work,
+        SessionOptions {
+            model: Some("harness:copilot/fake-copilot".into()),
+            harness_host: Some(host),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    session.set_harness_probe_timings_for_test(Duration::from_millis(50), Duration::from_secs(3));
+
+    let rx = session.send("INC3_DENIAL_RECOVERY_SUCCEEDS");
+    let _events = run_turn_collect(
+        &session,
+        rx,
+        Some(ApprovalDecision::Deny {
+            feedback: "user denied touch blocked.txt".into(),
+        }),
+    )
+    .await;
+
+    let assistant_texts = root_assistant_texts(&session);
+    let final_text = assistant_texts.last().map(String::as_str).unwrap_or("");
+    assert!(
+        final_text.contains("RECOVERED_AFTER_DENIAL:")
+            && final_text.contains("opt=reject-once-inferred;")
+            && final_text.contains("recovery_count=1"),
+        "root turn must recover cleanly on same session with inferred reject_once (never reject_always), got: {final_text:?}"
+    );
+    assert!(
+        final_text.contains("user denied touch blocked.txt"),
+        "ACP _meta.reason must carry the denial feedback to the harness, got: {final_text:?}"
+    );
+
+    let snap = session.snapshot().unwrap();
+    let root_events: Vec<&HistoryEvent> = snap
+        .contexts
+        .get("root")
+        .into_iter()
+        .flat_map(|ctxs| ctxs.values())
+        .flat_map(|envs| envs.iter().map(|e| &e.event))
+        .collect();
+    assert!(
+        root_events.iter().any(|e| matches!(
+            e,
+            HistoryEvent::HarnessPermission {
+                tool_call_id,
+                decision,
+                reason: Some(r),
+                ..
+            } if tool_call_id == "tc-inc3-deny-1"
+                && decision == "reject"
+                && r.contains("user denied touch blocked.txt")
+        )),
+        "root journal must persist HarnessPermission rejection"
+    );
+    assert!(
+        root_events.iter().any(|e| matches!(
+            e,
+            HistoryEvent::HarnessToolCall {
+                tool_call_id,
+                title,
+                action_kind,
+                status,
+                ..
+            } if tool_call_id == "tc-inc3-read-1"
+                && title == "Inspect README.md"
+                && action_kind == "read"
+                && status == "completed"
+        )),
+        "root journal must persist HarnessToolCall"
+    );
+
+    session.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn acp_child_denial_recovery_and_agents_show_history_inc3() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, work) = setup_mock_store(
+        &tmp,
+        json!({
+            "defaultModel": "p/m",
+            "skills": { "suggest": false },
+            "permissions": { "mode": "yolo" },
+            "harnesses": {
+                "enabled": true,
+                "agy": { "enabled": false },
+                "claude": { "enabled": false },
+                "codex": { "enabled": false },
+                "grok": { "enabled": false },
+                "opencode": { "enabled": false },
+                "copilot": {
+                    "enabled": true,
+                    "path": fake_acp_bin(),
+                    "args": ["--flavor", "copilot"],
+                    "models": ["fake-copilot"]
+                }
+            }
+        }),
+    );
+
+    let host = HarnessHost::new();
+    let session = Session::create(
+        store,
+        work,
+        SessionOptions {
+            harness_host: Some(host),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    session.set_harness_probe_timings_for_test(Duration::from_millis(50), Duration::from_secs(3));
+
+    let prompt = format!(
+        "TASK:{}",
+        json!({
+            "agent": "copilot",
+            "title": "ro-inc3-recover",
+            "scope": [],
+            "prompt": "INC3_DENIAL_RECOVERY_SUCCEEDS"
+        })
+    );
+    let _events = run_turn_collect(&session, session.send(&prompt), None).await;
+    let task_reply = root_assistant_texts(&session)
+        .last()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        task_reply.contains("RECOVERED_AFTER_DENIAL:")
+            && task_reply.contains("opt=reject-once-inferred;")
+            && task_reply.contains("read-only scope"),
+        "child must recover cleanly with scope denial reason in _meta.reason, got: {task_reply}"
+    );
+
+    let child = session
+        .agents()
+        .into_iter()
+        .find(|a| a.agent_id != "root")
+        .expect("child agent must exist");
+    assert_eq!(
+        child.status, "done",
+        "recovered child must be 'done' (never 'killed')"
+    );
+
+    let show_prompt = format!(
+        "AGENTS:{}",
+        json!({
+            "action": "show",
+            "id": child.agent_id
+        })
+    );
+    let _show_events = run_turn_collect(&session, session.send(&show_prompt), None).await;
+    let show_text = root_assistant_texts(&session)
+        .last()
+        .cloned()
+        .unwrap_or_default();
+    let show_json_line = show_text.lines().next().unwrap_or(&show_text);
+    let show_val: serde_json::Value = serde_json::from_str(show_json_line)
+        .unwrap_or_else(|e| panic!("agents show returned non-JSON ({e}): {show_text}"));
+    assert_eq!(show_val["lastTool"], "harness.read");
+    let recent_calls = show_val["recentCalls"].as_array().unwrap();
+    assert!(
+        recent_calls
+            .iter()
+            .any(|c| c["id"] == "tc-inc3-read-1" && c["name"] == "harness.read"),
+        "agents::show recentCalls must include HarnessToolCall: {show_val}"
+    );
+    let recent_perms = show_val["recentPermissions"].as_array().unwrap();
+    assert!(
+        recent_perms
+            .iter()
+            .any(|p| p["toolCallId"] == "tc-inc3-deny-1" && p["decision"] == "reject"),
+        "agents::show recentPermissions must include HarnessPermission rejection: {show_val}"
+    );
+
+    session.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn acp_child_denial_recovery_exhausted_fails_not_killed_inc3() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, work) = setup_mock_store(
+        &tmp,
+        json!({
+            "defaultModel": "p/m",
+            "skills": { "suggest": false },
+            "permissions": { "mode": "yolo" },
+            "harnesses": {
+                "enabled": true,
+                "agy": { "enabled": false },
+                "claude": { "enabled": false },
+                "codex": { "enabled": false },
+                "grok": { "enabled": false },
+                "opencode": { "enabled": false },
+                "copilot": {
+                    "enabled": true,
+                    "path": fake_acp_bin(),
+                    "args": ["--flavor", "copilot"],
+                    "models": ["fake-copilot"]
+                }
+            }
+        }),
+    );
+
+    let host = HarnessHost::new();
+    let session = Session::create(
+        store,
+        work,
+        SessionOptions {
+            harness_host: Some(host),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    session.set_harness_probe_timings_for_test(Duration::from_millis(50), Duration::from_secs(3));
+
+    let prompt = format!(
+        "TASK:{}",
+        json!({
+            "agent": "copilot",
+            "title": "ro-inc3-exhaust",
+            "scope": [],
+            "prompt": "INC3_DENIAL_RECOVERY_EXHAUSTED"
+        })
+    );
+    let _events = run_turn_collect(&session, session.send(&prompt), None).await;
+    let task_reply = root_assistant_texts(&session)
+        .last()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        task_reply.contains("permission denial"),
+        "parent must receive denial failure explanation, got: {task_reply}"
+    );
+
+    let child = session
+        .agents()
+        .into_iter()
+        .find(|a| a.agent_id != "root")
+        .expect("child agent must exist");
+    assert_eq!(
+        child.status, "failed",
+        "child that repeatedly aborts after denial without cockpit-code cancellation must be 'failed', NEVER 'killed'"
+    );
+
+    let snap = session.snapshot().unwrap();
+    let child_events: Vec<&HistoryEvent> = snap
+        .contexts
+        .get(&child.agent_id)
+        .into_iter()
+        .flat_map(|ctxs| ctxs.values())
+        .flat_map(|envs| envs.iter().map(|e| &e.event))
+        .collect();
+    let reject_count = child_events
+        .iter()
+        .filter(|e| matches!(e, HistoryEvent::HarnessPermission { decision, .. } if decision == "reject"))
+        .count();
+    assert_eq!(
+        reject_count, 3,
+        "expected 1 initial denial + 2 bounded recovery denials (max 2 recovery attempts), got {reject_count}"
+    );
+    assert!(
+        child_events
+            .iter()
+            .any(|e| matches!(e, HistoryEvent::TurnError { error } if error.message.contains("permission denial"))),
+        "child journal must record TurnError explaining denial abort"
+    );
+
+    session.shutdown().await.unwrap();
+}

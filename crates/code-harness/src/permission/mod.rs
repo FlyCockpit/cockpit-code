@@ -7,16 +7,41 @@ mod not_gated;
 pub use not_gated::{InputDigest, NotGatedTracker, canonical_json_digest, content_sha256};
 
 use crate::types::{
-    NotGatedAction, RelayToken, clip_untrusted_text, redact_token, redact_token_json,
+    HarnessDenial, NotGatedAction, RelayToken, clip_untrusted_text, redact_token, redact_token_json,
 };
 use async_trait::async_trait;
 use code_config::{HarnessKind, PermissionMode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::Path;
+use std::{
+    future::Future,
+    path::Path,
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll},
+};
 use tokio_util::sync::CancellationToken;
 
+struct TrackFirstPoll<F> {
+    inner: F,
+    entered: Arc<AtomicBool>,
+}
+
+impl<F: Future + Unpin> Future for TrackFirstPoll<F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.entered.store(true, Ordering::Release);
+        Pin::new(&mut self.inner).poll(cx)
+    }
+}
+
 const MAX_SUMMARY_BYTES: usize = 8 * 1024;
+const MAX_TURN_DENIALS: usize = 64;
+const MAX_DENIAL_REASON_BYTES: usize = 1024;
 /// Hard ceiling on executable command length accepted for authorization (256 KiB).
 /// Commands larger than this are rejected (fail closed) rather than truncated so
 /// trailing malicious shell payload can never bypass policy inspection.
@@ -37,6 +62,19 @@ pub enum HarnessActionKind {
 }
 
 impl HarnessActionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Edit => "edit",
+            Self::Execute => "execute",
+            Self::Search => "search",
+            Self::Fetch => "fetch",
+            Self::Mcp => "mcp",
+            Self::Permissions => "permissions",
+            Self::Other => "other",
+        }
+    }
+
     pub fn from_acp_kind(raw: Option<&str>) -> Self {
         match raw.unwrap_or("").to_ascii_lowercase().as_str() {
             "read" => Self::Read,
@@ -300,6 +338,7 @@ pub trait HarnessGate: Send + Sync {
 pub struct PermissionBridge {
     gate: std::sync::Arc<dyn HarnessGate>,
     tracker: NotGatedTracker,
+    turn_denials: Mutex<Vec<HarnessDenial>>,
 }
 
 impl PermissionBridge {
@@ -307,6 +346,7 @@ impl PermissionBridge {
         Self {
             gate,
             tracker: NotGatedTracker::new(),
+            turn_denials: Mutex::new(Vec::new()),
         }
     }
 
@@ -332,6 +372,36 @@ impl PermissionBridge {
     /// fresh turn so credits from an earlier turn cannot bleed into a later one.
     pub fn clear_turn_credits(&self) {
         self.tracker.clear_turn_credits();
+        self.turn_denials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// Record a permission denial observed during the active turn (bounded).
+    pub fn record_denial(
+        &self,
+        tool_call_id: impl Into<String>,
+        title: impl Into<String>,
+        kind: impl Into<String>,
+        reason: impl Into<String>,
+    ) {
+        let mut denials = self.turn_denials.lock().unwrap_or_else(|e| e.into_inner());
+        if denials.len() >= MAX_TURN_DENIALS {
+            return;
+        }
+        denials.push(HarnessDenial {
+            tool_call_id: clip_untrusted_text(&tool_call_id.into(), 256),
+            title: clip_untrusted_text(&title.into(), MAX_DENIAL_REASON_BYTES),
+            kind: clip_untrusted_text(&kind.into(), 64),
+            reason: clip_untrusted_text(&reason.into(), MAX_DENIAL_REASON_BYTES),
+        });
+    }
+
+    /// Drain all permission denials recorded during the active turn.
+    pub fn take_turn_denials(&self) -> Vec<HarnessDenial> {
+        let mut denials = self.turn_denials.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *denials)
     }
 
     /// Record a gated ACP `fs/read_text_file` or `fs/write_text_file` request
@@ -437,48 +507,101 @@ impl PermissionBridge {
         req: &HarnessActionRequest,
         cancel: &CancellationToken,
     ) -> GateDecision {
+        self.decide_with_audit(req, cancel).await.0
+    }
+
+    /// Variant of [`Self::decide`] that also returns `reached_ask_user`:
+    /// `true` iff `HarnessGate::ask_user` was polled (meaning the engine's
+    /// `authorize_action` RAII commit guard owns exactly-once permission
+    /// journaling even if cancelled mid-flight), or `false` if this bridge
+    /// returned early before polling `ask_user`.
+    pub(crate) async fn decide_with_audit(
+        &self,
+        req: &HarnessActionRequest,
+        cancel: &CancellationToken,
+    ) -> (GateDecision, bool) {
         self.tracker.mark_gated(req.tool_call_id());
         if cancel.is_cancelled() {
-            return GateDecision::Cancel;
+            return (GateDecision::Cancel, false);
         }
         if req.is_command_oversized() {
             self.gate.on_early_reject(req, cancel).await;
-            return GateDecision::Reject(format!(
+            let reason = format!(
                 "command exceeds maximum authorization size ({MAX_COMMAND_AUTH_BYTES} bytes)"
-            ));
+            );
+            self.record_denial(
+                req.tool_call_id(),
+                req.title(),
+                req.kind().as_str(),
+                reason.clone(),
+            );
+            return (GateDecision::Reject(reason), false);
         }
+        let entered_ask_user = Arc::new(AtomicBool::new(false));
         let decision = tokio::select! {
             biased;
             _ = cancel.cancelled() => GateDecision::Cancel,
-            res = self.evaluate_mode(req, cancel) => res,
+            res = self.evaluate_mode(req, cancel, &entered_ask_user) => res,
         };
-        if cancel.is_cancelled() && decision.is_allowed() {
+        let reached_ask_user = entered_ask_user.load(Ordering::Acquire);
+        let decision = if cancel.is_cancelled() && decision.is_allowed() {
             GateDecision::Cancel
         } else {
             decision
+        };
+        if let GateDecision::Reject(ref reason) = decision {
+            self.record_denial(
+                req.tool_call_id(),
+                req.title(),
+                req.kind().as_str(),
+                reason.clone(),
+            );
         }
+        (decision, reached_ask_user)
+    }
+
+    async fn ask_user_tracked(
+        &self,
+        req: &HarnessActionRequest,
+        reason: Option<&str>,
+        cancel: &CancellationToken,
+        entered_ask_user: &Arc<AtomicBool>,
+    ) -> GateDecision {
+        TrackFirstPoll {
+            inner: self.gate.ask_user(req, reason, cancel),
+            entered: Arc::clone(entered_ask_user),
+        }
+        .await
     }
 
     async fn evaluate_mode(
         &self,
         req: &HarnessActionRequest,
         cancel: &CancellationToken,
+        entered_ask_user: &Arc<AtomicBool>,
     ) -> GateDecision {
         let mode = self.gate.mode();
         if let Some(reason) = self.gate.requires_protected_approval(req) {
             return match mode {
                 PermissionMode::Unattended => GateDecision::Reject(reason),
-                _ => self.gate.ask_user(req, Some(&reason), cancel).await,
+                _ => {
+                    self.ask_user_tracked(req, Some(&reason), cancel, entered_ask_user)
+                        .await
+                }
             };
         }
         match mode {
             PermissionMode::Yolo => GateDecision::AllowOnce,
-            PermissionMode::Manual => self.gate.ask_user(req, None, cancel).await,
+            PermissionMode::Manual => {
+                self.ask_user_tracked(req, None, cancel, entered_ask_user)
+                    .await
+            }
             PermissionMode::Auto => match self.gate.review_action(req, cancel).await {
                 SafetyVerdict::Safe => GateDecision::AllowOnce,
                 SafetyVerdict::Unsafe(reason) => GateDecision::Reject(reason),
                 SafetyVerdict::Unsure(reason) => {
-                    self.gate.ask_user(req, Some(&reason), cancel).await
+                    self.ask_user_tracked(req, Some(&reason), cancel, entered_ask_user)
+                        .await
                 }
             },
             PermissionMode::Unattended => match self.gate.review_action(req, cancel).await {
@@ -531,9 +654,10 @@ impl PermissionBridge {
                 }
                 find_kind("allow_once")
             }
-            GateDecision::Reject(_) => {
-                find_kind("reject_once").or_else(|| find_kind("reject_always"))
-            }
+            // Never escalate a one-off rejection to `reject_always` (which
+            // could permanently poison the harness session for future allowed
+            // calls); if `reject_once` is unavailable, return `None` -> cancelled.
+            GateDecision::Reject(_) => find_kind("reject_once"),
             GateDecision::Cancel => None,
         }
     }
@@ -702,6 +826,22 @@ mod tests {
         )];
         assert_eq!(
             PermissionBridge::pick_acp_option(&GateDecision::AllowOnce, &always_only),
+            None
+        );
+        // Never fall back to reject_always when reject_once is absent.
+        let reject_always_only = vec![
+            AcpPermissionOption::new("opt-once".into(), "allow_once".into(), "Allow once".into()),
+            AcpPermissionOption::new(
+                "opt-rej-always".into(),
+                "reject_always".into(),
+                "Reject always".into(),
+            ),
+        ];
+        assert_eq!(
+            PermissionBridge::pick_acp_option(
+                &GateDecision::Reject("blocked".into()),
+                &reject_always_only,
+            ),
             None
         );
     }

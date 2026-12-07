@@ -93,6 +93,15 @@ pub enum ExternalHarnessEvent {
         title: String,
         kind: String,
     },
+    PermissionDecision {
+        tool_call_id: String,
+        title: String,
+        kind: String,
+        decision: String,
+        reason: Option<String>,
+        command: Option<String>,
+        paths: Vec<String>,
+    },
     Usage {
         input_tokens: u64,
         output_tokens: u64,
@@ -111,6 +120,15 @@ pub enum ExternalHarnessEvent {
     },
 }
 
+/// One permission denial observed during an external harness turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalHarnessDenial {
+    pub tool_call_id: String,
+    pub title: String,
+    pub kind: String,
+    pub reason: String,
+}
+
 /// Outcome of one completed external harness turn.
 #[derive(Clone, Debug)]
 pub struct ExternalHarnessTurnResult {
@@ -118,6 +136,8 @@ pub struct ExternalHarnessTurnResult {
     pub text: String,
     /// `(tool_call_id, title, kind)` of actions observed without a permission request.
     pub not_gated: Vec<(String, String, String)>,
+    /// Permission denials recorded during this turn (used for bounded denial-recovery).
+    pub denials: Vec<ExternalHarnessDenial>,
 }
 
 /// Outcome of steering an external harness child.
@@ -664,6 +684,11 @@ impl ExternalHarnessEntry {
         if let Some(tok) = &st.turn_cancel {
             tok.cancel();
         }
+    }
+
+    pub(crate) fn has_pending_interrupt(&self) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending_interrupt.is_some()
     }
 
     pub(crate) fn has_pending_heartbeat(&self) -> bool {

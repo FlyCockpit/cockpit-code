@@ -20,9 +20,10 @@ use crate::{
         LaunchPlan, client_capabilities_with_fs, preferred_ask_mode, session_new_meta_with_options,
     },
     types::{
-        HarnessCapabilities, HarnessError, HarnessEvent, HarnessEventSink, HarnessToolCall,
-        NotGatedAction, RELAY_SERVER_NAME, RelayConnectionInfo, RelayToken, Result, SteerMode,
-        SteerOutcome, TurnNotGatedBuffer, TurnOutcome, TurnOutputSink, redact_token,
+        HarnessCapabilities, HarnessError, HarnessEvent, HarnessEventSink,
+        HarnessPermissionDecision, HarnessToolCall, NotGatedAction, RELAY_SERVER_NAME,
+        RelayConnectionInfo, RelayToken, Result, SteerMode, SteerOutcome, TurnNotGatedBuffer,
+        TurnOutcome, TurnOutputSink, clip_untrusted_text, redact_token,
     },
 };
 use code_acp::{
@@ -647,6 +648,7 @@ impl AcpSession {
 
         let mut combined_text = String::new();
         let mut combined_not_gated = Vec::new();
+        let mut combined_denials = Vec::new();
         let mut current = text.to_owned();
 
         loop {
@@ -771,6 +773,7 @@ impl AcpSession {
             // `TurnCompleted` so unmatched `in_progress` tool calls from a
             // steered subturn are emitted before `ReplyEnd`.
             combined_not_gated.extend(self.take_pending_not_gated());
+            combined_denials.extend(self.bridge.take_turn_denials());
             if let Some(steer_text) = next_steer {
                 self.events_tx
                     .emit(HarnessEvent::TurnCompleted { stop_reason });
@@ -782,11 +785,10 @@ impl AcpSession {
             });
             op_cancel.cancel();
             prompt_guard.completed = true;
-            return Ok(TurnOutcome::new(
-                stop_reason,
-                combined_text,
-                combined_not_gated,
-            ));
+            return Ok(
+                TurnOutcome::new(stop_reason, combined_text, combined_not_gated)
+                    .with_denials(combined_denials),
+            );
         }
     }
 
@@ -1317,6 +1319,7 @@ fn dispatch_inbound(ctx: &ReaderContext, frame: Value, callbacks: &mut JoinSet<(
         let out = Arc::clone(&ctx.out);
         let bridge = Arc::clone(&ctx.bridge);
         let client_fs = Arc::clone(&ctx.client_fs);
+        let events_tx = ctx.events_tx.clone();
         let harness_name = ctx.harness_name.clone();
         let cwd = ctx.cwd.clone();
         let ask_option_hint = ctx.ask_option_hint.clone();
@@ -1348,6 +1351,7 @@ fn dispatch_inbound(ctx: &ReaderContext, frame: Value, callbacks: &mut JoinSet<(
                 &out,
                 &bridge,
                 &client_fs,
+                &events_tx,
                 secret.as_ref(),
                 &combined,
             )
@@ -1512,6 +1516,7 @@ async fn handle_server_request(
     out: &Arc<Out>,
     bridge: &Arc<PermissionBridge>,
     client_fs: &Arc<ClientFsHandler>,
+    events_tx: &HarnessEventSink,
     secret: Option<&RelayToken>,
     cancel: &CancellationToken,
 ) {
@@ -1525,10 +1530,56 @@ async fn handle_server_request(
                 );
                 return;
             };
-            bridge.mark_gated(parsed.request().tool_call_id());
-            let decision = match parsed.request().sanitize_for_gate(secret) {
-                Ok(clean) => bridge.decide(&clean, cancel).await,
-                Err(reason) => crate::permission::GateDecision::Reject(reason.to_owned()),
+            let req = parsed.request();
+            bridge.mark_gated(req.tool_call_id());
+            let decision = match req.sanitize_for_gate(secret) {
+                Ok(clean) => {
+                    let oversized = clean.is_command_oversized();
+                    let (decision, reached_gate) = bridge.decide_with_audit(&clean, cancel).await;
+                    if !reached_gate {
+                        let (dec_str, reason) = match &decision {
+                            crate::permission::GateDecision::AllowOnce
+                            | crate::permission::GateDecision::AllowAlways => ("allow", None),
+                            crate::permission::GateDecision::Reject(r) => {
+                                ("reject", Some(clip_untrusted_text(r, 1024)))
+                            }
+                            crate::permission::GateDecision::Cancel => ("cancel", None),
+                        };
+                        events_tx.emit(HarnessEvent::PermissionDecision(
+                            HarnessPermissionDecision {
+                                tool_call_id: clean.tool_call_id().to_owned(),
+                                title: clean.title().to_owned(),
+                                kind: clean.kind().as_str().to_owned(),
+                                decision: dec_str.into(),
+                                reason,
+                                command: if oversized {
+                                    None
+                                } else {
+                                    clean.command().map(|c| clip_untrusted_text(c, 4096))
+                                },
+                                paths: clean.paths().iter().take(16).cloned().collect(),
+                            },
+                        ));
+                    }
+                    decision
+                }
+                Err(reason) => {
+                    let clean_id = redact_token(req.tool_call_id(), secret);
+                    let clean_title = redact_token(req.title(), secret);
+                    bridge.record_denial(&clean_id, &clean_title, req.kind().as_str(), reason);
+                    events_tx.emit(HarnessEvent::PermissionDecision(
+                        HarnessPermissionDecision {
+                            tool_call_id: clean_id,
+                            title: clean_title,
+                            kind: req.kind().as_str().to_owned(),
+                            decision: "reject".into(),
+                            reason: Some(reason.to_owned()),
+                            command: None,
+                            paths: Vec::new(),
+                        },
+                    ));
+                    crate::permission::GateDecision::Reject(reason.to_owned())
+                }
             };
             let outcome = PermissionBridge::pick_acp_option_with_hint(
                 &decision,
@@ -1539,7 +1590,12 @@ async fn handle_server_request(
                 Some(option_id) => json!({ "outcome": "selected", "optionId": option_id }),
                 None => json!({ "outcome": "cancelled" }),
             };
-            out.respond(id, json!({ "outcome": outcome }));
+            let mut result = json!({ "outcome": outcome });
+            if let crate::permission::GateDecision::Reject(ref reason) = decision {
+                let clean_reason = clip_untrusted_text(&redact_token(reason, secret), 1024);
+                result["_meta"] = json!({ "reason": clean_reason });
+            }
+            out.respond(id, result);
         }
         "fs/read_text_file" => {
             let Some(path) = params.get("path").and_then(Value::as_str) else {
@@ -1547,13 +1603,22 @@ async fn handle_server_request(
                 return;
             };
             if secret_str.is_some_and(|s| path.contains(s)) {
-                out.fail(
-                    id,
-                    RpcError::new(
-                        -32001,
-                        "refused client fs request containing relay bearer token",
-                    ),
-                );
+                let reason = "refused client fs request containing relay bearer token";
+                let clean_path = redact_token(path, secret);
+                let title = format!("client fs read: {clean_path}");
+                bridge.record_denial("", &title, "read", reason);
+                events_tx.emit(HarnessEvent::PermissionDecision(
+                    HarnessPermissionDecision {
+                        tool_call_id: String::new(),
+                        title,
+                        kind: "read".into(),
+                        decision: "reject".into(),
+                        reason: Some(reason.into()),
+                        command: None,
+                        paths: vec![clean_path],
+                    },
+                ));
+                out.fail(id, RpcError::new(-32001, reason));
                 return;
             }
             let line = params
@@ -1564,12 +1629,55 @@ async fn handle_server_request(
                 .get("limit")
                 .and_then(Value::as_u64)
                 .map(|n| n as usize);
-            match client_fs.read_text_file(path, line, limit, cancel).await {
+            let (fs_res, reached_gate) = client_fs
+                .read_text_file_with_audit(path, line, limit, cancel)
+                .await;
+            match fs_res {
                 Ok(content) => {
                     bridge.record_client_fs(false, cwd, path, None);
                     out.respond(id, json!({ "content": content }));
                 }
-                Err(err) => out.fail(id, RpcError::new(-32001, err.to_string())),
+                Err(err) => {
+                    let clean_path = redact_token(path, secret);
+                    let title = format!("client fs read: {clean_path}");
+                    let err_msg = redact_token(&err.to_string(), secret);
+                    if matches!(err, HarnessError::PermissionDenied(_))
+                        || (!reached_gate && matches!(err, HarnessError::PathViolation(_)))
+                    {
+                        bridge.record_denial("", &title, "read", &err_msg);
+                    }
+                    if !reached_gate {
+                        if matches!(err, HarnessError::Cancelled) {
+                            events_tx.emit(HarnessEvent::PermissionDecision(
+                                HarnessPermissionDecision {
+                                    tool_call_id: String::new(),
+                                    title,
+                                    kind: "read".into(),
+                                    decision: "cancel".into(),
+                                    reason: None,
+                                    command: None,
+                                    paths: vec![clean_path],
+                                },
+                            ));
+                        } else if matches!(
+                            err,
+                            HarnessError::PermissionDenied(_) | HarnessError::PathViolation(_)
+                        ) {
+                            events_tx.emit(HarnessEvent::PermissionDecision(
+                                HarnessPermissionDecision {
+                                    tool_call_id: String::new(),
+                                    title,
+                                    kind: "read".into(),
+                                    decision: "reject".into(),
+                                    reason: Some(clip_untrusted_text(&err_msg, 1024)),
+                                    command: None,
+                                    paths: vec![clean_path],
+                                },
+                            ));
+                        }
+                    }
+                    out.fail(id, RpcError::new(-32001, err_msg));
+                }
             }
         }
         "fs/write_text_file" => {
@@ -1584,21 +1692,73 @@ async fn handle_server_request(
                 return;
             };
             if secret_str.is_some_and(|s| path.contains(s) || content.contains(s)) {
-                out.fail(
-                    id,
-                    RpcError::new(
-                        -32001,
-                        "refused client fs write containing relay bearer token",
-                    ),
-                );
+                let reason = "refused client fs write containing relay bearer token";
+                let clean_path = redact_token(path, secret);
+                let title = format!("client fs write: {clean_path}");
+                bridge.record_denial("", &title, "edit", reason);
+                events_tx.emit(HarnessEvent::PermissionDecision(
+                    HarnessPermissionDecision {
+                        tool_call_id: String::new(),
+                        title,
+                        kind: "edit".into(),
+                        decision: "reject".into(),
+                        reason: Some(reason.into()),
+                        command: None,
+                        paths: vec![clean_path],
+                    },
+                ));
+                out.fail(id, RpcError::new(-32001, reason));
                 return;
             }
-            match client_fs.write_text_file(path, content, cancel).await {
+            let (fs_res, reached_gate) = client_fs
+                .write_text_file_with_audit(path, content, cancel)
+                .await;
+            match fs_res {
                 Ok(()) => {
                     bridge.record_client_fs(true, cwd, path, Some(content_sha256(content)));
                     out.respond(id, json!({}));
                 }
-                Err(err) => out.fail(id, RpcError::new(-32001, err.to_string())),
+                Err(err) => {
+                    let clean_path = redact_token(path, secret);
+                    let title = format!("client fs write: {clean_path}");
+                    let err_msg = redact_token(&err.to_string(), secret);
+                    if matches!(err, HarnessError::PermissionDenied(_))
+                        || (!reached_gate && matches!(err, HarnessError::PathViolation(_)))
+                    {
+                        bridge.record_denial("", &title, "edit", &err_msg);
+                    }
+                    if !reached_gate {
+                        if matches!(err, HarnessError::Cancelled) {
+                            events_tx.emit(HarnessEvent::PermissionDecision(
+                                HarnessPermissionDecision {
+                                    tool_call_id: String::new(),
+                                    title,
+                                    kind: "edit".into(),
+                                    decision: "cancel".into(),
+                                    reason: None,
+                                    command: None,
+                                    paths: vec![clean_path],
+                                },
+                            ));
+                        } else if matches!(
+                            err,
+                            HarnessError::PermissionDenied(_) | HarnessError::PathViolation(_)
+                        ) {
+                            events_tx.emit(HarnessEvent::PermissionDecision(
+                                HarnessPermissionDecision {
+                                    tool_call_id: String::new(),
+                                    title,
+                                    kind: "edit".into(),
+                                    decision: "reject".into(),
+                                    reason: Some(clip_untrusted_text(&err_msg, 1024)),
+                                    command: None,
+                                    paths: vec![clean_path],
+                                },
+                            ));
+                        }
+                    }
+                    out.fail(id, RpcError::new(-32001, err_msg));
+                }
             }
         }
         _ => out.fail(

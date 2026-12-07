@@ -30,6 +30,16 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 const MAX_EXTERNAL_OUTPUT_BYTES: usize = 256 * 1024;
+const MAX_JOURNAL_TOOL_RAW_INPUT_BYTES: usize = 16 * 1024;
+const MAX_JOURNAL_TOOL_OUTPUT_BYTES: usize = 4 * 1024;
+
+fn bound_journal_json(value: Option<&Value>, max_bytes: usize) -> Option<Value> {
+    let v = value?;
+    match serde_json::to_vec(v) {
+        Ok(bytes) if bytes.len() <= max_bytes => Some(v.clone()),
+        _ => None,
+    }
+}
 
 /// Extract external harness name (built-in or configured custom ACP harness)
 /// from `task` or `agents` arguments (`harness` or `agent`).
@@ -715,13 +725,43 @@ impl EngineHarnessCallbacks {
                 gated,
                 raw_input,
             } => {
+                let harness = self.harness_name_for(agent_id);
+                let is_start = matches!(status.as_str(), "pending" | "in_progress");
+                let is_error = status == "failed";
+                let output = if is_start {
+                    None
+                } else if gated {
+                    Some(format!("{title} ({status})"))
+                } else {
+                    let who = harness.as_deref().unwrap_or("harness");
+                    Some(format!("[approved by {who} settings] {title} ({status})"))
+                };
+                let _ = self.control.commit(
+                    agent_id,
+                    HistoryEvent::HarnessToolCall {
+                        tool_call_id: harness_script::clip_utf8(&tool_call_id, 256),
+                        harness,
+                        title: harness_script::clip_utf8(&title, 1024),
+                        action_kind: harness_script::clip_utf8(&kind, 64),
+                        status: harness_script::clip_utf8(&status, 64),
+                        gated,
+                        raw_input: bound_journal_json(
+                            raw_input.as_ref(),
+                            MAX_JOURNAL_TOOL_RAW_INPUT_BYTES,
+                        ),
+                        output: output
+                            .as_deref()
+                            .map(|o| harness_script::clip_utf8(o, MAX_JOURNAL_TOOL_OUTPUT_BYTES)),
+                        is_error,
+                    },
+                );
                 let args = json!({
                     "title": title,
                     "kind": kind,
                     "gated": gated,
                     "rawInput": raw_input,
                 });
-                if matches!(status.as_str(), "pending" | "in_progress") {
+                if is_start {
                     self.control.emit_for(
                         agent_id,
                         EngineEvent::ToolStart {
@@ -734,25 +774,39 @@ impl EngineHarnessCallbacks {
                         },
                     );
                 } else {
-                    let output = if gated {
-                        format!("{title} ({status})")
-                    } else {
-                        let who = self
-                            .harness_name_for(agent_id)
-                            .unwrap_or_else(|| "harness".into());
-                        format!("[approved by {who} settings] {title} ({status})")
-                    };
                     self.control.emit_for(
                         agent_id,
                         EngineEvent::ToolEnd {
                             id: tool_call_id,
                             name: format!("harness.{kind}"),
-                            output,
-                            is_error: status == "failed",
+                            output: output.unwrap_or_default(),
+                            is_error,
                             details: ToolResultDetails::default(),
                         },
                     );
                 }
+            }
+            ExternalHarnessEvent::PermissionDecision {
+                tool_call_id,
+                title,
+                kind,
+                decision,
+                reason,
+                command,
+                paths,
+            } => {
+                harness_gate::commit_harness_permission(
+                    &self.control,
+                    agent_id,
+                    &tool_call_id,
+                    self.harness_name_for(agent_id),
+                    &kind,
+                    &title,
+                    &decision,
+                    reason.as_deref(),
+                    command.as_deref(),
+                    &paths,
+                );
             }
             ExternalHarnessEvent::NotGated {
                 tool_call_id,

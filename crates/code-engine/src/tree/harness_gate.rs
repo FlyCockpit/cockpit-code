@@ -14,6 +14,75 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 const MAX_EXTERNAL_COMMAND_AUTH_BYTES: usize = 256 * 1024;
+const MAX_JOURNAL_TITLE_BYTES: usize = 1024;
+const MAX_JOURNAL_REASON_BYTES: usize = 1024;
+const MAX_JOURNAL_CMD_BYTES: usize = 4096;
+const MAX_JOURNAL_PATH_BYTES: usize = 512;
+const MAX_JOURNAL_PATHS: usize = 16;
+
+fn action_kind_str(kind: ExternalActionKind) -> &'static str {
+    match kind {
+        ExternalActionKind::Read => "read",
+        ExternalActionKind::Edit => "edit",
+        ExternalActionKind::Delete => "delete",
+        ExternalActionKind::Move => "move",
+        ExternalActionKind::Search => "search",
+        ExternalActionKind::Execute => "execute",
+        ExternalActionKind::Fetch => "fetch",
+        ExternalActionKind::Mcp => "mcp",
+        ExternalActionKind::Permissions => "permissions",
+        ExternalActionKind::Other => "other",
+    }
+}
+
+fn harness_name_for_agent(control: &Control, agent_id: &str) -> Option<String> {
+    if let Some(h) = control.external_harnesses.get(agent_id) {
+        return Some(h.harness_name().to_owned());
+    }
+    let j = control.journal.lock().unwrap();
+    if agent_id == "root" {
+        return j
+            .settings
+            .model
+            .as_deref()
+            .and_then(code_config::parse_harness_model_id)
+            .map(|(h, _)| h);
+    }
+    j.agents.get(agent_id).map(|a| a.agent.clone())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn commit_harness_permission(
+    control: &Control,
+    agent_id: &str,
+    tool_call_id: &str,
+    harness: Option<String>,
+    action_kind: &str,
+    title: &str,
+    decision: &str,
+    reason: Option<&str>,
+    command: Option<&str>,
+    paths: &[String],
+) {
+    let bounded_paths = paths
+        .iter()
+        .take(MAX_JOURNAL_PATHS)
+        .map(|p| harness_script::clip_utf8(p, MAX_JOURNAL_PATH_BYTES))
+        .collect();
+    let _ = control.commit(
+        agent_id,
+        HistoryEvent::HarnessPermission {
+            tool_call_id: harness_script::clip_utf8(tool_call_id, 256),
+            harness,
+            action_kind: harness_script::clip_utf8(action_kind, 64),
+            title: harness_script::clip_utf8(title, MAX_JOURNAL_TITLE_BYTES),
+            decision: decision.to_owned(),
+            reason: reason.map(|r| harness_script::clip_utf8(r, MAX_JOURNAL_REASON_BYTES)),
+            command: command.map(|c| harness_script::clip_utf8(c, MAX_JOURNAL_CMD_BYTES)),
+            paths: bounded_paths,
+        },
+    );
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_op(
@@ -337,12 +406,86 @@ pub(super) async fn ask_explicit_approval(
     Ok(allowed)
 }
 
+/// RAII drop guard ensuring that if an in-flight `authorize_action` or
+/// `authorize_fs` future is dropped early (for example when `PermissionBridge::decide`
+/// wins a `tokio::select!` cancellation race), a `"cancel"` `HarnessPermission`
+/// record is still committed durably exactly once.
+struct PermissionCommitGuard<'a> {
+    control: &'a Control,
+    agent_id: &'a str,
+    tool_call_id: String,
+    harness: Option<String>,
+    action_kind: &'static str,
+    title: String,
+    command: Option<String>,
+    paths: Vec<String>,
+    committed: bool,
+}
+
+impl<'a> PermissionCommitGuard<'a> {
+    fn commit_once(&mut self, decision: &str, reason: Option<&str>) {
+        if self.committed {
+            return;
+        }
+        self.committed = true;
+        commit_harness_permission(
+            self.control,
+            self.agent_id,
+            &self.tool_call_id,
+            self.harness.clone(),
+            self.action_kind,
+            &self.title,
+            decision,
+            reason,
+            self.command.as_deref(),
+            &self.paths,
+        );
+    }
+}
+
+impl Drop for PermissionCommitGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.commit_once("cancel", None);
+        }
+    }
+}
+
 pub(super) async fn authorize_action(
     control: &Control,
     gate: &Arc<dyn PermissionGate>,
     agent_id: &str,
     cwd: &Path,
     req: ExternalActionRequest,
+    cancel: &CancellationToken,
+) -> ExternalGateDecision {
+    let mut commit_guard = PermissionCommitGuard {
+        control,
+        agent_id,
+        tool_call_id: req.tool_call_id.clone(),
+        harness: Some(req.harness.clone()),
+        action_kind: action_kind_str(req.action_kind),
+        title: req.title.clone(),
+        command: req.command.clone(),
+        paths: req.paths.clone(),
+        committed: false,
+    };
+    let decision = authorize_action_inner(control, gate, agent_id, cwd, &req, cancel).await;
+    let (decision_str, reason) = match &decision {
+        ExternalGateDecision::AllowOnce | ExternalGateDecision::AllowAlways => ("allow", None),
+        ExternalGateDecision::Reject(r) => ("reject", Some(r.as_str())),
+        ExternalGateDecision::Cancel => ("cancel", None),
+    };
+    commit_guard.commit_once(decision_str, reason);
+    decision
+}
+
+async fn authorize_action_inner(
+    control: &Control,
+    gate: &Arc<dyn PermissionGate>,
+    agent_id: &str,
+    cwd: &Path,
+    req: &ExternalActionRequest,
     cancel: &CancellationToken,
 ) -> ExternalGateDecision {
     if cancel.is_cancelled() {
@@ -578,6 +721,56 @@ pub(super) async fn authorize_action(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn authorize_fs(
+    control: &Control,
+    gate: &Arc<dyn PermissionGate>,
+    agent_id: &str,
+    cwd: &Path,
+    write: bool,
+    path: &Path,
+    before_bytes: Option<&[u8]>,
+    write_content: Option<&str>,
+    cancel: &CancellationToken,
+) -> std::result::Result<(), String> {
+    let path_str = path.display().to_string();
+    let title = format!(
+        "client fs {}: {path_str}",
+        if write { "write" } else { "read" }
+    );
+    let kind = if write { "edit" } else { "read" };
+    let mut commit_guard = PermissionCommitGuard {
+        control,
+        agent_id,
+        tool_call_id: String::new(),
+        harness: harness_name_for_agent(control, agent_id),
+        action_kind: kind,
+        title,
+        command: None,
+        paths: vec![path_str],
+        committed: false,
+    };
+    let res = authorize_fs_inner(
+        control,
+        gate,
+        agent_id,
+        cwd,
+        write,
+        path,
+        before_bytes,
+        write_content,
+        cancel,
+    )
+    .await;
+    let (decision_str, reason) = match &res {
+        Ok(()) => ("allow", None),
+        Err(_) if cancel.is_cancelled() => ("cancel", None),
+        Err(msg) => ("reject", Some(msg.as_str())),
+    };
+    commit_guard.commit_once(decision_str, reason);
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn authorize_fs_inner(
     control: &Control,
     gate: &Arc<dyn PermissionGate>,
     agent_id: &str,

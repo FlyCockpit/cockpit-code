@@ -22,6 +22,7 @@ pub(super) fn replay_items(
     let mut out = vec![];
     let mut spoke = false;
     let mut suggestions = std::collections::HashSet::new();
+    let mut started_harness_calls = std::collections::HashSet::new();
     for e in envelopes {
         match &e.event {
             HistoryEvent::User { text, attachments } => {
@@ -103,6 +104,59 @@ pub(super) fn replay_items(
                 kind: action_kind.clone(),
                 harness: harness.clone(),
             }),
+            HistoryEvent::HarnessPermission {
+                harness,
+                action_kind,
+                title,
+                decision,
+                reason,
+                ..
+            } if decision == "reject" => out.push(ReplayItem::Notice(
+                code_engine::schema::format_harness_permission(
+                    harness.as_deref(),
+                    action_kind,
+                    title,
+                    decision,
+                    reason.as_deref(),
+                ),
+            )),
+            HistoryEvent::HarnessToolCall {
+                tool_call_id,
+                title,
+                action_kind,
+                status,
+                gated,
+                raw_input,
+                output,
+                is_error,
+                ..
+            } => {
+                let name = format!("harness.{action_kind}");
+                let args = serde_json::json!({
+                    "title": title,
+                    "kind": action_kind,
+                    "gated": gated,
+                    "rawInput": raw_input,
+                });
+                let is_start = matches!(status.as_str(), "pending" | "in_progress");
+                if started_harness_calls.insert(tool_call_id.clone()) {
+                    out.push(ReplayItem::ToolCall {
+                        id: tool_call_id.clone(),
+                        name,
+                        args,
+                    });
+                }
+                if !is_start {
+                    out.push(ReplayItem::ToolResult {
+                        id: tool_call_id.clone(),
+                        output: output
+                            .clone()
+                            .unwrap_or_else(|| format!("{title} ({status})")),
+                        is_error: *is_error,
+                        details: code_engine::schema::ToolResultDetails::default(),
+                    });
+                }
+            }
             HistoryEvent::ModelSwitch { from, to, reason } => out.push(ReplayItem::Switched {
                 from: from.clone(),
                 to: to.clone(),
