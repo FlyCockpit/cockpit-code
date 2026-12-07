@@ -169,6 +169,21 @@ pub(super) fn replay_items(
                     });
                 }
             }
+            HistoryEvent::HarnessTaskCall { call, result } => {
+                out.push(ReplayItem::ToolCall {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    args: call.arguments.clone(),
+                });
+                if let Some(res) = result {
+                    out.push(ReplayItem::ToolResult {
+                        id: call.id.clone(),
+                        output: res.output.clone(),
+                        is_error: res.is_error,
+                        details: res.details.clone(),
+                    });
+                }
+            }
             HistoryEvent::ModelSwitch { from, to, reason } => out.push(ReplayItem::Switched {
                 from: from.clone(),
                 to: to.clone(),

@@ -634,6 +634,7 @@ pub(crate) struct Journal {
     pub executions: BTreeMap<String, AgentExecution>,
     pub descendant_launches: BTreeMap<String, u64>,
     launches_seen: BTreeSet<String>,
+    task_call_agents: BTreeMap<String, String>,
     message_sequences: BTreeMap<(String, String), u64>,
     /// The effective setting values each agent already knows.
     settings_told: BTreeMap<String, BTreeMap<String, Value>>,
@@ -650,6 +651,28 @@ struct RootSteerRecord {
 }
 
 impl Journal {
+    /// Enrich an error/cancellation `task` tool output with the launched child's
+    /// `agentId` (when `AgentStarted` already occurred for `task_call_id`) so
+    /// `/resume` re-linking restores the clickable child row.
+    pub(crate) fn attach_launched_agent_id(&self, task_call_id: &str, output: String) -> String {
+        let Some(child_id) = self.task_call_agents.get(task_call_id) else {
+            return output;
+        };
+        let already_has_agent_id = serde_json::from_str::<Value>(&output)
+            .ok()
+            .and_then(|v| v.get("agentId").and_then(Value::as_str).map(str::to_owned))
+            .is_some();
+        if already_has_agent_id {
+            return output;
+        }
+        serde_json::json!({
+            "agentId": child_id,
+            "status": if output == "cancelled" { "cancelled" } else { "failed" },
+            "error": output,
+        })
+        .to_string()
+    }
+
     /// Whether `steer_id` was already durably recorded as dispatched/active/accepted/indeterminate
     /// (excluding confirmed zero-execution `Refused` records).
     pub(crate) fn has_dispatched_steer(&self, steer_id: &str) -> bool {
@@ -1295,6 +1318,7 @@ impl Journal {
             executions: BTreeMap::new(),
             descendant_launches: BTreeMap::new(),
             launches_seen: BTreeSet::new(),
+            task_call_agents: BTreeMap::new(),
             message_sequences: BTreeMap::new(),
             settings_told: BTreeMap::new(),
             skill_suggestions: BTreeMap::new(),
@@ -1475,6 +1499,7 @@ impl Journal {
                 executions: BTreeMap::new(),
                 descendant_launches: BTreeMap::new(),
                 launches_seen: BTreeSet::new(),
+                task_call_agents: BTreeMap::new(),
                 message_sequences: BTreeMap::new(),
                 settings_told: BTreeMap::new(),
                 skill_suggestions: BTreeMap::new(),
@@ -2870,7 +2895,8 @@ impl Journal {
                     .insert(agent.into(), format!("{} started", call.name));
                 self.last_tools.insert(agent.into(), call.name.clone());
             }
-            HistoryEvent::ScriptCall { call, result, .. } => {
+            HistoryEvent::ScriptCall { call, result, .. }
+            | HistoryEvent::HarnessTaskCall { call, result } => {
                 let state = result.as_ref().map_or("started", |result| {
                     if result.is_error {
                         "failed"
@@ -3007,8 +3033,12 @@ impl Journal {
             HistoryEvent::AgentStarted {
                 agent,
                 execution,
-                task_call_id: _,
+                task_call_id,
             } => {
+                if let Some(cid) = task_call_id {
+                    self.task_call_agents
+                        .insert(cid.clone(), agent.agent_id.clone());
+                }
                 let launch = execution.launch_id.clone();
                 if self.launches_seen.insert(launch.clone()) {
                     self.partial_reports.remove(&agent.agent_id);

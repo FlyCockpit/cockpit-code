@@ -361,6 +361,14 @@ pub enum HistoryEvent {
         #[serde(default)]
         is_error: bool,
     },
+    /// Replay-only record of a native `task` call synthesized when an external
+    /// harness starts a subagent via `cockpit-code-mcp` `agents(action="start")`.
+    /// Excluded from native model wires (`model/history.rs`).
+    HarnessTaskCall {
+        call: ToolCall,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<ToolResultData>,
+    },
     DecisionRecorded {
         record: crate::DecisionRecord,
     },

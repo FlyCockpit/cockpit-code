@@ -1070,3 +1070,263 @@ async fn acp_and_codex_stateful_tool_metadata_and_outputs_inc4() {
 
     codex_session.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn harness_started_subagents_emit_native_task_rows_and_fold_wrappers_inc5() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, work) = setup_store(
+        &tmp,
+        json!({
+            "permissions": { "mode": "yolo" },
+            "harnesses": {
+                "enabled": true,
+                "agy": { "enabled": false },
+                "claude": { "enabled": false },
+                "grok": { "enabled": false },
+                "opencode": { "enabled": false },
+                "copilot": {
+                    "enabled": true,
+                    "path": fake_acp_bin(),
+                    "args": ["--flavor", "copilot"]
+                },
+                "codex": {
+                    "enabled": true,
+                    "path": fake_codex_bin(),
+                    "args": []
+                }
+            }
+        }),
+    );
+
+    // 1) ACP root spawns a Codex child via cockpit-code-mcp agents(action="start").
+    let acp_session = Session::create(
+        store.clone(),
+        work.clone(),
+        SessionOptions {
+            model: Some("harness:copilot/copilot-fast".into()),
+            harness_host: Some(HarnessHost::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let acp_events = run_turn_collect(
+        &acp_session,
+        acp_session.send("INC5_SUBAGENT_TASK"),
+        Some(ApprovalDecision::Once),
+    )
+    .await;
+
+    // Native `task` ToolStart MUST appear BEFORE AgentStarted with matching task_call_id.
+    let task_start_idx = acp_events
+        .iter()
+        .position(|e| matches!(e, EngineEvent::ToolStart { call } if call.name == "task"))
+        .expect("harness agents(action=start) must emit native ToolStart { name: \"task\" }");
+    let task_call = match &acp_events[task_start_idx] {
+        EngineEvent::ToolStart { call } => call.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(task_call.arguments["agent"], "codex");
+    assert_eq!(task_call.arguments["title"], "Audit harness crate");
+    assert!(task_call.arguments.get("action").is_none());
+
+    let started_idx = acp_events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                EngineEvent::AgentStarted { task_call_id: Some(cid), .. } if cid == &task_call.id
+            )
+        })
+        .expect("AgentStarted must link to synthesized task_call_id");
+    assert!(
+        task_start_idx < started_idx,
+        "native task ToolStart ({task_start_idx}) must precede AgentStarted ({started_idx})"
+    );
+
+    let task_end_out = acp_events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::ToolEnd {
+                id,
+                name,
+                output,
+                is_error,
+                ..
+            } if id == &task_call.id && name == "task" => Some((output.clone(), *is_error)),
+            _ => None,
+        })
+        .expect("synthesized task row must emit matching ToolEnd");
+    assert!(
+        !task_end_out.1,
+        "task ToolEnd should succeed: {task_end_out:?}"
+    );
+    let end_json: serde_json::Value =
+        serde_json::from_str(&task_end_out.0).expect("task output JSON");
+    let child_id = end_json["agentId"]
+        .as_str()
+        .expect("task ToolEnd JSON must carry agentId for ChildLink");
+
+    // Redundant `tc-inc5-start-wrap` MUST be folded (no ToolStart/ToolEnd/HarnessToolCall).
+    assert!(
+        !acp_events.iter().any(|e| matches!(
+            e,
+            EngineEvent::ToolStart { call } if call.id == "tc-inc5-start-wrap"
+        )),
+        "redundant cockpit-code-mcp agents(action=start) wrapper must be folded"
+    );
+    // Non-start `tc-inc5-list` MUST NOT be folded.
+    assert!(
+        acp_events.iter().any(|e| matches!(
+            e,
+            EngineEvent::ToolStart { call } if call.id == "tc-inc5-list"
+        )),
+        "non-start agents(action=list) row must remain visible"
+    );
+
+    // Persisted journal must contain HistoryEvent::HarnessTaskCall with result carrying agentId
+    // and must NOT contain a HarnessToolCall for the folded start wrapper.
+    let snap = acp_session.snapshot().unwrap();
+    let root_events: Vec<&HistoryEvent> = snap
+        .contexts
+        .get("root")
+        .into_iter()
+        .flat_map(|ctxs| ctxs.values())
+        .flat_map(|envs| envs.iter().map(|e| &e.event))
+        .collect();
+    assert!(
+        root_events.iter().any(|e| matches!(
+            e,
+            HistoryEvent::HarnessTaskCall { call, result: Some(res) }
+                if call.id == task_call.id
+                    && call.name == "task"
+                    && !res.is_error
+                    && res.output.contains(child_id)
+        )),
+        "root journal must persist completed HarnessTaskCall carrying child agentId"
+    );
+    assert!(
+        !root_events.iter().any(|e| matches!(
+            e,
+            HistoryEvent::HarnessToolCall { tool_call_id, .. } if tool_call_id == "tc-inc5-start-wrap"
+        )),
+        "folded start wrapper must not pollute root journal"
+    );
+
+    // Switching root model via set_model updates /agents root model immediately (no stale model).
+    acp_session.set_model("harness:codex/codex-fast").unwrap();
+    let listed_val = acp_session.agent_rows(json!({})).unwrap();
+    let root_row = listed_val
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["agentId"] == "root")
+        .expect("root row in agent_rows");
+    assert_eq!(
+        root_row["model"], "harness:codex/codex-fast",
+        "/agents root row must reflect switched harness model immediately"
+    );
+    acp_session.shutdown().await.unwrap();
+
+    // 2) Codex root spawns a Copilot child via cockpit-code-mcp agents(action="start").
+    let codex_session = Session::create(
+        store,
+        work.clone(),
+        SessionOptions {
+            model: Some("harness:codex/codex-fast".into()),
+            harness_host: Some(HarnessHost::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let codex_events = run_turn_collect(
+        &codex_session,
+        codex_session.send("INC5_CODEX_SUBAGENT"),
+        Some(ApprovalDecision::Once),
+    )
+    .await;
+    assert!(
+        codex_events.iter().any(|e| matches!(
+            e,
+            EngineEvent::ToolStart { call } if call.name == "task" && call.arguments["agent"] == "copilot"
+        )),
+        "Codex root starting subagent must emit native task ToolStart"
+    );
+    assert!(
+        !codex_events.iter().any(|e| matches!(
+            e,
+            EngineEvent::ToolStart { call } if call.id == "codex-inc5-wrap"
+        )),
+        "Codex cockpit-code-mcp agents(action=start) wrapper must be folded"
+    );
+    codex_session.shutdown().await.unwrap();
+
+    // 3) Pre-dispatch rejected starts (e.g. relay agents disabled) MUST NOT be folded
+    //    for either ACP or Codex so the rejection error stays visible and journaled.
+    let tmp_rej = tempfile::tempdir().unwrap();
+    let (store_rej, work_rej) = setup_store(
+        &tmp_rej,
+        json!({
+            "permissions": { "mode": "yolo" },
+            "subagents": { "maxDepth": 0 },
+            "harnesses": {
+                "enabled": true,
+                "agy": { "enabled": false },
+                "claude": { "enabled": false },
+                "grok": { "enabled": false },
+                "opencode": { "enabled": false },
+                "copilot": {
+                    "enabled": true,
+                    "path": fake_acp_bin(),
+                    "args": ["--flavor", "copilot"]
+                },
+                "codex": {
+                    "enabled": true,
+                    "path": fake_codex_bin(),
+                    "args": []
+                }
+            }
+        }),
+    );
+    for (model_id, prompt, wrap_id) in [
+        (
+            "harness:copilot/copilot-fast",
+            "INC5_SUBAGENT_TASK",
+            "tc-inc5-start-wrap",
+        ),
+        (
+            "harness:codex/codex-fast",
+            "INC5_CODEX_SUBAGENT",
+            "codex-inc5-wrap",
+        ),
+    ] {
+        let rej_session = Session::create(
+            store_rej.clone(),
+            work_rej.clone(),
+            SessionOptions {
+                model: Some(model_id.into()),
+                harness_host: Some(HarnessHost::new()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rej_events = run_turn_collect(
+            &rej_session,
+            rej_session.send(prompt),
+            Some(ApprovalDecision::Once),
+        )
+        .await;
+        assert!(
+            !rej_events
+                .iter()
+                .any(|e| matches!(e, EngineEvent::ToolStart { call } if call.name == "task")),
+            "{model_id}: rejected start must not synthesize a task row"
+        );
+        assert!(
+            rej_events
+                .iter()
+                .any(|e| matches!(e, EngineEvent::ToolStart { call } if call.id == wrap_id)),
+            "{model_id}: pre-dispatch rejected wrapper {wrap_id} must remain visible"
+        );
+        rej_session.shutdown().await.unwrap();
+    }
+}

@@ -44,6 +44,23 @@ pub(crate) fn facts(control: &Control, agent: &str) -> String {
                 calls.insert(call.id.clone(), call.clone());
                 results.insert(call.id.clone(), (result.is_error, result.output.clone()));
             }
+            HistoryEvent::HarnessTaskCall { call, result } => {
+                calls.insert(call.id.clone(), call.clone());
+                if let Some(result) = result {
+                    results.insert(call.id.clone(), (result.is_error, result.output.clone()));
+                    last = format!(
+                        "{}: {}",
+                        call.name,
+                        if result.is_error {
+                            "failed"
+                        } else {
+                            "completed"
+                        }
+                    );
+                } else {
+                    last = format!("{}: started", call.name);
+                }
+            }
             HistoryEvent::HarnessToolCall {
                 title,
                 action_kind,

@@ -546,6 +546,67 @@ fn main() {
                         return;
                     }
 
+                    if text.contains("INC5_CODEX_SUBAGENT") {
+                        let start_args = json!({
+                            "action": "start",
+                            "harness": "copilot",
+                            "title": "Inspect workspace",
+                            "prompt": "CHILD_ACP_PROMPT"
+                        });
+                        // Codex protocol wrapper for cockpit-code-mcp.agents(action="start") — must be folded.
+                        send_frame(
+                            &out,
+                            &json!({
+                                "method": "item/started",
+                                "params": { "threadId": "thr-1", "turnId": turn_id, "item": {
+                                    "id": "codex-inc5-wrap", "type": "mcpToolCall",
+                                    "server": "cockpit-code-mcp", "tool": "agents", "arguments": start_args
+                                }}
+                            }),
+                        );
+                        if let Some((url, auth)) = relay_arc
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .map(|t| (t.url.clone(), t.auth.clone()))
+                        {
+                            let _ = http_post_json(
+                                &url,
+                                &auth,
+                                &json!({
+                                    "jsonrpc": "2.0", "id": 506, "method": "tools/call",
+                                    "params": { "name": "agents", "arguments": start_args }
+                                }),
+                            );
+                        }
+                        send_frame(
+                            &out,
+                            &json!({
+                                "method": "item/completed",
+                                "params": { "threadId": "thr-1", "turnId": turn_id, "item": {
+                                    "id": "codex-inc5-wrap", "type": "mcpToolCall", "status": "completed",
+                                    "server": "cockpit-code-mcp", "tool": "agents", "arguments": start_args,
+                                    "result": { "content": [{ "type": "text", "text": "{}" }] }
+                                }}
+                            }),
+                        );
+                        send_frame(
+                            &out,
+                            &json!({
+                                "method": "item/agentMessage/delta",
+                                "params": { "threadId": "thr-1", "turnId": turn_id, "delta": "INC5_CODEX_OK" }
+                            }),
+                        );
+                        send_frame(
+                            &out,
+                            &json!({
+                                "method": "turn/completed",
+                                "params": { "threadId": "thr-1", "turn": { "id": turn_id, "status": "completed" } }
+                            }),
+                        );
+                        return;
+                    }
+
                     if text.contains("STEER_WAIT") {
                         // Pad past StreamFilter's rolling secret-redaction hold-back tail so
                         // clients observe the readiness marker immediately mid-turn.

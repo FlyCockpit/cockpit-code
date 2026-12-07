@@ -102,19 +102,34 @@ pub(crate) fn row(j: &Journal, caller: &str, id: &str) -> Value {
     let (spawn, earlier) = spawning(j, caller, id);
     let history = j.histories.get(id).map(Vec::as_slice).unwrap_or(&[]);
     let last = j.last_actions.get(id).cloned();
-    let model = j
-        .requests
-        .get(id)
-        .and_then(|c| {
-            serde_json::from_slice::<Value>(&c.request.body)
-                .ok()
-                .and_then(|v| {
-                    v["model"]
-                        .as_str()
-                        .map(|m| format!("{}/{m}", c.provider_id))
-                })
-        })
-        .or_else(|| a.model.clone());
+    let model = if id == "root"
+        && j.settings
+            .model
+            .as_deref()
+            .is_some_and(|m| code_config::parse_harness_model_id(m).is_some())
+    {
+        j.settings.model.clone()
+    } else {
+        j.requests
+            .get(id)
+            .and_then(|c| {
+                serde_json::from_slice::<Value>(&c.request.body)
+                    .ok()
+                    .and_then(|v| {
+                        v["model"]
+                            .as_str()
+                            .map(|m| format!("{}/{m}", c.provider_id))
+                    })
+            })
+            .or_else(|| {
+                if id == "root" {
+                    j.settings.model.clone()
+                } else {
+                    None
+                }
+            })
+            .or_else(|| a.model.clone())
+    };
     let descendants = j
         .agents
         .values()
@@ -231,7 +246,9 @@ pub(crate) fn show(control: &Control, caller: &str, id: &str) -> Result<Value, E
                 .flatten()
                 .rev()
                 .filter_map(|e| match e {
-                    HistoryEvent::ToolCall { call } | HistoryEvent::ScriptCall { call, .. } => {
+                    HistoryEvent::ToolCall { call }
+                    | HistoryEvent::ScriptCall { call, .. }
+                    | HistoryEvent::HarnessTaskCall { call, .. } => {
                         Some(json!({
                             "id": call.id,
                             "name": call.name,

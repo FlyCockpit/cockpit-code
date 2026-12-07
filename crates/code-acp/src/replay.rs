@@ -225,6 +225,35 @@ pub fn replay(out: &Out, sid: &str, session: &Session) {
             event @ HistoryEvent::HarnessToolCall { .. } => {
                 replay_harness_tool_call(out, sid, &cwd, &mut harness_calls_started, event);
             }
+            HistoryEvent::HarnessTaskCall { call, result } => {
+                if harness_calls_started.insert(call.id.clone()) {
+                    out.update(
+                        sid,
+                        json!({
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": call.id,
+                            "title": mapping::tool_title(&call.name, &call.arguments, Some(&cwd)),
+                            "kind": mapping::tool_kind_with_args(&call.name, &call.arguments),
+                            "status": if result.is_some() { "in_progress" } else { "pending" },
+                            "content": mapping::start_content(&call.name, &call.arguments, &cwd, None),
+                            "rawInput": call.arguments,
+                            "locations": mapping::locations(&call.name, &call.arguments, &cwd),
+                        }),
+                    );
+                }
+                if let Some(res) = result {
+                    let mut update = json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": call.id,
+                        "status": if res.is_error { "failed" } else { "completed" },
+                        "rawOutput": {"output": clip(&res.output, 16 * 1024), "isError": res.is_error, "details": res.details},
+                    });
+                    if let Some(text) = mapping::end_text(&call.name, &res.output, res.is_error) {
+                        update["content"] = json!([mapping::text_content(&text)]);
+                    }
+                    out.update(sid, update);
+                }
+            }
             // The leading summary of a later context.
             HistoryEvent::Compaction { summary } if !spoke => out.update(
                 sid,

@@ -352,6 +352,51 @@ fn extract_harness_path(raw: Option<&Value>, a: &Value) -> Option<String> {
     None
 }
 
+fn format_relay_agents_args(args: &Value) -> Option<String> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let target = args
+        .get("id")
+        .or_else(|| args.get("agentId"))
+        .or_else(|| args.get("to"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (action, target) {
+        ("list", _) => {
+            let mut parts = vec!["agents list".to_owned()];
+            if let Some(st) = args
+                .get("state")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(format!("state={st}"));
+            }
+            if let Some(q) = args
+                .get("query")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                parts.push(format!("query={q}"));
+            }
+            Some(parts.join(" "))
+        }
+        (act, Some(t)) => Some(format!("agents {act} {t}")),
+        (act, None) => Some(format!("agents {act}")),
+    }
+}
+
+fn is_relay_agents_meta(clean: &str) -> bool {
+    let lower = clean.to_ascii_lowercase();
+    lower == "cockpit-code-mcp.agents"
+        || lower == "mcp__cockpit-code-mcp__agents"
+        || lower.ends_with(".cockpit-code-mcp.agents")
+        || lower == "cockpit-code-mcp/agents"
+}
+
 fn format_harness_mcp_label(raw: Option<&Value>, a: &Value) -> Option<String> {
     if let Some(r) = raw
         && let (Some(srv), Some(tool)) = (
@@ -365,6 +410,13 @@ fn format_harness_mcp_label(raw: Option<&Value>, a: &Value) -> Option<String> {
                 .filter(|s| !s.is_empty()),
         )
     {
+        if srv.eq_ignore_ascii_case("cockpit-code-mcp")
+            && tool.eq_ignore_ascii_case("agents")
+            && let Some(inner_args) = r.get("arguments").filter(|v| v.is_object())
+            && let Some(formatted) = format_relay_agents_args(inner_args)
+        {
+            return Some(formatted);
+        }
         let mut label = format!("{srv}.{tool}");
         if let Some(inner_args) = r.get("arguments").filter(|v| v.is_object()) {
             let detail = generic_arg(inner_args);
@@ -384,6 +436,12 @@ fn format_harness_mcp_label(raw: Option<&Value>, a: &Value) -> Option<String> {
             .strip_prefix("mcp:")
             .map(|s| s.replace('/', "."))
             .unwrap_or_else(|| meta.to_owned());
+        if is_relay_agents_meta(&clean)
+            && let Some(r) = raw.filter(|v| v.is_object())
+            && let Some(formatted) = format_relay_agents_args(r)
+        {
+            return Some(formatted);
+        }
         if let Some(r) = raw.filter(|v| v.is_object()) {
             let detail = generic_arg(r);
             if !detail.is_empty() && detail != "{}" {
@@ -1662,6 +1720,29 @@ mod tests {
                     }
                 }),
                 "docs.lookup  ratatui",
+            ),
+            (
+                "harness.mcp",
+                serde_json::json!({
+                    "title": "MCP cockpit-code-mcp.agents",
+                    "kind": "mcp",
+                    "rawInput": {
+                        "server": "cockpit-code-mcp",
+                        "tool": "agents",
+                        "arguments": { "action": "show", "id": "build#1" }
+                    }
+                }),
+                "agents show build#1",
+            ),
+            (
+                "harness.mcp",
+                serde_json::json!({
+                    "title": "cockpit-code-mcp/agents",
+                    "kind": "mcp",
+                    "metaToolName": "mcp__cockpit-code-mcp__agents",
+                    "rawInput": { "action": "list", "state": "active" }
+                }),
+                "agents list state=active",
             ),
             (
                 "harness.other",

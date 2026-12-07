@@ -544,13 +544,33 @@ pub(crate) mod tests {
             output: Some("SECRET_TOOL_OUTPUT".into()),
             is_error: false,
         };
+        let task_call = HistoryEvent::HarnessTaskCall {
+            call: ToolCall {
+                id: "ext-agent-1".into(),
+                name: "task".into(),
+                arguments: json!({ "agent": "codex", "prompt": "SECRET_TASK_PROMPT" }),
+                complete: true,
+            },
+            result: Some(ToolResultData {
+                output: "SECRET_TASK_RESULT".into(),
+                is_error: false,
+                details: Default::default(),
+            }),
+        };
         assert!(!rendered(&perm));
         assert!(!rendered(&tool));
+        assert!(!rendered(&task_call));
         for wire in WIRES {
             let model = model(wire, false);
             let actual = prepare(
                 &model,
-                &[user("typed"), perm.clone(), tool.clone(), reply("ok")],
+                &[
+                    user("typed"),
+                    perm.clone(),
+                    tool.clone(),
+                    task_call.clone(),
+                    reply("ok"),
+                ],
             );
             let expected = prepare(&model, &[user("typed"), reply("ok")]);
             assert_eq!(actual.body, expected.body, "{wire}");
@@ -561,6 +581,8 @@ pub(crate) mod tests {
             assert!(!body.contains("SECRET_TOOL_OUTPUT"), "{wire}");
             assert!(!body.contains("SECRET_LOC_PATH"), "{wire}");
             assert!(!body.contains("SECRET_META_TOOL"), "{wire}");
+            assert!(!body.contains("SECRET_TASK_PROMPT"), "{wire}");
+            assert!(!body.contains("SECRET_TASK_RESULT"), "{wire}");
         }
     }
 }

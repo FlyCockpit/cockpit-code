@@ -7,7 +7,8 @@
 use super::{
     harness_gate, harness_script,
     harness_turn::{
-        ExternalReservationGuard, continue_external_harness, spawn_and_await_external_turn,
+        ExternalReservationGuard, FoldedTaskWrappers, TaskRowGuard, TaskWrapperCandidate,
+        continue_external_harness, normalize_harness_task_args, spawn_and_await_external_turn,
     },
     *,
 };
@@ -201,6 +202,9 @@ pub(crate) struct EngineHarnessCallbacks {
     /// Immutable `(harness_name, full_model_id)` captured when spawning `"root"`
     /// so usage emitted during a mid-turn `/model` switch is never misattributed.
     root_identity: Option<(String, String)>,
+    /// Bounded tracker of `cockpit-code-mcp` `agents(action="start")` protocol
+    /// wrapper tool-call IDs folded because a native `task` row represents them.
+    folded_task_wrappers: Arc<Mutex<FoldedTaskWrappers>>,
 }
 
 impl EngineHarnessCallbacks {
@@ -221,6 +225,7 @@ impl EngineHarnessCallbacks {
             not_gated_dedup,
             native_launcher,
             root_identity,
+            folded_task_wrappers: Arc::new(Mutex::new(FoldedTaskWrappers::default())),
         })
     }
 
@@ -638,6 +643,17 @@ impl EngineHarnessCallbacks {
                 Ok(json!({ "sent": true, "to": to }).to_string())
             }
             "start" => {
+                // Capture the caller's turn generation BEFORE any guard start
+                // work so a concurrent `on_turn_completed` can never race and
+                // bind an old-turn guard to the next turn's generation.
+                let turn_gen = self
+                    .folded_task_wrappers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .turn_generation(caller_agent_id);
+                if cancel.is_cancelled() {
+                    return Err("cancelled".into());
+                }
                 let (caller_cwd, caller_remaining) = {
                     let j = self.control.journal.lock().unwrap();
                     let cwd = j
@@ -657,7 +673,25 @@ impl EngineHarnessCallbacks {
                 };
                 let task_call_id = format!("ext-agent-{}", Uuid::new_v4());
                 let store_snap = self.config.lock().unwrap().clone();
-                if let Some(harness_name) = requested_harness_name(&store_snap, &arguments) {
+                let resolved_harness = requested_harness_name(&store_snap, &arguments);
+                let task_args =
+                    normalize_harness_task_args(&arguments, resolved_harness.as_deref());
+                // Emit native `task` ToolStart BEFORE launch so `AgentStarted`
+                // with `task_call_id` links live ChildLink immediately; credit
+                // `folded_task_wrappers` ONLY when `TaskRowGuard` finishes.
+                let task_guard = TaskRowGuard::start(
+                    Arc::clone(&self.control),
+                    caller_agent_id.to_owned(),
+                    task_call_id.clone(),
+                    task_args,
+                )
+                .with_folded_wrappers(
+                    Arc::clone(&self.folded_task_wrappers),
+                    turn_gen,
+                    cancel.clone(),
+                    &arguments,
+                );
+                let res = if let Some(harness_name) = resolved_harness {
                     start_external_harness_detached(
                         Arc::clone(&self.control),
                         Arc::clone(&self.config),
@@ -729,46 +763,52 @@ impl EngineHarnessCallbacks {
                             .await
                             .map_err(|e| e.to_string())
                     } else {
-                        let children_epoch = self
-                            .control
-                            .admit_child_epoch(Some(cancel))
-                            .map_err(|e| e.to_string())?;
-                        // Background children must outlive the external parent's normal
-                        // turn completion (when `RelayTurnCancelGuard` drops and cancels
-                        // the turn-scoped relay token), while still cascading explicit
-                        // parent subtree cancellation AND indeterminate-steer epoch
-                        // cancellation, and failing closed if cancelled before admission.
-                        let (bg_cancel, _epoch_link) = if caller_agent_id != "root" {
-                            let tok = self
-                                .control
-                                .runtime
-                                .agents
-                                .lock()
-                                .unwrap()
-                                .get(caller_agent_id)
-                                .map(|r| r.cancel.child_token())
-                                .unwrap_or_default();
-                            let guard = children_epoch.link(&tok);
-                            (tok, guard)
-                        } else {
-                            (children_epoch.child_token(), None)
-                        };
-                        let launch_fut = (self.native_launcher)(
-                            synthetic,
-                            child_args,
-                            task_call_id,
-                            bg_cancel.clone(),
-                        );
-                        tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => {
-                                bg_cancel.cancel();
-                                Err("cancelled".into())
+                        match self.control.admit_child_epoch(Some(cancel)) {
+                            Err(e) => Err(e.to_string()),
+                            Ok(children_epoch) => {
+                                // Background children must outlive the external parent's normal
+                                // turn completion (when `RelayTurnCancelGuard` drops and cancels
+                                // the turn-scoped relay token), while still cascading explicit
+                                // parent subtree cancellation AND indeterminate-steer epoch
+                                // cancellation, and failing closed if cancelled before admission.
+                                let (bg_cancel, _epoch_link) = if caller_agent_id != "root" {
+                                    let tok = self
+                                        .control
+                                        .runtime
+                                        .agents
+                                        .lock()
+                                        .unwrap()
+                                        .get(caller_agent_id)
+                                        .map(|r| r.cancel.child_token())
+                                        .unwrap_or_default();
+                                    let guard = children_epoch.link(&tok);
+                                    (tok, guard)
+                                } else {
+                                    (children_epoch.child_token(), None)
+                                };
+                                let launch_fut = (self.native_launcher)(
+                                    synthetic,
+                                    child_args,
+                                    task_call_id,
+                                    bg_cancel.clone(),
+                                );
+                                tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => {
+                                        bg_cancel.cancel();
+                                        Err("cancelled".into())
+                                    }
+                                    res = launch_fut => res.map_err(|e| e.to_string()),
+                                }
                             }
-                            res = launch_fut => res.map_err(|e| e.to_string()),
                         }
                     }
+                };
+                match &res {
+                    Ok(out) => task_guard.finish(out.clone(), false),
+                    Err(err) => task_guard.finish(err.clone(), true),
                 }
+                res
             }
             other => Err(format!("unknown agents action '{other}'")),
         }
@@ -838,9 +878,27 @@ impl EngineHarnessCallbacks {
                 locations,
                 meta_tool_name,
             } => {
-                let harness = self.harness_name_for(agent_id);
                 let is_start = matches!(status.as_str(), "pending" | "in_progress");
                 let is_error = status == "failed";
+                if self
+                    .folded_task_wrappers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .should_fold(TaskWrapperCandidate {
+                        agent_id,
+                        tool_call_id: &tool_call_id,
+                        kind: &kind,
+                        title: &title,
+                        is_start,
+                        is_error,
+                        raw_input: raw_input.as_ref(),
+                        locations: &locations,
+                        meta_tool_name: meta_tool_name.as_deref(),
+                    })
+                {
+                    return;
+                }
+                let harness = self.harness_name_for(agent_id);
                 let output = if is_start {
                     None
                 } else {
@@ -1082,6 +1140,10 @@ impl EngineHarnessCallbacks {
                 );
             }
             ExternalHarnessEvent::TurnCompleted { .. } => {
+                self.folded_task_wrappers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .on_turn_completed(agent_id);
                 self.control.emit_for(agent_id, EngineEvent::ReplyEnd);
             }
         }
