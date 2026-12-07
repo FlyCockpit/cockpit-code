@@ -223,6 +223,14 @@ pub struct HarnessToolCall {
     status: String,
     gated: bool,
     raw_input: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    raw_output: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    locations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    meta_tool_name: Option<String>,
 }
 
 impl HarnessToolCall {
@@ -241,7 +249,36 @@ impl HarnessToolCall {
             status,
             gated,
             raw_input,
+            raw_output: None,
+            content: None,
+            locations: Vec::new(),
+            meta_tool_name: None,
         }
+    }
+
+    pub fn with_gated(mut self, gated: bool) -> Self {
+        self.gated = gated;
+        self
+    }
+
+    pub fn with_raw_output(mut self, raw_output: Option<Value>) -> Self {
+        self.raw_output = raw_output;
+        self
+    }
+
+    pub fn with_content(mut self, content: Option<String>) -> Self {
+        self.content = content;
+        self
+    }
+
+    pub fn with_locations(mut self, locations: Vec<String>) -> Self {
+        self.locations = locations;
+        self
+    }
+
+    pub fn with_meta_tool_name(mut self, meta_tool_name: Option<String>) -> Self {
+        self.meta_tool_name = meta_tool_name;
+        self
     }
 
     pub fn tool_call_id(&self) -> &str {
@@ -266,6 +303,22 @@ impl HarnessToolCall {
 
     pub fn raw_input(&self) -> Option<&Value> {
         self.raw_input.as_ref()
+    }
+
+    pub fn raw_output(&self) -> Option<&Value> {
+        self.raw_output.as_ref()
+    }
+
+    pub fn content(&self) -> Option<&str> {
+        self.content.as_deref()
+    }
+
+    pub fn locations(&self) -> &[String] {
+        &self.locations
+    }
+
+    pub fn meta_tool_name(&self) -> Option<&str> {
+        self.meta_tool_name.as_deref()
     }
 }
 
@@ -554,6 +607,18 @@ pub fn redact_token(text: &str, token: Option<&RelayToken>) -> String {
     match token {
         Some(secret) if !secret.expose().is_empty() => text.replace(secret.expose(), "[redacted]"),
         _ => text.to_owned(),
+    }
+}
+
+/// Redact a known secret token BEFORE clipping so truncation can never leave
+/// an unmatched secret prefix behind.
+pub fn clip_redacted_text(raw: &str, max_bytes: usize, token: Option<&RelayToken>) -> String {
+    match token {
+        Some(secret) if !secret.expose().is_empty() => {
+            let redacted = raw.replace(secret.expose(), "[redacted]");
+            clip_untrusted_text(&redacted, max_bytes)
+        }
+        _ => clip_untrusted_text(raw, max_bytes),
     }
 }
 
@@ -1068,6 +1133,13 @@ impl TurnOutputSink {
     }
 
     pub fn redact_tool_call(&self, tc: HarnessToolCall) -> HarnessToolCall {
+        let locations = tc.locations().iter().map(|p| self.redact_str(p)).collect();
+        let meta_tool_name = tc.meta_tool_name().map(|m| self.redact_str(m));
+        let content = tc.content().map(|c| self.redact_str(c));
+        let raw_output = tc
+            .raw_output()
+            .cloned()
+            .map(|v| redact_token_json(v, self.secret.as_ref()));
         HarnessToolCall::new(
             self.redact_str(tc.tool_call_id()),
             self.redact_str(tc.title()),
@@ -1078,6 +1150,10 @@ impl TurnOutputSink {
                 .cloned()
                 .map(|v| redact_token_json(v, self.secret.as_ref())),
         )
+        .with_raw_output(raw_output)
+        .with_content(content)
+        .with_locations(locations)
+        .with_meta_tool_name(meta_tool_name)
     }
 
     pub fn redact_not_gated(&self, ng: NotGatedAction) -> NotGatedAction {
@@ -1157,14 +1233,20 @@ mod redaction_and_buffer_tests {
         assert!(rendered.contains("val_[redacted]"));
 
         let sink = TurnOutputSink::new(Some(tok));
-        let tc = sink.redact_tool_call(HarnessToolCall::new(
-            "id-secret-tok-999".into(),
-            "title-secret-tok-999".into(),
-            "kind-secret-tok-999".into(),
-            "status-secret-tok-999".into(),
-            false,
-            Some(json!({ "secret-tok-999": "secret-tok-999" })),
-        ));
+        let tc = sink.redact_tool_call(
+            HarnessToolCall::new(
+                "id-secret-tok-999".into(),
+                "title-secret-tok-999".into(),
+                "kind-secret-tok-999".into(),
+                "status-secret-tok-999".into(),
+                false,
+                Some(json!({ "secret-tok-999": "secret-tok-999" })),
+            )
+            .with_raw_output(Some(json!({ "out_secret-tok-999": "body_secret-tok-999" })))
+            .with_content(Some("content secret-tok-999".into()))
+            .with_locations(vec!["dir/secret-tok-999.rs".into()])
+            .with_meta_tool_name(Some("mcp:secret-tok-999/tool".into())),
+        );
         assert!(!tc.tool_call_id().contains("secret-tok-999"));
         assert!(!tc.title().contains("secret-tok-999"));
         assert!(!tc.kind().contains("secret-tok-999"));
@@ -1175,6 +1257,15 @@ mod redaction_and_buffer_tests {
                 .to_string()
                 .contains("secret-tok-999")
         );
+        assert!(
+            !tc.raw_output()
+                .unwrap()
+                .to_string()
+                .contains("secret-tok-999")
+        );
+        assert!(!tc.content().unwrap().contains("secret-tok-999"));
+        assert!(!tc.locations()[0].contains("secret-tok-999"));
+        assert!(!tc.meta_tool_name().unwrap().contains("secret-tok-999"));
 
         let ng = sink.redact_not_gated(NotGatedAction::new(
             "ng-secret-tok-999".into(),

@@ -87,6 +87,10 @@ pub enum ExternalHarnessEvent {
         status: String,
         gated: bool,
         raw_input: Option<Value>,
+        raw_output: Option<Value>,
+        content: Option<String>,
+        locations: Vec<String>,
+        meta_tool_name: Option<String>,
     },
     NotGated {
         tool_call_id: String,

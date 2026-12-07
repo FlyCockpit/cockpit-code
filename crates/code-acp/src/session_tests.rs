@@ -388,3 +388,87 @@ async fn acp_models_coexist_with_colliding_provider_and_hint_on_bare_harness_ids
 
     acp.session.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn repeated_tool_start_emits_tool_call_update_and_preserves_notes() {
+    let (root, acp, mut frames) = approval_session(false);
+    let mut view = View::default();
+
+    // First ToolStart opens the card with `tool_call`.
+    acp.event(
+        &mut view,
+        &root.0,
+        EngineEvent::ToolStart {
+            call: serde_json::from_value(json!({
+                "id": "hc-1",
+                "name": "harness.edit",
+                "arguments": { "title": "Edit file", "kind": "edit" },
+                "complete": true
+            }))
+            .unwrap(),
+        },
+    );
+    let first: Value = serde_json::from_str(&frames.try_recv().unwrap()).unwrap();
+    assert_eq!(first["params"]["update"]["sessionUpdate"], "tool_call");
+    assert_eq!(first["params"]["update"]["toolCallId"], "hc-1");
+    assert_eq!(first["params"]["update"]["title"], "Edit file");
+    assert_eq!(first["params"]["update"]["kind"], "edit");
+
+    // Attach a safety-review note to the active card.
+    view.review(&acp.out, &acp.acp_id, "hc-1".into(), "Reviewed safe".into());
+    let _note_frame = frames.try_recv().unwrap();
+
+    // Second ToolStart for the same call ID emits `tool_call_update` instead of
+    // a duplicate `tool_call`, carries enriched harness title/kind/locations,
+    // and preserves the review note in CallView.
+    acp.event(
+        &mut view,
+        &root.0,
+        EngineEvent::ToolStart {
+            call: serde_json::from_value(json!({
+                "id": "hc-1",
+                "name": "harness.edit",
+                "arguments": {
+                    "title": "Edit src/lib.rs",
+                    "kind": "edit",
+                    "locations": ["src/lib.rs"],
+                    "rawInput": { "path": "src/lib.rs" }
+                },
+                "complete": true
+            }))
+            .unwrap(),
+        },
+    );
+    let second: Value = serde_json::from_str(&frames.try_recv().unwrap()).unwrap();
+    assert_eq!(
+        second["params"]["update"]["sessionUpdate"],
+        "tool_call_update"
+    );
+    assert_eq!(second["params"]["update"]["toolCallId"], "hc-1");
+    assert_eq!(second["params"]["update"]["title"], "Edit src/lib.rs");
+    assert_eq!(second["params"]["update"]["kind"], "edit");
+    assert_eq!(
+        second["params"]["update"]["locations"][0]["path"],
+        json!(root.0.join("src/lib.rs"))
+    );
+
+    // Finishing the call still includes the preserved review note.
+    acp.event(
+        &mut view,
+        &root.0,
+        EngineEvent::ToolEnd {
+            id: "hc-1".into(),
+            name: "harness.edit".into(),
+            output: "Finished".into(),
+            is_error: false,
+            details: Default::default(),
+        },
+    );
+    let done: Value = serde_json::from_str(&frames.try_recv().unwrap()).unwrap();
+    let content_str = done["params"]["update"]["content"].to_string();
+    assert!(
+        content_str.contains("Reviewed safe") && content_str.contains("Finished"),
+        "expected preserved note and output, got: {content_str}"
+    );
+    acp.session.shutdown().await.unwrap();
+}

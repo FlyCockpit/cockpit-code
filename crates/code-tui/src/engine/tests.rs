@@ -266,3 +266,53 @@ fn queued_attachment_survives_composer_edit_and_replay() {
     assert_eq!(composer.chip(0).unwrap().full, "/session/assets/image.png");
     assert!(composer.text().ends_with(" edited"));
 }
+
+#[test]
+fn repeated_harness_tool_call_updates_stay_on_original_page() {
+    let mut items = vec![ReplayItem::ToolCall {
+        id: "hc-1".into(),
+        name: "harness.execute".into(),
+        args: serde_json::json!({ "title": "Run tests", "kind": "execute" }),
+    }];
+    // Push enough intervening items to cross multiple scrollback pages.
+    for i in 0..(PAGE_ITEMS * 2 + 5) {
+        items.push(ReplayItem::Notice(format!("n-{i}")));
+    }
+    items.push(ReplayItem::ToolCall {
+        id: "hc-1".into(),
+        name: "harness.execute".into(),
+        args: serde_json::json!({
+            "title": "Run tests",
+            "kind": "execute",
+            "rawInput": { "command": "cargo test" }
+        }),
+    });
+    items.push(ReplayItem::ToolResult {
+        id: "hc-1".into(),
+        output: "all passed".into(),
+        is_error: false,
+        details: Default::default(),
+    });
+    let paged = pages(items);
+    assert!(paged.len() >= 2, "expected multiple pages");
+    let first_page = &paged[0];
+    let call_count = first_page
+        .iter()
+        .filter(|item| matches!(item, ReplayItem::ToolCall { id, .. } if id == "hc-1"))
+        .count();
+    let result_count = first_page
+        .iter()
+        .filter(|item| matches!(item, ReplayItem::ToolResult { id, .. } if id == "hc-1"))
+        .count();
+    assert_eq!(call_count, 2, "both ToolCall updates belong on page 0");
+    assert_eq!(result_count, 1, "ToolResult belongs on page 0");
+    for page in &paged[1..] {
+        assert!(
+            !page.iter().any(|item| matches!(
+                item,
+                ReplayItem::ToolCall { id, .. } | ReplayItem::ToolResult { id, .. } if id == "hc-1"
+            )),
+            "later pages must not receive split hc-1 items"
+        );
+    }
+}

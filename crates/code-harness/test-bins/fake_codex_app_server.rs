@@ -488,6 +488,64 @@ fn main() {
                         return;
                     }
 
+                    if text.contains("INC4_CODEX_TOOLS") {
+                        for (method, item) in [
+                            (
+                                "item/started",
+                                json!({
+                                    "id": "codex-ws-1", "type": "webSearch",
+                                    "query": "cockpit code harness"
+                                }),
+                            ),
+                            (
+                                "item/completed",
+                                json!({
+                                    "id": "codex-ws-1", "type": "webSearch",
+                                    "status": "completed", "query": "cockpit code harness"
+                                }),
+                            ),
+                            (
+                                "item/completed",
+                                json!({
+                                    "id": "codex-cmd-1", "type": "commandExecution",
+                                    "status": "completed", "command": "git status --short",
+                                    "aggregatedOutput": "M Cargo.toml", "exitCode": 0
+                                }),
+                            ),
+                            (
+                                "item/completed",
+                                json!({
+                                    "id": "codex-fc-1", "type": "fileChange",
+                                    "status": "completed",
+                                    "changes": [{ "path": "Cargo.toml", "kind": "update" }]
+                                }),
+                            ),
+                        ] {
+                            send_frame(
+                                &out,
+                                &json!({
+                                    "method": method,
+                                    "params": { "threadId": "thr-1", "turnId": turn_id, "item": item }
+                                }),
+                            );
+                        }
+                        send_frame(
+                            &out,
+                            &json!({
+                                "method": "item/agentMessage/delta",
+                                "params": { "threadId": "thr-1", "turnId": turn_id, "delta": "INC4_CODEX_OK" }
+                            }),
+                        );
+                        send_frame(
+                            &out,
+                            &json!({
+                                "method": "turn/completed",
+                                "params": { "threadId": "thr-1", "turn": { "id": turn_id, "status": "completed" } }
+                            }),
+                        );
+                        return;
+                    }
+
                     if text.contains("STEER_WAIT") {
                         // Pad past StreamFilter's rolling secret-redaction hold-back tail so
                         // clients observe the readiness marker immediately mid-turn.

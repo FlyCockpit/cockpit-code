@@ -896,3 +896,177 @@ async fn acp_child_denial_recovery_exhausted_fails_not_killed_inc3() {
 
     session.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn acp_and_codex_stateful_tool_metadata_and_outputs_inc4() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, work) = setup_store(
+        &tmp,
+        json!({
+            "permissions": { "mode": "yolo" },
+            "harnesses": {
+                "enabled": true,
+                "agy": { "enabled": false },
+                "claude": { "enabled": false },
+                "grok": { "enabled": false },
+                "opencode": { "enabled": false },
+                "copilot": {
+                    "enabled": true,
+                    "path": fake_acp_bin(),
+                    "args": ["--flavor", "copilot"]
+                },
+                "codex": {
+                    "enabled": true,
+                    "path": fake_codex_bin(),
+                    "args": []
+                }
+            }
+        }),
+    );
+
+    // 1) ACP root: stateful merge across stateless updates + terminal-only tool call.
+    let acp_session = Session::create(
+        store.clone(),
+        work.clone(),
+        SessionOptions {
+            model: Some("harness:copilot/copilot-fast".into()),
+            harness_host: Some(HarnessHost::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let acp_events = run_turn_collect(
+        &acp_session,
+        acp_session.send("INC4_TOOL_META"),
+        Some(ApprovalDecision::Once),
+    )
+    .await;
+
+    let end1 = acp_events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::ToolEnd {
+                id,
+                name,
+                output,
+                is_error,
+                ..
+            } if id == "tc-inc4-1" => Some((name.clone(), output.clone(), *is_error)),
+            _ => None,
+        })
+        .expect("tc-inc4-1 must emit ToolEnd");
+    assert_eq!(end1.0, "harness.read");
+    assert!(
+        end1.1.contains("[workspace]") && !end1.1.contains("tool call (completed)"),
+        "ACP ToolEnd must carry real content output, got: {:?}",
+        end1.1
+    );
+    assert!(!end1.2);
+
+    // Terminal-only tool_call_update must emit BOTH ToolStart and ToolEnd.
+    let term_start = acp_events.iter().find_map(|e| match e {
+        EngineEvent::ToolStart { call } if call.id == "tc-inc4-terminal" => Some(call.clone()),
+        _ => None,
+    });
+    assert!(
+        term_start
+            .as_ref()
+            .is_some_and(|c| c.name == "harness.search"
+                && c.arguments["rawInput"]["pattern"] == "code-harness"),
+        "terminal-only ACP call must synthesize ToolStart with enriched args: {term_start:?}"
+    );
+    let term_end = acp_events.iter().find_map(|e| match e {
+        EngineEvent::ToolEnd { id, output, .. } if id == "tc-inc4-terminal" => Some(output.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        term_end.as_deref(),
+        Some("crates/code-harness/Cargo.toml:2")
+    );
+
+    // Persisted journal must retain merged title/kind/rawInput/locations/metaToolName/output.
+    let snap = acp_session.snapshot().unwrap();
+    let root_events: Vec<&HistoryEvent> = snap
+        .contexts
+        .get("root")
+        .into_iter()
+        .flat_map(|ctxs| ctxs.values())
+        .flat_map(|envs| envs.iter().map(|e| &e.event))
+        .collect();
+    assert!(
+        root_events.iter().any(|e| matches!(
+            e,
+            HistoryEvent::HarnessToolCall {
+                tool_call_id,
+                title,
+                action_kind,
+                status,
+                locations,
+                meta_tool_name,
+                output,
+                ..
+            } if tool_call_id == "tc-inc4-1"
+                && status == "completed"
+                && title == "View Cargo.toml"
+                && action_kind == "read"
+                && locations.iter().any(|p| p == "Cargo.toml")
+                && meta_tool_name.as_deref() == Some("view_file")
+                && output.as_deref().is_some_and(|o| o.contains("[workspace]"))
+        )),
+        "persisted completed HarnessToolCall must preserve merged metadata and real output"
+    );
+    acp_session.shutdown().await.unwrap();
+
+    // 2) Codex root: enriched webSearch, commandExecution output, and fileChange paths.
+    let codex_session = Session::create(
+        store,
+        work,
+        SessionOptions {
+            model: Some("harness:codex/codex-fast".into()),
+            harness_host: Some(HarnessHost::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let codex_events = run_turn_collect(
+        &codex_session,
+        codex_session.send("INC4_CODEX_TOOLS"),
+        Some(ApprovalDecision::Once),
+    )
+    .await;
+
+    let ws_start = codex_events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::ToolStart { call } if call.id == "codex-ws-1" => Some(call.clone()),
+            _ => None,
+        })
+        .expect("codex webSearch must emit ToolStart");
+    assert_eq!(ws_start.name, "harness.fetch");
+    assert_eq!(
+        ws_start.arguments["title"],
+        "Web search: cockpit code harness"
+    );
+
+    let cmd_end = codex_events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::ToolEnd { id, output, .. } if id == "codex-cmd-1" => Some(output.clone()),
+            _ => None,
+        })
+        .expect("codex commandExecution must emit ToolEnd");
+    assert_eq!(cmd_end, "M Cargo.toml");
+
+    let fc_start = codex_events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::ToolStart { call } if call.id == "codex-fc-1" => Some(call.clone()),
+            _ => None,
+        })
+        .expect("codex fileChange must emit ToolStart");
+    assert_eq!(fc_start.name, "harness.edit");
+    assert_eq!(fc_start.arguments["title"], "Edit Cargo.toml");
+    assert_eq!(fc_start.arguments["locations"][0], "Cargo.toml");
+
+    codex_session.shutdown().await.unwrap();
+}

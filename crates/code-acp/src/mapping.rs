@@ -92,6 +92,19 @@ fn arg<'a>(args: &'a Value, key: &str) -> &'a str {
 
 /// ACP `ToolKind` for an engine tool.
 pub fn tool_kind(name: &str) -> &'static str {
+    if let Some(sub) = name.strip_prefix("harness.") {
+        return match sub {
+            "read" => "read",
+            "edit" => "edit",
+            "delete" => "delete",
+            "move" => "move",
+            "search" => "search",
+            "execute" => "execute",
+            "think" => "think",
+            "fetch" => "fetch",
+            _ => "other",
+        };
+    }
     match tool_names::current(name) {
         "read" | "history" => "read",
         "write" | "edit" => "edit",
@@ -121,6 +134,12 @@ fn show_path<'a>(path: &'a str, cwd: Option<&Path>) -> &'a str {
 }
 
 pub fn tool_title(name: &str, args: &Value, cwd: Option<&Path>) -> String {
+    if name.starts_with("harness.") {
+        let title = arg(args, "title").trim();
+        if !title.is_empty() {
+            return clip(title, 160);
+        }
+    }
     let path = show_path(arg(args, "path"), cwd);
     match tool_names::current(name) {
         "read" => format!("Read {path}"),
@@ -163,6 +182,19 @@ pub fn tool_title(name: &str, args: &Value, cwd: Option<&Path>) -> String {
 }
 
 pub fn locations(name: &str, args: &Value, cwd: &Path) -> Vec<Value> {
+    if name.starts_with("harness.") {
+        return args
+            .get("locations")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .filter(|p| !p.trim().is_empty())
+                    .map(|p| json!({"path": abs(cwd, p)}))
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
     let path = arg(args, "path");
     if !matches!(name, "read" | "write" | "edit") || path.is_empty() {
         return vec![];

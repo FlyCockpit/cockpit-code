@@ -69,6 +69,16 @@ impl View {
         self.calls.contains_key(id)
     }
 
+    /// Updates an existing call's base content while preserving any review
+    /// notes and output already attached to the card.
+    pub(crate) fn update_call(&mut self, id: &str, base: Vec<Value>) -> Option<Vec<Value>> {
+        let call = self.calls.get_mut(id)?;
+        if !base.is_empty() {
+            call.base = base;
+        }
+        Some(call.content())
+    }
+
     /// Opens the card for a root ToolStart whose `tool_call` was just sent:
     /// review notes that came first are shown on it, and the deferred
     /// approvals for this call are returned to be asked against it.

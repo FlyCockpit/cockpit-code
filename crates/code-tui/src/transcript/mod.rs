@@ -224,6 +224,75 @@ fn page(
     )
 }
 
+fn is_generic_tool_title(title: &str) -> bool {
+    let t = title.trim();
+    t.is_empty()
+        || t.eq_ignore_ascii_case("tool call")
+        || t.eq_ignore_ascii_case("external harness tool call")
+}
+
+fn merge_tool_in_place(t: &mut Tool, incoming_name: String, incoming_args: Value) {
+    let normalized = current(&incoming_name).to_owned();
+    let keep_existing_name = t.name.starts_with("harness.")
+        && t.name != "harness.other"
+        && normalized == "harness.other";
+    if !keep_existing_name {
+        t.name = normalized;
+    }
+    match (&mut t.args, incoming_args) {
+        (Value::Object(existing), Value::Object(incoming)) => {
+            for (k, v) in incoming {
+                match k.as_str() {
+                    "title" => {
+                        let new_title = v.as_str().unwrap_or_default();
+                        let old_generic = existing
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .is_none_or(is_generic_tool_title);
+                        if !is_generic_tool_title(new_title) || old_generic {
+                            existing.insert(k, v);
+                        }
+                    }
+                    "kind" => {
+                        let new_kind = v.as_str().unwrap_or_default();
+                        let old_generic = existing
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .is_none_or(|old| old.is_empty() || old.eq_ignore_ascii_case("other"));
+                        if (!new_kind.is_empty() && !new_kind.eq_ignore_ascii_case("other"))
+                            || old_generic
+                        {
+                            existing.insert(k, v);
+                        }
+                    }
+                    "rawInput" => {
+                        if !v.is_null() {
+                            existing.insert(k, v);
+                        }
+                    }
+                    "locations" => {
+                        if v.as_array().is_some_and(|arr| !arr.is_empty()) {
+                            existing.insert(k, v);
+                        }
+                    }
+                    "metaToolName" => {
+                        if v.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                            existing.insert(k, v);
+                        }
+                    }
+                    _ => {
+                        existing.insert(k, v);
+                    }
+                }
+            }
+        }
+        (_, other) if !other.is_null() => {
+            t.args = other;
+        }
+        _ => {}
+    }
+}
+
 impl Transcript {
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -707,6 +776,19 @@ impl Transcript {
         }
     }
     pub fn tool_start(&mut self, id: String, name: String, args: Value) {
+        if !id.is_empty()
+            && let Some(e) = self
+                .entries
+                .iter_mut()
+                .rev()
+                .find(|e| e.tool().is_some_and(|t| t.id == id))
+        {
+            e.update_tool(|t| {
+                merge_tool_in_place(t, name, args);
+                true
+            });
+            return;
+        }
         let tool = Tool {
             id: id.clone(),
             name: current(&name).to_owned(),
@@ -762,6 +844,19 @@ impl Transcript {
         }
     }
     pub fn replayed_tool(&mut self, id: String, name: String, args: Value) {
+        if !id.is_empty()
+            && let Some(e) = self
+                .entries
+                .iter_mut()
+                .rev()
+                .find(|e| e.tool().is_some_and(|t| t.id == id))
+        {
+            e.update_tool(|t| {
+                merge_tool_in_place(t, name, args);
+                true
+            });
+            return;
+        }
         self.push(Kind::Tool(Box::new(Tool {
             id,
             name: current(&name).to_owned(),
@@ -1448,5 +1543,64 @@ mod tests {
             !tr.kinds()
                 .any(|k| matches!(k, Kind::Assistant(text) if text == "uncommitted retry"))
         );
+    }
+
+    #[test]
+    fn duplicate_tool_start_and_replay_merge_in_place_without_duplicating_rows() {
+        let mut tr = Transcript::default();
+        tr.tool_start(
+            "tc-1".into(),
+            "harness.other".into(),
+            serde_json::json!({ "title": "tool call", "kind": "other" }),
+        );
+        tr.tool_start(
+            "tc-1".into(),
+            "harness.read".into(),
+            serde_json::json!({
+                "title": "Read Cargo.toml",
+                "kind": "read",
+                "rawInput": { "path": "Cargo.toml" },
+                "locations": ["Cargo.toml"]
+            }),
+        );
+        // A later update with generic placeholders must not clobber enriched metadata.
+        tr.tool_start(
+            "tc-1".into(),
+            "harness.other".into(),
+            serde_json::json!({ "title": "tool call", "kind": "other", "rawInput": null }),
+        );
+        tr.tool_end(
+            "tc-1",
+            "[package]\nname = \"x\"".into(),
+            false,
+            Default::default(),
+        );
+        assert_eq!(tr.len(), 1);
+        let t = tr[0].tool().unwrap();
+        assert_eq!(t.name, "harness.read");
+        assert_eq!(t.args["title"], "Read Cargo.toml");
+        assert_eq!(t.args["rawInput"]["path"], "Cargo.toml");
+        assert_eq!(t.output.as_deref(), Some("[package]\nname = \"x\""));
+
+        let mut replay = Transcript::default();
+        replay.replayed_tool(
+            "tc-2".into(),
+            "harness.other".into(),
+            serde_json::json!({ "title": "tool call", "kind": "other" }),
+        );
+        replay.replayed_tool(
+            "tc-2".into(),
+            "harness.execute".into(),
+            serde_json::json!({
+                "title": "Run tests",
+                "kind": "execute",
+                "rawInput": { "command": "cargo test" }
+            }),
+        );
+        replay.tool_end("tc-2", "ok".into(), false, Default::default());
+        assert_eq!(replay.len(), 1);
+        let rt = replay[0].tool().unwrap();
+        assert_eq!(rt.name, "harness.execute");
+        assert_eq!(rt.args["rawInput"]["command"], "cargo test");
     }
 }

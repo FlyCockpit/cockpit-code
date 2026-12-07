@@ -70,8 +70,12 @@ fn pages(items: Vec<ReplayItem>) -> Vec<Vec<ReplayItem>> {
     for mut item in items {
         let row = match &mut item {
             ReplayItem::ToolCall { id, .. } => {
-                calls.insert(id.clone(), (rows.len(), id.clone()));
-                None
+                if let Some((row, _)) = calls.get(id) {
+                    Some(*row)
+                } else {
+                    calls.insert(id.clone(), (rows.len(), id.clone()));
+                    None
+                }
             }
             ReplayItem::ToolResult { id, .. } | ReplayItem::Moved { id, .. } => {
                 calls.get(id).map(|(row, _)| *row)

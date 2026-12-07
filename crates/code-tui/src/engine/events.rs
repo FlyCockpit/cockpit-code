@@ -22,7 +22,6 @@ pub(super) fn replay_items(
     let mut out = vec![];
     let mut spoke = false;
     let mut suggestions = std::collections::HashSet::new();
-    let mut started_harness_calls = std::collections::HashSet::new();
     for e in envelopes {
         match &e.event {
             HistoryEvent::User { text, attachments } => {
@@ -127,31 +126,44 @@ pub(super) fn replay_items(
                 status,
                 gated,
                 raw_input,
+                locations,
+                meta_tool_name,
                 output,
                 is_error,
                 ..
             } => {
                 let name = format!("harness.{action_kind}");
-                let args = serde_json::json!({
-                    "title": title,
-                    "kind": action_kind,
-                    "gated": gated,
-                    "rawInput": raw_input,
-                });
-                let is_start = matches!(status.as_str(), "pending" | "in_progress");
-                if started_harness_calls.insert(tool_call_id.clone()) {
-                    out.push(ReplayItem::ToolCall {
-                        id: tool_call_id.clone(),
-                        name,
-                        args,
-                    });
+                let mut args_obj = serde_json::Map::new();
+                args_obj.insert("title".into(), serde_json::json!(title));
+                args_obj.insert("kind".into(), serde_json::json!(action_kind));
+                args_obj.insert("gated".into(), serde_json::json!(gated));
+                if let Some(ri) = raw_input {
+                    args_obj.insert("rawInput".into(), ri.clone());
                 }
+                if !locations.is_empty() {
+                    args_obj.insert("locations".into(), serde_json::json!(locations));
+                }
+                if let Some(meta) = meta_tool_name {
+                    args_obj.insert("metaToolName".into(), serde_json::json!(meta));
+                }
+                let args = serde_json::Value::Object(args_obj);
+                let is_start = matches!(status.as_str(), "pending" | "in_progress");
+                out.push(ReplayItem::ToolCall {
+                    id: tool_call_id.clone(),
+                    name,
+                    args,
+                });
                 if !is_start {
+                    let result_out = output.clone().unwrap_or_else(|| {
+                        if *is_error {
+                            format!("{title} ({status})")
+                        } else {
+                            String::new()
+                        }
+                    });
                     out.push(ReplayItem::ToolResult {
                         id: tool_call_id.clone(),
-                        output: output
-                            .clone()
-                            .unwrap_or_else(|| format!("{title} ({status})")),
+                        output: result_out,
                         is_error: *is_error,
                         details: code_engine::schema::ToolResultDetails::default(),
                     });

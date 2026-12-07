@@ -539,6 +539,8 @@ pub(crate) mod tests {
             status: "completed".into(),
             gated: true,
             raw_input: Some(json!({ "path": "Cargo.toml" })),
+            locations: vec!["SECRET_LOC_PATH".into()],
+            meta_tool_name: Some("SECRET_META_TOOL".into()),
             output: Some("SECRET_TOOL_OUTPUT".into()),
             is_error: false,
         };
@@ -557,6 +559,8 @@ pub(crate) mod tests {
             assert!(!body.contains("SECRET_PERM_REASON"), "{wire}");
             assert!(!body.contains("SECRET_TOOL_TITLE"), "{wire}");
             assert!(!body.contains("SECRET_TOOL_OUTPUT"), "{wire}");
+            assert!(!body.contains("SECRET_LOC_PATH"), "{wire}");
+            assert!(!body.contains("SECRET_META_TOOL"), "{wire}");
         }
     }
 }

@@ -20,6 +20,9 @@ const MAX_OUTPUT_LINES: usize = 5000;
 const RESULT_VISIBLE: usize = 20;
 /// Visible rows of the live preview of a write/edit being written.
 const PREVIEW_VISIBLE: usize = 8;
+/// Maximum bytes/lines rendered for expanded external-harness `rawInput`.
+const MAX_HARNESS_INPUT_BYTES: usize = 4 * 1024;
+const MAX_HARNESS_INPUT_LINES: usize = 30;
 
 /// A write/edit result that is a scope request: (status, owner). The
 /// no-wait form is `{requestId, owner, status, applied:false}`; a waited
@@ -43,6 +46,9 @@ fn key_arg(tool: &Tool) -> String {
 
 /// [`key_arg`] for any call by name and arguments (script inner calls too).
 fn call_arg(name: &str, a: &Value) -> String {
+    if let Some(sub) = name.strip_prefix("harness.") {
+        return harness_call_arg(sub, a);
+    }
     if matches!(name, "mcp.search" | "mcp.describe") {
         return generic_arg(a);
     }
@@ -166,6 +172,355 @@ fn call_arg(name: &str, a: &Value) -> String {
             a["tool"].as_str().unwrap_or("?")
         ),
         _ => generic_arg(a),
+    }
+}
+
+fn is_generic_harness_title(sub: &str, title: &str) -> bool {
+    let t = title.trim();
+    t.is_empty()
+        || t.eq_ignore_ascii_case("tool call")
+        || t.eq_ignore_ascii_case("external harness tool call")
+        || t.eq_ignore_ascii_case("file change")
+        || t.eq_ignore_ascii_case("run command")
+        || t.eq_ignore_ascii_case("web search")
+        || t.eq_ignore_ascii_case(sub)
+}
+
+fn first_nonempty_line(s: &str) -> Option<String> {
+    s.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn shell_quote_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'_' | b'-' | b'.' | b'/' | b':' | b'=' | b'+' | b'@')
+        })
+    {
+        arg.to_owned()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+fn extract_harness_command(raw: &Value) -> Option<String> {
+    let keys = ["command", "cmd", "script", concat!("ba", "sh"), "argv"];
+    for key in keys {
+        if let Some(val) = raw.get(key) {
+            if let Some(s) = val.as_str()
+                && !s.trim().is_empty()
+            {
+                let mut cmd = s.to_owned();
+                if let Some(args) = raw
+                    .get("args")
+                    .or_else(|| raw.get("arguments"))
+                    .and_then(Value::as_array)
+                    && !args.is_empty()
+                    && args.iter().all(Value::is_string)
+                {
+                    for arg in args.iter().filter_map(Value::as_str) {
+                        cmd.push(' ');
+                        cmd.push_str(&shell_quote_arg(arg));
+                    }
+                }
+                return Some(cmd);
+            }
+            if let Some(arr) = val.as_array()
+                && !arr.is_empty()
+                && arr.iter().all(Value::is_string)
+                && arr[0].as_str().is_some_and(|s| !s.trim().is_empty())
+            {
+                let parts: Vec<String> = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .enumerate()
+                    .map(|(i, s)| {
+                        if i == 0 {
+                            s.to_owned()
+                        } else {
+                            shell_quote_arg(s)
+                        }
+                    })
+                    .collect();
+                return Some(parts.join(" "));
+            }
+        }
+    }
+    None
+}
+
+fn raw_input_fully_shown_by_command(raw: Option<&Value>) -> bool {
+    let Some(obj) = raw.and_then(Value::as_object) else {
+        return true;
+    };
+    let mut cmd_keys = 0usize;
+    let mut cmd_is_array = false;
+    let mut args_keys = 0usize;
+    for (k, v) in obj {
+        match k.as_str() {
+            "command" | "cmd" | "script" | "argv" | concat!("ba", "sh") => {
+                cmd_keys += 1;
+                if cmd_keys > 1 {
+                    return false;
+                }
+                if v.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                    // Covered string command.
+                } else if let Some(arr) = v.as_array()
+                    && !arr.is_empty()
+                    && arr.iter().all(Value::is_string)
+                    && arr[0].as_str().is_some_and(|s| !s.trim().is_empty())
+                {
+                    cmd_is_array = true;
+                } else {
+                    return false;
+                }
+            }
+            "args" | "arguments" => {
+                args_keys += 1;
+                if args_keys > 1
+                    || !v
+                        .as_array()
+                        .is_some_and(|arr| arr.iter().all(Value::is_string))
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    cmd_keys == 1 && !(cmd_is_array && args_keys > 0)
+}
+
+fn extract_harness_path(raw: Option<&Value>, a: &Value) -> Option<String> {
+    if let Some(r) = raw {
+        for key in [
+            "path",
+            "file_path",
+            "filePath",
+            "new_path",
+            "newPath",
+            "old_path",
+            "oldPath",
+            "target_path",
+            "targetPath",
+        ] {
+            if let Some(p) = r.get(key).and_then(Value::as_str)
+                && !p.trim().is_empty()
+            {
+                return Some(rel(p));
+            }
+        }
+        if let Some(changes) = r.get("changes").and_then(Value::as_array) {
+            let paths: Vec<String> = changes
+                .iter()
+                .filter_map(|c| {
+                    c.as_str()
+                        .or_else(|| c.get("path").and_then(Value::as_str))
+                        .or_else(|| c.get("filePath").and_then(Value::as_str))
+                        .or_else(|| c.get("file_path").and_then(Value::as_str))
+                })
+                .filter(|p| !p.trim().is_empty())
+                .map(rel)
+                .collect();
+            if let Some(first) = paths.first() {
+                return Some(if paths.len() > 1 {
+                    format!("{first} (+{} more)", paths.len() - 1)
+                } else {
+                    first.clone()
+                });
+            }
+        }
+    }
+    if let Some(locs) = a.get("locations").and_then(Value::as_array) {
+        let paths: Vec<String> = locs
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|p| !p.trim().is_empty())
+            .map(rel)
+            .collect();
+        if let Some(first) = paths.first() {
+            return Some(if paths.len() > 1 {
+                format!("{first} (+{} more)", paths.len() - 1)
+            } else {
+                first.clone()
+            });
+        }
+    }
+    None
+}
+
+fn format_harness_mcp_label(raw: Option<&Value>, a: &Value) -> Option<String> {
+    if let Some(r) = raw
+        && let (Some(srv), Some(tool)) = (
+            r.get("server")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            r.get("tool")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        )
+    {
+        let mut label = format!("{srv}.{tool}");
+        if let Some(inner_args) = r.get("arguments").filter(|v| v.is_object()) {
+            let detail = generic_arg(inner_args);
+            if !detail.is_empty() && detail != "{}" {
+                label.push_str(&format!("  {detail}"));
+            }
+        }
+        return Some(label);
+    }
+    if let Some(meta) = a
+        .get("metaToolName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let clean = meta
+            .strip_prefix("mcp:")
+            .map(|s| s.replace('/', "."))
+            .unwrap_or_else(|| meta.to_owned());
+        if let Some(r) = raw.filter(|v| v.is_object()) {
+            let detail = generic_arg(r);
+            if !detail.is_empty() && detail != "{}" {
+                return Some(format!("{clean}  {detail}"));
+            }
+        }
+        return Some(clean);
+    }
+    None
+}
+
+/// One-line collapsed summary for `harness.<kind>` tool rows: shows the real
+/// command, path, search pattern, URL, MCP server.tool, or non-generic title
+/// instead of letting `split_once('.')` erase the header.
+fn harness_call_arg(sub: &str, a: &Value) -> String {
+    let raw = a.get("rawInput").filter(|v| !v.is_null());
+    let title = a
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|t| !is_generic_harness_title(sub, t));
+    match sub {
+        "execute" => raw
+            .and_then(extract_harness_command)
+            .and_then(|c| first_nonempty_line(&c))
+            .or_else(|| title.and_then(first_nonempty_line))
+            .or_else(|| extract_harness_path(raw, a))
+            .unwrap_or_default(),
+        "read" | "edit" | "delete" | "move" => {
+            if let Some(mut p) = extract_harness_path(raw, a) {
+                if sub == "read"
+                    && let Some(o) = raw
+                        .and_then(|r| r.get("offset").or_else(|| r.get("line")))
+                        .and_then(Value::as_u64)
+                        .filter(|&o| o > 1)
+                {
+                    p.push_str(&format!(":{o}"));
+                }
+                p
+            } else {
+                title.and_then(first_nonempty_line).unwrap_or_default()
+            }
+        }
+        "search" => {
+            let pat = raw.and_then(|r| {
+                ["pattern", "query", "regex", "glob"]
+                    .iter()
+                    .find_map(|k| r.get(*k).and_then(Value::as_str))
+                    .and_then(first_nonempty_line)
+            });
+            let path = extract_harness_path(raw, a);
+            match (pat, path) {
+                (Some(p), Some(dir)) => format!("{p}  in {dir}"),
+                (Some(p), None) => p,
+                (None, Some(dir)) => title.and_then(first_nonempty_line).unwrap_or(dir),
+                (None, None) => title.and_then(first_nonempty_line).unwrap_or_default(),
+            }
+        }
+        "fetch" => raw
+            .and_then(|r| {
+                ["url", "uri", "query"]
+                    .iter()
+                    .find_map(|k| r.get(*k).and_then(Value::as_str))
+                    .or_else(|| {
+                        r.get("queries")
+                            .and_then(Value::as_array)
+                            .and_then(|arr| arr.first())
+                            .and_then(Value::as_str)
+                    })
+                    .and_then(first_nonempty_line)
+            })
+            .or_else(|| title.and_then(first_nonempty_line))
+            .unwrap_or_default(),
+        "mcp" => format_harness_mcp_label(raw, a)
+            .or_else(|| title.and_then(first_nonempty_line))
+            .unwrap_or_default(),
+        _ => raw
+            .and_then(extract_harness_command)
+            .and_then(|c| first_nonempty_line(&c))
+            .or_else(|| format_harness_mcp_label(raw, a))
+            .or_else(|| extract_harness_path(raw, a))
+            .or_else(|| {
+                raw.and_then(|r| {
+                    ["pattern", "query", "url"]
+                        .iter()
+                        .find_map(|k| r.get(*k).and_then(Value::as_str))
+                        .and_then(first_nonempty_line)
+                })
+            })
+            .or_else(|| title.and_then(first_nonempty_line))
+            .or_else(|| {
+                raw.filter(|v| v.is_object())
+                    .map(generic_arg)
+                    .filter(|s| !s.is_empty() && s != "{}")
+            })
+            .unwrap_or_default(),
+    }
+}
+
+fn clip_block_for_display(raw: &str, max_bytes: usize, max_lines: usize) -> String {
+    let mut clipped = if raw.len() <= max_bytes {
+        raw.to_owned()
+    } else {
+        let mut end = max_bytes;
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}… [truncated]", &raw[..end])
+    };
+    let lines: Vec<&str> = clipped.lines().collect();
+    if lines.len() > max_lines {
+        let kept = lines[..max_lines].join("\n");
+        clipped = format!("{kept}\n… ({} more lines)", lines.len() - max_lines);
+    }
+    clipped
+}
+
+fn format_harness_raw_input(tool: &Tool) -> Option<String> {
+    if !tool.name.starts_with("harness.") {
+        return None;
+    }
+    let raw = tool.args.get("rawInput").filter(|v| !v.is_null())?;
+    let rendered = match raw {
+        Value::String(s) if !s.trim().is_empty() => s.clone(),
+        Value::Object(map) if map.is_empty() => return None,
+        Value::Array(arr) if arr.is_empty() => return None,
+        other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
+    };
+    let trimmed = rendered.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(clip_block_for_display(
+            trimmed,
+            MAX_HARNESS_INPUT_BYTES,
+            MAX_HARNESS_INPUT_LINES,
+        ))
     }
 }
 
@@ -704,24 +1059,62 @@ pub(super) fn render_tool(
         )
     };
 
-    // Expanded shell and script rows show the whole command or code,
-    // highlighted, above the output.
-    let source = match tool.name.as_str() {
+    // Expanded shell, script, and harness.execute rows show the whole command
+    // or code, highlighted, above the output.
+    let harness_cmd = (tool.name == "harness.execute")
+        .then(|| {
+            tool.args
+                .get("rawInput")
+                .and_then(extract_harness_command)
+                .map(|c| {
+                    clip_block_for_display(&c, MAX_HARNESS_INPUT_BYTES, MAX_HARNESS_INPUT_LINES)
+                })
+        })
+        .flatten();
+    let source: Option<(&str, &str)> = match tool.name.as_str() {
         "shell" => tool.args["command"].as_str().map(|c| ("bash", c)),
         "script" => tool.args["code"].as_str().map(|c| ("python", c)),
+        "harness.execute" => harness_cmd.as_deref().map(|c| (concat!("ba", "sh"), c)),
         _ => None,
     };
     // A one-line command the header shows whole is not repeated.
     let source = source.filter(|(_, code)| {
-        tool.name != "shell" || code.trim().lines().count() > 1 || key_arg(tool).width() > room
+        !matches!(tool.name.as_str(), "shell" | "harness.execute")
+            || code.trim().lines().count() > 1
+            || key_arg(tool).width() > room
     });
+    let mut rendered_harness_input = false;
+    let harness_input_covered_by_cmd =
+        harness_cmd.is_some() && raw_input_fully_shown_by_command(tool.args.get("rawInput"));
     if expanded && let Some((lang, code)) = source {
+        rendered_harness_input = tool.name == "harness.execute";
         let mut hl = crate::highlight::Highlighter::new(lang);
         let lines: Vec<Line<'static>> = code
             .trim_end()
             .lines()
             .map(|l| Line::from(hl.line(&l.replace('\t', "    "), Style::default())))
             .collect();
+        out.extend(wrap_rows(plain(lines, 0), width, g, g));
+        out.push((
+            Line::from(gutter.clone()),
+            Meta {
+                skip: true,
+                ..Meta::default()
+            },
+        ));
+    }
+    if expanded
+        && tool.name.starts_with("harness.")
+        && !harness_input_covered_by_cmd
+        && let Some(input_text) = format_harness_raw_input(tool)
+    {
+        rendered_harness_input = true;
+        let mut lines = vec![Line::from(Span::styled("input", t.faint()))];
+        lines.extend(
+            input_text
+                .lines()
+                .map(|l| Line::from(Span::styled(l.replace('\t', "    "), t.muted()))),
+        );
         out.extend(wrap_rows(plain(lines, 0), width, g, g));
         out.push((
             Line::from(gutter.clone()),
@@ -958,7 +1351,7 @@ pub(super) fn render_tool(
             if all.len() > limit {
                 out.push(more_row(format!("… {} more lines", all.len() - limit)));
             }
-            if all.is_empty() && expanded {
+            if all.is_empty() && expanded && !rendered_harness_input {
                 out.push(more_row("(no output)".into()));
             }
         }
@@ -1207,5 +1600,198 @@ mod tests {
             let rendered = tr[last].render(80, 0);
             assert!(!rendered.lines.is_empty());
         }
+    }
+
+    #[test]
+    fn harness_tool_rows_show_real_collapsed_headers_and_expanded_inputs_and_outputs() {
+        let cases = [
+            (
+                "harness.execute",
+                serde_json::json!({
+                    "title": "Run command",
+                    "kind": "execute",
+                    "rawInput": { "command": "cargo test -p code-tui" }
+                }),
+                "cargo test -p code-tui",
+            ),
+            (
+                "harness.read",
+                serde_json::json!({
+                    "title": "View file",
+                    "kind": "read",
+                    "rawInput": { "path": "Cargo.toml", "offset": 12 }
+                }),
+                "Cargo.toml:12",
+            ),
+            (
+                "harness.edit",
+                serde_json::json!({
+                    "title": "File change",
+                    "kind": "edit",
+                    "locations": ["src/lib.rs", "src/main.rs"]
+                }),
+                "src/lib.rs (+1 more)",
+            ),
+            (
+                "harness.search",
+                serde_json::json!({
+                    "title": "Grep",
+                    "kind": "search",
+                    "rawInput": { "pattern": "HarnessToolCall", "path": "crates/code-harness" }
+                }),
+                "HarnessToolCall  in crates/code-harness",
+            ),
+            (
+                "harness.fetch",
+                serde_json::json!({
+                    "title": "Web search",
+                    "kind": "fetch",
+                    "rawInput": { "query": "acp tool_call_update schema" }
+                }),
+                "acp tool_call_update schema",
+            ),
+            (
+                "harness.mcp",
+                serde_json::json!({
+                    "title": "MCP docs.lookup",
+                    "kind": "mcp",
+                    "rawInput": {
+                        "server": "docs",
+                        "tool": "lookup",
+                        "arguments": { "query": "ratatui" }
+                    }
+                }),
+                "docs.lookup  ratatui",
+            ),
+            (
+                "harness.other",
+                serde_json::json!({
+                    "title": "Inspect workspace metadata",
+                    "kind": "other"
+                }),
+                "Inspect workspace metadata",
+            ),
+            (
+                "harness.execute",
+                serde_json::json!({
+                    "title": "Run python",
+                    "kind": "execute",
+                    "rawInput": { "command": "python", "args": ["-c", "print(1)"] }
+                }),
+                "python -c 'print(1)'",
+            ),
+            (
+                "harness.execute",
+                serde_json::json!({
+                    "title": "Run argv",
+                    "kind": "execute",
+                    "rawInput": { "argv": ["python", "-c", "", "sentinel"] }
+                }),
+                "python -c '' sentinel",
+            ),
+        ];
+        for (name, args, expected) in cases {
+            assert_eq!(call_arg(name, &args), expected, "call_arg for {name}");
+        }
+
+        // Expanded non-execute harness row renders redacted rawInput above output.
+        let mut tr = Transcript::default();
+        tr.tool_start(
+            "tc-read".into(),
+            "harness.read".into(),
+            serde_json::json!({
+                "title": "View Cargo.toml",
+                "kind": "read",
+                "rawInput": { "path": "Cargo.toml" }
+            }),
+        );
+        tr.tool_end(
+            "tc-read",
+            "[workspace]\nmembers = []".into(),
+            false,
+            Default::default(),
+        );
+        let collapsed = tr[0].render(100, 0).lines[0].to_string();
+        assert!(
+            collapsed.contains("harness.read") && collapsed.contains("Cargo.toml"),
+            "collapsed header missing key arg: {collapsed}"
+        );
+        tr.open_tool("tc-read");
+        let expanded: Vec<String> = tr[0]
+            .render(100, 0)
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let joined = expanded.join("\n");
+        assert!(
+            joined.contains("input")
+                && joined.contains("\"path\": \"Cargo.toml\"")
+                && joined.contains("[workspace]"),
+            "expanded harness.read missing input/output:\n{joined}"
+        );
+
+        // Expanded multiline harness.execute with extra fields (e.g. cwd) shows
+        // BOTH the highlighted command and the uncovered rawInput block.
+        let mut tr2 = Transcript::default();
+        tr2.tool_start(
+            "tc-exec-extra".into(),
+            "harness.execute".into(),
+            serde_json::json!({
+                "title": "Run script",
+                "kind": "execute",
+                "rawInput": { "command": "echo first\necho second", "cwd": "/work/sub" }
+            }),
+        );
+        tr2.tool_end(
+            "tc-exec-extra",
+            "first\nsecond".into(),
+            false,
+            Default::default(),
+        );
+        tr2.open_tool("tc-exec-extra");
+        let exec_joined = tr2[0]
+            .render(100, 0)
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            exec_joined.contains("echo second")
+                && exec_joined.contains("input")
+                && exec_joined.contains("/work/sub"),
+            "expanded multiline harness.execute with cwd must show both command and input:\n{exec_joined}"
+        );
+
+        // Simultaneous `args` and `arguments` aliases must not suppress the
+        // expanded `input` block, so `arguments` remains inspectable.
+        let mut tr3 = Transcript::default();
+        tr3.tool_start(
+            "tc-exec-alias".into(),
+            "harness.execute".into(),
+            serde_json::json!({
+                "title": "Run python",
+                "kind": "execute",
+                "rawInput": {
+                    "command": "python",
+                    "args": ["safe"],
+                    "arguments": ["sentinel"]
+                }
+            }),
+        );
+        tr3.tool_end("tc-exec-alias", "ok".into(), false, Default::default());
+        tr3.open_tool("tc-exec-alias");
+        let alias_joined = tr3[0]
+            .render(100, 0)
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            alias_joined.contains("input") && alias_joined.contains("sentinel"),
+            "expanded harness.execute with both args and arguments must show input block:\n{alias_joined}"
+        );
     }
 }

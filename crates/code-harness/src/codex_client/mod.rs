@@ -15,9 +15,9 @@ use crate::{
     codex_client::{
         approval::handle_approval_request,
         protocol::{
-            CodexNotification, extract_approval_item_id, initialize_params, parse_notification,
-            parse_thread_id, parse_turn_id, thread_start_params, turn_interrupt_params,
-            turn_start_params, turn_steer_params,
+            CodexNotification, extract_approval_item_id, initialize_params,
+            parse_notification_with_secret, parse_thread_id, parse_turn_id, thread_start_params,
+            turn_interrupt_params, turn_start_params, turn_steer_params,
         },
     },
     permission::PermissionBridge,
@@ -1337,7 +1337,9 @@ async fn dispatch_codex_inbound(ctx: &CodexReaderCtx, frame: Value, callbacks: &
     // Session-level non-turn notice (e.g. `mcpServer/startupFailed`) does not
     // carry a turn ID or mutate turn state.
     if method == "mcpServer/startupFailed" {
-        let notif = parse_notification(method, &params, |id| ctx.bridge.is_gated(id));
+        let notif = parse_notification_with_secret(method, &params, ctx.secret.as_ref(), |id| {
+            ctx.bridge.is_gated(id)
+        });
         if let CodexNotification::Notice(message) = notif {
             let message = ctx
                 .turn_output
@@ -1355,7 +1357,9 @@ async fn dispatch_codex_inbound(ctx: &CodexReaderCtx, frame: Value, callbacks: &
 
     // Serialize live notifications with startup buffer replay so deltas cannot reorder.
     let _order = ctx.notif_lock.lock().await;
-    let notif = parse_notification(method, &params, |id| ctx.bridge.is_gated(id));
+    let notif = parse_notification_with_secret(method, &params, ctx.secret.as_ref(), |id| {
+        ctx.bridge.is_gated(id)
+    });
     if apply_codex_notification(
         &ctx.bridge,
         &ctx.events_tx,
@@ -1510,14 +1514,8 @@ fn apply_codex_notification(
                         relay_tool,
                         relay_args_digest,
                     );
-                    let call = crate::types::HarnessToolCall::new(
-                        call.tool_call_id().to_owned(),
-                        call.title().to_owned(),
-                        call.kind().to_owned(),
-                        call.status().to_owned(),
-                        bridge.is_gated(call.tool_call_id()),
-                        call.raw_input().cloned(),
-                    );
+                    let gated = bridge.is_gated(call.tool_call_id());
+                    let call = (*call).with_gated(gated);
                     let (flushed, call, not_gated) = {
                         let mut sink = turn_output.lock().unwrap_or_else(|e| e.into_inner());
                         let flushed = sink.on_tool_boundary();

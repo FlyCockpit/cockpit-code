@@ -1334,18 +1334,35 @@ impl AcpSession {
                     .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() < 256 * 1024))
                     .and_then(|p| std::fs::read_to_string(p).ok());
                 let base = mapping::start_content(&call.name, &call.arguments, cwd, old);
-                out.update(
-                    sid,
-                    json!({
-                        "sessionUpdate": "tool_call", "toolCallId": call.id,
+                if v.has_call(&call.id) {
+                    let mut frame = json!({
+                        "sessionUpdate": "tool_call_update", "toolCallId": call.id,
                         "title": mapping::tool_title(&call.name, &call.arguments, Some(cwd)),
-                        "kind": mapping::tool_kind_with_args(&call.name,&call.arguments), "status": "in_progress",
-                        "content": base, "rawInput": call.arguments,
+                        "kind": mapping::tool_kind_with_args(&call.name, &call.arguments),
+                        "status": "in_progress",
+                        "rawInput": call.arguments,
                         "locations": mapping::locations(&call.name, &call.arguments, cwd),
-                    }),
-                );
-                for request in v.tool_started(out, sid, &call.id, base) {
-                    self.approve(request, Some(call.id.clone()), cwd.to_path_buf());
+                    });
+                    if !base.is_empty()
+                        && let Some(content) = v.update_call(&call.id, base)
+                    {
+                        frame["content"] = json!(content);
+                    }
+                    out.update(sid, frame);
+                } else {
+                    out.update(
+                        sid,
+                        json!({
+                            "sessionUpdate": "tool_call", "toolCallId": call.id,
+                            "title": mapping::tool_title(&call.name, &call.arguments, Some(cwd)),
+                            "kind": mapping::tool_kind_with_args(&call.name,&call.arguments), "status": "in_progress",
+                            "content": base, "rawInput": call.arguments,
+                            "locations": mapping::locations(&call.name, &call.arguments, cwd),
+                        }),
+                    );
+                    for request in v.tool_started(out, sid, &call.id, base) {
+                        self.approve(request, Some(call.id.clone()), cwd.to_path_buf());
+                    }
                 }
             }
             EngineEvent::ToolEnd {

@@ -6,11 +6,11 @@ use crate::{
     acp_client::{
         parse::{
             ParsedSessionUpdateRaw, extract_command_from_input, extract_exec_cwd_from_input,
-            extract_relay_tool_name, extract_tool_identity, parse_initialize_result_for_plan,
-            parse_new_session_result, parse_permission_request, parse_session_update_raw,
-            refine_tool_call_kind,
+            extract_relay_tool_name, extract_tool_call_content, extract_tool_identity,
+            parse_initialize_result_for_plan, parse_new_session_result, parse_permission_request,
+            parse_session_update_raw_with_secret, refine_tool_call_kind,
         },
-        tool_cache::ToolCallMetaCache,
+        tool_cache::{PermissionSeed, ToolCallMetaCache},
     },
     client_fs::ClientFsHandler,
     permission::{InputDigest, PermissionBridge, canonical_json_digest, content_sha256},
@@ -228,7 +228,7 @@ impl AcpSession {
             turn_state: Arc::clone(&turn_state),
             turn_not_gated: Arc::clone(&turn_not_gated),
             turn_output: Arc::clone(&turn_output),
-            tool_calls: Mutex::new(ToolCallMetaCache::default()),
+            tool_calls: Mutex::new(ToolCallMetaCache::new(secret.clone())),
             session_cancel: session_cancel.clone(),
             secret: secret.clone(),
             callbacks_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CALLBACKS)),
@@ -1275,15 +1275,25 @@ fn dispatch_inbound(ctx: &ReaderContext, frame: Value, callbacks: &mut JoinSet<(
                     crate::permission::HarnessActionKind::Other => "other",
                 };
                 let exec_cwd = req.raw_input().and_then(extract_exec_cwd_from_input);
-                let perm_meta_tool = params
-                    .get("toolCall")
-                    .or_else(|| params.get("tool_call"))
-                    .and_then(|tc| {
-                        tc.pointer("/_meta/claudeCode/toolName")
-                            .or_else(|| tc.pointer("/_meta/toolName"))
-                            .or_else(|| tc.pointer("/_meta/tool_name"))
-                            .and_then(Value::as_str)
-                    });
+                let perm_tc = params.get("toolCall").or_else(|| params.get("tool_call"));
+                let perm_meta_tool = perm_tc.and_then(|tc| {
+                    tc.pointer("/_meta/claudeCode/toolName")
+                        .or_else(|| tc.pointer("/_meta/toolName"))
+                        .or_else(|| tc.pointer("/_meta/tool_name"))
+                        .and_then(Value::as_str)
+                });
+                let (perm_content, perm_diff_paths) = perm_tc
+                    .map(|tc| extract_tool_call_content(tc, ctx.secret.as_ref()))
+                    .unwrap_or((None, Vec::new()));
+                let perm_raw_output = perm_tc
+                    .and_then(|tc| tc.get("rawOutput").or_else(|| tc.get("raw_output")))
+                    .cloned();
+                let mut seed_paths = req.paths().to_vec();
+                for p in perm_diff_paths {
+                    if !seed_paths.iter().any(|existing| existing == &p) {
+                        seed_paths.push(p);
+                    }
+                }
                 let tool_identity =
                     extract_tool_identity(req.title(), req.raw_input(), perm_meta_tool);
                 ctx.bridge.record_gated_signature(
@@ -1299,13 +1309,16 @@ fn dispatch_inbound(ctx: &ReaderContext, frame: Value, callbacks: &mut JoinSet<(
                 ctx.tool_calls
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .seed_permission(
-                        req.tool_call_id(),
-                        req.title(),
-                        kind_str,
-                        req.paths(),
-                        req.raw_input(),
-                    );
+                    .seed_permission(PermissionSeed {
+                        id: req.tool_call_id(),
+                        title: req.title(),
+                        kind: kind_str,
+                        paths: &seed_paths,
+                        raw_input: req.raw_input(),
+                        raw_output: perm_raw_output,
+                        content: perm_content,
+                        meta_tool_name: perm_meta_tool,
+                    });
             }
         }
 
@@ -1362,7 +1375,7 @@ fn dispatch_inbound(ctx: &ReaderContext, frame: Value, callbacks: &mut JoinSet<(
     }
 
     if method == "session/update" {
-        match parse_session_update_raw(&params) {
+        match parse_session_update_raw_with_secret(&params, ctx.secret.as_ref()) {
             ParsedSessionUpdateRaw::TextDelta(text) => {
                 let outputs = ctx
                     .turn_output
@@ -1380,6 +1393,7 @@ fn dispatch_inbound(ctx: &ReaderContext, frame: Value, callbacks: &mut JoinSet<(
                 outputs.emit(&ctx.events_tx);
             }
             ParsedSessionUpdateRaw::ToolCall(raw_update) => {
+                let raw_update = *raw_update;
                 let tool_call_id = raw_update.tool_call_id.clone();
                 let status = raw_update.status.clone();
                 let merged = ctx
@@ -1469,7 +1483,11 @@ fn dispatch_inbound(ctx: &ReaderContext, frame: Value, callbacks: &mut JoinSet<(
                 );
                 let gated = ctx.bridge.is_gated(&tool_call_id);
                 let raw_tc =
-                    HarnessToolCall::new(tool_call_id, title, kind, status, gated, raw_input);
+                    HarnessToolCall::new(tool_call_id, title, kind, status, gated, raw_input)
+                        .with_raw_output(merged.raw_output)
+                        .with_content(merged.content)
+                        .with_locations(paths)
+                        .with_meta_tool_name(merged.meta_tool_name);
                 let (flushed, tc, not_gated) = {
                     let mut sink = ctx.turn_output.lock().unwrap_or_else(|e| e.into_inner());
                     let flushed = sink.on_tool_boundary();

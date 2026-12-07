@@ -32,12 +32,121 @@ use tokio_util::sync::CancellationToken;
 const MAX_EXTERNAL_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_JOURNAL_TOOL_RAW_INPUT_BYTES: usize = 16 * 1024;
 const MAX_JOURNAL_TOOL_OUTPUT_BYTES: usize = 4 * 1024;
+const MAX_JOURNAL_TOOL_LOCATIONS: usize = 16;
 
 fn bound_journal_json(value: Option<&Value>, max_bytes: usize) -> Option<Value> {
     let v = value?;
-    match serde_json::to_vec(v) {
-        Ok(bytes) if bytes.len() <= max_bytes => Some(v.clone()),
-        _ => None,
+    if serde_json::to_vec(v).is_ok_and(|bytes| bytes.len() <= max_bytes) {
+        return Some(v.clone());
+    }
+    let obj = v.as_object()?;
+    let mut compact = serde_json::Map::new();
+    for key in [
+        "command",
+        "cmd",
+        "args",
+        "arguments",
+        "path",
+        "file_path",
+        "filePath",
+        "pattern",
+        "query",
+        "url",
+        "server",
+        "tool",
+        "cwd",
+    ] {
+        if let Some(field) = obj.get(key) {
+            if let Some(s) = field.as_str() {
+                compact.insert(key.into(), json!(harness_script::clip_utf8(s, 1024)));
+            } else if serde_json::to_vec(field).is_ok_and(|b| b.len() <= 2048) {
+                compact.insert(key.into(), field.clone());
+            }
+        }
+    }
+    if compact.is_empty() {
+        return None;
+    }
+    compact.insert("_truncated".into(), json!(true));
+    let out = Value::Object(compact);
+    serde_json::to_vec(&out)
+        .is_ok_and(|bytes| bytes.len() <= max_bytes)
+        .then_some(out)
+}
+
+fn format_harness_tool_output(content: Option<&str>, raw_output: Option<&Value>) -> Option<String> {
+    if let Some(text) = content.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(harness_script::clip_utf8(text, MAX_EXTERNAL_OUTPUT_BYTES));
+    }
+    let val = raw_output?;
+    if val.is_null() {
+        return None;
+    }
+    if let Some(s) = val.as_str() {
+        let t = s.trim();
+        return (!t.is_empty()).then(|| harness_script::clip_utf8(t, MAX_EXTERNAL_OUTPUT_BYTES));
+    }
+    if let Some(obj) = val.as_object() {
+        if let Some(arr) = obj.get("content").and_then(Value::as_array) {
+            let texts: Vec<&str> = arr
+                .iter()
+                .filter_map(|item| {
+                    item.get("text").and_then(Value::as_str).or_else(|| {
+                        item.get("content")
+                            .and_then(|c| c.get("text"))
+                            .and_then(Value::as_str)
+                    })
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !texts.is_empty() {
+                return Some(harness_script::clip_utf8(
+                    &texts.join("\n"),
+                    MAX_EXTERNAL_OUTPUT_BYTES,
+                ));
+            }
+        }
+        let mut parts = Vec::new();
+        for key in ["output", "stdout", "stderr", "error", "message"] {
+            if let Some(v) = obj.get(key) {
+                if let Some(s) = v.as_str() {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        parts.push(t.to_owned());
+                    }
+                } else if let Some(msg) = v.get("message").and_then(Value::as_str) {
+                    let t = msg.trim();
+                    if !t.is_empty() {
+                        parts.push(t.to_owned());
+                    }
+                }
+            }
+        }
+        if let Some(code) = obj
+            .get("exitCode")
+            .or_else(|| obj.get("exit_code"))
+            .and_then(Value::as_i64)
+            && code != 0
+        {
+            parts.push(format!("exit {code}"));
+        }
+        if !parts.is_empty() {
+            return Some(harness_script::clip_utf8(
+                &parts.join("\n"),
+                MAX_EXTERNAL_OUTPUT_BYTES,
+            ));
+        }
+    }
+    let rendered = serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string());
+    let trimmed = rendered.trim();
+    if trimmed.is_empty() || trimmed == "{}" || trimmed == "[]" {
+        None
+    } else {
+        Some(harness_script::clip_utf8(
+            trimmed,
+            MAX_EXTERNAL_OUTPUT_BYTES,
+        ))
     }
 }
 
@@ -724,18 +833,38 @@ impl EngineHarnessCallbacks {
                 status,
                 gated,
                 raw_input,
+                raw_output,
+                content,
+                locations,
+                meta_tool_name,
             } => {
                 let harness = self.harness_name_for(agent_id);
                 let is_start = matches!(status.as_str(), "pending" | "in_progress");
                 let is_error = status == "failed";
                 let output = if is_start {
                     None
-                } else if gated {
-                    Some(format!("{title} ({status})"))
                 } else {
-                    let who = harness.as_deref().unwrap_or("harness");
-                    Some(format!("[approved by {who} settings] {title} ({status})"))
+                    let real = format_harness_tool_output(content.as_deref(), raw_output.as_ref());
+                    match real {
+                        Some(text) => Some(text),
+                        None if is_error => Some(format!("{title} ({status})")),
+                        None if !gated => {
+                            let who = harness.as_deref().unwrap_or("harness");
+                            Some(format!("[approved by {who} settings]"))
+                        }
+                        None => Some(String::new()),
+                    }
                 };
+                let bounded_locations: Vec<String> = locations
+                    .iter()
+                    .take(MAX_JOURNAL_TOOL_LOCATIONS)
+                    .map(|p| harness_script::clip_utf8(p, 512))
+                    .collect();
+                let clipped_meta = meta_tool_name
+                    .as_deref()
+                    .map(|m| harness_script::clip_utf8(m, 256));
+                let bounded_raw_input =
+                    bound_journal_json(raw_input.as_ref(), MAX_JOURNAL_TOOL_RAW_INPUT_BYTES);
                 let _ = self.control.commit(
                     agent_id,
                     HistoryEvent::HarnessToolCall {
@@ -745,40 +874,51 @@ impl EngineHarnessCallbacks {
                         action_kind: harness_script::clip_utf8(&kind, 64),
                         status: harness_script::clip_utf8(&status, 64),
                         gated,
-                        raw_input: bound_journal_json(
-                            raw_input.as_ref(),
-                            MAX_JOURNAL_TOOL_RAW_INPUT_BYTES,
-                        ),
+                        raw_input: bounded_raw_input.clone(),
+                        locations: bounded_locations.clone(),
+                        meta_tool_name: clipped_meta.clone(),
                         output: output
                             .as_deref()
+                            .filter(|o| !o.is_empty())
                             .map(|o| harness_script::clip_utf8(o, MAX_JOURNAL_TOOL_OUTPUT_BYTES)),
                         is_error,
                     },
                 );
-                let args = json!({
-                    "title": title,
-                    "kind": kind,
-                    "gated": gated,
-                    "rawInput": raw_input,
-                });
-                if is_start {
-                    self.control.emit_for(
-                        agent_id,
-                        EngineEvent::ToolStart {
-                            call: ToolCall {
-                                id: tool_call_id,
-                                name: format!("harness.{kind}"),
-                                arguments: args,
-                                complete: true,
-                            },
+                let mut args_obj = serde_json::Map::new();
+                args_obj.insert("title".into(), json!(title));
+                args_obj.insert("kind".into(), json!(kind));
+                args_obj.insert("gated".into(), json!(gated));
+                if let Some(ri) = bounded_raw_input {
+                    args_obj.insert("rawInput".into(), ri);
+                }
+                if !bounded_locations.is_empty() {
+                    args_obj.insert("locations".into(), json!(bounded_locations));
+                }
+                if let Some(meta) = clipped_meta {
+                    args_obj.insert("metaToolName".into(), json!(meta));
+                }
+                let args = Value::Object(args_obj);
+                let tool_name = format!("harness.{kind}");
+                // Always emit `ToolStart` (idempotent in TUI): creates a row for
+                // terminal-only calls and updates existing rows in place with
+                // enriched title/kind/rawInput/locations/metaToolName.
+                self.control.emit_for(
+                    agent_id,
+                    EngineEvent::ToolStart {
+                        call: ToolCall {
+                            id: tool_call_id.clone(),
+                            name: tool_name.clone(),
+                            arguments: args,
+                            complete: true,
                         },
-                    );
-                } else {
+                    },
+                );
+                if !is_start {
                     self.control.emit_for(
                         agent_id,
                         EngineEvent::ToolEnd {
                             id: tool_call_id,
-                            name: format!("harness.{kind}"),
+                            name: tool_name,
                             output: output.unwrap_or_default(),
                             is_error,
                             details: ToolResultDetails::default(),

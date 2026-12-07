@@ -8,6 +8,7 @@ use code_engine::Session;
 use code_engine::schema::HistoryEvent;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 pub fn replay(out: &Out, sid: &str, session: &Session) {
     let Ok(snapshot) = session.snapshot() else {
@@ -221,45 +222,8 @@ pub fn replay(out: &Out, sid: &str, session: &Session) {
                     json!({"sessionUpdate":"agent_message_chunk","content":text_block(&msg)}),
                 );
             }
-            HistoryEvent::HarnessToolCall {
-                tool_call_id,
-                title,
-                action_kind,
-                status,
-                raw_input,
-                output,
-                is_error,
-                ..
-            } => {
-                let is_start = matches!(status.as_str(), "pending" | "in_progress");
-                if harness_calls_started.insert(tool_call_id.clone()) {
-                    out.update(
-                        sid,
-                        json!({
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tool_call_id,
-                            "title": clip(title, 160),
-                            "kind": action_kind,
-                            "status": if is_start { status.as_str() } else { "in_progress" },
-                            "rawInput": raw_input,
-                        }),
-                    );
-                }
-                if !is_start {
-                    let text_out = output
-                        .as_deref()
-                        .map(|o| clip(o, 4096))
-                        .unwrap_or_else(|| format!("{} ({status})", clip(title, 160)));
-                    out.update(
-                        sid,
-                        json!({
-                            "sessionUpdate": "tool_call_update",
-                            "toolCallId": tool_call_id,
-                            "status": if *is_error { "failed" } else { "completed" },
-                            "content": [mapping::text_content(&text_out)],
-                        }),
-                    );
-                }
+            event @ HistoryEvent::HarnessToolCall { .. } => {
+                replay_harness_tool_call(out, sid, &cwd, &mut harness_calls_started, event);
             }
             // The leading summary of a later context.
             HistoryEvent::Compaction { summary } if !spoke => out.update(
@@ -274,6 +238,117 @@ pub fn replay(out: &Out, sid: &str, session: &Session) {
         out.update(
             sid,
             json!({"sessionUpdate": "session_info_update", "title": title}),
+        );
+    }
+}
+
+fn replay_harness_tool_call(
+    out: &Out,
+    sid: &str,
+    cwd: &Path,
+    harness_calls_started: &mut HashSet<String>,
+    event: &HistoryEvent,
+) {
+    let HistoryEvent::HarnessToolCall {
+        tool_call_id,
+        title,
+        action_kind,
+        status,
+        raw_input,
+        locations,
+        output,
+        is_error,
+        ..
+    } = event
+    else {
+        return;
+    };
+    let is_start = matches!(status.as_str(), "pending" | "in_progress");
+    let loc_vals = mapping::locations(
+        &format!("harness.{action_kind}"),
+        &json!({ "locations": locations }),
+        cwd,
+    );
+    if harness_calls_started.insert(tool_call_id.clone()) {
+        let mut start_frame = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": tool_call_id,
+            "title": clip(title, 160),
+            "kind": action_kind,
+            "status": if is_start { status.as_str() } else { "in_progress" },
+            "rawInput": raw_input,
+        });
+        if !loc_vals.is_empty() {
+            start_frame["locations"] = json!(loc_vals);
+        }
+        out.update(sid, start_frame);
+    }
+    if !is_start {
+        let mut update = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": tool_call_id,
+            "title": clip(title, 160),
+            "kind": action_kind,
+            "status": if *is_error { "failed" } else { "completed" },
+        });
+        if let Some(ri) = raw_input {
+            update["rawInput"] = ri.clone();
+        }
+        if !loc_vals.is_empty() {
+            update["locations"] = json!(loc_vals);
+        }
+        if let Some(o) = output.as_deref().filter(|s| !s.is_empty()) {
+            update["content"] = json!([mapping::text_content(&clip(o, 4096))]);
+        } else if *is_error {
+            let fallback = format!("{} ({status})", clip(title, 160));
+            update["content"] = json!([mapping::text_content(&fallback)]);
+        }
+        out.update(sid, update);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc;
+
+    #[test]
+    fn replayed_harness_locations_match_live_resolution() {
+        let cwd = Path::new("/tmp/session-root");
+        let rel_locs = vec!["Cargo.toml".to_owned(), "src/lib.rs".to_owned()];
+        let live_locs = mapping::locations("harness.edit", &json!({ "locations": rel_locs }), cwd);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let out = Out::new(tx);
+        let event = HistoryEvent::HarnessToolCall {
+            tool_call_id: "hc-loc-1".into(),
+            harness: Some("codex".into()),
+            title: "Edit Cargo.toml".into(),
+            action_kind: "edit".into(),
+            status: "completed".into(),
+            gated: true,
+            raw_input: Some(json!({ "paths": ["Cargo.toml", "src/lib.rs"] })),
+            locations: rel_locs,
+            meta_tool_name: None,
+            output: Some("edited Cargo.toml, src/lib.rs".into()),
+            is_error: false,
+        };
+        let mut started = HashSet::new();
+        replay_harness_tool_call(&out, "acp-sess", cwd, &mut started, &event);
+
+        let start: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        let end: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(start["params"]["update"]["sessionUpdate"], "tool_call");
+        assert_eq!(
+            start["params"]["update"]["locations"],
+            json!(live_locs),
+            "replayed start locations must match live mapping::locations"
+        );
+        assert_eq!(end["params"]["update"]["sessionUpdate"], "tool_call_update");
+        assert_eq!(
+            end["params"]["update"]["locations"],
+            json!(live_locs),
+            "replayed update locations must match live mapping::locations"
         );
     }
 }

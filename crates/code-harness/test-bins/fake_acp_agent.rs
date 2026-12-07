@@ -1737,6 +1737,46 @@ fn main() {
                         }
                     }
 
+                    if text.contains("INC4_TOOL_META") {
+                        // 1) Initial tool_call with full metadata, then stateless in_progress + completed updates omitting title/kind/rawInput.
+                        for upd in [
+                            json!({
+                                "sessionUpdate": "tool_call", "toolCallId": "tc-inc4-1",
+                                "title": "View Cargo.toml", "kind": "read", "status": "pending",
+                                "rawInput": { "path": "Cargo.toml", "offset": 5 },
+                                "locations": [{ "path": "Cargo.toml" }],
+                                "_meta": { "toolName": "view_file" }
+                            }),
+                            json!({
+                                "sessionUpdate": "tool_call_update", "toolCallId": "tc-inc4-1",
+                                "status": "in_progress"
+                            }),
+                            json!({
+                                "sessionUpdate": "tool_call_update", "toolCallId": "tc-inc4-1",
+                                "status": "completed",
+                                "content": [{ "type": "content", "content": { "type": "text", "text": "[workspace]\nmembers = [\"crates/*\"]" } }],
+                                "rawOutput": { "lines": 2 }
+                            }),
+                            // 2) Terminal-only tool_call_update without prior pending/in_progress.
+                            json!({
+                                "sessionUpdate": "tool_call_update", "toolCallId": "tc-inc4-terminal",
+                                "title": "Search Cargo", "kind": "search", "status": "completed",
+                                "rawInput": { "pattern": "code-harness", "path": "crates" },
+                                "rawOutput": { "output": "crates/code-harness/Cargo.toml:2" }
+                            }),
+                        ] {
+                            send_frame(
+                                &out,
+                                &json!({
+                                    "jsonrpc": "2.0", "method": "session/update",
+                                    "params": { "sessionId": "fake-sess-1", "update": upd }
+                                }),
+                            );
+                        }
+                        finish_turn("INC4_ACP_OK");
+                        return;
+                    }
+
                     if text.contains("WAIT_CANCEL") {
                         for _ in 0..100 {
                             if cancelled_arc.load(Ordering::SeqCst) {

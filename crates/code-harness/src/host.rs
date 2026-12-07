@@ -1340,6 +1340,10 @@ fn map_event(ev: HarnessEvent) -> ExternalHarnessEvent {
             status: tc.status().to_owned(),
             gated: tc.is_gated(),
             raw_input: tc.raw_input().cloned(),
+            raw_output: tc.raw_output().cloned(),
+            content: tc.content().map(ToOwned::to_owned),
+            locations: tc.locations().to_vec(),
+            meta_tool_name: tc.meta_tool_name().map(ToOwned::to_owned),
         },
         HarnessEvent::NotGated(ng) => ExternalHarnessEvent::NotGated {
             tool_call_id: ng.tool_call_id().to_owned(),

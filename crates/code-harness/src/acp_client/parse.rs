@@ -8,8 +8,8 @@ use crate::{
     permission::{AcpPermissionOption, HarnessActionKind, HarnessActionRequest},
     spec::{LaunchPlan, send_http_mcp_without_capability},
     types::{
-        HarnessCapabilities, HarnessToolCall, HarnessUsage, MAX_UNTRUSTED_TEXT_BYTES, SteerMode,
-        clip_untrusted_text,
+        HarnessCapabilities, HarnessToolCall, HarnessUsage, MAX_UNTRUSTED_TEXT_BYTES, RelayToken,
+        SteerMode, clip_redacted_text,
     },
 };
 use code_config::HarnessKind;
@@ -1154,6 +1154,8 @@ pub struct RawToolCallUpdate {
     pub kind: Option<String>,
     pub status: String,
     pub raw_input: Option<Value>,
+    pub raw_output: Option<Value>,
+    pub content: Option<String>,
     pub paths: Vec<String>,
     pub meta_tool_name: Option<String>,
 }
@@ -1164,7 +1166,7 @@ pub struct RawToolCallUpdate {
 pub enum ParsedSessionUpdateRaw {
     TextDelta(String),
     ThinkingDelta(String),
-    ToolCall(RawToolCallUpdate),
+    ToolCall(Box<RawToolCallUpdate>),
     ModeChanged(String),
     Usage(HarnessUsage),
     Notice(String),
@@ -1176,7 +1178,7 @@ pub enum ParsedSessionUpdateRaw {
 pub enum ParsedSessionUpdate {
     TextDelta(String),
     ThinkingDelta(String),
-    ToolCall(HarnessToolCall),
+    ToolCall(Box<HarnessToolCall>),
     ModeChanged(String),
     Usage(HarnessUsage),
     Notice(String),
@@ -1184,6 +1186,13 @@ pub enum ParsedSessionUpdate {
 }
 
 pub fn parse_session_update_raw(params: &Value) -> ParsedSessionUpdateRaw {
+    parse_session_update_raw_with_secret(params, None)
+}
+
+pub fn parse_session_update_raw_with_secret(
+    params: &Value,
+    secret: Option<&RelayToken>,
+) -> ParsedSessionUpdateRaw {
     let Some(update) = params.get("update") else {
         return ParsedSessionUpdateRaw::Ignored;
     };
@@ -1194,18 +1203,15 @@ pub fn parse_session_update_raw(params: &Value) -> ParsedSessionUpdateRaw {
         .unwrap_or("");
 
     match kind {
+        // Do NOT clip streaming deltas before `TurnOutputSink`'s stateful
+        // `StreamFilter`: clipping here would sever a relay token split
+        // across consecutive notifications. `LineReader` bounds frame size
+        // and `StreamFilter` enforces `MAX_UNTRUSTED_TEXT_BYTES`.
         "agent_message_chunk" => extract_content_text(update)
-            .map(|t| {
-                ParsedSessionUpdateRaw::TextDelta(clip_untrusted_text(&t, MAX_UNTRUSTED_TEXT_BYTES))
-            })
+            .map(ParsedSessionUpdateRaw::TextDelta)
             .unwrap_or(ParsedSessionUpdateRaw::Ignored),
         "agent_thought_chunk" => extract_content_text(update)
-            .map(|t| {
-                ParsedSessionUpdateRaw::ThinkingDelta(clip_untrusted_text(
-                    &t,
-                    MAX_UNTRUSTED_TEXT_BYTES,
-                ))
-            })
+            .map(ParsedSessionUpdateRaw::ThinkingDelta)
             .unwrap_or(ParsedSessionUpdateRaw::Ignored),
         "tool_call" | "tool_call_update" => {
             let id = update
@@ -1219,7 +1225,7 @@ pub fn parse_session_update_raw(params: &Value) -> ParsedSessionUpdateRaw {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(|s| clip_untrusted_text(s, MAX_UNTRUSTED_TEXT_BYTES));
+                .map(|s| clip_redacted_text(s, MAX_UNTRUSTED_TEXT_BYTES, secret));
             let tool_kind = update
                 .get("kind")
                 .and_then(Value::as_str)
@@ -1240,7 +1246,17 @@ pub fn parse_session_update_raw(params: &Value) -> ParsedSessionUpdateRaw {
                 .get("rawInput")
                 .or_else(|| update.get("raw_input"))
                 .cloned();
-            let paths = extract_paths_from_tool_call(update, raw_input.as_ref());
+            let raw_output = update
+                .get("rawOutput")
+                .or_else(|| update.get("raw_output"))
+                .cloned();
+            let (content, diff_paths) = extract_tool_call_content(update, secret);
+            let mut paths = extract_paths_from_tool_call(update, raw_input.as_ref());
+            for dp in diff_paths {
+                if !dp.is_empty() && !paths.iter().any(|p| p == &dp) {
+                    paths.push(dp);
+                }
+            }
             let meta_tool_name = update
                 .pointer("/_meta/claudeCode/toolName")
                 .or_else(|| update.pointer("/_meta/toolName"))
@@ -1249,15 +1265,17 @@ pub fn parse_session_update_raw(params: &Value) -> ParsedSessionUpdateRaw {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
-            ParsedSessionUpdateRaw::ToolCall(RawToolCallUpdate {
+            ParsedSessionUpdateRaw::ToolCall(Box::new(RawToolCallUpdate {
                 tool_call_id: id,
                 title,
                 kind: tool_kind,
                 status,
                 raw_input,
+                raw_output,
+                content,
                 paths,
                 meta_tool_name,
-            })
+            }))
         }
         "current_mode_update" => update
             .get("currentModeId")
@@ -1298,7 +1316,11 @@ pub fn parse_session_update_raw(params: &Value) -> ParsedSessionUpdateRaw {
                 .and_then(|m| m.get("notice"))
                 .and_then(Value::as_str)
             {
-                ParsedSessionUpdateRaw::Notice(clip_untrusted_text(msg, MAX_UNTRUSTED_TEXT_BYTES))
+                ParsedSessionUpdateRaw::Notice(clip_redacted_text(
+                    msg,
+                    MAX_UNTRUSTED_TEXT_BYTES,
+                    secret,
+                ))
             } else {
                 ParsedSessionUpdateRaw::Ignored
             }
@@ -1314,14 +1336,21 @@ pub fn parse_session_update(
         ParsedSessionUpdateRaw::TextDelta(t) => ParsedSessionUpdate::TextDelta(t),
         ParsedSessionUpdateRaw::ThinkingDelta(t) => ParsedSessionUpdate::ThinkingDelta(t),
         ParsedSessionUpdateRaw::ToolCall(raw) => {
+            let raw = *raw;
             let gated = is_gated(&raw.tool_call_id);
-            ParsedSessionUpdate::ToolCall(HarnessToolCall::new(
-                raw.tool_call_id,
-                raw.title.unwrap_or_else(|| "tool call".into()),
-                raw.kind.unwrap_or_else(|| "other".into()),
-                raw.status,
-                gated,
-                raw.raw_input,
+            ParsedSessionUpdate::ToolCall(Box::new(
+                HarnessToolCall::new(
+                    raw.tool_call_id,
+                    raw.title.unwrap_or_else(|| "tool call".into()),
+                    raw.kind.unwrap_or_else(|| "other".into()),
+                    raw.status,
+                    gated,
+                    raw.raw_input,
+                )
+                .with_raw_output(raw.raw_output)
+                .with_content(raw.content)
+                .with_locations(raw.paths)
+                .with_meta_tool_name(raw.meta_tool_name),
             ))
         }
         ParsedSessionUpdateRaw::ModeChanged(m) => ParsedSessionUpdate::ModeChanged(m),
@@ -1329,6 +1358,77 @@ pub fn parse_session_update(
         ParsedSessionUpdateRaw::Notice(m) => ParsedSessionUpdate::Notice(m),
         ParsedSessionUpdateRaw::Ignored => ParsedSessionUpdate::Ignored,
     }
+}
+
+pub(super) fn extract_tool_call_content(
+    update: &Value,
+    secret: Option<&RelayToken>,
+) -> (Option<String>, Vec<String>) {
+    let Some(content) = update.get("content") else {
+        return (None, Vec::new());
+    };
+    let mut parts = Vec::new();
+    let mut diff_paths = Vec::new();
+    let mut push_item = |item: &Value| {
+        if let Some(s) = item.as_str() {
+            if !s.is_empty() {
+                parts.push(s.to_owned());
+            }
+            return;
+        }
+        let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "content" => {
+                if let Some(t) = item
+                    .get("content")
+                    .and_then(|c| c.get("text"))
+                    .and_then(Value::as_str)
+                    && !t.is_empty()
+                {
+                    parts.push(t.to_owned());
+                }
+            }
+            "diff" => {
+                if let Some(path) = item.get("path").and_then(Value::as_str)
+                    && !path.is_empty()
+                {
+                    diff_paths.push(path.to_owned());
+                    parts.push(format!("diff: {path}"));
+                }
+            }
+            _ => {
+                if let Some(t) = item.get("text").and_then(Value::as_str)
+                    && !t.is_empty()
+                {
+                    parts.push(t.to_owned());
+                } else if let Some(t) = item
+                    .get("content")
+                    .and_then(|c| c.get("text"))
+                    .and_then(Value::as_str)
+                    && !t.is_empty()
+                {
+                    parts.push(t.to_owned());
+                }
+            }
+        }
+    };
+    if let Some(arr) = content.as_array() {
+        for item in arr {
+            push_item(item);
+        }
+    } else {
+        push_item(content);
+    }
+    let text = if parts.is_empty() {
+        None
+    } else {
+        Some(clip_redacted_text(
+            &parts.join("\n"),
+            MAX_UNTRUSTED_TEXT_BYTES,
+            secret,
+        ))
+    };
+    (text, diff_paths)
 }
 
 fn extract_content_text(update: &Value) -> Option<String> {
@@ -1703,5 +1803,69 @@ mod tests {
                 ("allow_once", "allow_once"),
             ]
         );
+    }
+
+    #[test]
+    fn oversized_split_token_streaming_deltas_redact_through_turn_output_sink() {
+        use crate::types::TurnOutputSink;
+        let token_str = "TOK_43_CHARS_SECRET_1234567890ABCDEFGHIJKLM";
+        assert_eq!(token_str.len(), 43);
+        let tok = RelayToken::new(token_str.to_owned());
+        let first_payload = format!(
+            "{}{}",
+            "a".repeat(MAX_UNTRUSTED_TEXT_BYTES - 41),
+            &token_str[..42]
+        );
+        let second_payload = &token_str[42..];
+
+        for (update_kind, is_thinking) in [
+            ("agent_message_chunk", false),
+            ("agent_thought_chunk", true),
+        ] {
+            let mut sink = TurnOutputSink::new(Some(tok.clone()));
+            let mut live = String::new();
+            for delta in [first_payload.as_str(), second_payload] {
+                let parsed = parse_session_update_raw_with_secret(
+                    &serde_json::json!({
+                        "update": {
+                            "sessionUpdate": update_kind,
+                            "content": { "type": "text", "text": delta }
+                        }
+                    }),
+                    Some(&tok),
+                );
+                let out = match parsed {
+                    ParsedSessionUpdateRaw::TextDelta(text) => sink.on_text_chunk(&text),
+                    ParsedSessionUpdateRaw::ThinkingDelta(text) => sink.on_thinking_chunk(&text),
+                    other => panic!("unexpected parsed update: {other:?}"),
+                };
+                live.push_str(if is_thinking {
+                    &out.thinking_delta
+                } else {
+                    &out.text_delta
+                });
+            }
+            let (full, final_out) = sink.finish_turn();
+            live.push_str(if is_thinking {
+                &final_out.thinking_delta
+            } else {
+                &final_out.text_delta
+            });
+            assert!(
+                !live.contains("TOK_43_CHARS"),
+                "{update_kind}: token prefix leaked into live stream"
+            );
+            assert!(
+                live.contains("[redacted]"),
+                "{update_kind}: expected [redacted] in live stream"
+            );
+            if !is_thinking {
+                assert!(
+                    !full.contains("TOK_43_CHARS"),
+                    "{update_kind}: token prefix leaked into persisted text"
+                );
+                assert!(full.contains("[redacted]"));
+            }
+        }
     }
 }
