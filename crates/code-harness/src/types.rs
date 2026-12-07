@@ -3,8 +3,9 @@
 use code_config::HarnessKind;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{fmt, path::PathBuf};
+use std::{fmt, path::PathBuf, sync::Arc};
 use thiserror::Error;
+use tokio::sync::mpsc;
 
 /// Unique MCP server name passed to harnesses so it never collides with user config.
 pub const RELAY_SERVER_NAME: &str = "cockpit-code-mcp";
@@ -331,6 +332,41 @@ pub enum HarnessEvent {
     Error { message: String },
 }
 
+/// Sink for streaming [`HarnessEvent`]s out of a live external harness session.
+///
+/// Production sessions use [`HarnessEventSink::Direct`] to invoke the engine's
+/// lossless callback synchronously in causal order without a bounded intermediate
+/// channel or background pump task that could drop bursts or race turn end.
+#[derive(Clone)]
+pub enum HarnessEventSink {
+    Channel(mpsc::Sender<HarnessEvent>),
+    Direct(Arc<dyn Fn(HarnessEvent) + Send + Sync>),
+}
+
+impl HarnessEventSink {
+    pub fn direct<F>(f: F) -> Self
+    where
+        F: Fn(HarnessEvent) + Send + Sync + 'static,
+    {
+        Self::Direct(Arc::new(f))
+    }
+
+    pub fn emit(&self, event: HarnessEvent) {
+        match self {
+            Self::Channel(tx) => {
+                let _ = tx.try_send(event);
+            }
+            Self::Direct(cb) => cb(event),
+        }
+    }
+}
+
+impl From<mpsc::Sender<HarnessEvent>> for HarnessEventSink {
+    fn from(tx: mpsc::Sender<HarnessEvent>) -> Self {
+        Self::Channel(tx)
+    }
+}
+
 /// Result of completing one harness turn.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnOutcome {
@@ -510,11 +546,51 @@ pub fn redact_token_json(val: Value, token: Option<&RelayToken>) -> Value {
     }
 }
 
+/// Build the KMP longest-prefix-suffix table for `pat`.
+fn kmp_prefix_table(pat: &[u8]) -> Vec<usize> {
+    let mut lps = vec![0usize; pat.len()];
+    let mut j = 0usize;
+    for i in 1..pat.len() {
+        while j > 0 && pat[i] != pat[j] {
+            j = lps[j - 1];
+        }
+        if pat[i] == pat[j] {
+            j += 1;
+            lps[i] = j;
+        }
+    }
+    lps
+}
+
+/// Return the length of the longest proper prefix of `pat` that is also a suffix
+/// of `text`. Always strictly less than `pat.len()` (`0` when `pat.len() <= 1`).
+fn longest_suffix_prefix(text: &[u8], pat: &[u8], lps: &[usize]) -> usize {
+    if pat.len() <= 1 || text.is_empty() {
+        return 0;
+    }
+    let start = text.len().saturating_sub(pat.len() - 1);
+    let mut j = 0usize;
+    for &b in &text[start..] {
+        while j > 0 && b != pat[j] {
+            j = lps[j - 1];
+        }
+        if b == pat[j] {
+            j += 1;
+            if j == pat.len() {
+                j = lps[j - 1];
+            }
+        }
+    }
+    j
+}
+
 /// Streaming redactor and per-turn byte-budget enforcer for live harness deltas.
-/// Handles tokens split across chunk boundaries and caps aggregate downstream
-/// emission to `max_bytes`, emitting a single truncation marker once exceeded.
+/// Uses KMP suffix-prefix matching so normal prose emits immediately without
+/// holding back a fixed tail, while still catching secrets split across chunks,
+/// and caps aggregate downstream emission to `max_bytes`.
 pub struct StreamFilter {
     secret: Option<String>,
+    secret_lps: Vec<usize>,
     max_bytes: usize,
     emitted: usize,
     truncated: bool,
@@ -526,8 +602,13 @@ impl StreamFilter {
         let secret = token
             .map(|t| t.expose().to_owned())
             .filter(|s| !s.is_empty());
+        let secret_lps = secret
+            .as_deref()
+            .map(|s| kmp_prefix_table(s.as_bytes()))
+            .unwrap_or_default();
         Self {
             secret,
+            secret_lps,
             max_bytes,
             emitted: 0,
             truncated: false,
@@ -543,42 +624,146 @@ impl StreamFilter {
 
     /// Process one incoming delta. Returns `(safe_chunk_to_emit, newly_truncated)`.
     pub fn push(&mut self, chunk: &str) -> (String, bool) {
+        let mut ignored = Vec::new();
+        let (safe, _, trunc) = self.push_with_boundaries(chunk, &mut ignored);
+        (safe, trunc)
+    }
+
+    /// Process one incoming delta while mapping sorted paragraph-boundary byte
+    /// offsets (`0..=carry.len()`) through secret redaction and KMP carry
+    /// retention. Returns `(safe_chunk_to_emit, breaks_in_safe, newly_truncated)`
+    /// and updates `boundaries` with any offsets still inside the retained carry.
+    pub(crate) fn push_with_boundaries(
+        &mut self,
+        chunk: &str,
+        boundaries: &mut Vec<usize>,
+    ) -> (String, Vec<usize>, bool) {
         if self.truncated || chunk.is_empty() {
-            return (String::new(), false);
+            return (String::new(), Vec::new(), false);
         }
-        let emit_ready = if let Some(secret) = &self.secret {
+        let old_carry_len = self.carry.len();
+        let raw_boundaries: Vec<usize> = boundaries
+            .iter()
+            .copied()
+            .filter(|&b| b <= old_carry_len)
+            .collect();
+        let (emit_ready, mapped_all) = if let Some(secret) = &self.secret {
             self.carry.push_str(chunk);
-            let scrubbed = self.carry.replace(secret, "[redacted]");
-            let keep = secret.len().saturating_sub(1);
-            if scrubbed.len() <= keep {
-                self.carry = scrubbed;
-                return (String::new(), false);
+            let mut out = String::with_capacity(self.carry.len());
+            let mut matches: Vec<(usize, usize)> = Vec::new();
+            let mut rest = self.carry.as_str();
+            let mut src_off = 0usize;
+            while let Some(pos) = rest.find(secret.as_str()) {
+                let m_start = src_off + pos;
+                let m_end = m_start + secret.len();
+                matches.push((m_start, m_end));
+                out.push_str(&rest[..pos]);
+                out.push_str("[redacted]");
+                rest = &rest[pos + secret.len()..];
+                src_off = m_end;
             }
-            let mut split = scrubbed.len() - keep;
-            while split > 0 && !scrubbed.is_char_boundary(split) {
-                split -= 1;
+            // Only the unmatched tail `rest` (never `[redacted]`) is inspected
+            // for a trailing proper prefix of `secret`.
+            let keep = longest_suffix_prefix(rest.as_bytes(), secret.as_bytes(), &self.secret_lps);
+            if keep == 0 {
+                out.push_str(rest);
+                self.carry.clear();
+            } else {
+                let mut split = rest.len() - keep;
+                while split > 0 && !rest.is_char_boundary(split) {
+                    split -= 1;
+                }
+                out.push_str(&rest[..split]);
+                self.carry = rest[split..].to_owned();
             }
-            let ready = scrubbed[..split].to_owned();
-            self.carry = scrubbed[split..].to_owned();
-            ready
+            let mapped =
+                map_offsets_through_redactions(&raw_boundaries, &matches, "[redacted]".len());
+            (out, mapped)
         } else {
-            chunk.to_owned()
+            (chunk.to_owned(), raw_boundaries)
         };
-        self.apply_budget(emit_ready)
+        let out_len = emit_ready.len();
+        let mut breaks_in_safe = Vec::new();
+        let mut next_carry_boundaries = Vec::new();
+        for b in mapped_all {
+            if b < out_len {
+                if breaks_in_safe.last() != Some(&b) {
+                    breaks_in_safe.push(b);
+                }
+            } else {
+                let nb = b - out_len;
+                if next_carry_boundaries.last() != Some(&nb) {
+                    next_carry_boundaries.push(nb);
+                }
+            }
+        }
+        let (safe, truncated) = self.apply_budget(emit_ready);
+        if truncated {
+            next_carry_boundaries.clear();
+        }
+        breaks_in_safe.retain(|&b| b < safe.len() && safe.is_char_boundary(b));
+        breaks_in_safe.dedup();
+        *boundaries = next_carry_boundaries;
+        (safe, breaks_in_safe, truncated)
+    }
+
+    pub(crate) fn carry_len(&self) -> usize {
+        self.carry.len()
     }
 
     /// Flush any buffered tail at the end of a turn.
     pub fn flush(&mut self) -> (String, bool) {
+        let mut ignored = Vec::new();
+        let (safe, _, trunc) = self.flush_with_boundaries(&mut ignored);
+        (safe, trunc)
+    }
+
+    /// Flush any buffered tail at turn end while mapping pending paragraph
+    /// boundaries into the flushed output.
+    pub(crate) fn flush_with_boundaries(
+        &mut self,
+        boundaries: &mut Vec<usize>,
+    ) -> (String, Vec<usize>, bool) {
         if self.truncated || self.carry.is_empty() {
             self.carry.clear();
-            return (String::new(), false);
+            boundaries.clear();
+            return (String::new(), Vec::new(), false);
         }
+        let old_carry_len = self.carry.len();
+        let raw_boundaries: Vec<usize> = boundaries
+            .drain(..)
+            .filter(|&b| b <= old_carry_len)
+            .collect();
         let tail = std::mem::take(&mut self.carry);
-        let scrubbed = match &self.secret {
-            Some(secret) => tail.replace(secret, "[redacted]"),
-            None => tail,
+        let (scrubbed, mapped_all) = match &self.secret {
+            Some(secret) => {
+                let mut out = String::with_capacity(tail.len());
+                let mut matches: Vec<(usize, usize)> = Vec::new();
+                let mut rest = tail.as_str();
+                let mut src_off = 0usize;
+                while let Some(pos) = rest.find(secret.as_str()) {
+                    let m_start = src_off + pos;
+                    let m_end = m_start + secret.len();
+                    matches.push((m_start, m_end));
+                    out.push_str(&rest[..pos]);
+                    out.push_str("[redacted]");
+                    rest = &rest[pos + secret.len()..];
+                    src_off = m_end;
+                }
+                out.push_str(rest);
+                let mapped =
+                    map_offsets_through_redactions(&raw_boundaries, &matches, "[redacted]".len());
+                (out, mapped)
+            }
+            None => (tail, raw_boundaries),
         };
-        self.apply_budget(scrubbed)
+        let (safe, truncated) = self.apply_budget(scrubbed);
+        let mut breaks_in_safe: Vec<usize> = mapped_all
+            .into_iter()
+            .filter(|&b| b < safe.len() && safe.is_char_boundary(b))
+            .collect();
+        breaks_in_safe.dedup();
+        (safe, breaks_in_safe, truncated)
     }
 
     fn apply_budget(&mut self, text: String) -> (String, bool) {
@@ -601,12 +786,93 @@ impl StreamFilter {
     }
 }
 
+/// Map sorted byte offsets in an unredacted buffer through non-overlapping
+/// `[start, end) -> replacement_len` substitutions. Offsets falling inside a
+/// redacted match snap to the start of the replacement so surviving plaintext
+/// before the match stays pre-boundary while the secret stays whole.
+fn map_offsets_through_redactions(
+    offsets: &[usize],
+    matches: &[(usize, usize)],
+    replacement_len: usize,
+) -> Vec<usize> {
+    let mut out = Vec::with_capacity(offsets.len());
+    for &orig in offsets {
+        let mut mapped = orig;
+        let mut shift: isize = 0;
+        for &(m_start, m_end) in matches {
+            if orig <= m_start {
+                mapped = (orig as isize + shift) as usize;
+                break;
+            }
+            if orig <= m_end {
+                mapped = (m_start as isize + shift) as usize;
+                break;
+            }
+            shift += replacement_len as isize - (m_end - m_start) as isize;
+            mapped = (orig as isize + shift) as usize;
+        }
+        if out.last() != Some(&mapped) {
+            out.push(mapped);
+        }
+    }
+    out
+}
+
+/// Ordered deltas produced by a single [`TurnOutputSink`] transition or turn finish.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TurnStreamOutputs {
+    pub thinking_delta: String,
+    pub thinking_truncated: bool,
+    pub text_delta: String,
+    pub text_truncated: bool,
+    /// When true, emit thinking before text (e.g., `Thinking -> Text` transition);
+    /// when false, emit text before thinking (e.g., `Text -> Thinking` transition).
+    pub thinking_first: bool,
+}
+
+impl TurnStreamOutputs {
+    /// Emit buffered deltas and truncation notices in causal order to `sink`.
+    pub fn emit(self, sink: &HarnessEventSink) {
+        let emit_thinking = |delta: String, trunc: bool| {
+            if !delta.is_empty() {
+                sink.emit(HarnessEvent::ThinkingDelta { text: delta });
+            }
+            if trunc {
+                sink.emit(HarnessEvent::Notice {
+                    message: "external harness reasoning truncated at byte limit".into(),
+                });
+            }
+        };
+        let emit_text = |delta: String, trunc: bool| {
+            if !delta.is_empty() {
+                sink.emit(HarnessEvent::TextDelta { text: delta });
+            }
+            if trunc {
+                sink.emit(HarnessEvent::Notice {
+                    message: "external harness output truncated at byte limit".into(),
+                });
+            }
+        };
+        if self.thinking_first {
+            emit_thinking(self.thinking_delta, self.thinking_truncated);
+            emit_text(self.text_delta, self.text_truncated);
+        } else {
+            emit_text(self.text_delta, self.text_truncated);
+            emit_thinking(self.thinking_delta, self.thinking_truncated);
+        }
+    }
+}
+
 /// Per-turn untrusted output sink encapsulating token redaction (including
-/// split-chunk tokens across deltas) and aggregate live-streaming byte budgets
-/// for both text and thinking streams.
+/// split-chunk tokens across deltas and across stream/tool boundaries),
+/// chunk-boundary-invariant paragraph separation across tool/thinking
+/// boundaries, and aggregate live-streaming byte budgets for both text and
+/// thinking streams.
 pub struct TurnOutputSink {
     secret: Option<RelayToken>,
     text_buf: String,
+    needs_text_break: bool,
+    carry_boundaries: Vec<usize>,
     text_filter: StreamFilter,
     thinking_filter: StreamFilter,
 }
@@ -618,6 +884,8 @@ impl TurnOutputSink {
         Self {
             secret,
             text_buf: String::new(),
+            needs_text_break: false,
+            carry_boundaries: Vec::new(),
             text_filter,
             thinking_filter,
         }
@@ -625,39 +893,137 @@ impl TurnOutputSink {
 
     pub fn reset(&mut self) {
         self.text_buf.clear();
+        self.needs_text_break = false;
+        self.carry_boundaries.clear();
         self.text_filter.reset();
         self.thinking_filter.reset();
     }
 
-    pub fn push_text(&mut self, chunk: &str) -> (String, bool) {
-        let (safe, truncated) = self.text_filter.push(chunk);
+    fn mark_text_boundary(&mut self) {
+        let carry_len = self.text_filter.carry_len();
+        if self.text_buf.is_empty() && carry_len == 0 {
+            return;
+        }
+        if carry_len == 0 {
+            self.needs_text_break = true;
+        } else if self.carry_boundaries.last() != Some(&carry_len) {
+            self.carry_boundaries.push(carry_len);
+        }
+    }
+
+    fn append_post_boundary_text(&mut self, safe: &str) {
+        if safe.is_empty() {
+            return;
+        }
+        if !self.needs_text_break {
+            self.text_buf.push_str(safe);
+            return;
+        }
+        let lead_nl = safe.bytes().take_while(|&b| b == b'\n').count();
+        if lead_nl == safe.len() {
+            // Pure-newline chunk: preserve it and keep `needs_text_break` pending
+            // until prose arrives so `\n` + `\nAfter` matches `\n\nAfter`.
+            self.text_buf.push_str(safe);
+            return;
+        }
+        if !self.text_buf.is_empty() {
+            let trailing_nl = self
+                .text_buf
+                .bytes()
+                .rev()
+                .take_while(|&b| b == b'\n')
+                .count();
+            let needed = 2usize.saturating_sub(trailing_nl.saturating_add(lead_nl));
+            for _ in 0..needed {
+                self.text_buf.push('\n');
+            }
+        }
+        self.needs_text_break = false;
+        self.text_buf.push_str(safe);
+    }
+
+    fn append_segmented_text(&mut self, safe: &str, breaks: &[usize], truncated: bool) {
         if !safe.is_empty() {
-            self.text_buf.push_str(&safe);
+            let mut cursor = 0usize;
+            for &b in breaks {
+                if b > cursor {
+                    self.append_post_boundary_text(&safe[cursor..b]);
+                    cursor = b;
+                }
+                if !self.text_buf.is_empty() {
+                    self.needs_text_break = true;
+                }
+            }
+            if cursor < safe.len() {
+                self.append_post_boundary_text(&safe[cursor..]);
+            }
         }
         if truncated {
             self.text_buf.push_str("… [truncated]");
         }
-        (safe, truncated)
     }
 
-    pub fn push_thinking(&mut self, chunk: &str) -> (String, bool) {
-        self.thinking_filter.push(chunk)
+    /// Process a text delta. Does NOT flush `thinking_filter` mid-turn so a
+    /// secret split across `Thinking -> Text -> Thinking` can never leak.
+    pub fn on_text_chunk(&mut self, chunk: &str) -> TurnStreamOutputs {
+        let (text_delta, breaks, text_truncated) = self
+            .text_filter
+            .push_with_boundaries(chunk, &mut self.carry_boundaries);
+        self.append_segmented_text(&text_delta, &breaks, text_truncated);
+        TurnStreamOutputs {
+            thinking_delta: String::new(),
+            thinking_truncated: false,
+            text_delta,
+            text_truncated,
+            thinking_first: true,
+        }
+    }
+
+    /// Process a thinking delta, marking a paragraph break if prose preceded
+    /// this reasoning block without flushing `text_filter`'s secret-prefix carry.
+    pub fn on_thinking_chunk(&mut self, chunk: &str) -> TurnStreamOutputs {
+        if !chunk.is_empty() {
+            self.mark_text_boundary();
+        }
+        let (thinking_delta, thinking_truncated) = self.thinking_filter.push(chunk);
+        TurnStreamOutputs {
+            thinking_delta,
+            thinking_truncated,
+            text_delta: String::new(),
+            text_truncated: false,
+            thinking_first: false,
+        }
+    }
+
+    /// Record a tool-call paragraph boundary so post-tool prose separates cleanly
+    /// from pre-tool prose in persisted turn text without releasing any pending
+    /// secret-prefix carry mid-turn.
+    pub fn on_tool_boundary(&mut self) -> TurnStreamOutputs {
+        self.mark_text_boundary();
+        TurnStreamOutputs::default()
     }
 
     /// Flush remaining buffered tails at turn end and take accumulated text.
-    /// Returns `(full_text, final_text_delta, final_thinking_delta, any_truncated)`.
-    pub fn finish_turn(&mut self) -> (String, String, String, bool) {
-        let (t_tail, t_trunc) = self.text_filter.flush();
-        if !t_tail.is_empty() {
-            self.text_buf.push_str(&t_tail);
-        }
-        if t_trunc {
-            self.text_buf.push_str("… [truncated]");
-        }
-        let (th_tail, th_trunc) = self.thinking_filter.flush();
+    pub fn finish_turn(&mut self) -> (String, TurnStreamOutputs) {
+        let (thinking_delta, thinking_truncated) = self.thinking_filter.flush();
+        let (text_delta, breaks, text_truncated) = self
+            .text_filter
+            .flush_with_boundaries(&mut self.carry_boundaries);
+        self.append_segmented_text(&text_delta, &breaks, text_truncated);
+        self.needs_text_break = false;
+        self.carry_boundaries.clear();
         let full = std::mem::take(&mut self.text_buf);
         let full = redact_token(&full, self.secret.as_ref());
-        (full, t_tail, th_tail, t_trunc || th_trunc)
+        (
+            full,
+            TurnStreamOutputs {
+                thinking_delta,
+                thinking_truncated,
+                text_delta,
+                text_truncated,
+                thinking_first: true,
+            },
+        )
     }
 
     pub fn redact_str(&self, raw: &str) -> String {
@@ -815,5 +1181,190 @@ mod redaction_and_buffer_tests {
         let last2 = drained2.last().unwrap();
         assert!(last2.tool_call_id().contains("overflow-t2-3"));
         assert_ne!(last1.tool_call_id(), last2.tool_call_id());
+    }
+
+    #[test]
+    fn stream_filter_kmp_emits_prose_immediately_and_redacts_split_secrets() {
+        // Real relay token shape (43-char base64url).
+        let secret = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcdE";
+        let tok = RelayToken::new(secret.to_owned());
+
+        // Normal prose with markdown backticks and UTF-8 must emit with ZERO holdback.
+        let mut filter = StreamFilter::new(Some(&tok), MAX_UNTRUSTED_TEXT_BYTES);
+        let chunks = [
+            "Hi! I'm powered by **gemini-4-neon** (model ID: `gemini-4-neon`), ",
+            "running in the **GitHub Copilot CLI** harness (`harness:copilot/gemini-4-neon`, hosted via `cockpit-code`).",
+            " Check café — done!",
+        ];
+        let mut live = String::new();
+        for c in chunks {
+            let (out, trunc) = filter.push(c);
+            assert!(!trunc);
+            assert_eq!(out, c, "unexpected carry holdback on normal prose");
+            live.push_str(&out);
+        }
+        let (tail, trunc) = filter.flush();
+        assert!(!trunc);
+        assert!(tail.is_empty(), "normal prose should leave no carry tail");
+        assert_eq!(live, chunks.concat());
+
+        // Every single byte split point of the secret must be 100% redacted with zero leak.
+        for split in 1..secret.len() {
+            let mut f = StreamFilter::new(Some(&tok), MAX_UNTRUSTED_TEXT_BYTES);
+            let p1 = format!("prefix {}", &secret[..split]);
+            let p2 = format!("{} suffix", &secret[split..]);
+            let (o1, t1) = f.push(&p1);
+            let (o2, t2) = f.push(&p2);
+            let (o3, t3) = f.flush();
+            assert!(!t1 && !t2 && !t3);
+            let combined = format!("{o1}{o2}{o3}");
+            assert_eq!(combined, "prefix [redacted] suffix", "split={split}");
+            assert!(!combined.contains(secret));
+        }
+
+        // Overlapping prefix secret ("ababa") split byte-by-byte and partial false-start.
+        let overlap_tok = RelayToken::new("ababa".to_owned());
+        let mut f = StreamFilter::new(Some(&overlap_tok), MAX_UNTRUSTED_TEXT_BYTES);
+        let input = "xxababax abab!";
+        let mut out = String::new();
+        for b in input.bytes() {
+            let buf = [b];
+            let s = std::str::from_utf8(&buf).unwrap();
+            let (chunk, _) = f.push(s);
+            out.push_str(&chunk);
+        }
+        let (tail, _) = f.flush();
+        out.push_str(&tail);
+        assert_eq!(out, "xx[redacted]x abab!");
+
+        // 1-byte secret and secrets that are substrings of `[redacted]` must never loop or hold carry.
+        for raw_sec in ["!", "red", "]"] {
+            let tiny_tok = RelayToken::new(raw_sec.to_owned());
+            let mut f = StreamFilter::new(Some(&tiny_tok), MAX_UNTRUSTED_TEXT_BYTES);
+            let (o1, _) = f.push(&format!("hi{raw_sec}there"));
+            let (o2, _) = f.flush();
+            assert_eq!(format!("{o1}{o2}"), "hi[redacted]there", "sec={raw_sec}");
+        }
+    }
+
+    #[test]
+    fn turn_output_sink_redacts_secrets_across_boundaries_and_keeps_breaks_chunk_invariant() {
+        let secret = "SecretPrefixToken_1234567890";
+        let tok = RelayToken::new(secret.to_owned());
+
+        // Finding #1 regression: secret split across tool boundary or thinking transition
+        // must NEVER leak in concatenated live TextDelta or ThinkingDelta streams.
+        let mut sink = TurnOutputSink::new(Some(tok.clone()));
+        let mut live_text = String::new();
+        let mut live_thinking = String::new();
+        for o in [
+            sink.on_text_chunk("before SecretPrefix"),
+            sink.on_tool_boundary(),
+            sink.on_text_chunk("Token_1234567890 after"),
+            sink.on_thinking_chunk("thought SecretPre"),
+            sink.on_text_chunk(" mid"),
+            sink.on_thinking_chunk("fixToken_1234567890 done"),
+        ] {
+            live_text.push_str(&o.text_delta);
+            live_thinking.push_str(&o.thinking_delta);
+        }
+        let (full, final_out) = sink.finish_turn();
+        live_text.push_str(&final_out.text_delta);
+        live_thinking.push_str(&final_out.thinking_delta);
+        assert!(
+            !live_text.contains(secret),
+            "leaked in live text: {live_text}"
+        );
+        assert!(
+            !live_text.contains("SecretPrefix"),
+            "half-secret leaked in live text: {live_text}"
+        );
+        assert!(
+            !live_thinking.contains(secret),
+            "leaked in live thinking: {live_thinking}"
+        );
+        assert!(
+            !live_thinking.contains("SecretPre"),
+            "half-secret leaked in live thinking: {live_thinking}"
+        );
+        assert!(!full.contains(secret), "leaked in full text: {full}");
+        assert!(live_text.contains("[redacted]"));
+        assert!(live_thinking.contains("[redacted]"));
+
+        // Finding #2 regression: paragraph break insertion must be invariant across chunk splits.
+        let run_case = |chunks: &[&str]| -> String {
+            let mut s = TurnOutputSink::new(Some(tok.clone()));
+            let _ = s.on_text_chunk("Before");
+            let _ = s.on_tool_boundary();
+            for c in chunks {
+                let _ = s.on_text_chunk(c);
+            }
+            s.finish_turn().0
+        };
+        assert_eq!(run_case(&["After"]), "Before\n\nAfter");
+        assert_eq!(run_case(&["\nAfter"]), "Before\n\nAfter");
+        assert_eq!(run_case(&["\n\nAfter"]), "Before\n\nAfter");
+        assert_eq!(run_case(&["\n", "\nAfter"]), "Before\n\nAfter");
+        assert_eq!(run_case(&["\n", "\n", "After"]), "Before\n\nAfter");
+
+        // Pre-boundary carry that does NOT complete the secret stays before `\n\n`.
+        let mut s2 = TurnOutputSink::new(Some(tok.clone()));
+        let _ = s2.on_text_chunk("Hello Sec");
+        let _ = s2.on_tool_boundary();
+        let _ = s2.on_text_chunk("Next");
+        let (full2, _) = s2.finish_turn();
+        assert_eq!(full2, "Hello Sec\n\nNext");
+
+        // R3 Finding #1 regression: redaction filling an empty text_buf must clear
+        // `needs_text_break` so subsequent chunks do not insert a spurious paragraph.
+        let run_empty_redact = |post_chunks: &[&str]| -> String {
+            let mut s = TurnOutputSink::new(Some(tok.clone()));
+            let _ = s.on_text_chunk("SecretPrefix");
+            let _ = s.on_tool_boundary();
+            for c in post_chunks {
+                let _ = s.on_text_chunk(c);
+            }
+            s.finish_turn().0
+        };
+        assert_eq!(
+            run_empty_redact(&["Token_1234567890 after", "wards"]),
+            "[redacted] afterwards"
+        );
+        assert_eq!(
+            run_empty_redact(&["Token_1234567890 afterwards"]),
+            "[redacted] afterwards"
+        );
+
+        // R3 Finding #2 regression: overlapping prefix partial carry release
+        // (`"AAB"` token with `"Hello AA"` -> boundary -> `"A"` + `"X"` vs `"AX"`).
+        let overlap_tok = RelayToken::new("AAB_secret_token".to_owned());
+        let run_overlap = |post_chunks: &[&str]| -> String {
+            let mut s = TurnOutputSink::new(Some(overlap_tok.clone()));
+            let _ = s.on_text_chunk("Hello AA");
+            let _ = s.on_tool_boundary();
+            for c in post_chunks {
+                let _ = s.on_text_chunk(c);
+            }
+            s.finish_turn().0
+        };
+        assert_eq!(run_overlap(&["A", "X"]), "Hello AA\n\nAX");
+        assert_eq!(run_overlap(&["AX"]), "Hello AA\n\nAX");
+        assert_eq!(run_overlap(&["B_secret_token!"]), "Hello \n\n[redacted]!");
+        // R4 regression: surviving pre-boundary bytes before a nonzero-offset secret match.
+        assert_eq!(
+            run_overlap(&["A", "B_secret_token"]),
+            "Hello A\n\n[redacted]"
+        );
+        assert_eq!(run_overlap(&["AB_secret_token"]), "Hello A\n\n[redacted]");
+
+        // R5 regression: consecutive tool boundaries while a secret-prefix sits in carry
+        // must preserve every boundary position without flushing the prefix.
+        let mut s3 = TurnOutputSink::new(Some(tok));
+        let _ = s3.on_text_chunk("Before");
+        let _ = s3.on_tool_boundary();
+        let _ = s3.on_text_chunk("Sec");
+        let _ = s3.on_tool_boundary();
+        let _ = s3.on_text_chunk("After");
+        assert_eq!(s3.finish_turn().0, "Before\n\nSec\n\nAfter");
     }
 }

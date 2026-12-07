@@ -40,13 +40,12 @@ use crate::{
         build_native_launch_plan, default_binary_name, find_executable,
     },
     types::{
-        HarnessCapabilities, HarnessError, HarnessEvent, HarnessLaunchRequest, Result,
+        HarnessCapabilities, HarnessError, HarnessEventSink, HarnessLaunchRequest, Result,
         SteerOutcome, TurnOutcome,
     },
 };
 use code_config::{HarnessKind, HarnessesConfig, ResolvedHarnessConfig};
 use std::{path::PathBuf, sync::Arc, time::Duration};
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// Unified live external harness session (ACP or native Codex `app-server`),
@@ -336,7 +335,7 @@ impl HarnessLauncher {
         relay_lease: Option<RelayTokenLease>,
         gate: Arc<dyn HarnessGate>,
         fs_gate: Arc<dyn FsGate>,
-        events_tx: mpsc::Sender<HarnessEvent>,
+        events_tx: impl Into<HarnessEventSink>,
     ) -> Result<HarnessSession> {
         let bridge = Arc::new(PermissionBridge::new(gate));
         Self::launch_with_plan_and_bridge(plan, request, relay_lease, bridge, fs_gate, events_tx)
@@ -350,7 +349,7 @@ impl HarnessLauncher {
         relay_lease: Option<RelayTokenLease>,
         bridge: Arc<PermissionBridge>,
         fs_gate: Arc<dyn FsGate>,
-        events_tx: mpsc::Sender<HarnessEvent>,
+        events_tx: impl Into<HarnessEventSink>,
     ) -> Result<HarnessSession> {
         let mut effective_plan = plan.clone();
         if let Some(m) = request.model() {
@@ -485,7 +484,7 @@ impl HarnessLauncher {
         confirm: &dyn AdapterConfirm,
         gate: Arc<dyn HarnessGate>,
         fs_gate: Arc<dyn FsGate>,
-        events_tx: mpsc::Sender<HarnessEvent>,
+        events_tx: impl Into<HarnessEventSink>,
     ) -> Result<HarnessSession> {
         let bridge = Arc::new(PermissionBridge::new(gate));
         self.launch_resolved_with_bridge(
@@ -509,7 +508,7 @@ impl HarnessLauncher {
         confirm: &dyn AdapterConfirm,
         bridge: Arc<PermissionBridge>,
         fs_gate: Arc<dyn FsGate>,
-        events_tx: mpsc::Sender<HarnessEvent>,
+        events_tx: impl Into<HarnessEventSink>,
     ) -> Result<HarnessSession> {
         let plan = self.resolve_launch_plan_for(resolved_cfg, confirm).await?;
         let effective_req = if request.startup_timeout_override().is_some() {
@@ -542,7 +541,7 @@ impl HarnessLauncher {
         confirm: &dyn AdapterConfirm,
         gate: Arc<dyn HarnessGate>,
         fs_gate: Arc<dyn FsGate>,
-        events_tx: mpsc::Sender<HarnessEvent>,
+        events_tx: impl Into<HarnessEventSink>,
     ) -> Result<HarnessSession> {
         let resolved_cfg = config.resolve_name(request.harness_name()).ok_or_else(|| {
             HarnessError::BinaryNotFound(format!(

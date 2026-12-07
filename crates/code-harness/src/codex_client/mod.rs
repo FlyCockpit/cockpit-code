@@ -25,9 +25,9 @@ use crate::{
     relay::RelayRevoker,
     spec::LaunchPlan,
     types::{
-        HarnessCapabilities, HarnessError, HarnessEvent, NotGatedAction, RelayConnectionInfo,
-        RelayToken, Result, SteerMode, SteerOutcome, TurnNotGatedBuffer, TurnOutcome,
-        TurnOutputSink, redact_token,
+        HarnessCapabilities, HarnessError, HarnessEvent, HarnessEventSink, NotGatedAction,
+        RelayConnectionInfo, RelayToken, Result, SteerMode, SteerOutcome, TurnNotGatedBuffer,
+        TurnOutcome, TurnOutputSink, redact_token,
     },
 };
 use code_acp::{
@@ -64,7 +64,7 @@ pub struct CodexSession {
     out: Arc<Out>,
     process: Arc<AsyncMutex<Option<HarnessProcess>>>,
     stderr_fallback: Arc<Mutex<String>>,
-    events_tx: mpsc::Sender<HarnessEvent>,
+    events_tx: HarnessEventSink,
     turn_mgr: Arc<Mutex<CodexTurnManager>>,
     turn_id_ready: Arc<Notify>,
     notif_lock: Arc<AsyncMutex<()>>,
@@ -344,8 +344,9 @@ impl CodexSession {
         extra_env: &[(&str, &str)],
         startup_timeout: Duration,
         bridge: Arc<PermissionBridge>,
-        events_tx: mpsc::Sender<HarnessEvent>,
+        events_tx: impl Into<HarnessEventSink>,
     ) -> Result<(Self, HarnessCapabilities)> {
+        let events_tx = events_tx.into();
         let secret = relay.map(|r| r.token().clone());
         let (process, io) = HarnessProcess::spawn(plan, cwd, extra_env, secret.clone())?;
         let (stdin_std, stdout) = io.into_parts();
@@ -484,9 +485,7 @@ impl CodexSession {
                     Ok(frame) => dispatch_codex_inbound(&ctx, frame, &mut callbacks).await,
                     Err(msg) => {
                         let clean = redact_token(&msg, ctx.secret.as_ref());
-                        let _ = ctx
-                            .events_tx
-                            .try_send(HarnessEvent::Error { message: clean });
+                        ctx.events_tx.emit(HarnessEvent::Error { message: clean });
                         break;
                     }
                 }
@@ -669,6 +668,7 @@ impl CodexSession {
     /// for lossless engine reconciliation on error or cancellation paths.
     pub fn take_pending_not_gated(&self) -> Vec<NotGatedAction> {
         let deferred = self.bridge.flush_deferred_not_gated();
+        let mut to_emit = Vec::new();
         if !deferred.is_empty() {
             let redacted: Vec<NotGatedAction> = {
                 let sink = self.turn_output.lock().unwrap_or_else(|e| e.into_inner());
@@ -683,13 +683,18 @@ impl CodexSession {
                 .unwrap_or_else(|e| e.into_inner());
             for ng in redacted {
                 buf.record(ng.clone());
-                let _ = self.events_tx.try_send(HarnessEvent::NotGated(ng));
+                to_emit.push(ng);
             }
         }
-        self.turn_not_gated
+        let drained = self
+            .turn_not_gated
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .drain()
+            .drain();
+        for ng in to_emit {
+            self.events_tx.emit(HarnessEvent::NotGated(ng));
+        }
+        drained
     }
 
     /// Run one Codex turn with `approvalPolicy: "untrusted"` and wait for `turn/completed`.
@@ -865,35 +870,24 @@ impl CodexSession {
                 "codex app-server closed connection during turn".into(),
             ));
         }
-        let (text_out, final_text_delta, final_thinking_delta, trunc) = self
+        let (text_out, final_outputs) = self
             .turn_output
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .finish_turn();
-        if !final_text_delta.is_empty() {
-            let _ = self.events_tx.try_send(HarnessEvent::TextDelta {
-                text: final_text_delta,
-            });
-        }
-        if !final_thinking_delta.is_empty() {
-            let _ = self.events_tx.try_send(HarnessEvent::ThinkingDelta {
-                text: final_thinking_delta,
-            });
-        }
-        if trunc {
-            let _ = self.events_tx.try_send(HarnessEvent::Notice {
-                message: "external harness output truncated at byte limit".into(),
-            });
-        }
+        final_outputs.emit(&self.events_tx);
         let not_gated = self.take_pending_not_gated();
         let status = redact_token(&status, self.secret.as_ref());
+        self.events_tx.emit(HarnessEvent::TurnCompleted {
+            stop_reason: status.clone(),
+        });
         turn_cancel.cancel();
         active_guard.completed = true;
         Ok(TurnOutcome::new(status, text_out, not_gated))
     }
 
     fn fail_closed_buffer_overflow(&self) {
-        let _ = self.events_tx.try_send(HarnessEvent::Error {
+        self.events_tx.emit(HarnessEvent::Error {
             message: "codex startup notification buffer overflow".into(),
         });
         self.turn_mgr
@@ -1193,7 +1187,7 @@ impl Drop for CodexSession {
 struct CodexReaderCtx {
     out: Arc<Out>,
     bridge: Arc<PermissionBridge>,
-    events_tx: mpsc::Sender<HarnessEvent>,
+    events_tx: HarnessEventSink,
     thread_id: Arc<Mutex<String>>,
     turn_mgr: Arc<Mutex<CodexTurnManager>>,
     turn_id_ready: Arc<Notify>,
@@ -1347,7 +1341,7 @@ async fn dispatch_codex_inbound(ctx: &CodexReaderCtx, frame: Value, callbacks: &
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .redact_str(&message);
-            let _ = ctx.events_tx.try_send(HarnessEvent::Notice { message });
+            ctx.events_tx.emit(HarnessEvent::Notice { message });
         }
         return;
     }
@@ -1368,7 +1362,7 @@ async fn dispatch_codex_inbound(ctx: &CodexReaderCtx, frame: Value, callbacks: &
         &ctx.turn_not_gated,
         notif,
     ) {
-        let _ = ctx.events_tx.try_send(HarnessEvent::Error {
+        ctx.events_tx.emit(HarnessEvent::Error {
             message: "codex startup notification buffer overflow".into(),
         });
         ctx.turn_mgr
@@ -1388,7 +1382,7 @@ async fn dispatch_codex_inbound(ctx: &CodexReaderCtx, frame: Value, callbacks: &
 /// notification buffer overflowed (caller must fail closed immediately).
 fn apply_codex_notification(
     bridge: &PermissionBridge,
-    events_tx: &mpsc::Sender<HarnessEvent>,
+    events_tx: &HarnessEventSink,
     turn_mgr: &Mutex<CodexTurnManager>,
     turn_id_ready: &Notify,
     turn_output: &Mutex<TurnOutputSink>,
@@ -1405,13 +1399,10 @@ fn apply_codex_notification(
                 .unwrap_or_else(|e| e.into_inner())
                 .handle_turn_completed(&turn_id, status);
             match outcome {
-                TurnCompletedOutcome::Completed(stop_reason) => {
-                    let stop_reason = turn_output
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .redact_str(&stop_reason);
+                TurnCompletedOutcome::Completed(_stop_reason) => {
+                    // `CodexSession::prompt` emits `HarnessEvent::TurnCompleted`
+                    // AFTER flushing remaining deltas and pending not-gated actions.
                     turn_id_ready.notify_waiters();
-                    let _ = events_tx.try_send(HarnessEvent::TurnCompleted { stop_reason });
                     false
                 }
                 TurnCompletedOutcome::Buffered | TurnCompletedOutcome::Ignored => false,
@@ -1431,18 +1422,11 @@ fn apply_codex_notification(
                 );
             match outcome {
                 BufferOutcome::Accepted => {
-                    let (safe, truncated) = turn_output
+                    let outputs = turn_output
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .push_text(&text);
-                    if !safe.is_empty() {
-                        let _ = events_tx.try_send(HarnessEvent::TextDelta { text: safe });
-                    }
-                    if truncated {
-                        let _ = events_tx.try_send(HarnessEvent::Notice {
-                            message: "external harness output truncated at byte limit".into(),
-                        });
-                    }
+                        .on_text_chunk(&text);
+                    outputs.emit(events_tx);
                     false
                 }
                 BufferOutcome::Buffered | BufferOutcome::Ignored => false,
@@ -1462,18 +1446,11 @@ fn apply_codex_notification(
                 );
             match outcome {
                 BufferOutcome::Accepted => {
-                    let (safe, truncated) = turn_output
+                    let outputs = turn_output
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .push_thinking(&text);
-                    if !safe.is_empty() {
-                        let _ = events_tx.try_send(HarnessEvent::ThinkingDelta { text: safe });
-                    }
-                    if truncated {
-                        let _ = events_tx.try_send(HarnessEvent::Notice {
-                            message: "external harness reasoning truncated at byte limit".into(),
-                        });
-                    }
+                        .on_thinking_chunk(&text);
+                    outputs.emit(events_tx);
                     false
                 }
                 BufferOutcome::Buffered | BufferOutcome::Ignored => false,
@@ -1538,21 +1515,24 @@ fn apply_codex_notification(
                         bridge.is_gated(call.tool_call_id()),
                         call.raw_input().cloned(),
                     );
-                    let (call, not_gated) = {
-                        let sink = turn_output.lock().unwrap_or_else(|e| e.into_inner());
+                    let (flushed, call, not_gated) = {
+                        let mut sink = turn_output.lock().unwrap_or_else(|e| e.into_inner());
+                        let flushed = sink.on_tool_boundary();
                         (
+                            flushed,
                             sink.redact_tool_call(call),
                             raw_not_gated.map(|ng| sink.redact_not_gated(ng)),
                         )
                     };
+                    flushed.emit(events_tx);
                     if let Some(not_gated) = not_gated {
                         turn_not_gated
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .record(not_gated.clone());
-                        let _ = events_tx.try_send(HarnessEvent::NotGated(not_gated));
+                        events_tx.emit(HarnessEvent::NotGated(not_gated));
                     }
-                    let _ = events_tx.try_send(HarnessEvent::ToolCall(call));
+                    events_tx.emit(HarnessEvent::ToolCall(call));
                     false
                 }
                 BufferOutcome::Buffered | BufferOutcome::Ignored => false,
@@ -1564,7 +1544,7 @@ fn apply_codex_notification(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .redact_str(&message);
-            let _ = events_tx.try_send(HarnessEvent::Notice { message });
+            events_tx.emit(HarnessEvent::Notice { message });
             false
         }
         CodexNotification::Ignored => false,

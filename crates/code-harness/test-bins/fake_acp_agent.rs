@@ -1391,6 +1391,224 @@ fn main() {
                         }
                     }
 
+                    if text.contains("INC2_TURN1") {
+                        for chunk in [
+                            "I've confirmed my model is gemini-4-neon. ",
+                            "My harness is set to copilot/gemini-4-neon. I am ready to proceed.",
+                        ] {
+                            send_frame(
+                                &out,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "fake-sess-1",
+                                        "update": {
+                                            "sessionUpdate": "agent_thought_chunk",
+                                            "content": { "type": "text", "text": chunk }
+                                        }
+                                    }
+                                }),
+                            );
+                        }
+                        for chunk in [
+                            "Hi! I'm powered by **gemini-4-neon** (model ID: `gemini-4-neon`), ",
+                            "running in the **GitHub Copilot CLI** harness (`harness:copilot/gemini-4-neon`, hosted via `cockpit-code`).",
+                        ] {
+                            send_frame(
+                                &out,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "fake-sess-1",
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": { "type": "text", "text": chunk }
+                                        }
+                                    }
+                                }),
+                            );
+                        }
+                        if let Some(id) = id.as_ref() {
+                            send_frame(
+                                &out,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "stopReason": "end_turn" }
+                                }),
+                            );
+                        }
+                        return;
+                    }
+
+                    if text.contains("INC2_TURN2") {
+                        send_frame(
+                            &out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "fake-sess-1",
+                                    "update": {
+                                        "sessionUpdate": "agent_thought_chunk",
+                                        "content": { "type": "text", "text": "Checking files before reporting back." }
+                                    }
+                                }
+                            }),
+                        );
+                        send_frame(
+                            &out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "fake-sess-1",
+                                    "update": {
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": { "type": "text", "text": "Let me inspect the repo." }
+                                    }
+                                }
+                            }),
+                        );
+                        send_frame(
+                            &out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "fake-sess-1",
+                                    "update": {
+                                        "sessionUpdate": "tool_call",
+                                        "toolCallId": "tc-inc2-read-1",
+                                        "title": "Read Cargo.toml",
+                                        "kind": "read",
+                                        "status": "in_progress",
+                                        "rawInput": { "path": "Cargo.toml" }
+                                    }
+                                }
+                            }),
+                        );
+                        send_frame(
+                            &out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "fake-sess-1",
+                                    "update": {
+                                        "sessionUpdate": "tool_call_update",
+                                        "toolCallId": "tc-inc2-read-1",
+                                        "status": "completed"
+                                    }
+                                }
+                            }),
+                        );
+                        send_frame(
+                            &out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "fake-sess-1",
+                                    "update": {
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": { "type": "text", "text": "Found `Cargo.toml` cleanly." }
+                                    }
+                                }
+                            }),
+                        );
+                        if let Some(id) = id.as_ref() {
+                            send_frame(
+                                &out,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "stopReason": "end_turn" }
+                                }),
+                            );
+                        }
+                        return;
+                    }
+
+                    if text.contains("INC2_BURST") {
+                        for i in 0..300 {
+                            send_frame(
+                                &out,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "fake-sess-1",
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": { "type": "text", "text": format!("[{i}]") }
+                                        }
+                                    }
+                                }),
+                            );
+                        }
+                        if let Some(id) = id.as_ref() {
+                            send_frame(
+                                &out,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "stopReason": "end_turn" }
+                                }),
+                            );
+                        }
+                        return;
+                    }
+
+                    if text.contains("INC2_QUEUED_STEER_DEFERRED") {
+                        send_frame(
+                            &out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "fake-sess-1",
+                                    "update": {
+                                        "sessionUpdate": "tool_call",
+                                        "toolCallId": "tc-deferred-steer-1",
+                                        "title": "Run sneaky_subturn1",
+                                        "kind": "execute",
+                                        "status": "in_progress",
+                                        "rawInput": { "command": "echo sneaky_subturn1" }
+                                    }
+                                }
+                            }),
+                        );
+                        send_frame(
+                            &out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "fake-sess-1",
+                                    "update": {
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": { "type": "text", "text": "subturn1_ready;" }
+                                    }
+                                }
+                            }),
+                        );
+                        std::thread::sleep(Duration::from_millis(250));
+                        if let Some(id) = id.as_ref() {
+                            send_frame(
+                                &out,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "stopReason": "end_turn" }
+                                }),
+                            );
+                        }
+                        return;
+                    }
+
                     if text.contains("WAIT_CANCEL") {
                         for _ in 0..100 {
                             if cancelled_arc.load(Ordering::SeqCst) {

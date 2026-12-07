@@ -404,6 +404,90 @@ fn main() {
                         }
                     }
 
+                    if text.contains("INC2_CODEX_STREAMING") {
+                        send_frame(
+                            &out,
+                            &json!({
+                                "method": "item/reasoning/summaryTextDelta",
+                                "params": {
+                                    "threadId": "thr-1",
+                                    "turnId": turn_id,
+                                    "delta": "Codex thinking carefully before running a check."
+                                }
+                            }),
+                        );
+                        send_frame(
+                            &out,
+                            &json!({
+                                "method": "item/agentMessage/delta",
+                                "params": {
+                                    "threadId": "thr-1",
+                                    "turnId": turn_id,
+                                    "delta": "Inspecting `Cargo.toml` now."
+                                }
+                            }),
+                        );
+                        send_frame(
+                            &out,
+                            &json!({
+                                "method": "item/started",
+                                "params": {
+                                    "threadId": "thr-1",
+                                    "turnId": turn_id,
+                                    "item": {
+                                        "id": "codex-web-1",
+                                        "type": "webSearch",
+                                        "query": "rust kmp"
+                                    }
+                                }
+                            }),
+                        );
+                        send_frame(
+                            &out,
+                            &json!({
+                                "method": "item/completed",
+                                "params": {
+                                    "threadId": "thr-1",
+                                    "turnId": turn_id,
+                                    "item": {
+                                        "id": "codex-web-1",
+                                        "type": "webSearch",
+                                        "query": "rust kmp",
+                                        "status": "completed"
+                                    }
+                                }
+                            }),
+                        );
+                        for i in 0..300 {
+                            send_frame(
+                                &out,
+                                &json!({
+                                    "method": "item/agentMessage/delta",
+                                    "params": {
+                                        "threadId": "thr-1",
+                                        "turnId": turn_id,
+                                        "delta": if i == 0 {
+                                            "Done! `[0]`".to_owned()
+                                        } else {
+                                            format!("[{i}]")
+                                        }
+                                    }
+                                }),
+                            );
+                        }
+                        send_frame(
+                            &out,
+                            &json!({
+                                "method": "turn/completed",
+                                "params": {
+                                    "threadId": "thr-1",
+                                    "turn": { "id": turn_id, "status": "completed" }
+                                }
+                            }),
+                        );
+                        return;
+                    }
+
                     if text.contains("STEER_WAIT") {
                         // Pad past StreamFilter's rolling secret-redaction hold-back tail so
                         // clients observe the readiness marker immediately mid-turn.

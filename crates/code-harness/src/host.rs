@@ -17,8 +17,8 @@ use crate::{
         tokens::RelayScope,
     },
     types::{
-        HarnessError, HarnessEvent, HarnessLaunchRequest, MAX_UNTRUSTED_TEXT_BYTES, Result,
-        SteerOutcome, clip_untrusted_text,
+        HarnessError, HarnessEvent, HarnessEventSink, HarnessLaunchRequest,
+        MAX_UNTRUSTED_TEXT_BYTES, Result, SteerOutcome, clip_untrusted_text,
     },
 };
 use async_trait::async_trait;
@@ -40,10 +40,9 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
-const EVENT_CHANNEL_CAPACITY: usize = 128;
 const MAX_CLOSED_SESSION_IDS: usize = 1024;
 
 struct SessionRelayState {
@@ -579,7 +578,6 @@ struct ConcurrentHarnessHandle {
     /// `SessionRelayBackend` can store a `Weak` reference without a strong cycle
     /// from `HarnessHost` back to `Control`.
     _callbacks_anchor: Mutex<Option<Arc<dyn ExternalHarnessCallbacks>>>,
-    event_pump: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl ConcurrentHarnessHandle {
@@ -655,14 +653,6 @@ impl Drop for RelayTurnCancelGuard {
 impl Drop for ConcurrentHarnessHandle {
     fn drop(&mut self) {
         self.revoke_lease();
-        if let Some(h) = self
-            .event_pump
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            h.abort();
-        }
     }
 }
 
@@ -868,19 +858,6 @@ impl ExternalHarnessHandle for ConcurrentHarnessHandle {
                 still.terminate().await;
             }
         }
-        let pump = self
-            .event_pump
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(mut h) = pump {
-            let timed_out = tokio::time::timeout(std::time::Duration::from_secs(2), &mut h)
-                .await
-                .is_err();
-            if timed_out {
-                h.abort();
-            }
-        }
     }
 }
 
@@ -990,16 +967,12 @@ impl ExternalHarnessHost for HarnessHost {
             backend: Option<Arc<SessionRelayBackend>>,
             agent_id: String,
             revoker: Option<RelayRevoker>,
-            event_pump: Option<tokio::task::JoinHandle<()>>,
             armed: bool,
         }
         impl Drop for SpawnCleanupGuard {
             fn drop(&mut self) {
                 if !self.armed {
                     return;
-                }
-                if let Some(pump) = self.event_pump.take() {
-                    pump.abort();
                 }
                 if let Some(rev) = self.revoker.take() {
                     rev.revoke();
@@ -1013,7 +986,6 @@ impl ExternalHarnessHost for HarnessHost {
             backend: None,
             agent_id: params.agent_id.clone(),
             revoker: None,
-            event_pump: None,
             armed: true,
         };
 
@@ -1092,14 +1064,13 @@ impl ExternalHarnessHost for HarnessHost {
             .with_toolless(params.toolless)
             .with_read_only_scope(params.read_only_scope);
 
-        let (events_tx, mut events_rx) = mpsc::channel::<HarnessEvent>(EVENT_CHANNEL_CAPACITY);
-        let agent_for_pump = params.agent_id.clone();
-        let cb_for_pump = Arc::clone(&callbacks);
-        spawn_guard.event_pump = Some(tokio::spawn(async move {
-            while let Some(ev) = events_rx.recv().await {
-                cb_for_pump.on_event(&agent_for_pump, map_event(ev));
+        let agent_for_events = params.agent_id.clone();
+        let cb_for_events = Arc::downgrade(&callbacks);
+        let events_tx = HarnessEventSink::direct(move |ev| {
+            if let Some(cb) = cb_for_events.upgrade() {
+                cb.on_event(&agent_for_events, map_event(ev));
             }
-        }));
+        });
 
         let spawned = tokio::select! {
             biased;
@@ -1138,7 +1109,6 @@ impl ExternalHarnessHost for HarnessHost {
         };
 
         let revoker = spawn_guard.revoker.take();
-        let event_pump = spawn_guard.event_pump.take();
         spawn_guard.armed = false;
 
         Ok(Arc::new(ConcurrentHarnessHandle {
@@ -1152,7 +1122,6 @@ impl ExternalHarnessHost for HarnessHost {
             backend: relay_backend,
             turn_lock: AsyncMutex::new(()),
             _callbacks_anchor: Mutex::new(Some(callbacks)),
-            event_pump: Mutex::new(event_pump),
         }))
     }
 

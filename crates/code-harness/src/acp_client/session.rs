@@ -3,12 +3,14 @@
 //! queued prompts, immediate token revocation on EOF, and non-blocking teardown.
 
 use crate::{
-    acp_client::parse::{
-        ParsedSessionUpdateRaw, RawToolCallUpdate, extract_command_from_input,
-        extract_exec_cwd_from_input, extract_relay_tool_name, extract_tool_identity,
-        extract_write_content_from_input, input_looks_like_edit, input_looks_like_execution,
-        parse_initialize_result_for_plan, parse_new_session_result, parse_permission_request,
-        parse_session_update_raw, refine_tool_call_kind,
+    acp_client::{
+        parse::{
+            ParsedSessionUpdateRaw, extract_command_from_input, extract_exec_cwd_from_input,
+            extract_relay_tool_name, extract_tool_identity, parse_initialize_result_for_plan,
+            parse_new_session_result, parse_permission_request, parse_session_update_raw,
+            refine_tool_call_kind,
+        },
+        tool_cache::ToolCallMetaCache,
     },
     client_fs::ClientFsHandler,
     permission::{InputDigest, PermissionBridge, canonical_json_digest, content_sha256},
@@ -18,9 +20,9 @@ use crate::{
         LaunchPlan, client_capabilities_with_fs, preferred_ask_mode, session_new_meta_with_options,
     },
     types::{
-        HarnessCapabilities, HarnessError, HarnessEvent, HarnessToolCall, NotGatedAction,
-        RELAY_SERVER_NAME, RelayConnectionInfo, RelayToken, Result, SteerMode, SteerOutcome,
-        TurnNotGatedBuffer, TurnOutcome, TurnOutputSink, redact_token,
+        HarnessCapabilities, HarnessError, HarnessEvent, HarnessEventSink, HarnessToolCall,
+        NotGatedAction, RELAY_SERVER_NAME, RelayConnectionInfo, RelayToken, Result, SteerMode,
+        SteerOutcome, TurnNotGatedBuffer, TurnOutcome, TurnOutputSink, redact_token,
     },
 };
 use code_acp::{
@@ -31,7 +33,7 @@ use code_config::HarnessKind;
 use code_engine::harness_api::{LiveSteerOutcome, LiveSteerReadiness};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::VecDeque,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -80,7 +82,7 @@ pub struct AcpSession {
     out: Arc<Out>,
     process: Arc<AsyncMutex<Option<HarnessProcess>>>,
     stderr_fallback: Arc<Mutex<String>>,
-    events_tx: mpsc::Sender<HarnessEvent>,
+    events_tx: HarnessEventSink,
     turn_state: Arc<Mutex<TurnState>>,
     turn_ready: Arc<Notify>,
     turn_not_gated: Arc<Mutex<TurnNotGatedBuffer>>,
@@ -107,8 +109,9 @@ impl AcpSession {
         startup_timeout: Duration,
         bridge: Arc<PermissionBridge>,
         client_fs: Arc<ClientFsHandler>,
-        events_tx: mpsc::Sender<HarnessEvent>,
+        events_tx: impl Into<HarnessEventSink>,
     ) -> Result<(Self, HarnessCapabilities)> {
+        let events_tx = events_tx.into();
         let harness_name = plan.name().to_owned();
         let kind = plan.kind();
         let ask_option_hint = plan.ask_permission_option().map(ToOwned::to_owned);
@@ -249,9 +252,9 @@ impl AcpSession {
                     Ok(frame) => dispatch_inbound(&reader_ctx, frame, &mut callbacks),
                     Err(msg) => {
                         let clean = redact_token(&msg, reader_ctx.secret.as_ref());
-                        let _ = reader_ctx
+                        reader_ctx
                             .events_tx
-                            .try_send(HarnessEvent::Error { message: clean });
+                            .emit(HarnessEvent::Error { message: clean });
                         break;
                     }
                 }
@@ -534,6 +537,7 @@ impl AcpSession {
     /// on error or cancellation paths.
     pub fn take_pending_not_gated(&self) -> Vec<NotGatedAction> {
         let deferred = self.bridge.flush_deferred_not_gated();
+        let mut to_emit = Vec::new();
         if !deferred.is_empty() {
             let redacted: Vec<NotGatedAction> = {
                 let sink = self.turn_output.lock().unwrap_or_else(|e| e.into_inner());
@@ -548,13 +552,18 @@ impl AcpSession {
                 .unwrap_or_else(|e| e.into_inner());
             for ng in redacted {
                 buf.record(ng.clone());
-                let _ = self.events_tx.try_send(HarnessEvent::NotGated(ng));
+                to_emit.push(ng);
             }
         }
-        self.turn_not_gated
+        let drained = self
+            .turn_not_gated
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .drain()
+            .drain();
+        for ng in to_emit {
+            self.events_tx.emit(HarnessEvent::NotGated(ng));
+        }
+        drained
     }
 
     /// Execute one prompt turn (plus any queued end-of-turn steers) under a
@@ -637,6 +646,7 @@ impl AcpSession {
         };
 
         let mut combined_text = String::new();
+        let mut combined_not_gated = Vec::new();
         let mut current = text.to_owned();
 
         loop {
@@ -689,7 +699,7 @@ impl AcpSession {
                                 Ok(joined) => joined,
                                 Err(_) => {
                                     self.send_cancel_once();
-                                    let _ = self.events_tx.try_send(HarnessEvent::Error {
+                                    self.events_tx.emit(HarnessEvent::Error {
                                         message: "agy mid-turn steer timed out during drain".into(),
                                     });
                                     return Err(HarnessError::Timeout(
@@ -701,7 +711,7 @@ impl AcpSession {
                     };
                     let _ = batch.0.pop_front();
                     if let Ok(Err(err)) = awaited {
-                        let _ = self.events_tx.try_send(HarnessEvent::Error {
+                        self.events_tx.emit(HarnessEvent::Error {
                             message: err.to_string(),
                         });
                     }
@@ -743,38 +753,33 @@ impl AcpSession {
             };
 
             // Snapshot text & ungated actions AFTER all concurrent AGY steers settle
-            // and queues have been checked atomically.
-            let (chunk_text, final_text_delta, final_thinking_delta, trunc) = self
+            // and queues have been checked atomically, flushing all buffered deltas
+            // BEFORE emitting `TurnCompleted` so `ReplyEnd` never splits a trailing delta.
+            let (chunk_text, final_outputs) = self
                 .turn_output
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .finish_turn();
-            if !final_text_delta.is_empty() {
-                let _ = self.events_tx.try_send(HarnessEvent::TextDelta {
-                    text: final_text_delta,
-                });
-            }
-            if !final_thinking_delta.is_empty() {
-                let _ = self.events_tx.try_send(HarnessEvent::ThinkingDelta {
-                    text: final_thinking_delta,
-                });
-            }
-            if trunc {
-                let _ = self.events_tx.try_send(HarnessEvent::Notice {
-                    message: "external harness output truncated at byte limit".into(),
-                });
-            }
+            final_outputs.emit(&self.events_tx);
             if !chunk_text.is_empty() {
                 if !combined_text.is_empty() {
-                    combined_text.push('\n');
+                    combined_text.push_str("\n\n");
                 }
                 combined_text.push_str(&chunk_text);
             }
+            // Drain deferred not-gated audit records BEFORE every sub-prompt
+            // `TurnCompleted` so unmatched `in_progress` tool calls from a
+            // steered subturn are emitted before `ReplyEnd`.
+            combined_not_gated.extend(self.take_pending_not_gated());
             if let Some(steer_text) = next_steer {
+                self.events_tx
+                    .emit(HarnessEvent::TurnCompleted { stop_reason });
                 current = steer_text;
                 continue;
             }
-            let combined_not_gated = self.take_pending_not_gated();
+            self.events_tx.emit(HarnessEvent::TurnCompleted {
+                stop_reason: stop_reason.clone(),
+            });
             op_cancel.cancel();
             prompt_guard.completed = true;
             return Ok(TurnOutcome::new(
@@ -830,9 +835,6 @@ impl AcpSession {
             .and_then(Value::as_str)
             .unwrap_or("");
         let stop_reason = redact_token(raw_stop_reason, self.secret.as_ref());
-        let _ = self.events_tx.try_send(HarnessEvent::TurnCompleted {
-            stop_reason: stop_reason.clone(),
-        });
         Ok(stop_reason)
     }
 
@@ -1218,328 +1220,6 @@ impl Drop for AcpSession {
     }
 }
 
-const MAX_CACHED_TOOL_CALL_META: usize = 1024;
-const MAX_PATHS_PER_TOOL_CALL: usize = 64;
-const MAX_PATH_BYTES: usize = 4096;
-const MAX_TITLE_BYTES: usize = 1024;
-const MAX_META_TOOL_BYTES: usize = 256;
-const MAX_CACHED_RAW_INPUT_BYTES: usize = 64 * 1024;
-const MAX_TOTAL_CACHE_BYTES: usize = 4 * 1024 * 1024;
-
-fn clip_cache_str(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_owned()
-}
-
-struct BoundedRawInput {
-    value: Option<Value>,
-    digest: InputDigest,
-    write_digest: Option<[u8; 32]>,
-    bytes: usize,
-    looks_exec: bool,
-    looks_edit: bool,
-    dropped: bool,
-    relay_tool_from_input: Option<&'static str>,
-    relay_args_digest: Option<[u8; 32]>,
-}
-
-fn bounded_raw_input(val: Value, title: &str, meta_tool_name: Option<&str>) -> BoundedRawInput {
-    let digest = InputDigest::from_option(Some(&val));
-    let write_digest = extract_write_content_from_input(&val).map(content_sha256);
-    let looks_exec = extract_command_from_input(&val).is_some() || input_looks_like_execution(&val);
-    let looks_edit = input_looks_like_edit(&val);
-    let relay_tool_from_input = extract_relay_tool_name(title, Some(&val), meta_tool_name);
-    let relay_args_digest = if relay_tool_from_input.is_some() {
-        if val
-            .get("server")
-            .and_then(Value::as_str)
-            .is_some_and(|s| s.eq_ignore_ascii_case(RELAY_SERVER_NAME))
-            && let Some(args) = val.get("arguments")
-        {
-            canonical_json_digest(args)
-        } else if let InputDigest::Present(d) = digest {
-            Some(d)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let serialized_len = serde_json::to_vec(&val)
-        .map(|v| v.len())
-        .unwrap_or(usize::MAX);
-    if serialized_len <= MAX_CACHED_RAW_INPUT_BYTES {
-        BoundedRawInput {
-            value: Some(val),
-            digest,
-            write_digest,
-            bytes: serialized_len,
-            looks_exec,
-            looks_edit,
-            dropped: false,
-            relay_tool_from_input,
-            relay_args_digest,
-        }
-    } else {
-        BoundedRawInput {
-            value: None,
-            digest,
-            write_digest,
-            bytes: 0,
-            looks_exec,
-            looks_edit,
-            dropped: true,
-            relay_tool_from_input,
-            relay_args_digest,
-        }
-    }
-}
-
-#[derive(Clone, Default)]
-struct CachedToolCallMeta {
-    title: Option<String>,
-    kind: Option<String>,
-    raw_input: Option<Value>,
-    raw_input_bytes: usize,
-    raw_input_dropped: bool,
-    looks_exec: bool,
-    looks_edit: bool,
-    relay_tool_from_input: Option<&'static str>,
-    relay_args_digest: Option<[u8; 32]>,
-    input_digest: InputDigest,
-    write_content_digest: Option<[u8; 32]>,
-    paths: Vec<String>,
-    path_set: HashSet<String>,
-    paths_truncated: bool,
-    meta_tool_name: Option<String>,
-    approx_bytes: usize,
-}
-
-impl CachedToolCallMeta {
-    fn approx_bytes(&self) -> usize {
-        self.approx_bytes
-    }
-
-    fn recompute_bytes(&mut self) -> usize {
-        let mut total = self.title.as_ref().map_or(0, String::len)
-            + self.kind.as_ref().map_or(0, String::len)
-            + self.raw_input_bytes
-            + self.meta_tool_name.as_ref().map_or(0, String::len);
-        for p in &self.paths {
-            total = total.saturating_add(p.len().saturating_mul(2));
-        }
-        self.approx_bytes = total;
-        total
-    }
-
-    fn push_paths(&mut self, paths: impl IntoIterator<Item = String>) {
-        for p in paths {
-            if p.is_empty() {
-                continue;
-            }
-            if p.len() > MAX_PATH_BYTES {
-                self.paths_truncated = true;
-                continue;
-            }
-            if self.path_set.contains(&p) {
-                continue;
-            }
-            if self.paths.len() >= MAX_PATHS_PER_TOOL_CALL {
-                self.paths_truncated = true;
-                continue;
-            }
-            self.path_set.insert(p.clone());
-            self.paths.push(p);
-        }
-    }
-
-    fn seed_permission(
-        &mut self,
-        title: &str,
-        kind: &str,
-        paths: &[String],
-        raw_input: Option<&Value>,
-    ) -> (usize, usize) {
-        let old_bytes = self.approx_bytes;
-        let t = title.trim();
-        if !t.is_empty() && !t.eq_ignore_ascii_case("external harness tool call") {
-            self.title = Some(clip_cache_str(t, MAX_TITLE_BYTES));
-        }
-        let k = kind.trim();
-        if !k.is_empty() && (!k.eq_ignore_ascii_case("other") || self.kind.is_none()) {
-            self.kind = Some(clip_cache_str(k, 64));
-        }
-        if matches!(self.input_digest, InputDigest::Absent)
-            && let Some(ri) = raw_input
-        {
-            let cur_title = self.title.as_deref().unwrap_or(title);
-            let b = bounded_raw_input(ri.clone(), cur_title, self.meta_tool_name.as_deref());
-            self.raw_input = b.value;
-            self.raw_input_bytes = b.bytes;
-            self.raw_input_dropped = b.dropped;
-            self.looks_exec |= b.looks_exec;
-            self.looks_edit |= b.looks_edit;
-            self.relay_tool_from_input = b.relay_tool_from_input;
-            self.relay_args_digest = b.relay_args_digest;
-            self.input_digest = b.digest;
-            self.write_content_digest = b.write_digest;
-        }
-        self.push_paths(paths.iter().cloned());
-        let new_bytes = self.recompute_bytes();
-        (old_bytes, new_bytes)
-    }
-
-    fn merge_raw(&mut self, raw: RawToolCallUpdate) -> (MergedToolCall, usize, usize) {
-        let old_bytes = self.approx_bytes;
-        if let Some(title) = raw.title {
-            self.title = Some(clip_cache_str(&title, MAX_TITLE_BYTES));
-        }
-        if let Some(kind) = raw.kind {
-            self.kind = Some(clip_cache_str(&kind, 64));
-        }
-        if let Some(meta) = raw.meta_tool_name {
-            self.meta_tool_name = Some(clip_cache_str(&meta, MAX_META_TOOL_BYTES));
-            if self.raw_input_dropped {
-                let meta_ok = extract_relay_tool_name("", None, self.meta_tool_name.as_deref());
-                if meta_ok != self.relay_tool_from_input {
-                    self.relay_tool_from_input = None;
-                    self.relay_args_digest = None;
-                }
-            }
-        }
-        if let Some(raw_input) = raw.raw_input {
-            let cur_title = self.title.as_deref().unwrap_or("tool call");
-            let b = bounded_raw_input(raw_input, cur_title, self.meta_tool_name.as_deref());
-            self.raw_input = b.value;
-            self.raw_input_bytes = b.bytes;
-            self.raw_input_dropped = b.dropped;
-            self.looks_exec |= b.looks_exec;
-            self.looks_edit |= b.looks_edit;
-            self.relay_tool_from_input = b.relay_tool_from_input;
-            self.relay_args_digest = b.relay_args_digest;
-            self.input_digest = b.digest;
-            self.write_content_digest = b.write_digest;
-        }
-        self.push_paths(raw.paths);
-        let new_bytes = self.recompute_bytes();
-        let out = MergedToolCall {
-            title: self.title.clone().unwrap_or_else(|| "tool call".into()),
-            kind: self.kind.clone().unwrap_or_else(|| "other".into()),
-            raw_input: self.raw_input.clone(),
-            raw_input_dropped: self.raw_input_dropped,
-            looks_exec: self.looks_exec,
-            looks_edit: self.looks_edit,
-            relay_tool_from_input: self.relay_tool_from_input,
-            relay_args_digest: self.relay_args_digest,
-            input_digest: self.input_digest,
-            write_content_digest: self.write_content_digest,
-            paths: self.paths.clone(),
-            paths_truncated: self.paths_truncated,
-            meta_tool_name: self.meta_tool_name.clone(),
-        };
-        (out, old_bytes, new_bytes)
-    }
-}
-
-struct MergedToolCall {
-    title: String,
-    kind: String,
-    raw_input: Option<Value>,
-    raw_input_dropped: bool,
-    looks_exec: bool,
-    looks_edit: bool,
-    relay_tool_from_input: Option<&'static str>,
-    relay_args_digest: Option<[u8; 32]>,
-    input_digest: InputDigest,
-    write_content_digest: Option<[u8; 32]>,
-    paths: Vec<String>,
-    paths_truncated: bool,
-    meta_tool_name: Option<String>,
-}
-
-#[derive(Default)]
-struct ToolCallMetaCache {
-    map: HashMap<String, CachedToolCallMeta>,
-    order: VecDeque<String>,
-    total_bytes: usize,
-}
-
-impl ToolCallMetaCache {
-    fn evict_if_needed(&mut self, protect_id: &str) {
-        while self.order.len() > MAX_CACHED_TOOL_CALL_META
-            || (self.total_bytes > MAX_TOTAL_CACHE_BYTES && self.order.len() > 1)
-        {
-            if self.order.front().map(String::as_str) == Some(protect_id) {
-                if let Some(id) = self.order.pop_front() {
-                    self.order.push_back(id);
-                }
-                if self.order.len() <= 1 {
-                    break;
-                }
-            }
-            if let Some(old) = self.order.pop_front()
-                && let Some(removed) = self.map.remove(&old)
-            {
-                self.total_bytes = self
-                    .total_bytes
-                    .saturating_sub(removed.approx_bytes().saturating_add(old.len()));
-            }
-        }
-    }
-
-    fn ensure_entry(&mut self, id: &str) {
-        if !self.map.contains_key(id) {
-            self.order.push_back(id.to_owned());
-            self.map
-                .insert(id.to_owned(), CachedToolCallMeta::default());
-            self.total_bytes = self.total_bytes.saturating_add(id.len());
-        }
-    }
-
-    fn seed_permission(
-        &mut self,
-        id: &str,
-        title: &str,
-        kind: &str,
-        paths: &[String],
-        raw_input: Option<&Value>,
-    ) {
-        if id.is_empty() {
-            return;
-        }
-        self.ensure_entry(id);
-        let entry = self.map.get_mut(id).expect("inserted above");
-        let (old_bytes, new_bytes) = entry.seed_permission(title, kind, paths, raw_input);
-        self.total_bytes = self
-            .total_bytes
-            .saturating_sub(old_bytes)
-            .saturating_add(new_bytes);
-        self.evict_if_needed(id);
-    }
-
-    fn merge_update(&mut self, raw: RawToolCallUpdate) -> MergedToolCall {
-        if raw.tool_call_id.is_empty() {
-            return CachedToolCallMeta::default().merge_raw(raw).0;
-        }
-        let id = raw.tool_call_id.clone();
-        self.ensure_entry(&id);
-        let entry = self.map.get_mut(&id).expect("inserted above");
-        let (out, old_bytes, new_bytes) = entry.merge_raw(raw);
-        self.total_bytes = self
-            .total_bytes
-            .saturating_sub(old_bytes)
-            .saturating_add(new_bytes);
-        self.evict_if_needed(&id);
-        out
-    }
-}
-
 struct ReaderContext {
     harness_name: String,
     cwd: PathBuf,
@@ -1547,7 +1227,7 @@ struct ReaderContext {
     out: Arc<Out>,
     bridge: Arc<PermissionBridge>,
     client_fs: Arc<ClientFsHandler>,
-    events_tx: mpsc::Sender<HarnessEvent>,
+    events_tx: HarnessEventSink,
     turn_state: Arc<Mutex<TurnState>>,
     turn_not_gated: Arc<Mutex<TurnNotGatedBuffer>>,
     turn_output: Arc<Mutex<TurnOutputSink>>,
@@ -1680,38 +1360,20 @@ fn dispatch_inbound(ctx: &ReaderContext, frame: Value, callbacks: &mut JoinSet<(
     if method == "session/update" {
         match parse_session_update_raw(&params) {
             ParsedSessionUpdateRaw::TextDelta(text) => {
-                let (safe, truncated) = ctx
+                let outputs = ctx
                     .turn_output
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .push_text(&text);
-                if !safe.is_empty() {
-                    let _ = ctx
-                        .events_tx
-                        .try_send(HarnessEvent::TextDelta { text: safe });
-                }
-                if truncated {
-                    let _ = ctx.events_tx.try_send(HarnessEvent::Notice {
-                        message: "external harness output truncated at byte limit".into(),
-                    });
-                }
+                    .on_text_chunk(&text);
+                outputs.emit(&ctx.events_tx);
             }
             ParsedSessionUpdateRaw::ThinkingDelta(text) => {
-                let (safe, truncated) = ctx
+                let outputs = ctx
                     .turn_output
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .push_thinking(&text);
-                if !safe.is_empty() {
-                    let _ = ctx
-                        .events_tx
-                        .try_send(HarnessEvent::ThinkingDelta { text: safe });
-                }
-                if truncated {
-                    let _ = ctx.events_tx.try_send(HarnessEvent::Notice {
-                        message: "external harness reasoning truncated at byte limit".into(),
-                    });
-                }
+                    .on_thinking_chunk(&text);
+                outputs.emit(&ctx.events_tx);
             }
             ParsedSessionUpdateRaw::ToolCall(raw_update) => {
                 let tool_call_id = raw_update.tool_call_id.clone();
@@ -1804,32 +1466,35 @@ fn dispatch_inbound(ctx: &ReaderContext, frame: Value, callbacks: &mut JoinSet<(
                 let gated = ctx.bridge.is_gated(&tool_call_id);
                 let raw_tc =
                     HarnessToolCall::new(tool_call_id, title, kind, status, gated, raw_input);
-                let (tc, not_gated) = {
-                    let sink = ctx.turn_output.lock().unwrap_or_else(|e| e.into_inner());
+                let (flushed, tc, not_gated) = {
+                    let mut sink = ctx.turn_output.lock().unwrap_or_else(|e| e.into_inner());
+                    let flushed = sink.on_tool_boundary();
                     (
+                        flushed,
                         sink.redact_tool_call(raw_tc),
                         raw_not_gated.map(|ng| sink.redact_not_gated(ng)),
                     )
                 };
+                flushed.emit(&ctx.events_tx);
                 if let Some(not_gated) = not_gated {
                     ctx.turn_not_gated
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .record(not_gated.clone());
-                    let _ = ctx.events_tx.try_send(HarnessEvent::NotGated(not_gated));
+                    ctx.events_tx.emit(HarnessEvent::NotGated(not_gated));
                 }
-                let _ = ctx.events_tx.try_send(HarnessEvent::ToolCall(tc));
+                ctx.events_tx.emit(HarnessEvent::ToolCall(tc));
             }
             ParsedSessionUpdateRaw::ModeChanged(mode) => {
                 let mode = redact_token(&mode, ctx.secret.as_ref());
-                let _ = ctx.events_tx.try_send(HarnessEvent::ModeChanged { mode });
+                ctx.events_tx.emit(HarnessEvent::ModeChanged { mode });
             }
             ParsedSessionUpdateRaw::Usage(usage) => {
-                let _ = ctx.events_tx.try_send(HarnessEvent::Usage(usage));
+                ctx.events_tx.emit(HarnessEvent::Usage(usage));
             }
             ParsedSessionUpdateRaw::Notice(message) => {
                 let message = redact_token(&message, ctx.secret.as_ref());
-                let _ = ctx.events_tx.try_send(HarnessEvent::Notice { message });
+                ctx.events_tx.emit(HarnessEvent::Notice { message });
             }
             ParsedSessionUpdateRaw::Ignored => {}
         }
