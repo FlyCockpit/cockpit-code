@@ -1,6 +1,10 @@
-//! Strict-wire lowering and inverse null normalization, adapted from Cockpit.
+//! Tool schema lowering and inverse strict-wire null normalization.
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
+
+#[cfg(test)]
+mod tests;
+
 pub(crate) fn for_responses(schema: &Value) -> Value {
     let mut transformed = schema.clone();
     lower_to_strict(&mut transformed);
@@ -10,20 +14,46 @@ pub(crate) fn for_responses(schema: &Value) -> Value {
     transformed
 }
 
-/// Lower a schema for a non-strict Chat Completions wire: only the shapes no
-/// non-strict endpoint accepts are touched.
+/// Lower a schema for non-strict wires.
 pub fn for_lenient(schema: &Value) -> Value {
-    if !needs_lenient_lowering(schema) {
-        return schema.clone();
-    }
     let mut transformed = schema.clone();
-    lower_to_lenient(&mut transformed);
+    lower_to_lenient(&mut transformed, false);
     transformed
 }
 
-/// Keywords every wire accepts once [`for_responses`] has lowered `oneOf` to
-/// `anyOf`. Canonical built-in schemas must stay inside this set (plus
-/// `x-cockpit-*` annotations); the per-tool lint in the tests enforces it.
+/// Gemini function declarations use a scalar type enum on each schema node.
+pub(crate) fn for_gemini(schema: &Value) -> Value {
+    let mut transformed = schema.clone();
+    lower_to_lenient(&mut transformed, true);
+    transformed
+}
+
+pub(crate) fn for_saved_gemini_chat(body: &[u8]) -> serde_json::Result<Vec<u8>> {
+    let mut request: Value = serde_json::from_slice(body)?;
+    let mut changed = false;
+    let tools = request.get_mut("tools").and_then(Value::as_array_mut);
+    for tool in tools.into_iter().flatten() {
+        let Some(function) = tool.get_mut("function") else {
+            continue;
+        };
+        if function["strict"] == true {
+            continue;
+        }
+        if let Some(schema) = function.get_mut("parameters") {
+            let lowered = for_gemini(schema);
+            changed |= *schema != lowered;
+            *schema = lowered;
+        }
+    }
+    if changed {
+        serde_json::to_vec(&request)
+    } else {
+        Ok(body.to_vec())
+    }
+}
+
+/// Keywords allowed in canonical built-in schemas and retained by strict
+/// lowering. The per-tool lint also requires scalar `type` keywords.
 pub const PORTABLE_KEYWORDS: &[&str] = &[
     // Structure.
     "type",
@@ -147,32 +177,7 @@ fn for_each_subschema(object: &mut Map<String, Value>, mut visit: impl FnMut(&mu
     }
 }
 
-fn subschemas(object: &Map<String, Value>) -> impl Iterator<Item = &Value> {
-    object.iter().flat_map(|(key, child)| {
-        let key = key.as_str();
-        let children: Box<dyn Iterator<Item = &Value>> = match child {
-            Value::Object(entries) if MAP_POSITIONS.contains(&key) => Box::new(entries.values()),
-            Value::Object(_) if SINGLE_POSITIONS.contains(&key) => Box::new(std::iter::once(child)),
-            Value::Array(variants) if LIST_POSITIONS.contains(&key) => Box::new(variants.iter()),
-            _ => Box::new(std::iter::empty()),
-        };
-        children
-    })
-}
-
-fn needs_lenient_lowering(schema: &Value) -> bool {
-    let Some(object) = schema.as_object() else {
-        return false;
-    };
-    NUMERIC_KEYWORDS.iter().any(|keyword| {
-        object
-            .get(*keyword)
-            .is_some_and(|value| !is_portable_schema_number(value))
-    }) || (is_array_schema(object) && !object.contains_key("items"))
-        || subschemas(object).any(needs_lenient_lowering)
-}
-
-fn lower_to_lenient(schema: &mut Value) {
+fn lower_to_lenient(schema: &mut Value, gemini: bool) {
     let Value::Object(object) = schema else {
         return;
     };
@@ -180,7 +185,89 @@ fn lower_to_lenient(schema: &mut Value) {
     if is_array_schema(object) && !object.contains_key("items") {
         object.insert("items".to_string(), json!({}));
     }
-    for_each_subschema(object, lower_to_lenient);
+    let visit = |child: &mut Value| lower_to_lenient(child, gemini);
+    for_each_subschema(object, visit);
+    if gemini {
+        for_each_extended_subschema(object, visit);
+        lower_type_union(object);
+    }
+}
+
+fn for_each_extended_subschema(object: &mut Map<String, Value>, mut visit: impl FnMut(&mut Value)) {
+    for (key, child) in object {
+        match (key.as_str(), child) {
+            ("patternProperties" | "dependentSchemas" | "dependencies", Value::Object(entries)) => {
+                entries
+                    .values_mut()
+                    .filter(|entry| entry.is_object())
+                    .for_each(&mut visit);
+            }
+            ("prefixItems" | "items", Value::Array(variants)) => {
+                variants.iter_mut().for_each(&mut visit);
+            }
+            (
+                "additionalItems"
+                | "contains"
+                | "unevaluatedItems"
+                | "unevaluatedProperties"
+                | "propertyNames"
+                | "not"
+                | "if"
+                | "then"
+                | "else",
+                child @ Value::Object(_),
+            ) => visit(child),
+            _ => {}
+        }
+    }
+}
+
+fn lower_type_union(object: &mut Map<String, Value>) {
+    if !object.get("type").is_some_and(Value::is_array) {
+        return;
+    }
+    let kinds = object.remove("type").unwrap();
+    let mut constraints = Map::new();
+    object.retain(|key, value| {
+        if types_for_keyword(key).is_empty() && key != "anyOf" {
+            return true;
+        }
+        constraints.insert(key.clone(), std::mem::take(value));
+        false
+    });
+
+    // Constraints for a particular type travel with its branch. An existing
+    // anyOf applies to every branch, preserving the intersection of both unions.
+    let arms = kinds.as_array().unwrap().iter().map(|kind| {
+        let mut arm = Map::new();
+        arm.insert("type".into(), kind.clone());
+        arm.extend(
+            constraints
+                .iter()
+                .filter(|(key, _)| {
+                    *key == "anyOf" || types_for_keyword(key).contains(&kind.as_str().unwrap_or(""))
+                })
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+        Value::Object(arm)
+    });
+    object.insert("anyOf".into(), Value::Array(arms.collect()));
+}
+
+fn types_for_keyword(keyword: &str) -> &[&str] {
+    match keyword {
+        "items" | "additionalItems" | "prefixItems" | "minItems" | "maxItems" => &["array"],
+        "properties"
+        | "patternProperties"
+        | "additionalProperties"
+        | "required"
+        | "propertyOrdering"
+        | "minProperties"
+        | "maxProperties" => &["object"],
+        "minLength" | "maxLength" | "pattern" => &["string"],
+        keyword if NUMERIC_KEYWORDS.contains(&keyword) => &["number", "integer"],
+        _ => &[],
+    }
 }
 
 /// Rewrite one schema into OpenAI's strict subset. Only drops keywords the

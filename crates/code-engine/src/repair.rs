@@ -88,7 +88,7 @@ pub fn repair(call: &mut ToolCall, definitions: &[ToolDefinition]) -> Result<(),
             }
         }
     }
-    validate(&call.arguments, schema, "arguments")
+    validate_value(&call.arguments, schema, "arguments", true)
 }
 /// Responses in a row that call only tools the model was not given.
 #[derive(Default)]
@@ -173,6 +173,16 @@ impl InvalidArguments {
     }
 }
 pub(crate) fn validate(value: &Value, schema: &Value, path: &str) -> Result<(), String> {
+    // External MCP schemas may use a dialect beyond the built-in schema subset.
+    validate_value(value, schema, path, false)
+}
+
+fn validate_value(
+    value: &Value,
+    schema: &Value,
+    path: &str,
+    canonical: bool,
+) -> Result<(), String> {
     let kind = schema["type"].as_str().unwrap_or("");
     let valid = match kind {
         "object" => value.is_object(),
@@ -181,10 +191,19 @@ pub(crate) fn validate(value: &Value, schema: &Value, path: &str) -> Result<(), 
         "integer" => value.is_u64() || value.is_i64(),
         "number" => value.is_number(),
         "boolean" => value.is_boolean(),
+        "null" if canonical => value.is_null(),
         _ => true,
     };
     if !valid {
         return Err(format!("{path} must be {kind}"));
+    }
+    if canonical
+        && let Some(variants) = schema["anyOf"].as_array()
+        && !variants
+            .iter()
+            .any(|variant| validate_value(value, variant, path, canonical).is_ok())
+    {
+        return Err(format!("{path} does not match any allowed schema"));
     }
     if let Some(values) = schema["enum"].as_array()
         && !values.contains(value)
@@ -208,7 +227,7 @@ pub(crate) fn validate(value: &Value, schema: &Value, path: &str) -> Result<(), 
         }
         for (key, value) in map {
             match schema["properties"].get(key) {
-                Some(s) => validate(value, s, &format!("{path}.{key}"))?,
+                Some(s) => validate_value(value, s, &format!("{path}.{key}"), canonical)?,
                 None if schema["additionalProperties"] == false => {
                     return Err(format!("unknown argument {path}.{key}"));
                 }
@@ -220,7 +239,7 @@ pub(crate) fn validate(value: &Value, schema: &Value, path: &str) -> Result<(), 
         && let Some(items) = schema.get("items")
     {
         for value in array {
-            validate(value, items, path)?;
+            validate_value(value, items, path, canonical)?;
         }
     }
     Ok(())

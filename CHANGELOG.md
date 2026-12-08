@@ -4,6 +4,12 @@ All notable changes to Cockpit Code are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- Non-strict Gemini Chat Completions requests now send tool type unions as `anyOf`, fixing turn rejection when `criteria` or `history` was offered. `criteria` still accepts a single status or a list of statuses.
+
 ## 1.1.0 - 2026-12-06
 
 ### Changed

@@ -70,6 +70,8 @@ pub struct PreparedRequest {
     #[serde(with = "utf8_bytes")]
     pub body: Vec<u8>,
     wire: ProviderType,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    gemini_schemas_lowered: bool,
     cache: Option<Value>,
     history_items: usize,
     /// The history is empty or ends with an assistant message, and the model takes no
@@ -477,9 +479,12 @@ impl Model {
         );
         let history = history.as_slice();
         let strict = self.provider.strict_tools(&self.config);
+        let gemini_schemas_lowered = !strict && self.uses_gemini_tool_schemas();
         let schema = |t: &ToolDefinition| {
             if strict {
                 crate::wire_schema::for_responses(&t.schema)
+            } else if gemini_schemas_lowered {
+                crate::wire_schema::for_gemini(&t.schema)
             } else {
                 crate::wire_schema::for_lenient(&t.schema)
             }
@@ -628,6 +633,7 @@ impl Model {
             prefix,
             body,
             wire: self.provider.kind,
+            gemini_schemas_lowered,
             cache: if self.provider.kind == ProviderType::Anthropic {
                 self.cache_control()
             } else {
@@ -647,6 +653,27 @@ impl Model {
     }
     pub fn command_latest(&self) -> bool {
         self.provider.latest_history_only(&self.config)
+    }
+    fn uses_gemini_tool_schemas(&self) -> bool {
+        self.provider.kind == ProviderType::OpenaiChat
+            && self
+                .model_id
+                .rsplit('/')
+                .next()
+                .and_then(|id| id.split('-').next())
+                .is_some_and(|family| family.eq_ignore_ascii_case("gemini"))
+    }
+    pub(super) fn http_body(&self, request: &PreparedRequest) -> Result<Vec<u8>> {
+        // Old checkpoints can append history without preparing new tool schemas.
+        // Keep their saved prefixes intact for fork validation and normalize at send.
+        if !request.gemini_schemas_lowered
+            && request.wire == ProviderType::OpenaiChat
+            && self.uses_gemini_tool_schemas()
+        {
+            return crate::wire_schema::for_saved_gemini_chat(&request.body)
+                .map_err(|error| EngineError::bad(format!("invalid saved chat request: {error}")));
+        }
+        Ok(request.body.clone())
     }
     /// Requests carry native tools: the model supports them and its transport can.
     pub(crate) fn offers_tools(&self) -> bool {
@@ -858,7 +885,7 @@ impl Model {
             .post(format!("{base}{suffix}"))
             .headers(headers)
             .header("content-type", "application/json")
-            .body(request.body.clone());
+            .body(self.http_body(request)?);
         let request = bearer::send(
             client,
             self.provider.login(),

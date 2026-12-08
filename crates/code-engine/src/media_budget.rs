@@ -1082,7 +1082,8 @@ printf '%s\n' '{"type":"text","delta":"done"}' '{"type":"done","stopReason":"end
         }
         let result = say(&current, &"word ".repeat(8_000), vec![]).await;
         assert!(result.error.is_none(), "{:?}", result.error);
-        let result = say(&current, &"more ".repeat(10_000), vec![]).await;
+        // Keep room for the handoff after retaining the newest turn and tool schemas.
+        let result = say(&current, &"more ".repeat(9_500), vec![]).await;
         assert!(result.error.is_none(), "{:?}", result.error);
         let sent = requests(&root);
         let bound = |r: &String| -> Option<usize> {
