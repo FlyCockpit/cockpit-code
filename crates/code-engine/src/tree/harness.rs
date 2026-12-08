@@ -5,6 +5,7 @@
 //! cascading cancellation.
 
 use super::{
+    harness_aux::HarnessTranscriptBuffer,
     harness_gate, harness_script,
     harness_turn::{
         ExternalReservationGuard, FoldedTaskWrappers, TaskRowGuard, TaskWrapperCandidate,
@@ -205,6 +206,9 @@ pub(crate) struct EngineHarnessCallbacks {
     /// Bounded tracker of `cockpit-code-mcp` `agents(action="start")` protocol
     /// wrapper tool-call IDs folded because a native `task` row represents them.
     folded_task_wrappers: Arc<Mutex<FoldedTaskWrappers>>,
+    /// Bounded accumulator for interleaved harness thinking & prose segments
+    /// persisted for `/resume` causal-order parity.
+    transcript_buf: Mutex<HarnessTranscriptBuffer>,
 }
 
 impl EngineHarnessCallbacks {
@@ -226,7 +230,28 @@ impl EngineHarnessCallbacks {
             native_launcher,
             root_identity,
             folded_task_wrappers: Arc::new(Mutex::new(FoldedTaskWrappers::default())),
+            transcript_buf: Mutex::new(HarnessTranscriptBuffer::default()),
         })
+    }
+
+    fn flush_transcript(&self, agent_id: &str) {
+        let mut buf = self
+            .transcript_buf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ev) = buf.flush(agent_id) {
+            let _ = self.control.commit(agent_id, ev);
+        }
+    }
+
+    fn finish_transcript_turn(&self, agent_id: &str) {
+        let mut buf = self
+            .transcript_buf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ev) = buf.finish_turn(agent_id) {
+            let _ = self.control.commit(agent_id, ev);
+        }
     }
 
     pub(super) fn shared_mcp_servers(&self) -> BTreeSet<String> {
@@ -676,6 +701,9 @@ impl EngineHarnessCallbacks {
                 let resolved_harness = requested_harness_name(&store_snap, &arguments);
                 let task_args =
                     normalize_harness_task_args(&arguments, resolved_harness.as_deref());
+                // Flush any buffered thinking/prose BEFORE committing the native `task`
+                // start so `/resume` preserves `thinking -> prose -> task -> thinking` order.
+                self.flush_transcript(caller_agent_id);
                 // Emit native `task` ToolStart BEFORE launch so `AgentStarted`
                 // with `task_call_id` links live ChildLink immediately; credit
                 // `folded_task_wrappers` ONLY when `TaskRowGuard` finishes.
@@ -859,10 +887,28 @@ impl EngineHarnessCallbacks {
     fn handle_on_event(&self, agent_id: &str, event: ExternalHarnessEvent) {
         match event {
             ExternalHarnessEvent::TextDelta { text } => {
+                {
+                    let mut buf = self
+                        .transcript_buf
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(ev) = buf.push_text(agent_id, &text) {
+                        let _ = self.control.commit(agent_id, ev);
+                    }
+                }
                 self.control
                     .emit_for(agent_id, EngineEvent::Text { delta: text });
             }
             ExternalHarnessEvent::ThinkingDelta { text } => {
+                {
+                    let mut buf = self
+                        .transcript_buf
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(ev) = buf.push_thinking(agent_id, &text) {
+                        let _ = self.control.commit(agent_id, ev);
+                    }
+                }
                 self.control
                     .emit_for(agent_id, EngineEvent::Reasoning { delta: text });
             }
@@ -898,6 +944,7 @@ impl EngineHarnessCallbacks {
                 {
                     return;
                 }
+                self.flush_transcript(agent_id);
                 let harness = self.harness_name_for(agent_id);
                 let output = if is_start {
                     None
@@ -1041,10 +1088,40 @@ impl EngineHarnessCallbacks {
             ExternalHarnessEvent::Usage {
                 input_tokens,
                 output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                reasoning_tokens,
                 context_used,
                 context_window,
                 cost_usd,
             } => {
+                if context_used.is_some() || context_window.is_some() {
+                    let used = context_used.unwrap_or(0);
+                    let warning = context_used
+                        .zip(context_window)
+                        .is_some_and(|(u, w)| w > 0 && u.saturating_mul(100) / w >= 85);
+                    self.control.emit_for(
+                        agent_id,
+                        EngineEvent::Context {
+                            meter: crate::schema::ContextMeter {
+                                used,
+                                window: context_window,
+                                output_reservation: 0,
+                                source: "harness".into(),
+                                warning,
+                            },
+                        },
+                    );
+                }
+                let has_reported_usage = input_tokens.is_some()
+                    || output_tokens.is_some()
+                    || cache_read_tokens.is_some()
+                    || cache_write_tokens.is_some()
+                    || reasoning_tokens.is_some()
+                    || cost_usd.is_some();
+                if !has_reported_usage {
+                    return;
+                }
                 let (session_id, provider, model) = {
                     let j = self.control.journal.lock().unwrap();
                     let sid = j.header.id.clone();
@@ -1093,11 +1170,11 @@ impl EngineHarnessCallbacks {
                     model,
                     kind: "agent".into(),
                     tokens: crate::schema::Tokens {
-                        input_tokens: Some(input_tokens),
-                        output_tokens: Some(output_tokens),
-                        cache_read_tokens: None,
-                        cache_write_tokens: None,
-                        reasoning_tokens: None,
+                        input_tokens,
+                        output_tokens,
+                        cache_read_tokens,
+                        cache_write_tokens,
+                        reasoning_tokens,
                     },
                     cost_usd,
                     partial: false,
@@ -1132,6 +1209,7 @@ impl EngineHarnessCallbacks {
                 });
             }
             ExternalHarnessEvent::Error { message } => {
+                self.finish_transcript_turn(agent_id);
                 self.control.emit_for(
                     agent_id,
                     EngineEvent::Error {
@@ -1140,6 +1218,7 @@ impl EngineHarnessCallbacks {
                 );
             }
             ExternalHarnessEvent::TurnCompleted { .. } => {
+                self.finish_transcript_turn(agent_id);
                 self.folded_task_wrappers
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1330,6 +1409,33 @@ impl ExternalHarnessCallbacks for EngineHarnessCallbacks {
 
     fn on_event(&self, agent_id: &str, event: ExternalHarnessEvent) {
         self.handle_on_event(agent_id, event);
+    }
+
+    fn on_turn_finished(&self, agent_id: &str) {
+        self.finish_transcript_turn(agent_id);
+    }
+
+    fn on_flush_transcript_and_run(&self, agent_id: &str, action: Box<dyn FnOnce() + Send + '_>) {
+        let mut buf = self
+            .transcript_buf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ev) = buf.flush(agent_id) {
+            let _ = self.control.commit(agent_id, ev);
+        }
+        action();
+    }
+}
+
+impl Drop for EngineHarnessCallbacks {
+    fn drop(&mut self) {
+        let mut buf = self
+            .transcript_buf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (agent_id, ev) in buf.drain_all() {
+            let _ = self.control.commit(&agent_id, ev);
+        }
     }
 }
 

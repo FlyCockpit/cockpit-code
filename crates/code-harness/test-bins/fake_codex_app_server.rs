@@ -637,6 +637,43 @@ fn main() {
                         }
                     }
 
+                    if text.contains("INC6_CODEX_USAGE_THINKING") {
+                        for (method, params) in [
+                            (
+                                "thread/tokenUsage/updated",
+                                json!({"threadId":"thr-1","turnId":turn_id,"tokenUsage":{"total":{"totalTokens":0,"inputTokens":0,"outputTokens":0},"last":{"totalTokens":0,"inputTokens":0,"outputTokens":0},"modelContextWindow":258400}}),
+                            ),
+                            (
+                                "item/reasoning/summaryTextDelta",
+                                json!({"threadId":"thr-1","turnId":turn_id,"delta":"Codex step 1 reasoning"}),
+                            ),
+                            (
+                                "thread/tokenUsage/updated",
+                                json!({"threadId":"thr-1","turnId":turn_id,"tokenUsage":{"total":{"totalTokens":500,"inputTokens":400,"cachedInputTokens":50,"outputTokens":100,"reasoningOutputTokens":20},"last":{"totalTokens":500,"inputTokens":400,"cachedInputTokens":50,"outputTokens":100,"reasoningOutputTokens":20},"modelContextWindow":258400}}),
+                            ),
+                            // Duplicate snapshot must be deduplicated cleanly.
+                            (
+                                "thread/tokenUsage/updated",
+                                json!({"threadId":"thr-1","turnId":turn_id,"tokenUsage":{"total":{"totalTokens":500,"inputTokens":400,"cachedInputTokens":50,"outputTokens":100,"reasoningOutputTokens":20},"last":{"totalTokens":500,"inputTokens":400,"cachedInputTokens":50,"outputTokens":100,"reasoningOutputTokens":20},"modelContextWindow":258400}}),
+                            ),
+                            (
+                                "item/completed",
+                                json!({"threadId":"thr-1","turnId":turn_id,"item":{"id":"cmd-inc6-1","type":"commandExecution","command":"echo hi","status":"completed","aggregatedOutput":"hi","exitCode":0}}),
+                            ),
+                            (
+                                "item/reasoning/summaryTextDelta",
+                                json!({"threadId":"thr-1","turnId":turn_id,"delta":"Codex step 2 reasoning"}),
+                            ),
+                            (
+                                "thread/tokenUsage/updated",
+                                json!({"threadId":"thr-1","turnId":turn_id,"tokenUsage":{"total":{"totalTokens":1250,"inputTokens":1000,"cachedInputTokens":150,"outputTokens":250,"reasoningOutputTokens":50},"last":{"totalTokens":750,"inputTokens":600,"cachedInputTokens":100,"outputTokens":150,"reasoningOutputTokens":30},"modelContextWindow":258400}}),
+                            ),
+                        ] {
+                            send_frame(&out, &json!({"method": method, "params": params}));
+                        }
+                        out_text = "INC6_CODEX_OK".into();
+                    }
+
                     if out_text.is_empty() {
                         out_text = format!("codex:{text}");
                     }

@@ -27,8 +27,160 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-type UsageSink =
-    Box<dyn Fn(u64, u64, Option<u64>, Option<u64>, Option<f64>) + Send + Sync + 'static>;
+struct AuxUsage {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cache_read_tokens: Option<u64>,
+    cache_write_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
+    context_used: Option<u64>,
+    context_window: Option<u64>,
+    cost_usd: Option<f64>,
+}
+
+impl AuxUsage {
+    fn has_reported_usage(&self) -> bool {
+        self.input_tokens.is_some()
+            || self.output_tokens.is_some()
+            || self.cache_read_tokens.is_some()
+            || self.cache_write_tokens.is_some()
+            || self.reasoning_tokens.is_some()
+            || self.cost_usd.is_some()
+    }
+}
+
+type UsageSink = Box<dyn Fn(AuxUsage) + Send + Sync + 'static>;
+
+const MAX_JOURNAL_THINKING_SEGMENT_BYTES: usize = 32 * 1024;
+const MAX_JOURNAL_TEXT_SEGMENT_BYTES: usize = 256 * 1024;
+const MAX_JOURNAL_TRANSCRIPT_TURN_BYTES: usize = 512 * 1024;
+const MAX_TRANSCRIPT_AGENTS: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SegmentKind {
+    Thinking,
+    Text,
+}
+
+#[derive(Default)]
+struct TranscriptAgentBuf {
+    kind: Option<SegmentKind>,
+    segment: String,
+    segment_truncated: bool,
+    turn_bytes: usize,
+}
+
+impl TranscriptAgentBuf {
+    fn flush(&mut self) -> Option<HistoryEvent> {
+        let kind = self.kind.take()?;
+        let mut out = std::mem::take(&mut self.segment);
+        let truncated = std::mem::take(&mut self.segment_truncated);
+        let trimmed = out.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.len() != out.len() {
+            out = trimmed.to_owned();
+        }
+        if truncated {
+            out.push('…');
+        }
+        Some(match kind {
+            SegmentKind::Thinking => HistoryEvent::HarnessThinking { text: out },
+            SegmentKind::Text => HistoryEvent::HarnessText { text: out },
+        })
+    }
+
+    fn push(&mut self, kind: SegmentKind, delta: &str) -> Option<HistoryEvent> {
+        if delta.is_empty() {
+            return None;
+        }
+        let flushed = if self.kind.is_some() && self.kind != Some(kind) {
+            self.flush()
+        } else {
+            None
+        };
+        if self.kind.is_none() {
+            self.kind = Some(kind);
+        }
+        if self.segment_truncated || self.turn_bytes >= MAX_JOURNAL_TRANSCRIPT_TURN_BYTES {
+            return flushed;
+        }
+        let seg_cap = match kind {
+            SegmentKind::Thinking => MAX_JOURNAL_THINKING_SEGMENT_BYTES,
+            SegmentKind::Text => MAX_JOURNAL_TEXT_SEGMENT_BYTES,
+        };
+        let seg_room = seg_cap.saturating_sub(self.segment.len());
+        let turn_room = MAX_JOURNAL_TRANSCRIPT_TURN_BYTES.saturating_sub(self.turn_bytes);
+        let room = seg_room.min(turn_room);
+        if room == 0 {
+            self.segment_truncated = true;
+            return flushed;
+        }
+        if delta.len() <= room {
+            self.segment.push_str(delta);
+            self.turn_bytes += delta.len();
+        } else {
+            let mut end = room;
+            while end > 0 && !delta.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.segment.push_str(&delta[..end]);
+            self.turn_bytes += end;
+            self.segment_truncated = true;
+        }
+        flushed
+    }
+}
+
+/// Bounded per-agent accumulator for interleaved external harness thinking and
+/// prose deltas, flushed into replay-only `HistoryEvent::HarnessThinking` and
+/// `HistoryEvent::HarnessText` records at every causal boundary so `/resume`
+/// preserves exact live order (`thought A -> text B -> tool -> thought C -> text D`).
+#[derive(Default)]
+pub(super) struct HarnessTranscriptBuffer {
+    agents: std::collections::HashMap<String, TranscriptAgentBuf>,
+}
+
+impl HarnessTranscriptBuffer {
+    pub(super) fn push_thinking(&mut self, agent_id: &str, delta: &str) -> Option<HistoryEvent> {
+        self.push(agent_id, SegmentKind::Thinking, delta)
+    }
+
+    pub(super) fn push_text(&mut self, agent_id: &str, delta: &str) -> Option<HistoryEvent> {
+        self.push(agent_id, SegmentKind::Text, delta)
+    }
+
+    fn push(&mut self, agent_id: &str, kind: SegmentKind, delta: &str) -> Option<HistoryEvent> {
+        if delta.is_empty() {
+            return None;
+        }
+        if !self.agents.contains_key(agent_id) && self.agents.len() >= MAX_TRANSCRIPT_AGENTS {
+            return None;
+        }
+        self.agents
+            .entry(agent_id.to_owned())
+            .or_default()
+            .push(kind, delta)
+    }
+
+    pub(super) fn flush(&mut self, agent_id: &str) -> Option<HistoryEvent> {
+        self.agents.get_mut(agent_id)?.flush()
+    }
+
+    pub(super) fn finish_turn(&mut self, agent_id: &str) -> Option<HistoryEvent> {
+        let flushed = self.flush(agent_id);
+        self.agents.remove(agent_id);
+        flushed
+    }
+
+    pub(super) fn drain_all(&mut self) -> Vec<(String, HistoryEvent)> {
+        self.agents
+            .drain()
+            .filter_map(|(id, mut buf)| buf.flush().map(|ev| (id, ev)))
+            .collect()
+    }
+}
 
 /// Fail-closed callbacks for isolated tool-less auxiliary harness sessions.
 /// Stores only a boxed usage-recording closure and an ungated-action flag (no
@@ -170,17 +322,23 @@ impl ExternalHarnessCallbacks for ToollessAuxCallbacks {
             ExternalHarnessEvent::Usage {
                 input_tokens,
                 output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                reasoning_tokens,
                 context_used,
                 context_window,
                 cost_usd,
             } => {
-                (self.on_usage)(
+                (self.on_usage)(AuxUsage {
                     input_tokens,
                     output_tokens,
+                    cache_read_tokens,
+                    cache_write_tokens,
+                    reasoning_tokens,
                     context_used,
                     context_window,
                     cost_usd,
-                );
+                });
             }
             ExternalHarnessEvent::NotGated { .. } | ExternalHarnessEvent::ToolCall { .. } => {
                 self.tool_attempt_seen.store(true, Ordering::SeqCst);
@@ -603,41 +761,42 @@ impl Control {
         let callbacks: Arc<dyn ExternalHarnessCallbacks> = Arc::new(ToollessAuxCallbacks {
             tool_attempt_seen: Arc::clone(&tool_attempt_seen),
             abort_cancel: aux_cancel.clone(),
-            on_usage: Box::new(
-                move |input_tokens, output_tokens, context_used, context_window, cost_usd| {
-                    let session_id = usage_control.journal.lock().unwrap().header.id.clone();
-                    let usage = crate::schema::UsageRecord {
-                        call_id: format!("ext-aux-usage-{}", Uuid::new_v4()),
-                        session_id,
-                        agent_id: "root".into(),
-                        provider: usage_harness.clone(),
-                        endpoint: "harness".into(),
-                        attempt: 1,
-                        input_estimate: None,
-                        model: usage_model.clone(),
-                        kind: "helper".into(),
-                        tokens: crate::schema::Tokens {
-                            input_tokens: Some(input_tokens),
-                            output_tokens: Some(output_tokens),
-                            cache_read_tokens: None,
-                            cache_write_tokens: None,
-                            reasoning_tokens: None,
-                        },
-                        cost_usd,
-                        partial: false,
-                        context_used,
-                        context_window,
-                        quota: None,
-                    };
-                    let _ = usage_control.commit(
-                        "root",
-                        HistoryEvent::Usage {
-                            usage: usage.clone(),
-                        },
-                    );
-                    usage_control.emit_for("root", EngineEvent::Usage { usage });
-                },
-            ),
+            on_usage: Box::new(move |u: AuxUsage| {
+                if !u.has_reported_usage() {
+                    return;
+                }
+                let session_id = usage_control.journal.lock().unwrap().header.id.clone();
+                let usage = crate::schema::UsageRecord {
+                    call_id: format!("ext-aux-usage-{}", Uuid::new_v4()),
+                    session_id,
+                    agent_id: "root".into(),
+                    provider: usage_harness.clone(),
+                    endpoint: "harness".into(),
+                    attempt: 1,
+                    input_estimate: None,
+                    model: usage_model.clone(),
+                    kind: "helper".into(),
+                    tokens: crate::schema::Tokens {
+                        input_tokens: u.input_tokens,
+                        output_tokens: u.output_tokens,
+                        cache_read_tokens: u.cache_read_tokens,
+                        cache_write_tokens: u.cache_write_tokens,
+                        reasoning_tokens: u.reasoning_tokens,
+                    },
+                    cost_usd: u.cost_usd,
+                    partial: false,
+                    context_used: u.context_used,
+                    context_window: u.context_window,
+                    quota: None,
+                };
+                let _ = usage_control.commit(
+                    "root",
+                    HistoryEvent::Usage {
+                        usage: usage.clone(),
+                    },
+                );
+                usage_control.emit_for("root", EngineEvent::Usage { usage });
+            }),
         });
         let launch_params = ExternalHarnessLaunchParams {
             harness: harness_name.to_owned(),
@@ -793,5 +952,43 @@ mod tests {
         );
         // Non-object JSON MUST be rejected!
         assert!(extract_json_object("[1, 2, 3]").is_err());
+    }
+
+    #[test]
+    fn harness_transcript_buffer_preserves_interleaved_order_and_caps_segments() {
+        let mut buf = super::HarnessTranscriptBuffer::default();
+        assert!(buf.push_thinking("root", "Thought A").is_none());
+        let ev1 = buf.push_text("root", "Prose B").expect("flushed thought A");
+        assert!(matches!(
+            ev1,
+            super::HistoryEvent::HarnessThinking { ref text } if text == "Thought A"
+        ));
+        let ev2 = buf
+            .push_thinking("root", "Thought C")
+            .expect("flushed prose B");
+        assert!(matches!(
+            ev2,
+            super::HistoryEvent::HarnessText { ref text } if text == "Prose B"
+        ));
+        let ev3 = buf.push_text("root", "Prose D").expect("flushed thought C");
+        assert!(matches!(
+            ev3,
+            super::HistoryEvent::HarnessThinking { ref text } if text == "Thought C"
+        ));
+        let ev4 = buf.finish_turn("root").expect("flushed prose D");
+        assert!(matches!(
+            ev4,
+            super::HistoryEvent::HarnessText { ref text } if text == "Prose D"
+        ));
+        assert!(buf.finish_turn("root").is_none());
+
+        // Oversized thinking segment is clipped safely at UTF-8 boundary with ellipsis.
+        let big = "a".repeat(super::MAX_JOURNAL_THINKING_SEGMENT_BYTES + 128);
+        assert!(buf.push_thinking("root", &big).is_none());
+        let Some(super::HistoryEvent::HarnessThinking { text }) = buf.flush("root") else {
+            panic!("expected clipped HarnessThinking");
+        };
+        assert!(text.ends_with('…'));
+        assert!(text.len() <= super::MAX_JOURNAL_THINKING_SEGMENT_BYTES + 4);
     }
 }

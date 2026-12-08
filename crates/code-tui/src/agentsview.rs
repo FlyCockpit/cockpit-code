@@ -28,6 +28,9 @@ pub struct AgentRow {
     pub elapsed: u64,
     pub tokens: u64,
     pub cost: String,
+    pub is_external_harness: bool,
+    pub usage_reported: bool,
+    pub tokens_reported: bool,
     pub last: String,
     pub descendants: u64,
     pub scope: String,
@@ -398,7 +401,13 @@ impl AgentsView {
             fmt_elapsed(r.elapsed)
         );
         if w >= 70 {
-            right.push_str(&format!(" · {} tok · {}", tokens(r.tokens), r.cost));
+            if r.is_external_harness && !r.usage_reported {
+                right.push_str(" · usage n/a (harness)");
+            } else if r.is_external_harness && !r.tokens_reported {
+                right.push_str(&format!(" · tok n/a · {}", r.cost));
+            } else {
+                right.push_str(&format!(" · {} tok · {}", tokens(r.tokens), r.cost));
+            }
         }
         if r.descendants > 0 {
             right.push_str(&format!(" · ↳{}", r.descendants));
@@ -441,19 +450,34 @@ impl AgentsView {
             &[],
             &[Span::raw("  ")],
         ));
+        let state_summary = if r.is_external_harness && !r.usage_reported {
+            format!(
+                "{}{} · {} · usage not reported by harness",
+                r.state,
+                if r.finalizing { " (finalizing)" } else { "" },
+                fmt_elapsed(r.elapsed),
+            )
+        } else if r.is_external_harness && !r.tokens_reported {
+            format!(
+                "{}{} · {} · tokens not reported · {}",
+                r.state,
+                if r.finalizing { " (finalizing)" } else { "" },
+                fmt_elapsed(r.elapsed),
+                r.cost,
+            )
+        } else {
+            format!(
+                "{}{} · {} · {} tokens · {}",
+                r.state,
+                if r.finalizing { " (finalizing)" } else { "" },
+                fmt_elapsed(r.elapsed),
+                tokens(r.tokens),
+                r.cost
+            )
+        };
         let facts = [
             ("model", r.model.clone()),
-            (
-                "state",
-                format!(
-                    "{}{} · {} · {} tokens · {}",
-                    r.state,
-                    if r.finalizing { " (finalizing)" } else { "" },
-                    fmt_elapsed(r.elapsed),
-                    tokens(r.tokens),
-                    r.cost
-                ),
-            ),
+            ("state", state_summary),
             ("last", r.last.clone()),
             (
                 "tree",
@@ -840,5 +864,72 @@ impl AgentsView {
             ScrollId::OverlayList => self.detail_top = top,
             _ => self.set_offset(top),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line_text(line: &Line<'_>) -> String {
+        line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn external_harness_unreported_usage_renders_explicit_not_reported_label() {
+        let mut view = AgentsView::new(false);
+        view.set_rows(vec![
+            AgentRow {
+                id: "root".into(),
+                label: "root".into(),
+                title: "Copilot root".into(),
+                state: "done".into(),
+                model: "copilot/gemini-4-neon".into(),
+                elapsed: 12,
+                tokens: 0,
+                cost: "usage not reported by harness".into(),
+                is_external_harness: true,
+                usage_reported: false,
+                tokens_reported: false,
+                context: "current".into(),
+                ..AgentRow::default()
+            },
+            AgentRow {
+                id: "child-1".into(),
+                label: "codex-1".into(),
+                title: "Codex child".into(),
+                state: "done".into(),
+                model: "codex/gpt-6".into(),
+                elapsed: 8,
+                tokens: 1500,
+                cost: "cost not reported".into(),
+                is_external_harness: true,
+                usage_reported: true,
+                tokens_reported: true,
+                context: "current".into(),
+                ..AgentRow::default()
+            },
+        ]);
+        view.select("root");
+        let row0 = line_text(&view.row_line(&view.rows[0], false, 90));
+        assert!(row0.contains("usage n/a (harness)"), "got: {row0}");
+        assert!(!row0.contains("$0.00"), "must not show $0.00: {row0}");
+        assert!(!row0.contains("0 tok"), "must not show 0 tok: {row0}");
+
+        let details0: String = view
+            .detail_lines(80)
+            .iter()
+            .map(line_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            details0.contains("usage not reported by harness"),
+            "got: {details0}"
+        );
+        assert!(!details0.contains("$0.00"), "got: {details0}");
+
+        view.select("child-1");
+        let row1 = line_text(&view.row_line(&view.rows[1], false, 90));
+        assert!(row1.contains("1k tok · cost not reported"), "got: {row1}");
     }
 }

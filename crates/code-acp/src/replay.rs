@@ -39,6 +39,7 @@ pub fn replay(out: &Out, sid: &str, session: &Session) {
     let mut harness_calls_started: HashSet<String> = HashSet::new();
     let mut context = None;
     let mut spoke = false;
+    let mut saw_harness_text = false;
     let mut suggestions = HashSet::new();
     for (agent, current, e) in events {
         if let HistoryEvent::SkillSuggestion { suggestion } = &e.event
@@ -98,6 +99,7 @@ pub fn replay(out: &Out, sid: &str, session: &Session) {
         if context != Some(current) {
             context = Some(current);
             spoke = false;
+            saw_harness_text = false;
         }
         match &e.event {
             HistoryEvent::SkillSuggestion { suggestion } => {
@@ -108,6 +110,12 @@ pub fn replay(out: &Out, sid: &str, session: &Session) {
             HistoryEvent::TurnError { error } => out.update(sid, json!({"sessionUpdate":"agent_message_chunk","content":text_block(&format!("Error: {}",error.message))})),
             HistoryEvent::User { text, attachments } => {
                 spoke = true;
+                let is_mid_turn_steer = e.root_steer_transition.as_deref().is_some_and(|t| {
+                    matches!(t.status, code_engine::schema::RootSteerStatus::Accepted)
+                });
+                if !is_mid_turn_steer {
+                    saw_harness_text = false;
+                }
                 out.update(
                     sid,
                     json!({"sessionUpdate": "user_message_chunk", "content": text_block(text)}),
@@ -129,6 +137,9 @@ pub fn replay(out: &Out, sid: &str, session: &Session) {
                 ..
             } => {
                 spoke = true;
+                let skip_dup_text =
+                    saw_harness_text && reasoning.is_empty() && tool_calls.is_empty();
+                saw_harness_text = false;
                 let thought = reasoning
                     .iter()
                     .map(|r| r.text.as_str())
@@ -140,7 +151,7 @@ pub fn replay(out: &Out, sid: &str, session: &Session) {
                         json!({"sessionUpdate": "agent_thought_chunk", "content": text_block(&thought)}),
                     );
                 }
-                if !text.trim().is_empty() {
+                if !skip_dup_text && !text.trim().is_empty() {
                     out.update(
                         sid,
                         json!({"sessionUpdate": "agent_message_chunk", "content": text_block(text)}),
@@ -253,6 +264,21 @@ pub fn replay(out: &Out, sid: &str, session: &Session) {
                     }
                     out.update(sid, update);
                 }
+            }
+            HistoryEvent::HarnessThinking { text } if !text.trim().is_empty() => {
+                spoke = true;
+                out.update(
+                    sid,
+                    json!({"sessionUpdate": "agent_thought_chunk", "content": text_block(text)}),
+                );
+            }
+            HistoryEvent::HarnessText { text } if !text.trim().is_empty() => {
+                spoke = true;
+                saw_harness_text = true;
+                out.update(
+                    sid,
+                    json!({"sessionUpdate": "agent_message_chunk", "content": text_block(text)}),
+                );
             }
             // The leading summary of a later context.
             HistoryEvent::Compaction { summary } if !spoke => out.update(

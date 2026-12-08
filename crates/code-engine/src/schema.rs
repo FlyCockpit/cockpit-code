@@ -369,6 +369,18 @@ pub enum HistoryEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         result: Option<ToolResultData>,
     },
+    /// Replay-only segmented thinking block emitted by an external harness.
+    /// Excluded from native model wires (`model/history.rs`) so switching to a
+    /// native model never forwards unsigned harness thinking blocks.
+    HarnessThinking {
+        text: String,
+    },
+    /// Replay-only ordered prose segment emitted by an external harness so
+    /// `/resume` preserves interleaved `thinking -> prose -> tool -> thinking -> prose`
+    /// ordering without altering the canonical `Assistant` record used on native wires.
+    HarnessText {
+        text: String,
+    },
     DecisionRecorded {
         record: crate::DecisionRecord,
     },
@@ -1438,6 +1450,8 @@ pub struct SessionInboxItem {
 #[serde(rename_all = "camelCase")]
 pub struct SessionTotals {
     pub calls: u64,
+    #[serde(default)]
+    pub token_reported_calls: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
@@ -1449,6 +1463,14 @@ pub struct SessionTotals {
 impl SessionTotals {
     pub fn add(&mut self, usage: &UsageRecord) {
         self.calls += 1;
+        if usage.tokens.input_tokens.is_some()
+            || usage.tokens.output_tokens.is_some()
+            || usage.tokens.cache_read_tokens.is_some()
+            || usage.tokens.cache_write_tokens.is_some()
+            || usage.tokens.reasoning_tokens.is_some()
+        {
+            self.token_reported_calls += 1;
+        }
         self.input_tokens += usage.tokens.input_tokens.unwrap_or(0);
         self.output_tokens += usage.tokens.output_tokens.unwrap_or(0);
         self.cache_read_tokens += usage.tokens.cache_read_tokens.unwrap_or(0);
@@ -1460,6 +1482,10 @@ impl SessionTotals {
             }
             None => self.unknown_cost_calls += 1,
         }
+    }
+    /// True when at least one usage call reported token counts or USD cost.
+    pub fn has_reported_usage(&self) -> bool {
+        self.token_reported_calls > 0 || self.known_cost_calls > 0
     }
     pub fn cost_display(&self) -> String {
         if self.known_cost_calls == 0 {

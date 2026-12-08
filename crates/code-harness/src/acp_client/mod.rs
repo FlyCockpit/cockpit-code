@@ -3,5 +3,6 @@
 pub mod parse;
 pub mod session;
 mod tool_cache;
+mod usage;
 
 pub use session::AcpSession;

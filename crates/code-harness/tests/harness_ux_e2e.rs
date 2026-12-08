@@ -1330,3 +1330,305 @@ async fn harness_started_subagents_emit_native_task_rows_and_fold_wrappers_inc5(
         rej_session.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn harness_usage_and_resumed_thinking_parity_inc6() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, work) = setup_store(
+        &dir,
+        json!({
+            "harnesses": {
+                "enabled": true,
+                "agy": { "enabled": false },
+                "claude": { "enabled": false },
+                "grok": { "enabled": false },
+                "opencode": { "enabled": false },
+                "copilot": {
+                    "enabled": true,
+                    "path": fake_acp_bin(),
+                    "args": ["--flavor", "copilot"]
+                },
+                "codex": {
+                    "enabled": true,
+                    "path": fake_codex_bin(),
+                    "args": []
+                }
+            }
+        }),
+    );
+
+    // 1) Spec-compliant ACP context-only `usage_update { used, size }`:
+    //    updates EngineEvent::Context WITHOUT forging a 0-token UsageRecord.
+    let ctx_session = Session::create(
+        store.clone(),
+        work.clone(),
+        SessionOptions {
+            model: Some("harness:copilot/copilot-fast".into()),
+            harness_host: Some(HarnessHost::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ctx_events = run_turn_collect(
+        &ctx_session,
+        ctx_session.send("INC6_CONTEXT_ONLY"),
+        Some(ApprovalDecision::Once),
+    )
+    .await;
+    assert!(
+        ctx_events.iter().any(|e| matches!(
+            e,
+            EngineEvent::Context { meter }
+                if meter.used == 14000 && meter.window == Some(200000) && meter.source == "harness"
+        )),
+        "context-only usage_update must update context meter"
+    );
+    assert_eq!(ctx_session.totals().calls, 0);
+    assert_eq!(ctx_session.totals().token_reported_calls, 0);
+    let rows = ctx_session.agent_rows(json!({})).unwrap();
+    let root_row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["agentId"] == "root")
+        .expect("root row");
+    assert_eq!(root_row["isExternalHarness"], true);
+    assert_eq!(root_row["usageReported"], false);
+    assert_eq!(root_row["usageCalls"], 0);
+    ctx_session.shutdown().await.unwrap();
+
+    // 2) ACP `PromptResponse.usage` + segmented thinking `/resume` parity.
+    let acp_session = Session::create(
+        store.clone(),
+        work.clone(),
+        SessionOptions {
+            model: Some("harness:copilot/copilot-fast".into()),
+            harness_host: Some(HarnessHost::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let acp_events = run_turn_collect(
+        &acp_session,
+        acp_session.send("INC6_USAGE_THINKING"),
+        Some(ApprovalDecision::Once),
+    )
+    .await;
+    let usage_idx = acp_events
+        .iter()
+        .position(|e| matches!(e, EngineEvent::Usage { .. }))
+        .expect("ACP PromptResponse.usage must emit EngineEvent::Usage");
+    let reply_end_idx = acp_events
+        .iter()
+        .position(|e| matches!(e, EngineEvent::ReplyEnd))
+        .expect("ReplyEnd");
+    assert!(
+        usage_idx < reply_end_idx,
+        "PromptResponse.usage must be emitted before ReplyEnd"
+    );
+    let acp_totals = acp_session.totals();
+    // Streamed `usage_update` (1200/340) + matching `PromptResponse.usage` MUST NOT double-count!
+    assert_eq!(acp_totals.input_tokens, 1200);
+    assert_eq!(acp_totals.output_tokens, 340);
+    assert_eq!(acp_totals.cache_read_tokens, 500);
+    assert_eq!(acp_totals.known_cost_calls, 1);
+    assert!((acp_totals.known_cost_usd - 0.015).abs() < 1e-9);
+    let acp_rows = acp_session.agent_rows(json!({})).unwrap();
+    let acp_root = acp_rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["agentId"] == "root")
+        .expect("acp root row");
+    assert_eq!(acp_root["usageReported"], true);
+    assert_eq!(acp_root["tokens"], 1540);
+
+    // Turn 2 with session-cumulative `totalCostUsd: 0.04`: total cost must be $0.04 (delta $0.025), NOT $0.055!
+    let _ = run_turn_collect(
+        &acp_session,
+        acp_session.send("INC6_CUMULATIVE_COST_2"),
+        Some(ApprovalDecision::Once),
+    )
+    .await;
+    let acp_totals2 = acp_session.totals();
+    assert_eq!(acp_totals2.input_tokens, 1300);
+    assert_eq!(acp_totals2.output_tokens, 390);
+    assert!((acp_totals2.known_cost_usd - 0.04).abs() < 1e-9);
+
+    let acp_sid = acp_session.id().to_owned();
+    acp_session.shutdown().await.unwrap();
+    let resumed_acp = Session::resume(
+        store.clone(),
+        &acp_sid,
+        SessionOptions {
+            harness_host: Some(HarnessHost::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let resumed_totals = resumed_acp.totals();
+    assert_eq!(resumed_totals.input_tokens, 1300);
+    assert_eq!(resumed_totals.output_tokens, 390);
+    assert!((resumed_totals.known_cost_usd - 0.04).abs() < 1e-9);
+    let snap = resumed_acp.snapshot().unwrap();
+    let root_events: Vec<&HistoryEvent> = snap
+        .contexts
+        .get("root")
+        .into_iter()
+        .flat_map(|m| m.values())
+        .flat_map(|v| v.iter().map(|e| &e.event))
+        .collect();
+    // Exact interleaved causal order: Thought A -> Prose B -> Tool -> Thought C -> Prose D
+    let t1_idx = root_events
+        .iter()
+        .position(
+            |e| matches!(e, HistoryEvent::HarnessThinking { text } if text == "Plan step one"),
+        )
+        .expect("first HarnessThinking persisted");
+    let p1_idx = root_events
+        .iter()
+        .position(|e| matches!(e, HistoryEvent::HarnessText { text } if text == "Intro prose"))
+        .expect("first HarnessText persisted");
+    let tool_idx = root_events
+        .iter()
+        .position(|e| matches!(e, HistoryEvent::HarnessToolCall { tool_call_id, .. } if tool_call_id == "tc-inc6-read"))
+        .expect("HarnessToolCall persisted");
+    let t2_idx = root_events
+        .iter()
+        .position(
+            |e| matches!(e, HistoryEvent::HarnessThinking { text } if text == "Summarize findings"),
+        )
+        .expect("second HarnessThinking persisted");
+    let p2_idx = root_events
+        .iter()
+        .position(|e| matches!(e, HistoryEvent::HarnessText { text } if text == "INC6_ACP_OK"))
+        .expect("second HarnessText persisted");
+    assert!(
+        t1_idx < p1_idx && p1_idx < tool_idx && tool_idx < t2_idx && t2_idx < p2_idx,
+        "interleaved causal order broken: t1={t1_idx} p1={p1_idx} tool={tool_idx} t2={t2_idx} p2={p2_idx}"
+    );
+    resumed_acp.shutdown().await.unwrap();
+
+    // 2b) Thinking followed directly by clean transport EOF MUST still persist on prompt failure!
+    let eof_session = Session::create(
+        store.clone(),
+        work.clone(),
+        SessionOptions {
+            model: Some("harness:copilot/copilot-fast".into()),
+            harness_host: Some(HarnessHost::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let _ = run_turn_collect(
+        &eof_session,
+        eof_session.send("INC6_THINKING_EOF"),
+        Some(ApprovalDecision::Once),
+    )
+    .await;
+    let eof_sid = eof_session.id().to_owned();
+    eof_session.shutdown().await.unwrap();
+    let resumed_eof = Session::resume(
+        store.clone(),
+        &eof_sid,
+        SessionOptions {
+            harness_host: Some(HarnessHost::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let eof_snap = resumed_eof.snapshot().unwrap();
+    let eof_events: Vec<&HistoryEvent> = eof_snap
+        .contexts
+        .get("root")
+        .into_iter()
+        .flat_map(|m| m.values())
+        .flat_map(|v| v.iter().map(|e| &e.event))
+        .collect();
+    assert!(
+        eof_events.iter().any(|e| matches!(
+            e,
+            HistoryEvent::HarnessThinking { text } if text == "Thinking before sudden EOF"
+        )),
+        "buffered thinking must persist on clean transport EOF without TurnCompleted/Error"
+    );
+    resumed_eof.shutdown().await.unwrap();
+
+    // 3) Codex `thread/tokenUsage/updated` (delta tracking + dedup + context occupancy)
+    //    and segmented thinking `/resume` parity.
+    let codex_session = Session::create(
+        store.clone(),
+        work.clone(),
+        SessionOptions {
+            model: Some("harness:codex/codex-fast".into()),
+            harness_host: Some(HarnessHost::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let codex_events = run_turn_collect(
+        &codex_session,
+        codex_session.send("INC6_CODEX_USAGE_THINKING"),
+        Some(ApprovalDecision::Once),
+    )
+    .await;
+    let codex_totals = codex_session.totals();
+    assert_eq!(codex_totals.input_tokens, 1000);
+    assert_eq!(codex_totals.output_tokens, 250);
+    assert_eq!(codex_totals.cache_read_tokens, 150);
+    assert_eq!(codex_totals.token_reported_calls, 2);
+    assert_eq!(codex_totals.known_cost_calls, 0);
+    assert_eq!(codex_totals.unknown_cost_calls, 2);
+    let last_ctx = codex_events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            EngineEvent::Context { meter } => Some((meter.used, meter.window)),
+            _ => None,
+        })
+        .expect("Codex context meter event");
+    assert_eq!(last_ctx, (750, Some(258400)));
+
+    let codex_sid = codex_session.id().to_owned();
+    codex_session.shutdown().await.unwrap();
+    let resumed_codex = Session::resume(
+        store,
+        &codex_sid,
+        SessionOptions {
+            harness_host: Some(HarnessHost::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let csnap = resumed_codex.snapshot().unwrap();
+    let cevents: Vec<&HistoryEvent> = csnap
+        .contexts
+        .get("root")
+        .into_iter()
+        .flat_map(|m| m.values())
+        .flat_map(|v| v.iter().map(|e| &e.event))
+        .collect();
+    let ct1 = cevents
+        .iter()
+        .position(|e| matches!(e, HistoryEvent::HarnessThinking { text } if text == "Codex step 1 reasoning"))
+        .expect("Codex first thinking persisted");
+    let ctool = cevents
+        .iter()
+        .position(|e| matches!(e, HistoryEvent::HarnessToolCall { tool_call_id, .. } if tool_call_id == "cmd-inc6-1"))
+        .expect("Codex command tool persisted");
+    let ct2 = cevents
+        .iter()
+        .position(|e| matches!(e, HistoryEvent::HarnessThinking { text } if text == "Codex step 2 reasoning"))
+        .expect("Codex second thinking persisted");
+    let casst = cevents
+        .iter()
+        .position(
+            |e| matches!(e, HistoryEvent::Assistant { text, .. } if text.contains("INC6_CODEX_OK")),
+        )
+        .expect("Codex assistant persisted");
+    assert!(
+        ct1 < ctool && ctool < ct2 && ct2 < casst,
+        "Codex resumed causal order broken: ct1={ct1} ctool={ctool} ct2={ct2} casst={casst}"
+    );
+    resumed_codex.shutdown().await.unwrap();
+}

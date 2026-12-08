@@ -190,10 +190,32 @@ impl App {
                     .join(", ")
             })
             .unwrap_or_default();
-        let cost = match (v["costUsd"].as_f64(), v["unknownCostCalls"].as_u64()) {
-            (Some(c), Some(u)) => crate::engine::fmt_cost(c, u64::from(c > 0.0), u),
-            (Some(c), None) => format!("${c:.2}"),
-            _ => "—".into(),
+        let is_external_harness = v["isExternalHarness"].as_bool().unwrap_or_else(|| {
+            v["model"]
+                .as_str()
+                .is_some_and(|m| code_config::parse_harness_model_id(m).is_some())
+        });
+        let usage_reported = v["usageReported"].as_bool().unwrap_or(!is_external_harness);
+        let tokens_reported = v["tokenReportedCalls"]
+            .as_u64()
+            .map(|n| n > 0)
+            .unwrap_or(usage_reported);
+        let known_cost_calls = v["knownCostCalls"].as_u64();
+        let cost = if is_external_harness && !usage_reported {
+            "usage not reported by harness".into()
+        } else {
+            match (v["costUsd"].as_f64(), v["unknownCostCalls"].as_u64()) {
+                (Some(c), Some(u)) => {
+                    let known = known_cost_calls.unwrap_or_else(|| u64::from(c > 0.0));
+                    if is_external_harness && known == 0 && u > 0 {
+                        "cost not reported".into()
+                    } else {
+                        crate::engine::fmt_cost(c, known, u)
+                    }
+                }
+                (Some(c), None) => format!("${c:.2}"),
+                _ => "—".into(),
+            }
         };
         let draining = v["draining"].as_bool().unwrap_or(false);
         let last = if draining {
@@ -214,6 +236,9 @@ impl App {
             elapsed: v["elapsed"].as_u64().unwrap_or(0),
             tokens: v["tokens"].as_u64().unwrap_or(0),
             cost,
+            is_external_harness,
+            usage_reported,
+            tokens_reported,
             last,
             descendants: v["descendants"].as_u64().unwrap_or(0),
             scope,

@@ -1283,32 +1283,9 @@ pub fn parse_session_update_raw_with_secret(
             .and_then(Value::as_str)
             .map(|m| ParsedSessionUpdateRaw::ModeChanged(m.to_owned()))
             .unwrap_or(ParsedSessionUpdateRaw::Ignored),
-        "usage_update" => {
-            let context_used = update.get("used").and_then(Value::as_u64);
-            let context_window = update.get("size").and_then(Value::as_u64);
-            let input_tokens = update
-                .get("inputTokens")
-                .or_else(|| update.get("input_tokens"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let output_tokens = update
-                .get("outputTokens")
-                .or_else(|| update.get("output_tokens"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let cost_usd = update.get("cost").and_then(|c| {
-                c.get("amount")
-                    .and_then(Value::as_f64)
-                    .or_else(|| c.as_f64())
-            });
-            ParsedSessionUpdateRaw::Usage(HarnessUsage {
-                input_tokens,
-                output_tokens,
-                context_used,
-                context_window,
-                cost_usd,
-            })
-        }
+        "usage_update" => HarnessUsage::from_json_object(update)
+            .map(ParsedSessionUpdateRaw::Usage)
+            .unwrap_or(ParsedSessionUpdateRaw::Ignored),
         _ => {
             // Surface sideload / warning notices if present in `_meta.notice`.
             if let Some(msg) = update
@@ -1867,5 +1844,53 @@ mod tests {
                 assert!(full.contains("[redacted]"));
             }
         }
+    }
+
+    #[test]
+    fn acp_usage_keeps_missing_tokens_none_and_parses_prompt_response_usage() {
+        // Spec-compliant context-only `usage_update { used, size }` must NOT fabricate 0 tokens.
+        match parse_session_update_raw(&json!({
+            "update": { "sessionUpdate": "usage_update", "used": 14000, "size": 200000 }
+        })) {
+            ParsedSessionUpdateRaw::Usage(u) => {
+                assert_eq!(u.input_tokens, None);
+                assert_eq!(u.output_tokens, None);
+                assert_eq!(u.context_used, Some(14000));
+                assert_eq!(u.context_window, Some(200000));
+                assert_eq!(u.cost_usd, None);
+                assert!(!u.has_reported_usage());
+            }
+            other => panic!("expected Usage, got {other:?}"),
+        }
+
+        // PromptResponse.usage (camelCase) + `_meta.costUsd` + rejects negative cost.
+        let pr = HarnessUsage::from_acp_prompt_response(&json!({
+            "stopReason": "end_turn",
+            "usage": {
+                "inputTokens": 1200,
+                "outputTokens": 340,
+                "cachedReadTokens": 500,
+                "cachedWriteTokens": 100,
+                "thoughtTokens": 80
+            },
+            "_meta": { "costUsd": 0.0125 }
+        }))
+        .expect("prompt response usage");
+        assert_eq!(pr.input_tokens, Some(1200));
+        assert_eq!(pr.output_tokens, Some(340));
+        assert_eq!(pr.cache_read_tokens, Some(500));
+        assert_eq!(pr.cache_write_tokens, Some(100));
+        assert_eq!(pr.reasoning_tokens, Some(80));
+        assert_eq!(pr.cost_usd, Some(0.0125));
+        assert!(pr.has_reported_usage());
+
+        let meta_cc = HarnessUsage::from_acp_prompt_response(&json!({
+            "stopReason": "end_turn",
+            "_meta": { "claudeCode": { "usage": { "input_tokens": 90, "output_tokens": 10 }, "total_cost_usd": -1.0 } }
+        }))
+        .expect("claudeCode meta usage");
+        assert_eq!(meta_cc.input_tokens, Some(90));
+        assert_eq!(meta_cc.output_tokens, Some(10));
+        assert_eq!(meta_cc.cost_usd, None);
     }
 }

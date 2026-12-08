@@ -88,6 +88,7 @@ pub struct AcpSession {
     turn_ready: Arc<Notify>,
     turn_not_gated: Arc<Mutex<TurnNotGatedBuffer>>,
     turn_output: Arc<Mutex<TurnOutputSink>>,
+    usage_tracker: Arc<Mutex<super::usage::AcpUsageTracker>>,
     bridge: Arc<PermissionBridge>,
     prompt_lock: AsyncMutex<()>,
     reader_task: Option<JoinHandle<()>>,
@@ -138,6 +139,7 @@ impl AcpSession {
         let turn_ready = Arc::new(Notify::new());
         let turn_not_gated = Arc::new(Mutex::new(TurnNotGatedBuffer::new()));
         let turn_output = Arc::new(Mutex::new(TurnOutputSink::new(secret.clone())));
+        let usage_tracker = Arc::new(Mutex::new(super::usage::AcpUsageTracker::default()));
 
         let out_for_writer = Arc::clone(&out);
         let cancel_for_writer = session_cancel.clone();
@@ -228,6 +230,7 @@ impl AcpSession {
             turn_state: Arc::clone(&turn_state),
             turn_not_gated: Arc::clone(&turn_not_gated),
             turn_output: Arc::clone(&turn_output),
+            usage_tracker: Arc::clone(&usage_tracker),
             tool_calls: Mutex::new(ToolCallMetaCache::new(secret.clone())),
             session_cancel: session_cancel.clone(),
             secret: secret.clone(),
@@ -314,6 +317,7 @@ impl AcpSession {
             turn_ready,
             turn_not_gated,
             turn_output,
+            usage_tracker,
             bridge,
             prompt_lock: AsyncMutex::new(()),
             reader_task: Some(reader_task),
@@ -582,8 +586,36 @@ impl AcpSession {
 
         // Single cancellation token covers the entire prompt + queued-steer + AGY-drain cycle.
         let op_cancel = cancel.child_token();
-        {
+        self.turn_output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset();
+        let (mut current_pending, mut current_prompt_seq) = {
             let mut st = self.turn_state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut tracker = self.usage_tracker.lock().unwrap_or_else(|e| e.into_inner());
+            tracker.reset_turn();
+            let pending = self
+                .out
+                .start_request_owned(
+                    "session/prompt",
+                    json!({
+                        "sessionId": self.session_id,
+                        "prompt": [{ "type": "text", "text": text }],
+                    }),
+                )
+                .map_err(|e| {
+                    if op_cancel.is_cancelled() || self.session_cancel.is_cancelled() {
+                        HarnessError::Cancelled
+                    } else {
+                        HarnessError::Protocol(format!(
+                            "ACP session/prompt error {}: {}",
+                            e.code,
+                            redact_token(&e.message, self.secret.as_ref())
+                        ))
+                    }
+                })?;
+            let seq = tracker.begin_prompt();
+            drop(tracker);
             st.active = true;
             st.cancel = Some(op_cancel.clone());
             st.cancel_sent = false;
@@ -592,12 +624,15 @@ impl AcpSession {
                 h.abort();
             }
             st.agy_dispatched = false;
-        }
+            (pending, seq)
+        };
         self.turn_ready.notify_waiters();
 
         struct PromptDropGuard<'a> {
             turn_state: &'a Mutex<TurnState>,
             turn_ready: &'a Notify,
+            turn_output: &'a Mutex<TurnOutputSink>,
+            events_tx: &'a HarnessEventSink,
             op_cancel: CancellationToken,
             session_cancel: &'a CancellationToken,
             out: &'a Out,
@@ -621,6 +656,12 @@ impl AcpSession {
                 }
                 self.turn_ready.notify_waiters();
                 if !self.completed {
+                    let (_, final_outputs) = self
+                        .turn_output
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .finish_turn();
+                    final_outputs.emit(self.events_tx);
                     if !self.session_id.is_empty() {
                         let _ = self
                             .out
@@ -638,6 +679,8 @@ impl AcpSession {
         let mut prompt_guard = PromptDropGuard {
             turn_state: &self.turn_state,
             turn_ready: &self.turn_ready,
+            turn_output: &self.turn_output,
+            events_tx: &self.events_tx,
             op_cancel: op_cancel.clone(),
             session_cancel: &self.session_cancel,
             out: &self.out,
@@ -649,32 +692,11 @@ impl AcpSession {
         let mut combined_text = String::new();
         let mut combined_not_gated = Vec::new();
         let mut combined_denials = Vec::new();
-        let mut current = text.to_owned();
 
         loop {
-            if self.session_cancel.is_cancelled() || self.out.is_closed() {
-                return Err(HarnessError::Cancelled);
-            }
-            if op_cancel.is_cancelled() {
-                // Only keep the session reusable when no concurrent AGY prompt
-                // was dispatched; otherwise fail closed so unconfirmed remote
-                // work cannot keep a live relay token or session.
-                let safe_to_reuse = {
-                    let mut st = self.turn_state.lock().unwrap_or_else(|e| e.into_inner());
-                    if !st.agy_dispatched && st.agy_steers.is_empty() {
-                        st.active = false;
-                        st.cancel = None;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if safe_to_reuse {
-                    prompt_guard.completed = true;
-                }
-                return Err(HarnessError::Cancelled);
-            }
-            let stop_reason = self.run_single_prompt(&current, &op_cancel).await?;
+            let stop_reason = self
+                .await_single_prompt(current_pending, current_prompt_seq, &op_cancel)
+                .await?;
 
             // Unified loop: drain any in-flight `agy` concurrent steer handles under
             // cancellation-safe ownership (`AbortHandlesOnDrop`), then atomically
@@ -777,7 +799,57 @@ impl AcpSession {
             if let Some(steer_text) = next_steer {
                 self.events_tx
                     .emit(HarnessEvent::TurnCompleted { stop_reason });
-                current = steer_text;
+                if self.session_cancel.is_cancelled() || self.out.is_closed() {
+                    return Err(HarnessError::Cancelled);
+                }
+                if op_cancel.is_cancelled() {
+                    let safe_to_reuse = {
+                        let mut st = self.turn_state.lock().unwrap_or_else(|e| e.into_inner());
+                        if !st.agy_dispatched && st.agy_steers.is_empty() {
+                            st.active = false;
+                            st.cancel = None;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if safe_to_reuse {
+                        prompt_guard.completed = true;
+                    }
+                    return Err(HarnessError::Cancelled);
+                }
+                self.turn_output
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .reset();
+                let (pending, next_seq) = {
+                    let _st = self.turn_state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut tracker = self.usage_tracker.lock().unwrap_or_else(|e| e.into_inner());
+                    tracker.reset_turn();
+                    let pending = self
+                        .out
+                        .start_request_owned(
+                            "session/prompt",
+                            json!({
+                                "sessionId": self.session_id,
+                                "prompt": [{ "type": "text", "text": steer_text }],
+                            }),
+                        )
+                        .map_err(|e| {
+                            if op_cancel.is_cancelled() || self.session_cancel.is_cancelled() {
+                                HarnessError::Cancelled
+                            } else {
+                                HarnessError::Protocol(format!(
+                                    "ACP session/prompt error {}: {}",
+                                    e.code,
+                                    redact_token(&e.message, self.secret.as_ref())
+                                ))
+                            }
+                        })?;
+                    (pending, tracker.begin_prompt())
+                };
+                current_pending = pending;
+                current_prompt_seq = next_seq;
                 continue;
             }
             self.events_tx.emit(HarnessEvent::TurnCompleted {
@@ -792,16 +864,13 @@ impl AcpSession {
         }
     }
 
-    async fn run_single_prompt(&self, text: &str, op_cancel: &CancellationToken) -> Result<String> {
-        self.turn_output
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .reset();
-        let params = json!({
-            "sessionId": self.session_id,
-            "prompt": [{ "type": "text", "text": text }],
-        });
-        let req_fut = self.out.request("session/prompt", params);
+    async fn await_single_prompt(
+        &self,
+        pending: code_acp::rpc::OwnedPendingRequest,
+        prompt_seq: u64,
+        op_cancel: &CancellationToken,
+    ) -> Result<String> {
+        let req_fut = pending.wait();
         tokio::pin!(req_fut);
 
         let reply = tokio::select! {
@@ -831,6 +900,15 @@ impl AcpSession {
                 ))
             }
         })?;
+        if let Some(usage) = crate::types::HarnessUsage::from_acp_prompt_response(&res)
+            && let Some(reconciled) = self
+                .usage_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .on_prompt_response_for(prompt_seq, usage)
+        {
+            self.events_tx.emit(HarnessEvent::Usage(reconciled));
+        }
         let raw_stop_reason = res
             .get("stopReason")
             .or_else(|| res.get("stop_reason"))
@@ -902,26 +980,49 @@ impl AcpSession {
                 {
                     return Ok(SteerOutcome::Idle);
                 }
-                let out = Arc::clone(&self.out);
-                let session_id = self.session_id.clone();
-                let owned = text.to_owned();
                 let secret = self.secret.clone();
+                let usage_tracker = Arc::clone(&self.usage_tracker);
+                // Hold `usage_tracker` across outbound enqueue + `begin_prompt()`
+                // (under `turn_state`, matching the strict `turn_state ->
+                // usage_tracker -> out.pending` lock order) so sequence order
+                // matches FIFO wire order and inbound `usage_update` cannot race.
+                let (pending, prompt_seq) = {
+                    let mut tracker = usage_tracker.lock().unwrap_or_else(|e| e.into_inner());
+                    let pending = self
+                        .out
+                        .start_request_owned(
+                            "session/prompt",
+                            json!({
+                                "sessionId": self.session_id,
+                                "prompt": [{ "type": "text", "text": text }],
+                            }),
+                        )
+                        .map_err(|e| {
+                            HarnessError::Protocol(format!(
+                                "agy mid-turn steer failed: {}",
+                                redact_token(&e.message, secret.as_ref())
+                            ))
+                        })?;
+                    let seq = tracker.begin_prompt();
+                    (pending, seq)
+                };
+                let events_tx = self.events_tx.clone();
                 let handle = tokio::spawn(async move {
-                    out.request(
-                        "session/prompt",
-                        json!({
-                            "sessionId": session_id,
-                            "prompt": [{ "type": "text", "text": owned }],
-                        }),
-                    )
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| {
+                    let res = pending.wait().await.map_err(|e| {
                         HarnessError::Protocol(format!(
                             "agy mid-turn steer failed: {}",
                             redact_token(&e.message, secret.as_ref())
                         ))
-                    })
+                    })?;
+                    if let Some(usage) = crate::types::HarnessUsage::from_acp_prompt_response(&res)
+                        && let Some(reconciled) = usage_tracker
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .on_prompt_response_for(prompt_seq, usage)
+                    {
+                        events_tx.emit(HarnessEvent::Usage(reconciled));
+                    }
+                    Ok(())
                 });
                 st.agy_dispatched = true;
                 st.agy_steers.push_back(handle);
@@ -1233,6 +1334,7 @@ struct ReaderContext {
     turn_state: Arc<Mutex<TurnState>>,
     turn_not_gated: Arc<Mutex<TurnNotGatedBuffer>>,
     turn_output: Arc<Mutex<TurnOutputSink>>,
+    usage_tracker: Arc<Mutex<super::usage::AcpUsageTracker>>,
     tool_calls: Mutex<ToolCallMetaCache>,
     session_cancel: CancellationToken,
     secret: Option<RelayToken>,
@@ -1512,7 +1614,14 @@ fn dispatch_inbound(ctx: &ReaderContext, frame: Value, callbacks: &mut JoinSet<(
                 ctx.events_tx.emit(HarnessEvent::ModeChanged { mode });
             }
             ParsedSessionUpdateRaw::Usage(usage) => {
-                ctx.events_tx.emit(HarnessEvent::Usage(usage));
+                if let Some(reconciled) = ctx
+                    .usage_tracker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .on_stream_update(usage)
+                {
+                    ctx.events_tx.emit(HarnessEvent::Usage(reconciled));
+                }
             }
             ParsedSessionUpdateRaw::Notice(message) => {
                 let message = redact_token(&message, ctx.secret.as_ref());

@@ -1184,9 +1184,20 @@ impl App {
             ),
         }
         push(&mut spans, sep.clone(), None);
+        let status_cost = {
+            let totals = self.engine.totals();
+            let has_unreported = self.has_unreported_harness();
+            if has_unreported && totals.calls == 0 {
+                "usage n/a (harness)".into()
+            } else if has_unreported {
+                format!("{} + harness n/a", self.engine.cost())
+            } else {
+                self.engine.cost()
+            }
+        };
         push(
             &mut spans,
-            Span::styled(self.engine.cost(), t.muted()),
+            Span::styled(status_cost, t.muted()),
             Some(StatusSeg::Cost),
         );
         if let Some((badge, pct)) = self.quota_badge() {
@@ -1952,6 +1963,26 @@ impl App {
         };
     }
 
+    /// Whether root or any spawned child runs on an external harness that has
+    /// not reported token or USD cost telemetry yet.
+    fn has_unreported_harness(&self) -> bool {
+        let root_is_harness = self
+            .engine
+            .active_model()
+            .as_deref()
+            .is_some_and(|m| code_config::parse_harness_model_id(m).is_some());
+        if root_is_harness && !self.engine.agent_totals("root").has_reported_usage() {
+            return true;
+        }
+        self.tree.agents.iter().any(|a| {
+            a.view
+                .model
+                .as_deref()
+                .is_some_and(|m| code_config::parse_harness_model_id(m).is_some())
+                && !self.engine.agent_totals(&a.view.id).has_reported_usage()
+        })
+    }
+
     /// Data for the cost dialog, computed fresh each frame (live numbers).
     fn cost_view_data(&self) -> CostData {
         let mut models = vec![];
@@ -1976,25 +2007,52 @@ impl App {
                 s.unknown_calls > 0,
             ));
         }
-        let mut agents = vec![("root".to_string(), self.engine.agent_totals("root"))];
+        let root_is_harness = self
+            .engine
+            .active_model()
+            .as_deref()
+            .is_some_and(|m| code_config::parse_harness_model_id(m).is_some());
+        let mut agents = vec![(
+            "root".to_string(),
+            self.engine.agent_totals("root"),
+            root_is_harness,
+        )];
         // Automatic titles run on a hidden fork with their own usage,
         // recorded under the synthetic agent `auto-title`.
         agents.push((
             "auto-title".to_string(),
             self.engine.agent_totals("auto-title"),
+            false,
         ));
         // The goal review panel's evaluator and skeptic.
         let review = self.engine.goal_review_totals();
         if review.calls > 0 || self.goal.is_some() {
-            agents.push(("goal review".to_string(), review));
+            agents.push(("goal review".to_string(), review, false));
         }
         for (_, i) in self.tree.order() {
             let a = &self.tree.agents[i];
+            let is_harness = a
+                .view
+                .model
+                .as_deref()
+                .is_some_and(|m| code_config::parse_harness_model_id(m).is_some());
             agents.push((
                 self.tree.path(&a.view.id),
                 self.engine.agent_totals(&a.view.id),
+                is_harness,
             ));
         }
+        let has_unreported_harness = agents
+            .iter()
+            .any(|(_, tot, is_ext)| *is_ext && !tot.has_reported_usage());
+        let session_totals = self.engine.totals();
+        let total = if has_unreported_harness && session_totals.calls == 0 {
+            "usage not reported by harness".into()
+        } else if has_unreported_harness {
+            format!("{} (+ unreported harness)", self.engine.cost())
+        } else {
+            self.engine.cost()
+        };
         // Quota: each provider's reported limits (live or from /usage).
         let quota = self
             .provider_usage()
@@ -2009,7 +2067,8 @@ impl App {
         CostData {
             models,
             agents,
-            total: self.engine.cost(),
+            total,
+            has_unreported_harness,
             quota,
         }
     }
@@ -2020,8 +2079,10 @@ pub(super) struct CostData {
     /// (label, calls, input, output, cache read, cache write, cost, unknown)
     #[allow(clippy::type_complexity)]
     pub models: Vec<(String, u64, u64, u64, u64, u64, String, bool)>,
-    pub agents: Vec<(String, crate::engine::Totals)>,
+    /// (breadcrumb, totals, is_external_harness)
+    pub agents: Vec<(String, crate::engine::Totals, bool)>,
     pub total: String,
+    pub has_unreported_harness: bool,
     /// (provider label, limit) for the quota section.
     pub quota: Vec<(String, crate::usage::Limit)>,
 }
@@ -2084,7 +2145,12 @@ impl CostView {
             t.faint(),
         )));
         if data.models.is_empty() {
-            lines.push(Line::from(Span::styled("no model calls yet", t.faint())));
+            let empty_msg = if data.has_unreported_harness {
+                "usage not reported by harness"
+            } else {
+                "no model calls yet"
+            };
+            lines.push(Line::from(Span::styled(empty_msg, t.faint())));
         }
         for (label, calls, i, o, cr, cw, cost, unknown) in &data.models {
             lines.push(Line::from(Span::styled(
@@ -2113,17 +2179,46 @@ impl CostView {
             ),
             t.faint(),
         )));
-        for (crumb, tot) in &data.agents {
-            lines.push(Line::from(Span::styled(
+        for (crumb, tot, is_ext) in &data.agents {
+            let row = if *is_ext && !tot.has_reported_usage() {
+                format!(
+                    "{:<crumb_w$} {:>6} {:>8} {:>8} {:>10}",
+                    truncate(crumb, crumb_w),
+                    "—",
+                    "—",
+                    "—",
+                    "n/a"
+                )
+            } else if *is_ext && tot.token_reported_calls == 0 && tot.known_calls > 0 {
+                format!(
+                    "{:<crumb_w$} {:>6} {:>8} {:>8} {:>10}",
+                    truncate(crumb, crumb_w),
+                    tot.calls,
+                    "—",
+                    "—",
+                    tot.cost()
+                )
+            } else {
+                let cost_str = if *is_ext && tot.known_calls == 0 && tot.unknown_calls > 0 {
+                    "cost n/a".into()
+                } else {
+                    tot.cost()
+                };
                 format!(
                     "{:<crumb_w$} {:>6} {:>8} {:>8} {:>10}",
                     truncate(crumb, crumb_w),
                     tot.calls,
                     num(tot.input),
                     num(tot.output),
-                    tot.cost()
-                ),
-                t.text(),
+                    cost_str
+                )
+            };
+            lines.push(Line::from(Span::styled(row, t.text())));
+        }
+        if data.has_unreported_harness {
+            lines.push(Line::from(Span::styled(
+                "External harness did not report token/cost usage for one or more agents.",
+                t.faint(),
             )));
         }
         if !data.quota.is_empty() {

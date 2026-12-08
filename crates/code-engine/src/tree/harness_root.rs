@@ -158,50 +158,53 @@ fn settle_live_steer(
     *in_flight_meta.lock().unwrap_or_else(|e| e.into_inner()) = None;
     match outcome {
         LiveSteerOutcome::Accepted => {
-            // Serialize terminal journal commit + queue removal under `queue -> journal`
-            // so concurrent `/steer` resolution can never race settlement, and embed
-            // `RootSteerStatus::Accepted` on the exact same `HistoryEvent::User` JSONL
-            // record so crash recovery applies both or neither.
-            let mut q = control.queue.lock().unwrap();
-            let accepted_res = control.commit_with_transition_guarded(
-                "root",
-                HistoryEvent::User {
-                    text: active.message.text.clone(),
-                    attachments: vec![],
-                },
-                None,
-                Some(RootSteerTransition {
-                    steer_id: active.steer_id.clone(),
-                    status: RootSteerStatus::Accepted,
-                    reason: None,
-                }),
-                None,
-            );
-            match accepted_res {
-                Ok(_) => {
-                    q.complete_root_live_steer(active.queue_id, &active.steer_id);
-                    drop(q);
-                    control.emit(EngineEvent::QueuedMessageDelivered {
-                        message: active.message,
-                    });
-                    control.queue_changed();
+            // Serialize transcript flush + accepted steer commit + queue
+            // settlement under `transcript_buf -> queue -> journal` so no
+            // concurrent harness segment commit can reorder around the steer
+            // and no concurrent `/steer` resolver can observe a crash orphan.
+            let mut delivered_msg = None;
+            handle.flush_transcript_and_run(Box::new(|| {
+                let mut q = control.queue.lock().unwrap();
+                let accepted_res = control.commit_with_transition_guarded(
+                    "root",
+                    HistoryEvent::User {
+                        text: active.message.text.clone(),
+                        attachments: vec![],
+                    },
+                    None,
+                    Some(RootSteerTransition {
+                        steer_id: active.steer_id.clone(),
+                        status: RootSteerStatus::Accepted,
+                        reason: None,
+                    }),
+                    None,
+                );
+                match accepted_res {
+                    Ok(_) => {
+                        q.complete_root_live_steer(active.queue_id, &active.steer_id);
+                        delivered_msg = Some(active.message);
+                    }
+                    Err(err) => {
+                        fail_closed_indeterminate_steer(
+                            control,
+                            q,
+                            handle,
+                            harness_name,
+                            active,
+                            format!(
+                                "accepted mid-turn steer could not be recorded in journal: {}",
+                                err.message
+                            ),
+                            turn_cancel,
+                            pending_cancel,
+                            flags,
+                        );
+                    }
                 }
-                Err(err) => {
-                    fail_closed_indeterminate_steer(
-                        control,
-                        q,
-                        handle,
-                        harness_name,
-                        active,
-                        format!(
-                            "accepted mid-turn steer could not be recorded in journal: {}",
-                            err.message
-                        ),
-                        turn_cancel,
-                        pending_cancel,
-                        flags,
-                    );
-                }
+            }));
+            if let Some(message) = delivered_msg {
+                control.emit(EngineEvent::QueuedMessageDelivered { message });
+                control.queue_changed();
             }
         }
         LiveSteerOutcome::DefiniteRefusal {

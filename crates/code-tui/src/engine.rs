@@ -893,6 +893,10 @@ impl Engine {
     pub fn cost(&self) -> String {
         cost_of(&self.session.totals())
     }
+    /// Session token/cost totals (whole tree, restored totals included).
+    pub fn totals(&self) -> Totals {
+        totals_view(&self.session.totals())
+    }
     // ---- skills as slash commands ----------------------------------
 
     pub fn skills(&self) -> Vec<SkillView> {

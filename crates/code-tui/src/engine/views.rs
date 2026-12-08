@@ -901,6 +901,7 @@ pub struct Exclusive {
 #[derive(Clone, Debug, Default)]
 pub struct Totals {
     pub calls: u64,
+    pub token_reported_calls: u64,
     pub input: u64,
     pub output: u64,
     pub cache_read: u64,
@@ -913,6 +914,7 @@ pub struct Totals {
 impl Totals {
     pub fn add(&mut self, o: &Totals) {
         self.calls += o.calls;
+        self.token_reported_calls += o.token_reported_calls;
         self.input += o.input;
         self.output += o.output;
         self.cache_read += o.cache_read;
@@ -920,6 +922,9 @@ impl Totals {
         self.known_cost += o.known_cost;
         self.known_calls += o.known_calls;
         self.unknown_calls += o.unknown_calls;
+    }
+    pub fn has_reported_usage(&self) -> bool {
+        self.token_reported_calls > 0 || self.known_calls > 0
     }
     pub fn cost(&self) -> String {
         fmt_cost(self.known_cost, self.known_calls, self.unknown_calls)

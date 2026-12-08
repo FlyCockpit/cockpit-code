@@ -1797,25 +1797,16 @@ fn main() {
                         return;
                     }
 
-                    if text.contains("INC5_SUBAGENT_TASK") {
-                        let start_args = json!({
-                            "action": "start",
-                            "harness": "codex",
-                            "title": "Audit harness crate",
-                            "prompt": "CHILD_OK_PROMPT"
-                        });
-                        // Emit protocol wrapper for agents(action="start") — must be folded by engine.
+                    let send_upd = |upd: Value| {
                         send_frame(
                             &out,
-                            &json!({
-                                "jsonrpc": "2.0", "method": "session/update",
-                                "params": { "sessionId": "fake-sess-1", "update": {
-                                    "sessionUpdate": "tool_call", "toolCallId": "tc-inc5-start-wrap",
-                                    "title": "cockpit-code-mcp/agents", "kind": "mcp", "status": "in_progress",
-                                    "_meta": { "toolName": "mcp__cockpit-code-mcp__agents" },
-                                    "rawInput": start_args
-                                }}
-                            }),
+                            &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-sess-1","update":upd}}),
+                        );
+                    };
+                    if text.contains("INC5_SUBAGENT_TASK") {
+                        let start_args = json!({"action":"start","harness":"codex","title":"Audit harness crate","prompt":"CHILD_OK_PROMPT"});
+                        send_upd(
+                            json!({"sessionUpdate":"tool_call","toolCallId":"tc-inc5-start-wrap","title":"cockpit-code-mcp/agents","kind":"mcp","status":"in_progress","_meta":{"toolName":"mcp__cockpit-code-mcp__agents"},"rawInput":start_args}),
                         );
                         if let Some((url, auth)) = relay_arc
                             .lock()
@@ -1826,38 +1817,62 @@ fn main() {
                             let _ = http_post_json(
                                 &url,
                                 &auth,
-                                &json!({
-                                    "jsonrpc": "2.0", "id": 505, "method": "tools/call",
-                                    "params": { "name": "agents", "arguments": start_args }
-                                }),
+                                &json!({"jsonrpc":"2.0","id":505,"method":"tools/call","params":{"name":"agents","arguments":start_args}}),
                             );
                         }
-                        send_frame(
-                            &out,
-                            &json!({
-                                "jsonrpc": "2.0", "method": "session/update",
-                                "params": { "sessionId": "fake-sess-1", "update": {
-                                    "sessionUpdate": "tool_call_update", "toolCallId": "tc-inc5-start-wrap",
-                                    "status": "completed"
-                                }}
-                            }),
+                        send_upd(
+                            json!({"sessionUpdate":"tool_call_update","toolCallId":"tc-inc5-start-wrap","status":"completed"}),
                         );
-                        // Also emit a non-start agents(action="list") call — must NOT be folded.
-                        send_frame(
-                            &out,
-                            &json!({
-                                "jsonrpc": "2.0", "method": "session/update",
-                                "params": { "sessionId": "fake-sess-1", "update": {
-                                    "sessionUpdate": "tool_call", "toolCallId": "tc-inc5-list",
-                                    "title": "cockpit-code-mcp/agents", "kind": "mcp", "status": "completed",
-                                    "_meta": { "toolName": "mcp__cockpit-code-mcp__agents" },
-                                    "rawInput": { "action": "list" },
-                                    "rawOutput": { "text": "[]" }
-                                }}
-                            }),
+                        send_upd(
+                            json!({"sessionUpdate":"tool_call","toolCallId":"tc-inc5-list","title":"cockpit-code-mcp/agents","kind":"mcp","status":"completed","_meta":{"toolName":"mcp__cockpit-code-mcp__agents"},"rawInput":{"action":"list"},"rawOutput":{"text":"[]"}}),
                         );
                         finish_turn("INC5_ACP_OK");
                         return;
+                    }
+                    if text.contains("INC6_CONTEXT_ONLY") {
+                        send_upd(
+                            json!({"sessionUpdate":"usage_update","used":14000,"size":200000}),
+                        );
+                        finish_turn("INC6_CTX_OK");
+                        return;
+                    }
+                    if text.contains("INC6_USAGE_THINKING") {
+                        for upd in [
+                            json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Plan step one"}}),
+                            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Intro prose"}}),
+                            json!({"sessionUpdate":"tool_call","toolCallId":"tc-inc6-read","title":"Read README.md","kind":"read","status":"completed","rawInput":{"path":"README.md"},"rawOutput":{"text":"ok"}}),
+                            json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Summarize findings"}}),
+                            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"INC6_ACP_OK"}}),
+                            json!({"sessionUpdate":"usage_update","inputTokens":1200,"outputTokens":340}),
+                        ] {
+                            send_upd(upd);
+                        }
+                        if let Some(id) = id.as_ref() {
+                            send_frame(
+                                &out,
+                                &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn","usage":{"inputTokens":1200,"outputTokens":340,"cachedReadTokens":500,"thoughtTokens":80},"_meta":{"totalCostUsd":0.015}}}),
+                            );
+                        }
+                        return;
+                    }
+                    if text.contains("INC6_CUMULATIVE_COST_2") {
+                        send_upd(
+                            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"INC6_TURN2_OK"}}),
+                        );
+                        if let Some(id) = id.as_ref() {
+                            send_frame(
+                                &out,
+                                &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn","usage":{"inputTokens":100,"outputTokens":50},"_meta":{"totalCostUsd":0.04}}}),
+                            );
+                        }
+                        return;
+                    }
+                    if text.contains("INC6_THINKING_EOF") {
+                        send_upd(
+                            json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Thinking before sudden EOF"}}),
+                        );
+                        std::thread::sleep(Duration::from_millis(50));
+                        std::process::exit(0);
                     }
 
                     if reply_text.is_empty() {

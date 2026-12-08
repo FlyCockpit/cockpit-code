@@ -3,7 +3,7 @@
 use crate::{
     relay::codex_mcp_server_config,
     types::{
-        HarnessToolCall, MAX_UNTRUSTED_TEXT_BYTES, RelayConnectionInfo, RelayToken,
+        HarnessToolCall, HarnessUsage, MAX_UNTRUSTED_TEXT_BYTES, RelayConnectionInfo, RelayToken,
         clip_redacted_text,
     },
 };
@@ -164,6 +164,177 @@ pub fn extract_approval_item_id(params: &Value) -> Option<String> {
 }
 
 /// Decoded inbound notification from `codex app-server`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CodexTokenCounts {
+    pub total_tokens: Option<u64>,
+    pub input_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+}
+
+impl CodexTokenCounts {
+    fn from_value(obj: &Value) -> Option<Self> {
+        if !obj.is_object() {
+            return None;
+        }
+        let u = HarnessUsage::from_json_object(obj);
+        let total_tokens = obj
+            .get("totalTokens")
+            .or_else(|| obj.get("total_tokens"))
+            .and_then(Value::as_u64);
+        let counts = Self {
+            total_tokens,
+            input_tokens: u.as_ref().and_then(|v| v.input_tokens),
+            cache_read_tokens: u.as_ref().and_then(|v| v.cache_read_tokens),
+            output_tokens: u.as_ref().and_then(|v| v.output_tokens),
+            reasoning_tokens: u.as_ref().and_then(|v| v.reasoning_tokens),
+        };
+        (counts.total_tokens.is_some()
+            || counts.input_tokens.is_some()
+            || counts.output_tokens.is_some()
+            || counts.cache_read_tokens.is_some()
+            || counts.reasoning_tokens.is_some())
+        .then_some(counts)
+    }
+
+    fn has_nonzero(&self) -> bool {
+        self.input_tokens.unwrap_or(0) > 0
+            || self.output_tokens.unwrap_or(0) > 0
+            || self.cache_read_tokens.unwrap_or(0) > 0
+            || self.reasoning_tokens.unwrap_or(0) > 0
+    }
+
+    fn context_tokens(&self) -> Option<u64> {
+        self.total_tokens
+            .or_else(|| match (self.input_tokens, self.output_tokens) {
+                (Some(i), Some(o)) => Some(i.saturating_add(o)),
+                (Some(i), None) => Some(i),
+                (None, Some(o)) => Some(o),
+                (None, None) => None,
+            })
+    }
+
+    fn monotonic_delta(&self, prev: &Self) -> Option<Self> {
+        let sub_opt = |cur: Option<u64>, old: Option<u64>| -> Result<Option<u64>, ()> {
+            match (cur, old) {
+                (Some(c), Some(o)) if c >= o => Ok(Some(c - o)),
+                (Some(_), Some(_)) => Err(()),
+                (Some(c), None) => Ok(Some(c)),
+                (None, _) => Ok(None),
+            }
+        };
+        Some(Self {
+            total_tokens: sub_opt(self.total_tokens, prev.total_tokens).ok()?,
+            input_tokens: sub_opt(self.input_tokens, prev.input_tokens).ok()?,
+            cache_read_tokens: sub_opt(self.cache_read_tokens, prev.cache_read_tokens).ok()?,
+            output_tokens: sub_opt(self.output_tokens, prev.output_tokens).ok()?,
+            reasoning_tokens: sub_opt(self.reasoning_tokens, prev.reasoning_tokens).ok()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CodexTokenUsageSnapshot {
+    pub total: Option<CodexTokenCounts>,
+    pub last: Option<CodexTokenCounts>,
+    pub context_window: Option<u64>,
+    pub cost_usd: Option<f64>,
+    pub cost_is_cumulative: bool,
+}
+
+/// Tracks cumulative Codex `thread/tokenUsage/updated` snapshots per session so
+/// repeated or multi-step updates emit exact non-duplicated per-step token
+/// deltas and accurate current context occupancy (`last`).
+#[derive(Default)]
+pub struct CodexTokenUsageTracker {
+    last_total: Option<CodexTokenCounts>,
+    last_cumulative_cost_usd: Option<f64>,
+    last_context: Option<(Option<u64>, Option<u64>)>,
+}
+
+impl CodexTokenUsageTracker {
+    pub fn record(&mut self, snap: &CodexTokenUsageSnapshot) -> Option<HarnessUsage> {
+        let context_used = snap
+            .last
+            .as_ref()
+            .and_then(CodexTokenCounts::context_tokens)
+            .filter(|&v| v > 0);
+        let context_window = snap.context_window;
+
+        let delta = match (&snap.total, &self.last_total) {
+            (Some(total), Some(prev)) => {
+                let d = total
+                    .monotonic_delta(prev)
+                    .or_else(|| snap.last.clone())
+                    .unwrap_or_else(|| total.clone());
+                self.last_total = Some(total.clone());
+                Some(d)
+            }
+            (Some(total), None) => {
+                let d = snap
+                    .last
+                    .as_ref()
+                    .filter(|l| l.has_nonzero())
+                    .cloned()
+                    .unwrap_or_else(|| total.clone());
+                self.last_total = Some(total.clone());
+                Some(d)
+            }
+            (None, _) => snap.last.clone(),
+        };
+
+        let effective_tokens = delta.filter(CodexTokenCounts::has_nonzero);
+        let effective_cost = match (snap.cost_usd, snap.cost_is_cumulative) {
+            (Some(total_c), true) => match self.last_cumulative_cost_usd {
+                Some(prev) if total_c > prev + 1e-12 => {
+                    self.last_cumulative_cost_usd = Some(total_c);
+                    Some(total_c - prev)
+                }
+                Some(_) => None,
+                None => {
+                    self.last_cumulative_cost_usd = Some(total_c);
+                    Some(total_c)
+                }
+            },
+            (Some(c), false) => {
+                if snap.total.is_some() && effective_tokens.is_none() {
+                    None
+                } else {
+                    Some(c)
+                }
+            }
+            (None, _) => None,
+        };
+
+        let ctx_pair = (context_used, context_window);
+        let ctx_changed = (context_used.is_some() || context_window.is_some())
+            && self.last_context != Some(ctx_pair);
+        if ctx_changed {
+            self.last_context = Some(ctx_pair);
+        }
+
+        if effective_tokens.is_none() && effective_cost.is_none() && !ctx_changed {
+            return None;
+        }
+        let usage = HarnessUsage {
+            input_tokens: effective_tokens.as_ref().and_then(|d| d.input_tokens),
+            output_tokens: effective_tokens.as_ref().and_then(|d| d.output_tokens),
+            cache_read_tokens: effective_tokens.as_ref().and_then(|d| d.cache_read_tokens),
+            cache_write_tokens: None,
+            reasoning_tokens: effective_tokens.as_ref().and_then(|d| d.reasoning_tokens),
+            context_used,
+            context_window,
+            cost_usd: effective_cost,
+            cost_is_cumulative: false,
+        };
+        (usage.has_reported_usage()
+            || usage.context_used.is_some()
+            || usage.context_window.is_some())
+        .then_some(usage)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum CodexNotification {
     TurnStarted {
@@ -184,6 +355,10 @@ pub enum CodexNotification {
     ToolItem {
         turn_id: String,
         call: Box<HarnessToolCall>,
+    },
+    TokenUsage {
+        turn_id: Option<String>,
+        snapshot: Box<CodexTokenUsageSnapshot>,
     },
     Notice(String),
     Ignored,
@@ -539,6 +714,48 @@ pub fn parse_notification_with_secret(
                 ),
             }
         }
+        "thread/tokenUsage/updated" | "thread/token_usage/updated" => {
+            let usage_obj = params
+                .get("tokenUsage")
+                .or_else(|| params.get("token_usage"))
+                .or_else(|| params.get("usage"))
+                .unwrap_or(params);
+            let total = usage_obj
+                .get("total")
+                .and_then(CodexTokenCounts::from_value);
+            let last = usage_obj
+                .get("last")
+                .and_then(CodexTokenCounts::from_value)
+                .or_else(|| {
+                    total
+                        .is_none()
+                        .then(|| CodexTokenCounts::from_value(usage_obj))
+                        .flatten()
+                });
+            let context_window = usage_obj
+                .get("modelContextWindow")
+                .or_else(|| usage_obj.get("model_context_window"))
+                .or_else(|| usage_obj.get("contextWindow"))
+                .or_else(|| usage_obj.get("context_window"))
+                .and_then(Value::as_u64);
+            let parsed_cost = HarnessUsage::parse_cost_usd_with_kind(usage_obj)
+                .or_else(|| HarnessUsage::parse_cost_usd_with_kind(params));
+            let cost_usd = parsed_cost.map(|(c, _)| c);
+            let cost_is_cumulative = parsed_cost.is_some_and(|(_, cum)| cum);
+            if total.is_none() && last.is_none() && context_window.is_none() && cost_usd.is_none() {
+                return CodexNotification::Ignored;
+            }
+            CodexNotification::TokenUsage {
+                turn_id: parse_turn_id(params),
+                snapshot: Box::new(CodexTokenUsageSnapshot {
+                    total,
+                    last,
+                    context_window,
+                    cost_usd,
+                    cost_is_cumulative,
+                }),
+            }
+        }
         "mcpServer/startupFailed" => {
             let msg = params
                 .get("message")
@@ -713,5 +930,84 @@ mod tests {
                 assert!(full.contains("[redacted]"));
             }
         }
+    }
+
+    #[test]
+    fn codex_token_usage_parses_and_tracks_non_duplicated_deltas() {
+        let mut tracker = CodexTokenUsageTracker::default();
+
+        // Initial zero snapshot only emits context_window, never fabricates 0-token call.
+        let init = parse_notification(
+            "thread/tokenUsage/updated",
+            &json!({
+                "threadId": "thr-1",
+                "turnId": "t-1",
+                "tokenUsage": {
+                    "total": { "inputTokens": 0, "outputTokens": 0, "totalTokens": 0 },
+                    "last": { "inputTokens": 0, "outputTokens": 0, "totalTokens": 0 },
+                    "modelContextWindow": 258400
+                }
+            }),
+            |_| false,
+        );
+        let CodexNotification::TokenUsage { turn_id, snapshot } = init else {
+            panic!("expected TokenUsage");
+        };
+        assert_eq!(turn_id.as_deref(), Some("t-1"));
+        let u0 = tracker.record(&snapshot).expect("context window update");
+        assert!(!u0.has_reported_usage());
+        assert_eq!(u0.context_window, Some(258400));
+
+        // Step 1: 400 in, 100 out, 50 cached, 20 reasoning.
+        let s1 = parse_notification(
+            "thread/tokenUsage/updated",
+            &json!({
+                "threadId": "thr-1",
+                "turnId": "t-1",
+                "tokenUsage": {
+                    "total": { "totalTokens": 500, "inputTokens": 400, "cachedInputTokens": 50, "outputTokens": 100, "reasoningOutputTokens": 20 },
+                    "last": { "totalTokens": 500, "inputTokens": 400, "cachedInputTokens": 50, "outputTokens": 100, "reasoningOutputTokens": 20 },
+                    "modelContextWindow": 258400
+                }
+            }),
+            |_| false,
+        );
+        let CodexNotification::TokenUsage { snapshot, .. } = s1 else {
+            panic!("expected TokenUsage");
+        };
+        let u1 = tracker.record(&snapshot).expect("step 1 usage");
+        assert_eq!(u1.input_tokens, Some(400));
+        assert_eq!(u1.output_tokens, Some(100));
+        assert_eq!(u1.cache_read_tokens, Some(50));
+        assert_eq!(u1.reasoning_tokens, Some(20));
+        assert_eq!(u1.context_used, Some(500));
+
+        // Duplicate snapshot MUST NOT double-count!
+        assert!(tracker.record(&snapshot).is_none());
+
+        // Step 2: cumulative total grows by +600 in, +150 out, +100 cached, +30 reasoning.
+        let s2 = parse_notification(
+            "thread/tokenUsage/updated",
+            &json!({
+                "threadId": "thr-1",
+                "turnId": "t-1",
+                "tokenUsage": {
+                    "total": { "totalTokens": 1250, "inputTokens": 1000, "cachedInputTokens": 150, "outputTokens": 250, "reasoningOutputTokens": 50 },
+                    "last": { "totalTokens": 750, "inputTokens": 600, "cachedInputTokens": 100, "outputTokens": 150, "reasoningOutputTokens": 30 },
+                    "modelContextWindow": 258400
+                }
+            }),
+            |_| false,
+        );
+        let CodexNotification::TokenUsage { snapshot, .. } = s2 else {
+            panic!("expected TokenUsage");
+        };
+        let u2 = tracker.record(&snapshot).expect("step 2 delta");
+        assert_eq!(u2.input_tokens, Some(600));
+        assert_eq!(u2.output_tokens, Some(150));
+        assert_eq!(u2.cache_read_tokens, Some(100));
+        assert_eq!(u2.reasoning_tokens, Some(30));
+        // Context occupancy uses `last` (750), not cumulative `total` (1250).
+        assert_eq!(u2.context_used, Some(750));
     }
 }

@@ -183,6 +183,7 @@ pub(super) fn cost_of(t: &code_engine::schema::SessionTotals) -> String {
 pub(super) fn totals_view(t: &code_engine::schema::SessionTotals) -> Totals {
     Totals {
         calls: t.calls,
+        token_reported_calls: t.token_reported_calls,
         input: t.input_tokens,
         output: t.output_tokens,
         cache_read: t.cache_read_tokens,

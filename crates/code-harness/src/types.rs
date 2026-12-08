@@ -360,14 +360,216 @@ impl NotGatedAction {
 }
 
 /// Usage/context telemetry reported by an external harness.
+///
+/// Token counts are optional so context-only updates (such as ACP
+/// `usage_update { used, size }`) never fabricate `0` input/output tokens.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HarnessUsage {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_used: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    /// True when `cost_usd` came from a session-cumulative field (`totalCostUsd`
+    /// / `total_cost_usd`) rather than a per-turn charge; session trackers
+    /// convert cumulative values into per-turn deltas before emitting.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cost_is_cumulative: bool,
+}
+
+impl HarnessUsage {
+    /// True when at least one token counter was explicitly reported.
+    pub(crate) fn has_token_usage(&self) -> bool {
+        self.input_tokens.is_some()
+            || self.output_tokens.is_some()
+            || self.cache_read_tokens.is_some()
+            || self.cache_write_tokens.is_some()
+            || self.reasoning_tokens.is_some()
+    }
+
+    /// True when at least one token or USD cost metric was explicitly reported.
+    pub fn has_reported_usage(&self) -> bool {
+        self.has_token_usage() || self.cost_usd.is_some()
+    }
+
+    fn first_u64(obj: &Value, keys: &[&str]) -> Option<u64> {
+        keys.iter()
+            .find_map(|k| obj.get(*k).and_then(Value::as_u64))
+    }
+
+    /// Returns `(cost_usd, is_cumulative)` for finite non-negative USD amounts.
+    pub(crate) fn parse_cost_usd_with_kind(obj: &Value) -> Option<(f64, bool)> {
+        let from_cost = obj.get("cost").and_then(|c| {
+            if let Some(amt) = c.get("amount").and_then(Value::as_f64) {
+                let currency_ok = c
+                    .get("currency")
+                    .and_then(Value::as_str)
+                    .is_none_or(|cur| cur.trim().eq_ignore_ascii_case("usd"));
+                currency_ok.then_some((amt, false))
+            } else {
+                c.as_f64().map(|v| (v, false))
+            }
+        });
+        let (raw, is_cumulative) = from_cost
+            .or_else(|| {
+                obj.get("costUsd")
+                    .and_then(Value::as_f64)
+                    .map(|v| (v, false))
+            })
+            .or_else(|| {
+                obj.get("cost_usd")
+                    .and_then(Value::as_f64)
+                    .map(|v| (v, false))
+            })
+            .or_else(|| {
+                obj.get("totalCostUsd")
+                    .and_then(Value::as_f64)
+                    .map(|v| (v, true))
+            })
+            .or_else(|| {
+                obj.get("total_cost_usd")
+                    .and_then(Value::as_f64)
+                    .map(|v| (v, true))
+            })?;
+        (raw.is_finite() && raw >= 0.0).then_some((raw, is_cumulative))
+    }
+
+    /// Parse an ACP `usage_update` or generic usage JSON object without
+    /// fabricating `0` for omitted token fields.
+    pub(crate) fn from_json_object(obj: &Value) -> Option<Self> {
+        if !obj.is_object() {
+            return None;
+        }
+        let parsed_cost = Self::parse_cost_usd_with_kind(obj);
+        let usage = Self {
+            input_tokens: Self::first_u64(
+                obj,
+                &[
+                    "inputTokens",
+                    "input_tokens",
+                    "promptTokens",
+                    "prompt_tokens",
+                ],
+            ),
+            output_tokens: Self::first_u64(
+                obj,
+                &[
+                    "outputTokens",
+                    "output_tokens",
+                    "completionTokens",
+                    "completion_tokens",
+                ],
+            ),
+            cache_read_tokens: Self::first_u64(
+                obj,
+                &[
+                    "cachedReadTokens",
+                    "cacheReadTokens",
+                    "cache_read_tokens",
+                    "cache_read_input_tokens",
+                    "cachedInputTokens",
+                    "cached_input_tokens",
+                ],
+            ),
+            cache_write_tokens: Self::first_u64(
+                obj,
+                &[
+                    "cachedWriteTokens",
+                    "cacheWriteTokens",
+                    "cache_write_tokens",
+                    "cache_creation_input_tokens",
+                ],
+            ),
+            reasoning_tokens: Self::first_u64(
+                obj,
+                &[
+                    "thoughtTokens",
+                    "reasoningTokens",
+                    "reasoning_tokens",
+                    "reasoningOutputTokens",
+                    "reasoning_output_tokens",
+                ],
+            ),
+            context_used: Self::first_u64(obj, &["used", "contextUsed", "context_used"]),
+            context_window: Self::first_u64(
+                obj,
+                &[
+                    "size",
+                    "contextWindow",
+                    "context_window",
+                    "modelContextWindow",
+                    "model_context_window",
+                ],
+            ),
+            cost_usd: parsed_cost.map(|(c, _)| c),
+            cost_is_cumulative: parsed_cost.is_some_and(|(_, cum)| cum),
+        };
+        (usage.has_reported_usage()
+            || usage.context_used.is_some()
+            || usage.context_window.is_some())
+        .then_some(usage)
+    }
+
+    /// Extract optional per-turn usage telemetry from an ACP `session/prompt`
+    /// `PromptResponse` (`result.usage`, `result._meta.usage`, or
+    /// `result._meta.claudeCode.usage`).
+    pub(crate) fn from_acp_prompt_response(res: &Value) -> Option<Self> {
+        let meta = res.get("_meta");
+        let primary = res
+            .get("usage")
+            .and_then(Self::from_json_object)
+            .or_else(|| {
+                meta.and_then(|m| m.get("usage"))
+                    .and_then(Self::from_json_object)
+            })
+            .or_else(|| {
+                meta.and_then(|m| m.get("claudeCode"))
+                    .and_then(|c| c.get("usage"))
+                    .and_then(Self::from_json_object)
+            });
+        match primary {
+            Some(mut u) => {
+                if u.cost_usd.is_none()
+                    && let Some((c, cum)) = meta
+                        .and_then(Self::parse_cost_usd_with_kind)
+                        .or_else(|| {
+                            meta.and_then(|m| m.get("claudeCode"))
+                                .and_then(Self::parse_cost_usd_with_kind)
+                        })
+                        .or_else(|| Self::parse_cost_usd_with_kind(res))
+                {
+                    u.cost_usd = Some(c);
+                    u.cost_is_cumulative = cum;
+                }
+                Some(u)
+            }
+            None => meta
+                .and_then(Self::from_json_object)
+                .or_else(|| {
+                    meta.and_then(|m| m.get("claudeCode"))
+                        .and_then(Self::from_json_object)
+                })
+                .or_else(|| {
+                    Self::parse_cost_usd_with_kind(res).map(|(cost_usd, cost_is_cumulative)| Self {
+                        cost_usd: Some(cost_usd),
+                        cost_is_cumulative,
+                        ..Self::default()
+                    })
+                }),
+        }
+    }
 }
 
 /// One permission denial recorded during an external harness turn.

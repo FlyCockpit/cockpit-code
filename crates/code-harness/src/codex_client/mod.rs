@@ -15,9 +15,10 @@ use crate::{
     codex_client::{
         approval::handle_approval_request,
         protocol::{
-            CodexNotification, extract_approval_item_id, initialize_params,
-            parse_notification_with_secret, parse_thread_id, parse_turn_id, thread_start_params,
-            turn_interrupt_params, turn_start_params, turn_steer_params,
+            CodexNotification, CodexTokenUsageSnapshot, CodexTokenUsageTracker,
+            extract_approval_item_id, initialize_params, parse_notification_with_secret,
+            parse_thread_id, parse_turn_id, thread_start_params, turn_interrupt_params,
+            turn_start_params, turn_steer_params,
         },
     },
     permission::PermissionBridge,
@@ -121,6 +122,7 @@ enum BufferOutcome {
 struct CodexTurnManager {
     active: Option<ActiveTurnState>,
     abandoned_turn_ids: VecDeque<String>,
+    usage_tracker: CodexTokenUsageTracker,
 }
 
 struct ActiveTurnState {
@@ -135,6 +137,13 @@ struct ActiveTurnState {
 impl CodexTurnManager {
     fn is_abandoned(&self, turn_id: &str) -> bool {
         !turn_id.is_empty() && self.abandoned_turn_ids.iter().any(|t| t == turn_id)
+    }
+
+    fn record_token_usage(
+        &mut self,
+        snap: &CodexTokenUsageSnapshot,
+    ) -> Option<crate::types::HarnessUsage> {
+        self.usage_tracker.record(snap)
     }
 
     fn remember_finished(&mut self, turn_id: String) {
@@ -724,6 +733,8 @@ impl CodexSession {
         struct ActiveTurnGuard<'a> {
             turn_mgr: &'a Mutex<CodexTurnManager>,
             turn_id_ready: &'a Notify,
+            turn_output: &'a Mutex<TurnOutputSink>,
+            events_tx: &'a HarnessEventSink,
             op_cancel: CancellationToken,
             session_cancel: &'a CancellationToken,
             out: &'a Out,
@@ -739,6 +750,12 @@ impl CodexSession {
                     .finish_turn();
                 self.turn_id_ready.notify_waiters();
                 if !self.completed {
+                    let (_, final_outputs) = self
+                        .turn_output
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .finish_turn();
+                    final_outputs.emit(self.events_tx);
                     if let Some(rev) = self.revoker {
                         rev.revoke();
                     }
@@ -751,6 +768,8 @@ impl CodexSession {
         let mut active_guard = ActiveTurnGuard {
             turn_mgr: &self.turn_mgr,
             turn_id_ready: &self.turn_id_ready,
+            turn_output: &self.turn_output,
+            events_tx: &self.events_tx,
             op_cancel: turn_cancel.clone(),
             session_cancel: &self.session_cancel,
             out: &self.out,
@@ -1534,6 +1553,36 @@ fn apply_codex_notification(
                         events_tx.emit(HarnessEvent::NotGated(not_gated));
                     }
                     events_tx.emit(HarnessEvent::ToolCall(call));
+                    false
+                }
+                BufferOutcome::Buffered | BufferOutcome::Ignored => false,
+                BufferOutcome::BufferOverflow => true,
+            }
+        }
+        CodexNotification::TokenUsage { turn_id, snapshot } => {
+            let outcome = if let Some(tid) = turn_id {
+                turn_mgr
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .accept_or_buffer(
+                        &tid,
+                        CodexNotification::TokenUsage {
+                            turn_id: Some(tid.clone()),
+                            snapshot: snapshot.clone(),
+                        },
+                    )
+            } else {
+                BufferOutcome::Accepted
+            };
+            match outcome {
+                BufferOutcome::Accepted => {
+                    let maybe_usage = turn_mgr
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_token_usage(&snapshot);
+                    if let Some(usage) = maybe_usage {
+                        events_tx.emit(HarnessEvent::Usage(usage));
+                    }
                     false
                 }
                 BufferOutcome::Buffered | BufferOutcome::Ignored => false,

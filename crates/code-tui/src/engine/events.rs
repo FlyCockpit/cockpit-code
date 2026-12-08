@@ -21,11 +21,18 @@ pub(super) fn replay_items(
 ) -> Vec<ReplayItem> {
     let mut out = vec![];
     let mut spoke = false;
+    let mut saw_harness_text = false;
     let mut suggestions = std::collections::HashSet::new();
     for e in envelopes {
         match &e.event {
             HistoryEvent::User { text, attachments } => {
                 spoke = true;
+                let is_mid_turn_steer = e.root_steer_transition.as_deref().is_some_and(|t| {
+                    matches!(t.status, code_engine::schema::RootSteerStatus::Accepted)
+                });
+                if !is_mid_turn_steer {
+                    saw_harness_text = false;
+                }
                 let text = user_wire(text, attachments, assets);
                 out.push(ReplayItem::User(text, e.ts.clone()));
             }
@@ -36,17 +43,22 @@ pub(super) fn replay_items(
                 ..
             } => {
                 spoke = true;
-                let reasoning = reasoning
-                    .iter()
-                    .map(|r| r.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if !text.trim().is_empty() || !reasoning.trim().is_empty() {
-                    out.push(ReplayItem::Assistant {
-                        text: text.clone(),
-                        reasoning,
-                        ts: e.ts.clone(),
-                    });
+                let skip_dup_text =
+                    saw_harness_text && reasoning.is_empty() && tool_calls.is_empty();
+                saw_harness_text = false;
+                if !skip_dup_text {
+                    let reasoning = reasoning
+                        .iter()
+                        .map(|r| r.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if !text.trim().is_empty() || !reasoning.trim().is_empty() {
+                        out.push(ReplayItem::Assistant {
+                            text: text.clone(),
+                            reasoning,
+                            ts: e.ts.clone(),
+                        });
+                    }
                 }
                 for c in tool_calls {
                     out.push(ReplayItem::ToolCall {
@@ -88,6 +100,7 @@ pub(super) fn replay_items(
             }
             // The leading summary of a context; a trailing one duplicates the next context's.
             HistoryEvent::Compaction { summary } if !spoke => {
+                saw_harness_text = false;
                 out.push(ReplayItem::Compacted(summary_text(summary)))
             }
             HistoryEvent::QuestionsAnswered { answers, .. } => out.push(ReplayItem::Notice(
@@ -183,6 +196,23 @@ pub(super) fn replay_items(
                         details: res.details.clone(),
                     });
                 }
+            }
+            HistoryEvent::HarnessThinking { text } if !text.trim().is_empty() => {
+                spoke = true;
+                out.push(ReplayItem::Assistant {
+                    text: String::new(),
+                    reasoning: text.clone(),
+                    ts: e.ts.clone(),
+                });
+            }
+            HistoryEvent::HarnessText { text } if !text.trim().is_empty() => {
+                spoke = true;
+                saw_harness_text = true;
+                out.push(ReplayItem::Assistant {
+                    text: text.clone(),
+                    reasoning: String::new(),
+                    ts: e.ts.clone(),
+                });
             }
             HistoryEvent::ModelSwitch { from, to, reason } => out.push(ReplayItem::Switched {
                 from: from.clone(),
@@ -774,5 +804,152 @@ mod tests {
             translate(child),
             Some(UiEvent::Child { id, event }) if id == "child" && matches!(*event, UiEvent::ReplyEnd)
         ));
+    }
+
+    #[test]
+    fn replay_items_preserves_interleaved_harness_thinking_and_prose_without_duplicating_assistant()
+    {
+        let mk = |seq: u64, event: HistoryEvent| EventEnvelope {
+            version: 1,
+            id: format!("ev-{seq}"),
+            session_id: "s".into(),
+            agent_id: "root".into(),
+            turn_id: Some("t".into()),
+            attempt_id: None,
+            sequence: seq,
+            ts: "2026-12-07T00:00:00Z".into(),
+            words: None,
+            root_steer_transition: None,
+            event,
+        };
+        let envs = vec![
+            mk(
+                1,
+                HistoryEvent::User {
+                    text: "hi".into(),
+                    attachments: vec![],
+                },
+            ),
+            mk(
+                2,
+                HistoryEvent::HarnessThinking {
+                    text: "Thought A".into(),
+                },
+            ),
+            mk(
+                3,
+                HistoryEvent::HarnessText {
+                    text: "Prose B".into(),
+                },
+            ),
+            mk(
+                4,
+                HistoryEvent::HarnessThinking {
+                    text: "Thought C".into(),
+                },
+            ),
+            mk(
+                5,
+                HistoryEvent::HarnessText {
+                    text: "Prose D".into(),
+                },
+            ),
+            mk(
+                6,
+                HistoryEvent::Assistant {
+                    text: "Prose B\n\nProse D".into(),
+                    reasoning: vec![],
+                    tool_calls: vec![],
+                    replay: None,
+                    status: code_engine::schema::CompletionStatus::EndTurn,
+                    native_reason: "end_turn".into(),
+                },
+            ),
+        ];
+        let items = replay_items("root", &envs, Path::new("."));
+        let rendered: Vec<(String, String)> = items
+            .into_iter()
+            .filter_map(|i| match i {
+                ReplayItem::Assistant {
+                    text, reasoning, ..
+                } => Some((reasoning, text)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rendered,
+            vec![
+                ("Thought A".into(), String::new()),
+                (String::new(), "Prose B".into()),
+                ("Thought C".into(), String::new()),
+                (String::new(), "Prose D".into()),
+            ]
+        );
+
+        // Accepted live mid-turn steer MUST preserve deduplication so the
+        // turn's aggregated final `Assistant` never repeats earlier `HarnessText`.
+        let mut steer_env = mk(
+            4,
+            HistoryEvent::User {
+                text: "mid-turn steer".into(),
+                attachments: vec![],
+            },
+        );
+        steer_env.root_steer_transition =
+            Some(Box::new(code_engine::schema::RootSteerTransition {
+                steer_id: "st-1".into(),
+                status: code_engine::schema::RootSteerStatus::Accepted,
+                reason: None,
+            }));
+        let steer_envs = vec![
+            mk(
+                1,
+                HistoryEvent::User {
+                    text: "start".into(),
+                    attachments: vec![],
+                },
+            ),
+            mk(
+                2,
+                HistoryEvent::HarnessText {
+                    text: "Text A".into(),
+                },
+            ),
+            mk(
+                3,
+                HistoryEvent::HarnessThinking {
+                    text: "Thought B".into(),
+                },
+            ),
+            steer_env,
+            mk(
+                5,
+                HistoryEvent::Assistant {
+                    text: "Text A".into(),
+                    reasoning: vec![],
+                    tool_calls: vec![],
+                    replay: None,
+                    status: code_engine::schema::CompletionStatus::EndTurn,
+                    native_reason: "end_turn".into(),
+                },
+            ),
+        ];
+        let steer_items = replay_items("root", &steer_envs, Path::new("."));
+        let steer_asst: Vec<(String, String)> = steer_items
+            .into_iter()
+            .filter_map(|i| match i {
+                ReplayItem::Assistant {
+                    text, reasoning, ..
+                } => Some((reasoning, text)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            steer_asst,
+            vec![
+                (String::new(), "Text A".into()),
+                ("Thought B".into(), String::new()),
+            ]
+        );
     }
 }

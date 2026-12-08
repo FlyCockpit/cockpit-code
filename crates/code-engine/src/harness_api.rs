@@ -107,8 +107,11 @@ pub enum ExternalHarnessEvent {
         paths: Vec<String>,
     },
     Usage {
-        input_tokens: u64,
-        output_tokens: u64,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        cache_read_tokens: Option<u64>,
+        cache_write_tokens: Option<u64>,
+        reasoning_tokens: Option<u64>,
         context_used: Option<u64>,
         context_window: Option<u64>,
         cost_usd: Option<f64>,
@@ -390,6 +393,19 @@ pub trait ExternalHarnessCallbacks: Send + Sync {
     ) -> Result<bool, String>;
 
     fn on_event(&self, agent_id: &str, event: ExternalHarnessEvent);
+
+    /// Invoked whenever a harness turn terminates (including clean EOF, RPC
+    /// errors, cancellation, or handle teardown) so buffered replay-only
+    /// transcript segments are always persisted.
+    fn on_turn_finished(&self, _agent_id: &str) {}
+
+    /// Flush any buffered replay-only transcript segments mid-turn and execute
+    /// `action` while holding the transcript buffer lock so journal commits
+    /// (such as an accepted live steer `User`) strictly serialize after any
+    /// preceding harness segments.
+    fn on_flush_transcript_and_run(&self, _agent_id: &str, action: Box<dyn FnOnce() + Send + '_>) {
+        action();
+    }
 }
 
 /// Live handle to one spawned external harness child process/session.
@@ -407,6 +423,13 @@ pub trait ExternalHarnessHandle: Send + Sync {
 
     fn kind(&self) -> Option<HarnessKind> {
         HarnessKind::parse(self.harness_name())
+    }
+
+    /// Flush any buffered replay-only thinking/prose segments for this agent
+    /// and execute `action` atomically under the transcript lock (used to
+    /// serialize accepted live steer commits behind preceding harness output).
+    fn flush_transcript_and_run(&self, action: Box<dyn FnOnce() + Send + '_>) {
+        action();
     }
 
     async fn prompt(

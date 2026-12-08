@@ -557,9 +557,17 @@ pub(crate) mod tests {
                 details: Default::default(),
             }),
         };
+        let thinking = HistoryEvent::HarnessThinking {
+            text: "SECRET_HARNESS_THINKING".into(),
+        };
+        let harness_text = HistoryEvent::HarnessText {
+            text: "SECRET_HARNESS_TEXT".into(),
+        };
         assert!(!rendered(&perm));
         assert!(!rendered(&tool));
         assert!(!rendered(&task_call));
+        assert!(!rendered(&thinking));
+        assert!(!rendered(&harness_text));
         for wire in WIRES {
             let model = model(wire, false);
             let actual = prepare(
@@ -569,6 +577,8 @@ pub(crate) mod tests {
                     perm.clone(),
                     tool.clone(),
                     task_call.clone(),
+                    thinking.clone(),
+                    harness_text.clone(),
                     reply("ok"),
                 ],
             );
@@ -583,6 +593,8 @@ pub(crate) mod tests {
             assert!(!body.contains("SECRET_META_TOOL"), "{wire}");
             assert!(!body.contains("SECRET_TASK_PROMPT"), "{wire}");
             assert!(!body.contains("SECRET_TASK_RESULT"), "{wire}");
+            assert!(!body.contains("SECRET_HARNESS_THINKING"), "{wire}");
+            assert!(!body.contains("SECRET_HARNESS_TEXT"), "{wire}");
         }
     }
 }

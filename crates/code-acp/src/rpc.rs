@@ -98,6 +98,17 @@ impl Drop for Registered<'_> {
     }
 }
 
+/// Removes an owned outbound request when its wait ends or is dropped.
+struct OwnedRegistered {
+    out: Arc<Out>,
+    id: u64,
+}
+impl Drop for OwnedRegistered {
+    fn drop(&mut self) {
+        self.out.pending.lock().unwrap().remove(&self.id);
+    }
+}
+
 /// An outbound JSON-RPC request that has already been registered and enqueued
 /// synchronously on [`Out`], ready to be awaited outside any transport lock.
 pub struct PendingRequest<'a> {
@@ -106,6 +117,19 @@ pub struct PendingRequest<'a> {
 }
 
 impl PendingRequest<'_> {
+    pub async fn wait(self) -> Reply {
+        self.rx.await.unwrap_or_else(|_| Err(RpcError::closed()))
+    }
+}
+
+/// Owned equivalent of [`PendingRequest`] so callers can enqueue a request
+/// synchronously under a lock and await its reply inside a spawned task.
+pub struct OwnedPendingRequest {
+    _registered: OwnedRegistered,
+    rx: oneshot::Receiver<Reply>,
+}
+
+impl OwnedPendingRequest {
     pub async fn wait(self) -> Reply {
         self.rx.await.unwrap_or_else(|_| Err(RpcError::closed()))
     }
@@ -286,13 +310,11 @@ impl Out {
         self.notify("session/update", params);
     }
 
-    /// Synchronously register and enqueue an outbound JSON-RPC request so callers
-    /// can serialize dispatch with state/drain locks before awaiting the reply.
-    pub fn start_request(
+    fn register_and_write(
         &self,
         method: &str,
         params: Value,
-    ) -> Result<PendingRequest<'_>, RpcError> {
+    ) -> Result<(u64, oneshot::Receiver<Reply>), RpcError> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
@@ -307,11 +329,41 @@ impl Out {
             }
             pending.insert(id, tx);
         }
-        // Answered, refused or given up on: it leaves the registry.
-        let registered = Registered { out: self, id };
-        self.write(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
+        if let Err(err) =
+            self.write(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+        {
+            self.pending.lock().unwrap().remove(&id);
+            return Err(err);
+        }
+        Ok((id, rx))
+    }
+
+    /// Synchronously register and enqueue an outbound JSON-RPC request so callers
+    /// can serialize dispatch with state/drain locks before awaiting the reply.
+    pub fn start_request(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<PendingRequest<'_>, RpcError> {
+        let (id, rx) = self.register_and_write(method, params)?;
         Ok(PendingRequest {
-            _registered: registered,
+            _registered: Registered { out: self, id },
+            rx,
+        })
+    }
+
+    /// Owned equivalent of [`Out::start_request`] for spawned tasks.
+    pub fn start_request_owned(
+        self: &Arc<Self>,
+        method: &str,
+        params: Value,
+    ) -> Result<OwnedPendingRequest, RpcError> {
+        let (id, rx) = self.register_and_write(method, params)?;
+        Ok(OwnedPendingRequest {
+            _registered: OwnedRegistered {
+                out: Arc::clone(self),
+                id,
+            },
             rx,
         })
     }

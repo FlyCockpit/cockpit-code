@@ -600,11 +600,14 @@ impl ConcurrentHarnessHandle {
         if let Some(backend) = &self.backend {
             backend.unregister_agent(&self.agent_id);
         }
-        let _ = self
+        if let Some(cb) = self
             ._callbacks_anchor
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take();
+            .take()
+        {
+            cb.on_turn_finished(&self.agent_id);
+        }
     }
 
     fn bind_relay_turn_cancel(&self, cancel: &CancellationToken) -> RelayTurnCancelGuard {
@@ -613,8 +616,14 @@ impl ConcurrentHarnessHandle {
             .backend
             .as_ref()
             .map(|backend| backend.begin_turn(&self.agent_id, turn_tok.clone()));
+        let callbacks = self
+            ._callbacks_anchor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         RelayTurnCancelGuard {
             backend: self.backend.clone(),
+            callbacks,
             agent_id: self.agent_id.clone(),
             turn_gen,
             turn_tok,
@@ -636,6 +645,7 @@ impl ConcurrentHarnessHandle {
 
 struct RelayTurnCancelGuard {
     backend: Option<Arc<SessionRelayBackend>>,
+    callbacks: Option<Arc<dyn ExternalHarnessCallbacks>>,
     agent_id: String,
     turn_gen: Option<u64>,
     turn_tok: CancellationToken,
@@ -646,6 +656,9 @@ impl Drop for RelayTurnCancelGuard {
         self.turn_tok.cancel();
         if let (Some(backend), Some(turn_gen)) = (&self.backend, self.turn_gen) {
             backend.end_turn(&self.agent_id, turn_gen);
+        }
+        if let Some(cb) = &self.callbacks {
+            cb.on_turn_finished(&self.agent_id);
         }
     }
 }
@@ -668,6 +681,19 @@ impl ExternalHarnessHandle for ConcurrentHarnessHandle {
 
     fn effort_name(&self) -> Option<&str> {
         self.effort_name.as_deref()
+    }
+
+    fn flush_transcript_and_run(&self, action: Box<dyn FnOnce() + Send + '_>) {
+        let cb = self
+            ._callbacks_anchor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = cb {
+            cb.on_flush_transcript_and_run(&self.agent_id, action);
+        } else {
+            action();
+        }
     }
 
     async fn prompt(
@@ -1365,6 +1391,9 @@ fn map_event(ev: HarnessEvent) -> ExternalHarnessEvent {
         HarnessEvent::Usage(u) => ExternalHarnessEvent::Usage {
             input_tokens: u.input_tokens,
             output_tokens: u.output_tokens,
+            cache_read_tokens: u.cache_read_tokens,
+            cache_write_tokens: u.cache_write_tokens,
+            reasoning_tokens: u.reasoning_tokens,
             context_used: u.context_used,
             context_window: u.context_window,
             cost_usd: u.cost_usd,
