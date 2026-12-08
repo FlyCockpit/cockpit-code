@@ -7,7 +7,9 @@ pub(crate) mod ignore_files;
 pub(crate) mod lsp;
 pub(crate) mod media;
 mod own_changes;
+pub(crate) use own_changes::Hidden;
 mod paging;
+pub(crate) use paging::{numbered, text};
 pub(crate) mod shell_compress;
 mod shell_hints;
 mod shells;
@@ -81,6 +83,10 @@ pub struct PreparedOperation {
     /// it never uses what the user allowed the agent for one time.
     #[serde(skip)]
     pub(crate) in_chat: bool,
+    /// The external harness whose own shell runs this action, which gets
+    /// that harness's environment rather than this session's.
+    #[serde(skip)]
+    pub(crate) harness: Option<String>,
 }
 impl PreparedOperation {
     pub(crate) fn expected_digest(&self) -> Option<String> {
@@ -147,6 +153,7 @@ impl PreparedOperation {
             replaced: None,
             name: None,
             in_chat: false,
+            harness: None,
         }
     }
     /// The read a write or edit of existing text needs first. Like the write,
@@ -269,6 +276,11 @@ pub trait PermissionGate: Send + Sync {
         operation: &PreparedOperation,
         cancel: &CancellationToken,
     ) -> Result<()>;
+    /// Fails if what the approval of `operation` rests on changed since: called
+    /// just before it runs.
+    fn confirm(&self, _operation: &PreparedOperation) -> Result<()> {
+        Ok(())
+    }
     /// Advisory review for a user-run action (warn only, never blocks).
     async fn review_user_action(
         &self,
@@ -385,6 +397,9 @@ pub struct ToolBox {
     shell_history: Arc<Mutex<HashMap<String, shell_hints::History>>>,
     names: Arc<Mutex<crate::tool_names::Names>>,
     secret_redactor: Option<SecretRedactor>,
+    /// Files this tool box never reads or searches: by (device, inode), and
+    /// any file at these paths.
+    hidden: Option<Arc<Hidden>>,
 }
 pub struct ToolOutput {
     pub details: ToolResultDetails,
@@ -417,6 +432,7 @@ impl ToolBox {
             shell_history: Arc::default(),
             names: Arc::default(),
             secret_redactor: None,
+            hidden: None,
         }
     }
     /// A tool box whose session-dependent tools (jobs, scopes, terminals) reach `control`.
@@ -473,6 +489,7 @@ impl ToolBox {
             shell_history: self.shell_history.clone(),
             names: Arc::new(Mutex::new(self.names.lock().unwrap().clone())),
             secret_redactor: None,
+            hidden: self.hidden.clone(),
         }
     }
     pub(crate) fn for_job(&self, job_id: Option<String>) -> Self {
@@ -916,6 +933,7 @@ impl ToolBox {
                 return Ok(output);
             }
             self.gate.authorize(&prepared, &cancel).await?;
+            self.gate.confirm(&prepared)?;
             if cancel.is_cancelled() {
                 bail!("cancelled");
             }
@@ -1404,24 +1422,12 @@ impl ToolBox {
                         path.display()
                     );
                 }
-                let bytes = read_bytes(&path)?;
-                if bytes.contains(&0) {
-                    bail!("binary file; use `shell` for binary inspection")
-                }
-                let body = std::str::from_utf8(&bytes).context("file is not UTF-8")?;
+                let (bytes, meta, real) = read_file(&path)?;
+                self.refuse_hidden(&path, real.as_deref(), &meta)?;
+                let body = text(&bytes)?;
                 self.saw(&path, hash(&bytes));
                 self.read_contents.lock().unwrap().remember(&path, &bytes);
-                let mut page = paging::Page::new(args, 2000);
-                for (index, line) in body.lines().enumerate() {
-                    if cancel.is_cancelled() {
-                        bail!("cancelled");
-                    }
-                    if !page.push(&format!("{}: ", index + 1), line)? {
-                        break;
-                    }
-                }
-                let output = page.finish("[empty range]");
-                Ok(output)
+                numbered(args, body, cancel)
             }
             "grep" | "glob" => self.search(call, cancel),
             _ => bail!(
@@ -1471,6 +1477,7 @@ impl ToolBox {
             .max_filesize(Some(32 * 1024 * 1024));
         let mut walk = ignore_files::walk(walk, &root, ignore_files::STALL, cancel)?;
         let mut errors = Vec::new();
+        let mut hidden = 0;
         for entry in walk.by_ref() {
             if cancel.is_cancelled() {
                 bail!("cancelled")
@@ -1497,8 +1504,12 @@ impl ToolBox {
                     .line_number(true)
                     .binary_detection(grep_searcher::BinaryDetection::quit(0))
                     .build();
-                let bytes = match read_bytes(path) {
-                    Ok(b) => b,
+                let bytes = match read_file(path) {
+                    Ok((_, meta, real)) if self.hides(path, real.as_deref(), &meta) => {
+                        hidden += 1;
+                        continue;
+                    }
+                    Ok((b, ..)) => b,
                     Err(e) => {
                         errors.push(format!("{}: {e}", path.display()));
                         continue;
@@ -1531,13 +1542,8 @@ impl ToolBox {
         }
         errors.extend(walk.skipped());
         let mut output = page.finish("[no matches in this range]");
-        if !errors.is_empty() {
-            output.push_str(&format!(
-                "\n[{} unreadable entries; first: {}]",
-                errors.len(),
-                errors[0].chars().take(300).collect::<String>()
-            ));
-        }
+        output.push_str(&Hidden::note(hidden));
+        output.push_str(&self.unreadable_note(&errors));
         Ok(output)
     }
     pub(crate) async fn background_shell(
@@ -1886,6 +1892,11 @@ fn hash(bytes: &[u8]) -> Vec<u8> {
     Sha256::digest(bytes).to_vec()
 }
 pub(crate) fn read_bytes(path: &Path) -> Result<Vec<u8>> {
+    read_file(path).map(|(bytes, ..)| bytes)
+}
+/// The bytes and metadata of the regular file `path` names, not through a
+/// link, up to 32 MiB.
+fn read_file(path: &Path) -> Result<(Vec<u8>, fs::Metadata, Option<PathBuf>)> {
     use std::os::unix::fs::OpenOptionsExt;
     const MAX: u64 = 32 * 1024 * 1024;
     if !fs::metadata(path)?.is_file() {
@@ -1896,15 +1907,17 @@ pub(crate) fn read_bytes(path: &Path) -> Result<Vec<u8>> {
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(path)
         .with_context(|| format!("read {}", path.display()))?;
-    if !file.metadata()?.is_file() {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
         bail!("only regular files can be read");
     }
+    let real = crate::paths::opened_path(&file);
     let mut bytes = Vec::new();
     file.take(MAX + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX {
         bail!("file exceeds 32 MiB; read a range with `shell`");
     }
-    Ok(bytes)
+    Ok((bytes, meta, real))
 }
 fn line_endings(body: &str, old: &[u8]) -> String {
     if old.windows(2).any(|w| w == b"\r\n") {

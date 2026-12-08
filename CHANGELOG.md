@@ -6,6 +6,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## Unreleased
 
+### Changed
+
+- The safety reviewer may read the exact files a reviewed shell command names to run or feed in (an `sh`, `bash` or `dash` script such as `bash "$TMPDIR/probe"`, `./x`, `source ./x`, curl and gh file operands and `<` input), even outside the session directory, resolved with the environment the command runs in and with symlinks followed: regular files (up to 128 KiB outside the session directory), never their directories, and never credential stores (a review no longer reads those inside the session directory either); only for a command that runs one such program beside programs that run and write nothing, with no other expansion or assignment that could change what the file is. Before, it could not read a script in the temporary directory and judged the command unsafe. If a file the review read changes or disappears before the command runs, the approval is withdrawn: `auto` reviews again, `unattended` refuses, and otherwise you are asked.
+- Safety reviews no longer read credential stores inside the session directory either (`.env*`, keys, `credentials/`, `.ssh/` and the like; a project's own directories named like browser profiles stay readable), and the AGENTS.md given to a review is skipped when it is a credential store by any name or has several hard links.
+- More paths count as credential stores, for static read-only commands too: `~/.gnupg`, `~/.kube`, `~/.azure`, `.netrc`, `.git-credentials`, `.pgpass`, `.npmrc` and `.pypirc` files anywhere, `~/.password-store`, keyrings, keychain files, browser profiles, `Library/Cookies`, `~/.docker/config.json`, `~/.config/{gh,gcloud,hub,op,doctl,github-copilot}`, `~/.codex/auth.json`, `.credentials.json`, opencode's `auth.json`, `credentials.toml`, `credentials.tfrc.json`, `~/.vault-token`, the `id_ecdsa` and `*_sk` SSH keys and `.p12`/`.pfx` files.
+
 ### Fixed
 
 - Non-strict Gemini Chat Completions requests now send tool type unions as `anyOf`, fixing turn rejection when `criteria` or `history` was offered. `criteria` still accepts a single status or a list of statuses.

@@ -303,6 +303,7 @@ async fn the_call_an_improvement_leads_to_uses_what_the_improvement_rested_on() 
         reason: "fine".into(),
         hint: String::new(),
         one_time: Some(vec![]),
+        pins: Default::default(),
     };
     let cancel = CancellationToken::new();
     let decided = gate
@@ -322,6 +323,7 @@ async fn the_call_an_improvement_leads_to_uses_what_the_improvement_rested_on() 
     let stale = (0, 0, 0);
     let verdict = SafetyVerdict {
         one_time: Some(ids.clone()),
+        pins: Default::default(),
         ..verdict
     };
     let decided = gate
@@ -497,6 +499,7 @@ async fn a_private_chat_beside_the_agent_never_uses_it() {
         reason: "fine".into(),
         hint: String::new(),
         one_time: Some(ids),
+        pins: Default::default(),
     };
     let cancel = CancellationToken::new();
     let decided = gate

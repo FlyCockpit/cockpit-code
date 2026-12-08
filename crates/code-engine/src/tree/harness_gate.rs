@@ -101,9 +101,11 @@ pub(super) fn build_op(
         arguments,
         complete: true,
     };
+    let harness = call.arguments["harness"].as_str().map(str::to_owned);
     let mut op = PreparedOperation::metadata(call, cwd.to_path_buf(), target);
     op.agent_id = agent_id.to_owned();
     op.breadcrumb = control.breadcrumb(agent_id);
+    op.harness = harness;
     if let Some(cmd) = command {
         op.command = Some(cmd);
     }
@@ -620,6 +622,11 @@ async fn authorize_action_inner(
             &fresh_pairs,
         ) {
             return ExternalGateDecision::Reject(reason);
+        }
+        // The files the command's approval read may have changed while its
+        // paths were authorized.
+        if let Err(err) = gate.confirm(&shell_op) {
+            return ExternalGateDecision::Reject(err.to_string());
         }
         return ExternalGateDecision::AllowOnce;
     }

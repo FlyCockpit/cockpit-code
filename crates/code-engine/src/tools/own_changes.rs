@@ -11,6 +11,85 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// Files a tool box never reads or searches.
+#[derive(Default)]
+pub(crate) struct Hidden {
+    /// (device, inode) of each.
+    pub files: std::collections::BTreeSet<(u64, u64)>,
+    /// Paths whatever file they hold now.
+    pub paths: std::collections::BTreeSet<PathBuf>,
+    /// Whether credential stores are hidden too, by their names below these
+    /// directories (or whole, outside them).
+    pub credentials: Option<Vec<PathBuf>>,
+}
+impl Hidden {
+    /// What a search says of the `skipped` hidden files it did not search.
+    pub(super) fn note(skipped: usize) -> String {
+        if skipped == 0 {
+            return String::new();
+        }
+        format!(
+            "\n[{skipped} files were not searched: credential stores, or files the reviewed action names (read those by the paths it names)]"
+        )
+    }
+}
+impl ToolBox {
+    /// Never reads or searches these files: whoever uses this tool box reads
+    /// them some other way.
+    pub(crate) fn hiding(mut self, hidden: Hidden) -> Self {
+        self.hidden = Some(Arc::new(hidden));
+        self
+    }
+    /// What a search says of the entries it could not read. Where files are
+    /// hidden, only how many: an error may quote a file it read on the way
+    /// (an ignore file that is a link to a credential store).
+    pub(super) fn unreadable_note(&self, errors: &[String]) -> String {
+        match errors.first() {
+            None => String::new(),
+            Some(_) if self.hidden.is_some() => format!("\n[{} unreadable entries]", errors.len()),
+            Some(first) => format!(
+                "\n[{} unreadable entries; first: {}]",
+                errors.len(),
+                first.chars().take(300).collect::<String>()
+            ),
+        }
+    }
+    pub(super) fn refuse_hidden(
+        &self,
+        path: &Path,
+        real: Option<&Path>,
+        meta: &std::fs::Metadata,
+    ) -> Result<()> {
+        if self.hides(path, real, meta) {
+            return Err(anyhow!(
+                "{} is hidden from this review: a credential store, or a file the reviewed action names (read that by the path it names)",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+    /// Whether the file opened at `path`, really at `real`, is hidden: by its
+    /// id, by either path, and, where credential stores are hidden, unless it
+    /// really is inside the roots and no credential store there.
+    pub(super) fn hides(&self, path: &Path, real: Option<&Path>, meta: &std::fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        self.hidden.as_ref().is_some_and(|hidden| {
+            let named = |p: &Path| hidden.paths.contains(p);
+            hidden.files.contains(&(meta.dev(), meta.ino()))
+                // Another name of a credential store would pass by its name.
+                || (hidden.credentials.is_some() && meta.nlink() > 1)
+                || named(path)
+                || real.is_some_and(named)
+                || hidden.credentials.as_ref().is_some_and(|roots| {
+                    crate::permissions::credential_below(roots, path)
+                        || real.is_none_or(|real| {
+                            !roots.iter().any(|root| real.starts_with(root))
+                                || crate::permissions::credential_below(roots, real)
+                        })
+                })
+        })
+    }
+}
 /// Most a result spends on its list of changes.
 const SHOWN: usize = 2048;
 
@@ -166,6 +245,10 @@ impl ToolBox {
     pub(super) fn saw(&self, path: &Path, revision: Vec<u8>) {
         self.reads.lock().unwrap().insert(path.into(), revision);
         self.announced.lock().unwrap().remove(path);
+    }
+    /// The sha256 of the bytes this tool box last read or wrote at `path`.
+    pub(crate) fn seen(&self, path: &Path) -> Option<Vec<u8>> {
+        self.reads.lock().unwrap().get(path).cloned()
     }
     fn known_revision(&self, path: &Path) -> Option<Vec<u8>> {
         let read = self.reads.lock().unwrap().get(path).cloned();

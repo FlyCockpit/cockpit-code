@@ -240,6 +240,8 @@ impl SessionGate {
                 crate::tree::harness_aux::extract_json_object(&reply)?
             } else {
                 let model = model.expect("native safety model checked above");
+                // A user-run action is the user's own; the reviewer reads in its scope only.
+                let unnamed = super::referenced::Referenced::default();
                 let check = crate::reviewer::check(
                     &self.libraries,
                     &self.control,
@@ -249,11 +251,12 @@ impl SessionGate {
                     context,
                     &request.agent_id,
                     true,
+                    &unnamed,
                     clock,
                     started,
                     &stop,
                 );
-                bounded(check, cancel, &stop, clock).await??
+                bounded(check, cancel, &stop, clock).await??.0
             };
             let verdict: SafetyVerdict = serde_json::from_value(value)
                 .ok()

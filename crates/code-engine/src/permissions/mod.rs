@@ -3,10 +3,11 @@ pub mod classify;
 mod clock;
 mod ledger;
 pub(crate) use ledger::WordsReader;
-mod credential_reads;
-pub(crate) use credential_reads::advance_job_cwd;
+mod credential_stores;
+pub(crate) use credential_stores::{advance_job_cwd, credential_below, credential_path};
 mod ledger_requests;
 mod proven_reads;
+pub(crate) mod referenced;
 #[cfg(test)]
 mod review_tests;
 mod searched;
@@ -88,6 +89,9 @@ impl PermissionGate for CustomGate {
     fn commit(&self, action: Box<dyn FnOnce() -> Result<()> + Send + '_>) -> Result<()> {
         self.custom.commit(action)
     }
+    fn confirm(&self, operation: &PreparedOperation) -> Result<()> {
+        self.custom.confirm(operation)
+    }
     fn commit_checked(
         &self,
         write_scope: Option<(&str, &Path)>,
@@ -118,6 +122,10 @@ pub(crate) struct SessionGate {
     /// Directories outside the session root where a read was judged safe.
     /// They end when the approval ledger changes.
     safe_reads: Mutex<(Stamp, BTreeSet<proven_reads::Directory>)>,
+    /// Calls reviewed again because a file their approval read changed.
+    unpinned: Mutex<BTreeSet<CallKey>>,
+    /// What the approvals of allowed calls rest on, until they run.
+    pinned: Mutex<BTreeMap<CallKey, referenced::Pins>>,
 }
 impl SessionGate {
     fn credential_approval(&self, op: &PreparedOperation) -> bool {
@@ -128,7 +136,7 @@ impl SessionGate {
                     .and_then(|id| self.control.job_execution_context(id))
             })
             .flatten();
-        credential_reads::requires_approval_in_job(op, &self.control.data_dir, context)
+        credential_stores::requires_approval_in_job(op, &self.control.data_dir, context)
     }
     /// Some means a proven artifact read. An artifact write always fails before mode/grants.
     pub(crate) fn output_policy(&self, op: &PreparedOperation) -> Result<Option<()>> {
@@ -189,6 +197,8 @@ impl SessionGate {
             prechecks: Mutex::default(),
             final_checks: Mutex::default(),
             safe_reads: Mutex::default(),
+            unpinned: Mutex::default(),
+            pinned: Mutex::default(),
         }
     }
 }
@@ -722,30 +732,6 @@ fn path_candidates(word: &str) -> impl Iterator<Item = &str> {
         .map(move |(index, _)| &cluster[index..]);
     std::iter::once(word).chain(value).chain(attached)
 }
-pub(crate) fn credential_path(path: &Path) -> bool {
-    let parts = path
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
-        .collect::<Vec<_>>();
-    parts.iter().any(|p| {
-        [
-            ".ssh",
-            ".aws",
-            "keychains",
-            "credentials",
-            ".mozilla",
-            "firefox",
-            "chromium",
-            "chrome",
-        ]
-        .contains(&p.as_str())
-            || p.starts_with(".credential-")
-            || p.starts_with(".env")
-            || p == "id_ed25519"
-            || p == "id_rsa"
-            || p.ends_with(".pem")
-    }) || parts.windows(2).any(|p| p[0] == ".config" && p[1] == "gh")
-}
 pub const TOOL_CALL_PROMPT: &str = include_str!("../builtin/safety-tool-call.md");
 pub const WRITE_EDIT_PROMPT: &str = include_str!("../builtin/safety-write-edit.md");
 
@@ -803,6 +789,9 @@ struct SafetyVerdict {
     /// The one-time permissions the verdict rests on.
     #[serde(default, rename = "oneTime")]
     one_time: Option<Vec<String>>,
+    /// The named files the verdict rests on.
+    #[serde(skip)]
+    pins: referenced::Pins,
 }
 /// The safety model `id`, set up for short answers.
 fn safety_model(store: &ConfigStore, id: Option<&str>) -> Result<Model> {
@@ -1356,9 +1345,13 @@ impl SessionGate {
                 &stop,
             );
             let reply = bounded(check, cancel, &stop, clock).await??;
-            crate::tree::harness_aux::extract_json_object(&reply)?
+            (
+                crate::tree::harness_aux::extract_json_object(&reply)?,
+                referenced::Pins::default(),
+            )
         } else {
             let model = model.expect("native safety model checked above");
+            let referenced = self.referenced(op);
             let check = crate::reviewer::check(
                 &self.libraries,
                 &self.control,
@@ -1368,12 +1361,14 @@ impl SessionGate {
                 context,
                 &op.agent_id,
                 safety_only,
+                &referenced,
                 clock,
                 started,
                 &stop,
             );
             bounded(check, cancel, &stop, clock).await??
         };
+        let (verdict, pins) = verdict;
         let verdict: SafetyVerdict = serde_json::from_value(verdict)
             .ok()
             .filter(|v: &SafetyVerdict| {
@@ -1383,6 +1378,7 @@ impl SessionGate {
                     // Only a verdict that allows must say what it rests on.
                     && (!once || v.one_time.is_some() || matches!(v.verdict, Verdict::Unsafe))
             })
+            .map(|verdict| SafetyVerdict { pins, ..verdict })
             .ok_or_else(|| anyhow::anyhow!("reviewer returned invalid verdict"))?;
         let approval_id = uuid::Uuid::new_v4().to_string();
         self.control.commit(
@@ -1835,8 +1831,15 @@ impl SessionGate {
             Ok(verdict) if matches!(verdict.verdict, Verdict::Safe | Verdict::Improve) => {
                 if self.stamp() != stamp {
                     Ok(Decided::Again)
+                } else if let Some(reason) = verdict.pins.broken(|| self.referenced(op)) {
+                    self.unpinned(op, reason, mode, cancel).await
                 } else {
-                    self.use_once(op, &verdict, stamp, mode, cancel).await
+                    let decided = self.use_once(op, &verdict, stamp, mode, cancel).await;
+                    if matches!(decided, Ok(Decided::Allowed)) && !verdict.pins.is_empty() {
+                        let mut pinned = self.pinned.lock().unwrap();
+                        pinned.insert(key.clone(), verdict.pins.clone());
+                    }
+                    decided
                 }
             }
             Ok(verdict) if mode == PermissionMode::Unattended => {
@@ -1857,6 +1860,7 @@ impl SessionGate {
         // A call decided again is still the checked substitute.
         if !matches!(decided, Ok(Decided::Again)) {
             self.final_checks.lock().unwrap().remove(&key);
+            self.unpinned.lock().unwrap().remove(&key);
         }
         decided
     }
@@ -1890,6 +1894,9 @@ impl PermissionGate for SessionGate {
     }
     async fn authorize(&self, op: &PreparedOperation, cancel: &CancellationToken) -> Result<()> {
         self.authorize_operation(op, cancel).await
+    }
+    fn confirm(&self, op: &PreparedOperation) -> Result<()> {
+        self.confirm_pins(op)
     }
     async fn review_user_action(
         &self,

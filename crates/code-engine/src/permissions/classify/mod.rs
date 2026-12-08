@@ -34,6 +34,10 @@ use brush_parser::ast::{
 };
 use brush_parser::{Parser, ParserOptions};
 
+mod words;
+pub(crate) use words::{Env, expand_word};
+use words::{literal_prefix, normalize_literal_word};
+
 /// Commands whose first argument is itself an arbitrary program or
 /// command string the parser cannot inspect. Flagged so the store
 /// refuses to persist grants for them: they re-prompt every run.
@@ -138,6 +142,9 @@ pub struct SimpleCommandInfo {
     /// program does. A word whose value is not static (expansion, glob,
     /// tilde) keeps its source text and sets `dynamic_args`.
     pub args: Vec<String>,
+    /// The same suffix words verbatim, as the source spells them: what
+    /// [`expand_word`] reads with the environment the command runs with.
+    pub raw_args: Vec<String>,
     /// Whether any suffix word's value depends on expansion, so `args` is
     /// not the exact argv. Such commands are never static read-only and get
     /// no grant key.
@@ -529,6 +536,11 @@ struct Analysis {
     classification: Classification,
     redirect_targets: Vec<String>,
     path_words: Vec<String>,
+    input_redirects: Vec<String>,
+    output_redirects: Vec<String>,
+    pipelines: Vec<usize>,
+    input_pipelines: Vec<usize>,
+    state_change: bool,
 }
 
 fn analyze(command: &str, sh_mode: bool) -> Analysis {
@@ -536,6 +548,11 @@ fn analyze(command: &str, sh_mode: bool) -> Analysis {
         classification,
         redirect_targets: vec![],
         path_words: vec![],
+        input_redirects: vec![],
+        output_redirects: vec![],
+        pipelines: vec![],
+        input_pipelines: vec![],
+        state_change: false,
     };
     if command.trim().is_empty() {
         return done(Classification::Empty);
@@ -563,6 +580,11 @@ fn analyze(command: &str, sh_mode: bool) -> Analysis {
         classification,
         redirect_targets: acc.redirect_targets.clone(),
         path_words: acc.path_words.clone(),
+        input_redirects: acc.input_redirects.clone(),
+        output_redirects: acc.output_redirects.clone(),
+        pipelines: acc.pipelines.clone(),
+        input_pipelines: acc.input_pipelines.clone(),
+        state_change: acc.state_change,
     };
 
     if acc.simple_commands.is_empty() {
@@ -604,6 +626,21 @@ struct Decomposer {
     effects_only: bool,
     /// Normalized file targets of every redirect seen.
     redirect_targets: Vec<String>,
+    /// Verbatim targets of every `<` redirect seen.
+    input_redirects: Vec<String>,
+    /// The pipeline being walked, numbered from 1 in the order the walk
+    /// reaches them, that of each simple command and that of each `<`
+    /// redirect.
+    pipeline: usize,
+    pipelines_seen: usize,
+    pipelines: Vec<usize>,
+    input_pipelines: Vec<usize>,
+    /// Verbatim targets of every redirect seen that may write a file.
+    output_redirects: Vec<String>,
+    /// Whether syntax can change a variable, function or the directory a
+    /// later word is expanded or resolved with: a commandless assignment, a
+    /// function definition, a `for` loop or arithmetic.
+    state_change: bool,
     /// See [`path_words`].
     path_words: Vec<String>,
     /// Whether the simple command being walked has no program word. Its
@@ -648,9 +685,12 @@ impl Decomposer {
         if pipeline.seq.len() > 1 {
             self.compound = true;
         }
+        self.pipelines_seen += 1;
+        let outer = std::mem::replace(&mut self.pipeline, self.pipelines_seen);
         for command in &pipeline.seq {
             self.walk_command(command);
         }
+        self.pipeline = outer;
     }
 
     fn walk_command(&mut self, command: &Command) {
@@ -670,9 +710,15 @@ impl Decomposer {
             // only executes when later called (and that call would be its
             // own simple command). Flag as compound so the chain can't be
             // remembered, but extract nothing to grant.
-            Command::Function(_) => self.compound = true,
+            Command::Function(_) => {
+                self.compound = true;
+                self.state_change = true;
+            }
             // `[[ ... ]]` runs no external program — a shell builtin test.
-            Command::ExtendedTest(_, _) => self.compound = true,
+            Command::ExtendedTest(_, _) => {
+                self.compound = true;
+                self.state_change = true;
+            }
         }
     }
 
@@ -681,6 +727,7 @@ impl Decomposer {
             CompoundCommand::Subshell(s) => self.walk_compound_list(&s.list),
             CompoundCommand::BraceGroup(b) => self.walk_compound_list(&b.list),
             CompoundCommand::ForClause(f) => {
+                self.state_change = true;
                 for value in f.values.iter().flatten() {
                     self.note_substitutions(&value.value, false);
                 }
@@ -688,7 +735,10 @@ impl Decomposer {
                     self.walk_compound_list(body);
                 }
             }
+            // A loop may run its commands again, after any check made
+            // before it started.
             CompoundCommand::WhileClause(w) | CompoundCommand::UntilClause(w) => {
+                self.state_change = true;
                 self.walk_compound_list(&w.0);
                 self.walk_compound_list(&w.1.list);
             }
@@ -711,7 +761,7 @@ impl Decomposer {
             // be auto-granted regardless.
             CompoundCommand::Arithmetic(_)
             | CompoundCommand::ArithmeticForClause(_)
-            | CompoundCommand::Coprocess(_) => {}
+            | CompoundCommand::Coprocess(_) => self.state_change = true,
         }
     }
 
@@ -736,6 +786,16 @@ impl Decomposer {
         // Prefix items are assignments / redirects only. Every one
         // changes execution context or I/O, with or without substitution.
         self.commandless = sc.word_or_name.is_none();
+        let assigns = sc.prefix.as_ref().is_some_and(|prefix| {
+            prefix
+                .0
+                .iter()
+                .any(|item| matches!(item, CommandPrefixOrSuffixItem::AssignmentWord(..)))
+        });
+        // Assignments persist without a command, and before a special
+        // builtin; before any other command they change what it runs
+        // (`PATH`, `LD_PRELOAD`, `BASH_ENV`).
+        self.state_change |= assigns;
         if let Some(prefix) = &sc.prefix
             && !prefix.0.is_empty()
         {
@@ -840,11 +900,13 @@ impl Decomposer {
             start: loc.start.index,
             end: loc.end.index,
         });
+        self.pipelines.push(self.pipeline);
         self.simple_commands.push(SimpleCommandInfo {
             program,
             normalized_program,
             subcommand,
             args,
+            raw_args,
             dynamic_args,
             wrapper,
             execution_bearing_option,
@@ -872,7 +934,13 @@ impl Decomposer {
     /// remains compound and therefore still fails closed by prompting.
     fn note_substitution(&mut self, source: &str) {
         self.compound = true;
+        // It runs before what it is part of, where nothing tracks its effects.
+        self.state_change = true;
         let inner = analyze(source, self.sh_mode);
+        self.output_redirects.extend(inner.output_redirects);
+        self.input_pipelines
+            .extend(inner.input_redirects.iter().map(|_| self.pipeline));
+        self.input_redirects.extend(inner.input_redirects);
         self.redirect_targets.extend(inner.redirect_targets);
         self.path_words.extend(inner.path_words);
         if let Classification::Parsed {
@@ -906,6 +974,7 @@ impl Decomposer {
                 CommandPrefixOrSuffixItem::IoRedirect(redirect) => self.note_redirect(redirect),
                 CommandPrefixOrSuffixItem::ProcessSubstitution(_, _) => {
                     self.compound = true;
+                    self.state_change = true;
                 }
             }
         }
@@ -919,6 +988,25 @@ impl Decomposer {
 
     fn note_redirect(&mut self, redirect: &IoRedirect) {
         self.note_effect();
+        match redirect {
+            IoRedirect::File(
+                _,
+                ast::IoFileRedirectKind::Read,
+                IoFileRedirectTarget::Filename(word),
+            ) => {
+                self.input_redirects.push(word.value.clone());
+                self.input_pipelines.push(self.pipeline);
+            }
+            IoRedirect::File(_, _, IoFileRedirectTarget::Filename(word))
+            | IoRedirect::OutputAndError(word, _) => self.output_redirects.push(word.value.clone()),
+            // `>&file` writes a file unless the word is a descriptor or `-`.
+            IoRedirect::File(_, _, IoFileRedirectTarget::Duplicate(word))
+                if !(word.value == "-" || word.value.chars().all(|c| c.is_ascii_digit())) =>
+            {
+                self.output_redirects.push(word.value.clone())
+            }
+            _ => {}
+        }
         let target = match redirect {
             IoRedirect::File(_, _, IoFileRedirectTarget::Filename(word))
             | IoRedirect::File(_, _, IoFileRedirectTarget::Duplicate(word))
@@ -1377,88 +1465,47 @@ fn program_basename(program: &str) -> &str {
     program.rsplit(['/', '\\']).next().unwrap_or(program)
 }
 
-/// Reduce literal shell quoting/escaping without performing expansion.
-/// Unknown expansion must never hide flags behind an ordinary grant.
-fn normalize_literal_word(word: &str) -> Option<String> {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum State {
-        Normal,
-        Single,
-        Double,
-    }
-
-    let mut state = State::Normal;
-    let mut out = String::new();
-    let mut chars = word.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match state {
-            State::Normal => match ch {
-                '\'' => state = State::Single,
-                '"' => state = State::Double,
-                '\\' => match chars.next() {
-                    Some('\n') => {}
-                    Some(next) => out.push(next),
-                    None => return None,
-                },
-                '$' | '`' | '*' | '?' | '[' | ']' | '{' | '}' | '~' => {
-                    return None;
-                }
-                _ => out.push(ch),
-            },
-            State::Single => match ch {
-                '\'' => state = State::Normal,
-                _ => out.push(ch),
-            },
-            State::Double => match ch {
-                '"' => state = State::Normal,
-                '$' | '`' => {
-                    return None;
-                }
-                '\\' => match chars.next() {
-                    Some('\n') => {}
-                    Some(next @ ('$' | '`' | '"' | '\\')) => out.push(next),
-                    Some(next) => {
-                        out.push('\\');
-                        out.push(next);
-                    }
-                    None => return None,
-                },
-                _ => out.push(ch),
-            },
-        }
-    }
-
-    (state == State::Normal).then_some(out)
+/// What a command runs or feeds in, for the files it names: its simple
+/// commands and the verbatim targets of its `<` redirects. None when it is
+/// not parsed, or syntax can change what a later word expands or resolves to.
+pub(crate) struct Inputs {
+    pub commands: Vec<SimpleCommandInfo>,
+    pub redirects: Vec<String>,
+    /// Verbatim targets of the redirects that may write a file.
+    pub outputs: Vec<String>,
+    /// The pipeline of each command and of each `<` redirect, numbered in
+    /// source order: what is in an earlier pipeline may run before.
+    pub pipelines: Vec<usize>,
+    pub redirect_pipelines: Vec<usize>,
 }
 
-/// The quote-reduced text of `word` before its first expansion or glob:
-/// `/a/out''puts/x.t?` gives `/a/outputs/x.t`. The path that word names
-/// starts with this text whatever the expansion yields.
-fn literal_prefix(word: &str) -> String {
-    let mut out = String::new();
-    let mut single = false;
-    let mut double = false;
-    let mut chars = word.chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\'' if !double => single = !single,
-            _ if single => out.push(ch),
-            '"' => double = !double,
-            '$' | '`' => break,
-            '*' | '?' | '[' | ']' | '{' | '}' | '~' if !double => break,
-            '\\' => match chars.next() {
-                Some('\n') => {}
-                Some(next) if !double || matches!(next, '$' | '`' | '"' | '\\') => out.push(next),
-                Some(next) => {
-                    out.push('\\');
-                    out.push(next);
-                }
-                None => break,
-            },
-            _ => out.push(ch),
-        }
+/// [`Inputs`] of `command`, read like [`classify_in`] does.
+pub(crate) fn inputs_in(shell: &str, command: &str) -> Option<Inputs> {
+    let posix = analyze(command, true);
+    let agrees = |other: Analysis| {
+        other.classification == posix.classification
+            && other.input_redirects == posix.input_redirects
+            && other.output_redirects == posix.output_redirects
+            && other.state_change == posix.state_change
+    };
+    match shell {
+        "sh" | "dash" => {}
+        "bash" if agrees(analyze(command, false)) => {}
+        _ => return None,
     }
-    out
+    let Classification::Parsed {
+        simple_commands, ..
+    } = posix.classification
+    else {
+        return None;
+    };
+    (!posix.state_change).then_some(Inputs {
+        commands: simple_commands,
+        redirects: posix.input_redirects,
+        outputs: posix.output_redirects,
+        pipelines: posix.pipelines,
+        redirect_pipelines: posix.input_pipelines,
+    })
 }
 
 fn classify_risk(

@@ -1,4 +1,5 @@
 //! A closed read-only host used by reviewers and hidden variations.
+use crate::permissions::referenced::{self, FileId};
 use crate::{
     schema::{EngineError, ToolCall},
     script::{HostFunction, MontyRuntime, ScriptLimits, ScriptProgress, ScriptRuntime},
@@ -9,8 +10,9 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 use tokio_util::sync::CancellationToken;
@@ -20,7 +22,7 @@ pub(crate) const ALLOWED: &str =
 /// What a script of these agents can call; the agents' own description names
 /// tools they do not have.
 const SCRIPT: &str = "Batch/filter reads in bounded Monty Python; each VM starts fresh. Functions, with keyword arguments: read(path=...), grep(pattern=...,path=...), glob(pattern=...,path=...). At most 32 calls. No imports, top-level return, other tools or background; set only `code`. Print bounded answers.";
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct Receipt {
     pub path: PathBuf,
     pub hash: String,
@@ -32,14 +34,25 @@ impl Receipt {
         digest(&self.path).as_deref() == Some(&self.hash)
     }
 }
-fn digest(path: &std::path::Path) -> Option<String> {
-    let metadata = std::fs::metadata(path).ok()?;
+pub(crate) fn digest(path: &std::path::Path) -> Option<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // Never through a link, and never blocking on a FIFO put in its place.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > 32 * 1024 * 1024 {
         return None;
     }
-    std::fs::read(path)
-        .ok()
-        .map(|bytes| crate::hex::hex(&Sha256::digest(bytes)))
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(file, 32 * 1024 * 1024 + 1),
+        &mut bytes,
+    )
+    .ok()?;
+    (bytes.len() <= 32 * 1024 * 1024).then(|| crate::hex::hex(&Sha256::digest(bytes)))
 }
 struct Scope(Vec<PathBuf>);
 #[async_trait]
@@ -53,7 +66,9 @@ impl PermissionGate for Scope {
             .as_ref()
             .is_none_or(|path| !self.0.iter().any(|root| path.starts_with(root)))
         {
-            bail!("Read-only scope is limited to the session cwd and git root. {ALLOWED}");
+            bail!(
+                "Read-only scope is limited to the session cwd and git root, and to reading the files the reviewed action names. {ALLOWED}"
+            );
         }
         Ok(())
     }
@@ -78,18 +93,30 @@ pub(crate) struct ReadOnly {
     tools: ToolBox,
     resolver: crate::paths::Resolver,
     roots: Vec<PathBuf>,
+    /// The files the reviewed action names, symlinks resolved: `read` opens
+    /// them, outside `roots` too, only by these paths and only while they are
+    /// still these files, and nothing else reads or searches them.
+    files: Arc<BTreeMap<PathBuf, FileId>>,
+    /// Named files with other names, which nothing reads.
+    unreadable: Arc<BTreeMap<PathBuf, FileId>>,
+    /// Every name a named file had, and the file it named.
+    names: Arc<BTreeMap<PathBuf, PathBuf>>,
+    /// Whether credential stores stay unread, as for a safety review.
+    credentials: bool,
     receipts: Arc<Mutex<Vec<Receipt>>>,
 }
 impl ReadOnly {
-    /// Appends the unchanged files this reader has read, except those `skip`
-    /// selects, to `references` unless an identical receipt is already there.
+    /// Appends the unchanged files in scope this reader has read, except
+    /// those `skip` selects, to `references` unless an identical receipt is
+    /// already there. A named file outside the scope belongs to the one
+    /// review that read it.
     pub(crate) fn extend_references(
         &self,
         references: &mut Vec<Receipt>,
         skip: impl Fn(&Receipt) -> bool,
     ) {
         for receipt in self.receipts.lock().unwrap().iter() {
-            if skip(receipt) {
+            if skip(receipt) || !self.in_scope(&receipt.path) {
                 continue;
             }
             if !references
@@ -100,12 +127,54 @@ impl ReadOnly {
             }
         }
     }
+    /// What this reader has shown of files, at the revisions it showed.
+    pub(crate) fn seen(&self) -> Vec<Receipt> {
+        self.receipts.lock().unwrap().clone()
+    }
+    fn in_scope(&self, path: &Path) -> bool {
+        self.roots.iter().any(|root| path.starts_with(root))
+    }
+    fn scoped(&mut self) {
+        let scope = Arc::new(Scope(self.roots.clone()));
+        let hidden = crate::tools::Hidden {
+            files: self
+                .files
+                .values()
+                .chain(self.unreadable.values())
+                .copied()
+                .collect(),
+            paths: self
+                .names
+                .keys()
+                .chain(self.files.keys())
+                .chain(self.unreadable.keys())
+                .cloned()
+                .collect(),
+            credentials: self.credentials.then(|| {
+                // Opened files report where they really are.
+                let real = self
+                    .roots
+                    .iter()
+                    .filter_map(|r| std::fs::canonicalize(r).ok());
+                self.roots.iter().cloned().chain(real).collect()
+            }),
+        };
+        self.tools = ToolBox::new(self.resolver.cwd.clone(), scope).hiding(hidden);
+    }
     pub(crate) fn with_outputs(mut self, dir: PathBuf) -> Self {
         self.roots.push(dir);
-        self.tools = ToolBox::new(
-            self.resolver.cwd.clone(),
-            Arc::new(Scope(self.roots.clone())),
-        );
+        self.scoped();
+        self
+    }
+    /// The files the reviewed action names: `read` opens one, by any name it
+    /// had, while it is still that file, outside the scope up to
+    /// [`referenced::MAX_BYTES`].
+    pub(crate) fn with_files(mut self, referenced: &referenced::Referenced) -> Self {
+        self.files = Arc::new(referenced.files.clone());
+        self.unreadable = Arc::new(referenced.unreadable.clone());
+        self.names = Arc::new(referenced.names.clone());
+        self.credentials = true;
+        self.scoped();
         self
     }
     pub(crate) fn with_allowed(mut self, allowed: std::collections::BTreeSet<String>) -> Self {
@@ -135,6 +204,10 @@ impl ReadOnly {
             tools: ToolBox::new(cwd.clone(), Arc::new(Scope(roots.clone()))),
             resolver: crate::paths::Resolver::new(cwd),
             roots,
+            files: Arc::default(),
+            unreadable: Arc::default(),
+            names: Arc::default(),
+            credentials: false,
             receipts: Arc::default(),
         }
     }
@@ -149,6 +222,10 @@ impl ReadOnly {
             tools: ToolBox::new(cwd.clone(), Arc::new(Scope(roots.clone()))),
             resolver: crate::paths::Resolver::new(cwd),
             roots,
+            files: Arc::default(),
+            unreadable: Arc::default(),
+            names: Arc::default(),
+            credentials: false,
             receipts: Arc::default(),
         }
     }
@@ -224,15 +301,34 @@ impl ReadOnly {
         {
             return Err(EngineError::bad(ALLOWED));
         }
-        let path = if call.name == "read" {
-            call.arguments["path"]
-                .as_str()
-                .and_then(|s| self.resolver.resolve(s).ok())
-                .filter(|path| self.roots.iter().any(|root| path.starts_with(root)))
-        } else {
-            None
-        };
-        let before = path.as_ref().and_then(|path| digest(path));
+        let raw = call.arguments["path"].as_str().unwrap_or(".");
+        if self.credentials && call.name != "glob" && self.credential(raw) {
+            return Err(EngineError::bad(
+                "this path is a credential store: the safety review never reads it",
+            ));
+        }
+        if call.name != "read" && self.searches_named(raw) {
+            return Err(EngineError::bad(
+                "this search would go through a link to a file the reviewed action names: read that file by the path it names",
+            ));
+        }
+        let raw = (call.name == "read")
+            .then(|| call.arguments["path"].as_str())
+            .flatten();
+        let resolved = raw.and_then(|s| self.resolver.resolve(s).ok());
+        if let Some((real, id)) = raw.and_then(|raw| self.named(raw)) {
+            let Some(id) = id else {
+                return Err(EngineError::bad(
+                    "this file the reviewed action names has other names (hard links): the review cannot read it",
+                ));
+            };
+            let limit = if self.in_scope(&real) {
+                32 * 1024 * 1024
+            } else {
+                referenced::MAX_BYTES
+            };
+            return self.read_named(&call, real, id, limit, cancel).await;
+        }
         let (tx, _) = tokio::sync::mpsc::unbounded_channel();
         let result = self
             .tools
@@ -246,23 +342,108 @@ impl ReadOnly {
         if result.is_error {
             return Err(EngineError::bad(result.output));
         }
-        if let (Some(path), Some(hash)) = (path, before)
-            && digest(&path).as_deref() == Some(&hash)
+        // At the bytes the read showed.
+        if let Some(path) = resolved.filter(|path| self.in_scope(path))
+            && let Some(seen) = self.tools.seen(&path)
         {
-            let mut receipts = self.receipts.lock().unwrap();
-            if !receipts
-                .iter()
-                .any(|r| r.path == path && r.hash == hash && r.args == call.arguments)
-            {
-                receipts.push(Receipt {
-                    path,
-                    hash,
-                    args: call.arguments.clone(),
-                    output: result.output.clone(),
-                });
-            }
+            self.receipt(Receipt {
+                path,
+                hash: crate::hex::hex(&seen),
+                args: call.arguments.clone(),
+                output: result.output.clone(),
+            });
         }
         Ok(result.output)
+    }
+    /// The named file `raw` names, by any name on its way: a name the file
+    /// had still names it, whatever it holds now.
+    fn named(&self, raw: &str) -> Option<(PathBuf, Option<FileId>)> {
+        let requested = self.resolver.named(raw).ok()?;
+        let resolved = self.resolver.resolve(raw).ok();
+        let real = std::fs::canonicalize(&requested).ok();
+        let key = referenced::links(&requested)
+            .into_iter()
+            .chain(resolved)
+            .chain(real)
+            .find_map(|name| {
+                self.names
+                    .get(&name)
+                    .cloned()
+                    .or_else(|| self.files.contains_key(&name).then_some(name))
+            })?;
+        let id = self.files.get(&key).copied();
+        Some((key, id))
+    }
+    /// Whether `raw` names a credential store by any name on its way.
+    fn credential(&self, raw: &str) -> bool {
+        let Ok(requested) = self.resolver.named(raw) else {
+            return false;
+        };
+        let resolved = self.resolver.resolve(raw).ok();
+        let real = std::fs::canonicalize(&requested).ok();
+        referenced::links(&requested)
+            .into_iter()
+            .chain(resolved)
+            .chain(real)
+            .any(|name| crate::permissions::credential_below(&self.roots, &name))
+    }
+    /// Whether a search of `raw` could show a named file under another path:
+    /// `raw` is one of its names, or leads through a link to where they are.
+    fn searches_named(&self, raw: &str) -> bool {
+        if self.files.is_empty() {
+            return false;
+        }
+        if self.named(raw).is_some() {
+            return true;
+        }
+        let Ok(requested) = self.resolver.named(raw) else {
+            return true;
+        };
+        let Ok(real) = std::fs::canonicalize(&requested) else {
+            return false;
+        };
+        let names = self.names.keys().chain(self.files.keys());
+        let hops = referenced::links(&requested);
+        hops.len() > 1
+            && names
+                .into_iter()
+                .any(|name| hops.iter().chain([&real]).any(|hop| name.starts_with(hop)))
+    }
+    fn receipt(&self, receipt: Receipt) {
+        let mut receipts = self.receipts.lock().unwrap();
+        if !receipts
+            .iter()
+            .any(|r| r.path == receipt.path && r.hash == receipt.hash && r.args == receipt.args)
+        {
+            receipts.push(receipt);
+        }
+    }
+    /// Reads a file the action names, by the file descriptor of the very file
+    /// it named, never through a link, at most `limit` bytes.
+    async fn read_named(
+        &self,
+        call: &ToolCall,
+        path: PathBuf,
+        id: FileId,
+        limit: u64,
+        cancel: &CancellationToken,
+    ) -> Result<String, EngineError> {
+        let (args, token, file) = (call.arguments.clone(), cancel.clone(), path.clone());
+        let (bytes, output) = tokio::task::spawn_blocking(move || {
+            let bytes = named_bytes(&file, id, limit)?;
+            let output = crate::tools::numbered(&args, crate::tools::text(&bytes)?, &token)?;
+            anyhow::Ok((bytes, output))
+        })
+        .await
+        .map_err(|e| EngineError::bad(e.to_string()))?
+        .map_err(|e| EngineError::bad(format!("{e:#}")))?;
+        self.receipt(Receipt {
+            path,
+            hash: crate::hex::hex(&Sha256::digest(&bytes)),
+            args: call.arguments.clone(),
+            output: output.clone(),
+        });
+        Ok(output)
     }
     async fn script(
         &self,
@@ -421,6 +602,37 @@ impl ReadOnly {
             "script call limit reached. {ALLOWED}"
         )))
     }
+}
+/// The bytes of the regular file `id` at `path`, up to `limit`.
+fn named_bytes(path: &Path, id: FileId, limit: u64) -> Result<Vec<u8>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let too_large = |len: u64| {
+        anyhow::anyhow!(
+            "{} holds {len} bytes; a file the action names may be read only up to {} KiB here",
+            path.display(),
+            limit / 1024
+        )
+    };
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || (meta.dev(), meta.ino()) != id
+        || crate::paths::opened_path(&file).is_none_or(|real| real != path)
+    {
+        bail!("{} is no longer the file the action names", path.display());
+    }
+    if meta.len() > limit {
+        return Err(too_large(meta.len()));
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, limit + 1), &mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(too_large(bytes.len() as u64));
+    }
+    Ok(bytes)
 }
 struct Capture(Vec<u8>);
 impl Write for Capture {

@@ -1455,6 +1455,6 @@ fn agent_scope_context_exposes_read_only_and_sibling_exclusive_paths() {
     assert_ne!(j.approval_stamp(), stamp_before);
 }
 
-// The wsmp login credentials directory (credential_reads).
-#[path = "credential_tests.rs"]
+// The wsmp login credentials directory (credential_stores).
+#[path = "credential_stores/tests.rs"]
 mod credential;

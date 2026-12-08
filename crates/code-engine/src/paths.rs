@@ -113,6 +113,33 @@ impl Resolver {
     }
 }
 
+/// Where the open `file` really is, symlinks resolved: what was opened,
+/// whatever its name now leads to. None where the system cannot say.
+pub(crate) fn opened_path(file: &std::fs::File) -> Option<PathBuf> {
+    use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_link(format!("/proc/self/fd/{fd}")).ok()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut buf = [0u8; libc::MAXPATHLEN as usize];
+        // SAFETY: F_GETPATH writes a NUL-terminated path of at most MAXPATHLEN bytes.
+        if unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        let len = buf.iter().position(|&b| b == 0)?;
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..len])))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = fd;
+        None
+    }
+}
+
 /// `/tmp` and the temporary directory Cockpit Code was started with. Shell
 /// commands get another `TMPDIR`; this process keeps its own.
 pub(crate) fn temp_dirs() -> Vec<PathBuf> {

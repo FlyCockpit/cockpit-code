@@ -1,5 +1,5 @@
 //! Lossless UTF-8 pagination. Leave space for cursors and caller diagnostics below cap().
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 const BUDGET: usize = 7168;
@@ -81,4 +81,30 @@ impl Page {
         }
         self.output
     }
+}
+/// A file's `bytes` as the text `read` shows: neither binary nor other than
+/// UTF-8.
+pub(crate) fn text(bytes: &[u8]) -> Result<&str> {
+    if bytes.contains(&0) {
+        bail!("binary file; use `shell` for binary inspection")
+    }
+    std::str::from_utf8(bytes).context("file is not UTF-8")
+}
+/// What `read` shows of a file's text: its numbered lines in the range `args`
+/// asks for.
+pub(crate) fn numbered(
+    args: &Value,
+    body: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<String> {
+    let mut page = Page::new(args, 2000);
+    for (index, line) in body.lines().enumerate() {
+        if cancel.is_cancelled() {
+            bail!("cancelled");
+        }
+        if !page.push(&format!("{}: ", index + 1), line)? {
+            break;
+        }
+    }
+    Ok(page.finish("[empty range]"))
 }

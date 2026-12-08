@@ -498,10 +498,11 @@ mod tests {
     /// shell value and the language `bash` are counted, or have files of their own.
     #[test]
     fn no_source_uses_the_old_tool_name() {
-        const ABOUT_SHELLS: [&str; 10] = [
+        const ABOUT_SHELLS: [&str; 11] = [
             "code-engine/src/intel/lang.rs",
-            "code-engine/src/permissions/classify.rs",
-            "code-engine/src/permissions/credential_tests.rs",
+            "code-engine/src/permissions/classify",
+            "code-engine/src/permissions/credential_stores/tests.rs",
+            "code-engine/src/permissions/referenced",
             "code-engine/src/permissions/tests.rs",
             "code-engine/src/tool_defaults.rs",
             "code-engine/src/tool_definition.rs",
@@ -515,7 +516,7 @@ mod tests {
             ("code-engine/skills/cockpit-code-config/SKILL.md", 1), // shell value
             ("code-engine/src/goal_controller.rs", 1),              // default shell
             ("code-engine/src/guidance_selector.rs", 1),            // file type
-            ("code-engine/src/permissions/credential_reads.rs", 2), // shells a command runs
+            ("code-engine/src/permissions/credential_stores/mod.rs", 2), // shells a command runs
             ("code-engine/src/permissions/mod.rs", 2),              // grant key
             ("code-engine/src/tools/mod.rs", 1),                    // default shell
             ("code-tui/src/app.rs", 1),                             // highlighting

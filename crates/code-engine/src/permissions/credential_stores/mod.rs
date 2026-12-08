@@ -1,3 +1,5 @@
+//! Credential stores: the one denylist of them, and the gate around Cockpit
+//! Code's own wsmp credential files.
 use super::classify;
 use crate::{paths::Resolver, tools::PreparedOperation};
 use std::path::{Path, PathBuf};
@@ -935,6 +937,121 @@ fn touches(path: &Path, credentials: &[PathBuf], search: bool) -> bool {
         })
 }
 
+/// [`credential_path`] for a path below one of `roots` by its names below
+/// it, so a directory the roots lie in never makes all of them look like a
+/// credential store; any other path whole.
+pub(crate) fn credential_below(roots: &[PathBuf], path: &Path) -> bool {
+    // Below the outermost root: a root may itself lie in a credential store.
+    let below = roots
+        .iter()
+        .filter_map(|root| path.strip_prefix(root).ok())
+        .max_by_key(|below| below.components().count());
+    // A root inside a secret store (`~/.aws`) keeps it one; only the
+    // profile-directory names are left to the project. A root that holds the
+    // home directory holds the profiles themselves: no exception there.
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let homes = home
+        .iter()
+        .flat_map(|home| [Some(home.clone()), std::fs::canonicalize(home).ok()]);
+    let homes: Vec<PathBuf> = homes.flatten().collect();
+    let holds_home = homes.iter().any(|home| {
+        roots.iter().any(|root| {
+            home.starts_with(root)
+                || std::fs::canonicalize(root).is_ok_and(|root| home.starts_with(root))
+        })
+    });
+    match below {
+        Some(below) if !holds_home => {
+            credential_names(below, false) || credential_names(path, false)
+        }
+        _ => credential_path(path),
+    }
+}
+/// The one credential denylist: key stores, cloud and tool logins, keychains
+/// and browser profiles. Paths in it are never static reads, and the safety
+/// reviewer never reads them as files an action names.
+pub(crate) fn credential_path(path: &Path) -> bool {
+    credential_names(path, true)
+}
+/// [`credential_path`], with browser profile directory names counted only if
+/// `profiles`: in a project those names are its own source directories.
+fn credential_names(path: &Path, profiles: bool) -> bool {
+    let parts = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    parts.iter().any(|p| {
+        // Browser profile directories; in a project these names are its own
+        // source directories. `credentials` (Cockpit Code's own tokens among
+        // them), keychains and keyrings count wherever they are.
+        let browser = [
+            "firefox",
+            "chromium",
+            "chrome",
+            "google-chrome",
+            "bravesoftware",
+            "microsoft edge",
+            "microsoft-edge",
+        ];
+        (profiles && browser.contains(&p.as_str()))
+            || [
+                "keychains",
+                "keyrings",
+                "credentials",
+                ".mozilla",
+                ".ssh",
+                ".aws",
+                ".gnupg",
+                ".kube",
+                ".azure",
+                ".password-store",
+                ".netrc",
+                "_netrc",
+                ".git-credentials",
+                ".pgpass",
+                ".npmrc",
+                ".pypirc",
+                ".vault-token",
+                ".credentials.json",
+                "credentials.toml",
+                "credentials.tfrc.json",
+            ]
+            .contains(&p.as_str())
+            || p.starts_with(".credential-")
+            || p.starts_with(".env")
+            || [
+                "id_rsa",
+                "id_dsa",
+                "id_ecdsa",
+                "id_ed25519",
+                "id_ecdsa_sk",
+                "id_ed25519_sk",
+            ]
+            .contains(&p.as_str())
+            || p.ends_with(".pem")
+            || p.ends_with(".key")
+            || p.ends_with(".p12")
+            || p.ends_with(".pfx")
+            || p.ends_with(".keychain")
+            || p.ends_with(".keychain-db")
+    }) || parts.windows(2).any(|p| {
+        matches!(
+            (p[0].as_str(), p[1].as_str()),
+            (
+                ".config",
+                "gh" | "gcloud" | "hub" | "op" | "doctl" | "github-copilot"
+            ) | (".codex" | "opencode", "auth.json")
+                | (".gemini", "oauth_creds.json")
+                | (".grok", "user-settings.json")
+                | (".docker", "config.json")
+                | (
+                    "application support",
+                    "google" | "firefox" | "bravesoftware"
+                )
+                | ("library", "cookies")
+        )
+    })
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -948,7 +1065,7 @@ mod tests {
             // macOS temp dirs live under /var, a symlink to /private/var.
             let home = home.path().canonicalize().unwrap();
             let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "permissions::credential_reads::tests::wsmp_job_cwd_resolves_each_input_and_ignores_command_local_directories", "--nocapture"])
+            .args(["--exact", "permissions::credential_stores::tests::wsmp_job_cwd_resolves_each_input_and_ignores_command_local_directories", "--nocapture"])
             .env("WSMP_JOB_CWD_CHILD", "1").env("HOME", &home)
             .output().unwrap();
             let output = String::from_utf8_lossy(&status.stdout);

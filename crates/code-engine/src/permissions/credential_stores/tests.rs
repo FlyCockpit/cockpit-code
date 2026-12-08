@@ -23,7 +23,7 @@ fn wsmp_credentials_and_lock_are_never_proven_or_cached_safe() {
         );
         assert!(!proven_reads::file(&op, &root));
         assert!(proven_reads::directory(&op).is_none());
-        assert!(credential_reads::requires_approval(&op, &data));
+        assert!(credential_stores::requires_approval(&op, &data));
         assert!(grant(&op).is_none());
     }
     for command in [
@@ -33,7 +33,10 @@ fn wsmp_credentials_and_lock_are_never_proven_or_cached_safe() {
         "rg private .",
     ] {
         let op = shell(command, &root, None);
-        assert!(credential_reads::requires_approval(&op, &data), "{command}");
+        assert!(
+            credential_stores::requires_approval(&op, &data),
+            "{command}"
+        );
     }
     for name in ["grep", "glob"] {
         let op = PreparedOperation::metadata(
@@ -46,7 +49,7 @@ fn wsmp_credentials_and_lock_are_never_proven_or_cached_safe() {
             root.clone(),
             Some(data.clone()),
         );
-        assert!(credential_reads::requires_approval(&op, &data));
+        assert!(credential_stores::requires_approval(&op, &data));
         if name == "grep" {
             assert!(!proven_reads::file(&op, &root));
         }
@@ -61,14 +64,14 @@ fn wsmp_credentials_and_lock_are_never_proven_or_cached_safe() {
             "cat data-alias/credentials/wsmp.json",
         ] {
             assert!(
-                credential_reads::requires_approval(&shell(command, &root, None), &data),
+                credential_stores::requires_approval(&shell(command, &root, None), &data),
                 "{command}"
             );
         }
         // A project's own `credentials` folder is not cockpit-code's.
         std::fs::create_dir_all(root.join("src/credentials")).unwrap();
         let op = shell("cat src/credentials/mod.rs", &root, None);
-        assert!(!credential_reads::requires_approval(&op, &data));
+        assert!(!credential_stores::requires_approval(&op, &data));
     }
 }
 
@@ -130,7 +133,7 @@ fn wsmp_shell_expansions_cd_recursive_copies_and_keychain_require_approval() {
         "python3 -c \"print(open('cockpit-code/' + 'credentials/wsmp.json').read())\"".into(),
     ] {
         assert!(
-            credential_reads::requires_approval(&shell(&command, root, None), &data),
+            credential_stores::requires_approval(&shell(&command, root, None), &data),
             "{command}"
         );
     }
@@ -142,7 +145,7 @@ fn wsmp_shell_expansions_cd_recursive_copies_and_keychain_require_approval() {
         for prefix in [format!("${name}"), format!("${{{name}}}")] {
             let command = format!("cat \"{prefix}\"/gate-test/credentials/wsmp.json");
             assert!(
-                credential_reads::requires_approval(&shell(&command, root, None), &data),
+                credential_stores::requires_approval(&shell(&command, root, None), &data),
                 "{command}"
             );
         }
@@ -151,7 +154,7 @@ fn wsmp_shell_expansions_cd_recursive_copies_and_keychain_require_approval() {
                 "cat ~/gate-test/credentials/wsmp.json",
                 "cd ~/gate-test; cat credentials/wsmp.json",
             ] {
-                assert!(credential_reads::requires_approval(
+                assert!(credential_stores::requires_approval(
                     &shell(command, root, None),
                     &data
                 ));
@@ -184,7 +187,7 @@ fn wsmp_shell_expansions_cd_recursive_copies_and_keychain_require_approval() {
         "echo org.freedesktop.secrets",
     ] {
         assert!(
-            !credential_reads::requires_approval(&shell(command, root, None), &data),
+            !credential_stores::requires_approval(&shell(command, root, None), &data),
             "{command}"
         );
     }
@@ -220,7 +223,7 @@ async fn wsmp_jobs_input_uses_the_protected_gate() {
             root.clone(),
             None,
         );
-        assert!(credential_reads::requires_approval(
+        assert!(credential_stores::requires_approval(
             &op,
             &session.control.data_dir
         ));
@@ -621,7 +624,7 @@ fn wsmp_shallow_globs_and_user_home_aliases() {
     for suffix in ["*.patch", "*", ".local/*"] {
         let command = format!("cat {}/{suffix}", home.display());
         assert!(
-            !credential_reads::requires_approval(&shell(&command, &home, None), &data),
+            !credential_stores::requires_approval(&shell(&command, &home, None), &data),
             "{command}"
         );
     }
@@ -632,7 +635,7 @@ fn wsmp_shallow_globs_and_user_home_aliases() {
     ] {
         let command = format!("cat {}/{suffix}", home.display());
         assert!(
-            credential_reads::requires_approval(&shell(&command, &home, None), &data),
+            credential_stores::requires_approval(&shell(&command, &home, None), &data),
             "{command}"
         );
     }
@@ -664,7 +667,7 @@ fn wsmp_shallow_globs_and_user_home_aliases() {
             };
             let data = PathBuf::from(home.as_ref()).join(".local/share/cockpit-code");
             let command = format!("cat ~{user}/.local/share/cockpit-code//./credentials/wsmp.json");
-            assert!(credential_reads::requires_approval(
+            assert!(credential_stores::requires_approval(
                 &shell(&command, tmp.path(), None),
                 &data
             ));
