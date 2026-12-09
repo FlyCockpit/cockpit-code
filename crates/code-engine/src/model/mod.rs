@@ -3,7 +3,10 @@ pub(crate) mod bearer;
 pub use crate::http_client::login_client;
 pub mod command;
 pub mod history;
+mod provider_error;
 mod retry;
+#[cfg(test)]
+mod tool_offer_tests;
 pub(crate) use retry::connect_timeout;
 mod tokens;
 pub use tokens::count_tokens;
@@ -14,6 +17,7 @@ use code_config::{
 };
 use futures_util::StreamExt;
 use history::{anthropic_history, chat_history, responses_history};
+use provider_error::{Credentials, classify, is_provider_error};
 use reqwest::{
     Client,
     header::{HeaderMap, HeaderName, HeaderValue},
@@ -278,6 +282,35 @@ impl PreparedRequest {
         self.input_estimate = tokens::count_request_tokens(self.wire, &self.body);
         Ok(true)
     }
+    /// The body to send for a request that offers no tools. Earlier builds
+    /// saved `"tools":[]` and a `tool_choice` in such prefixes, which
+    /// OpenAI-compatible servers reject; drop them from the sent copy only, so
+    /// saved bytes still match their forks. Only the prefix is searched: the
+    /// history after it can hold the same bytes inside tool inputs.
+    fn sent_without_tools(&self) -> Vec<u8> {
+        const EMPTY: &[u8] = b",\"tools\":[]";
+        let prefix = &self.prefix;
+        let start = prefix.windows(EMPTY.len()).position(|w| w == EMPTY);
+        let Some(start) = start.filter(|_| self.body.starts_with(prefix)) else {
+            return self.body.clone();
+        };
+        let mut end = start + EMPTY.len();
+        for choice in [
+            &br#","tool_choice":"auto""#[..],
+            br#","tool_choice":"none""#,
+            br#","tool_choice":{"type":"auto"}"#,
+            br#","tool_choice":{"type":"none"}"#,
+        ] {
+            if prefix[end..].starts_with(choice) {
+                end += choice.len();
+                break;
+            }
+        }
+        let mut body = Vec::with_capacity(self.body.len());
+        body.extend_from_slice(&prefix[..start]);
+        body.extend_from_slice(&self.body[end..]);
+        body
+    }
     /// Bytes through the end of the author's last history item, excluding array/object closers.
     /// A future self-evaluation request must start with these exact bytes.
     pub fn author_prefix(&self) -> &[u8] {
@@ -490,7 +523,10 @@ impl Model {
             }
         };
         let max_tokens = self.config.max_output_tokens.unwrap_or(8192);
-        let offered = self.offers_tools();
+        // A request offers tools only if the model takes them and this request
+        // has some: OpenAI-compatible servers reject `"tools":[]`, so an HTTP
+        // request without tools carries neither `tools` nor `tool_choice`.
+        let offered = self.offers_tools() && !tools.is_empty();
         let definitions: Vec<Value> = if offered {
             tools.iter().map(|t| match self.provider.kind {
             ProviderType::Anthropic => json!({"name":t.name,"description":t.description,"input_schema":schema(t),"strict":strict}),
@@ -516,6 +552,8 @@ impl Model {
                 fields.push(("system", json!(system)));
                 fields.push(("maxTokens", json!(max_tokens)));
                 fields.push(("reasoningEffort", json!(self.effort)));
+                // Never sent over HTTP: it becomes `{toolsFile}`, which is always
+                // an array, `[]` when the request offers no tools.
                 fields.push(("tools", json!(definitions)));
                 if offered {
                     fields.push(("tool_choice", json!("auto")));
@@ -666,6 +704,9 @@ impl Model {
     pub(super) fn http_body(&self, request: &PreparedRequest) -> Result<Vec<u8>> {
         // Old checkpoints can append history without preparing new tool schemas.
         // Keep their saved prefixes intact for fork validation and normalize at send.
+        if request.offered_tools.is_empty() {
+            return Ok(request.sent_without_tools());
+        }
         if !request.gemini_schemas_lowered
             && request.wire == ProviderType::OpenaiChat
             && self.uses_gemini_tool_schemas()
@@ -897,10 +938,12 @@ impl Model {
             response = timeout_at(first_deadline,request) => response,
         };
         // `Network` only when nothing can have been sent (see retry.rs).
-        let response = match response {
-            Ok(response) => response?,
+        let (response, credentials) = match response {
+            Ok(sent) => sent?,
             Err(_) => return Err(EngineError::unavailable("first-token timeout")),
         };
+        // What a provider's error must not repeat.
+        let credentials = &credentials.with(self.provider.connection_secrets());
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let after = response
@@ -909,7 +952,7 @@ impl Model {
                 .and_then(|h| h.to_str().ok())
                 .and_then(crate::retry::retry_after);
             let body = tokio::select! { _ = cancel.cancelled() => return Err(EngineError::cancelled()), b = timeout_at(first_deadline,error_body_prefix(response.bytes_stream())) => b.ok().and_then(|v|v.ok()).unwrap_or_default() };
-            let mut err = classify(status, &body);
+            let mut err = classify(status, &body, credentials);
             err.retry_after_secs = after;
             return Err(err);
         }
@@ -945,10 +988,10 @@ impl Model {
             let value: Value = serde_json::from_slice(&body)
                 .map_err(|_| EngineError::bad("malformed provider JSON"))?;
             if is_provider_error(&value) {
-                return Err(classify(500, &value.to_string()));
+                return Err(classify(500, &value.to_string(), credentials));
             }
             state.observe_cost(locator, &value);
-            state.body(self.provider.kind, &value, tx)?;
+            state.body(self.provider.kind, &value, tx, credentials)?;
             return Ok(());
         }
         let mut parser = sse::Parser::default();
@@ -974,12 +1017,16 @@ impl Model {
                 let value: Value = serde_json::from_str(&data)
                     .map_err(|_| EngineError::unavailable("malformed provider SSE data"))?;
                 if is_provider_error(&value) {
-                    let error = value.get("error").unwrap_or(&value);
+                    // Only an error object stands for the event: a string or
+                    // null `error` leaves the reason and code on the event.
+                    let error = value.get("error").filter(|e| e.is_object());
+                    let error = error.unwrap_or(&value);
                     let status = error["code"]
                         .as_u64()
+                        .or(value["code"].as_u64())
                         .and_then(|c| u16::try_from(c).ok())
                         .unwrap_or(500);
-                    return Err(classify(status, &error.to_string()));
+                    return Err(classify(status, &error.to_string(), credentials));
                 }
                 state.observe_cost(locator, &value);
                 if matches!(
@@ -989,7 +1036,7 @@ impl Model {
                     state.observe_cost(locator, &value["response"]);
                 }
                 let activity = state.activity;
-                state.event(self.provider.kind, &value, tx)?;
+                state.event(self.provider.kind, &value, tx, credentials)?;
                 if state.activity != activity {
                     last_event = Instant::now();
                 }
@@ -1008,70 +1055,6 @@ impl Model {
             ));
         }
         Ok(())
-    }
-}
-fn is_provider_error(value: &Value) -> bool {
-    value.get("error").is_some_and(|error| !error.is_null()) || value["type"] == "error"
-}
-
-fn classify(status: u16, body: &str) -> EngineError {
-    let lower = body.to_ascii_lowercase();
-    let usage_limited = status == 402
-        || [
-            "insufficient_quota",
-            "insufficient credits",
-            "credit balance",
-            "usage_limit",
-            "usage limit",
-            "quota exceeded",
-        ]
-        .iter()
-        .any(|s| lower.contains(s));
-    let kind = if status == 413 {
-        ErrorKind::ContextOverflow
-    } else if lower.contains("authentication_error") || lower.contains("invalid_api_key") {
-        ErrorKind::Auth
-    } else if usage_limited {
-        ErrorKind::Billing
-    } else if lower.contains("overloaded") || lower.contains("overload_error") {
-        ErrorKind::Unavailable
-    } else if lower.contains("rate_limit_error") {
-        ErrorKind::RateLimit
-    } else if lower.contains("invalid_request_error") && !lower.contains("context") {
-        ErrorKind::BadRequest
-    } else if lower.contains("context_length")
-        || lower.contains("context window")
-        || lower.contains("too many tokens")
-        || lower.contains("prompt is too long")
-    {
-        ErrorKind::ContextOverflow
-    } else {
-        match status {
-            401 | 403 => ErrorKind::Auth,
-            429 => ErrorKind::RateLimit,
-            408 | 500..=599 => ErrorKind::Unavailable,
-            _ => ErrorKind::BadRequest,
-        }
-    };
-    EngineError {
-        kind,
-        message: format!(
-            "provider HTTP {status}: {}",
-            match kind {
-                ErrorKind::Auth => "authentication failed",
-                ErrorKind::Billing => "billing or usage limit reached",
-                ErrorKind::Network => "network unavailable",
-                ErrorKind::RateLimit => "rate limited",
-                ErrorKind::ContextOverflow if status == 413 => "request too large",
-                ErrorKind::ContextOverflow =>
-                    "context limit reached; compact or start a new session",
-                ErrorKind::BadRequest => "request rejected (check provider/model configuration)",
-                ErrorKind::Unavailable => "service unavailable",
-                ErrorKind::LockConflict | ErrorKind::ReadOnly => "session unavailable",
-            }
-        ),
-        retryable: !usage_limited && matches!(kind, ErrorKind::RateLimit | ErrorKind::Unavailable),
-        retry_after_secs: None,
     }
 }
 #[derive(Default)]
@@ -1184,7 +1167,14 @@ impl State {
             self.reported_cost = Some(value);
         }
     }
-    fn body(&mut self, kind: ProviderType, v: &Value, tx: &EventSender) -> Result<()> {
+    /// `credentials`: what a provider error in `v` must not repeat.
+    fn body(
+        &mut self,
+        kind: ProviderType,
+        v: &Value,
+        tx: &EventSender,
+        credentials: &Credentials,
+    ) -> Result<()> {
         match kind {
             ProviderType::Anthropic => {
                 self.usage(&v["usage"]);
@@ -1194,11 +1184,13 @@ impl State {
                             kind,
                             &json!({"type":"content_block_start","index":index,"content_block":b}),
                             tx,
+                            credentials,
                         )?;
                         self.event(
                             kind,
                             &json!({"type":"content_block_stop","index":index}),
                             tx,
+                            credentials,
                         )?;
                     }
                 }
@@ -1214,22 +1206,28 @@ impl State {
                         }
                     }
                 }
-                self.event(kind, &json!({"usage":v["usage"],"choices":[{"delta":message,"finish_reason":v["choices"][0]["finish_reason"]}]}),tx)?;
+                self.event(kind, &json!({"usage":v["usage"],"choices":[{"delta":message,"finish_reason":v["choices"][0]["finish_reason"]}]}),tx,credentials)?;
                 self.done = true;
             }
             _ => {
                 if v["status"] == "failed" {
-                    return Err(classify(500, &v["error"].to_string()));
+                    return Err(classify(500, &v["error"].to_string(), credentials));
                 }
                 if !matches!(v["status"].as_str(), Some("completed" | "incomplete")) {
                     return Err(EngineError::bad("Responses body has no terminal status"));
                 }
-                self.event(kind, &json!({"type": if v["status"] == "incomplete" { "response.incomplete" } else { "response.completed" },"response":v}),tx)?;
+                self.event(kind, &json!({"type": if v["status"] == "incomplete" { "response.incomplete" } else { "response.completed" },"response":v}),tx,credentials)?;
             }
         }
         Ok(())
     }
-    fn event(&mut self, kind: ProviderType, v: &Value, tx: &EventSender) -> Result<()> {
+    fn event(
+        &mut self,
+        kind: ProviderType,
+        v: &Value,
+        tx: &EventSender,
+        credentials: &Credentials,
+    ) -> Result<()> {
         match kind {
             ProviderType::OpenaiChat => {
                 self.usage(&v["usage"]);
@@ -1535,7 +1533,11 @@ impl State {
                         .into();
                     }
                     "response.failed" => {
-                        return Err(classify(500, &v["response"]["error"].to_string()));
+                        return Err(classify(
+                            500,
+                            &v["response"]["error"].to_string(),
+                            credentials,
+                        ));
                     }
                     _ => {}
                 }
@@ -1750,7 +1752,7 @@ mod tests {
             r#"{"error":{"type":"request_too_large"}}"#,
             r#"{"error":{"type":"authentication_error","message":"usage limit"}}"#,
         ] {
-            let error = super::classify(413, body);
+            let error = super::classify(413, body, &Default::default());
             assert_eq!(
                 error.kind,
                 crate::schema::ErrorKind::ContextOverflow,
@@ -1771,7 +1773,12 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut state = State::default();
         state
-            .body(ProviderType::OpenaiResponses, &body, &tx)
+            .body(
+                ProviderType::OpenaiResponses,
+                &body,
+                &tx,
+                &Credentials::default(),
+            )
             .unwrap();
         assert!(state.done);
 
@@ -1782,7 +1789,12 @@ mod tests {
         assert!(!is_provider_error(&event));
         let mut state = State::default();
         state
-            .event(ProviderType::OpenaiResponses, &event, &tx)
+            .event(
+                ProviderType::OpenaiResponses,
+                &event,
+                &tx,
+                &Credentials::default(),
+            )
             .unwrap();
         assert!(state.done);
         for error in [
@@ -1802,7 +1814,14 @@ mod tests {
         ]},"finish_reason":"tool_calls"}]});
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut state = State::default();
-        state.body(ProviderType::OpenaiChat, &body, &tx).unwrap();
+        state
+            .body(
+                ProviderType::OpenaiChat,
+                &body,
+                &tx,
+                &Credentials::default(),
+            )
+            .unwrap();
         assert!(state.done);
         assert_eq!(state.calls.len(), 2);
         for (index, id, name, args) in [
@@ -1831,7 +1850,14 @@ mod tests {
         ]},"finish_reason":"tool_calls"}]});
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut state = State::default();
-        state.body(ProviderType::OpenaiChat, &body, &tx).unwrap();
+        state
+            .body(
+                ProviderType::OpenaiChat,
+                &body,
+                &tx,
+                &Credentials::default(),
+            )
+            .unwrap();
         assert_eq!(state.calls.keys().copied().collect::<Vec<_>>(), vec![4, 7]);
     }
 

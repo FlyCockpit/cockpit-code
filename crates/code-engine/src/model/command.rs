@@ -368,9 +368,13 @@ fn prepare(model: &Target<'_>, request: &PreparedRequest) -> Result<Invocation> 
         "toolsFile".into(),
         write(
             "tools.json",
-            serde_json::to_vec(&body["tools"])
-                .map_err(io_error)?
-                .as_slice(),
+            serde_json::to_vec(
+                body.get("tools")
+                    .filter(|t| t.is_array())
+                    .unwrap_or(&json!([])),
+            )
+            .map_err(io_error)?
+            .as_slice(),
         )?,
     );
     let attachments = dir.path().join("attachments");

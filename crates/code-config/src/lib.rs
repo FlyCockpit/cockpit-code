@@ -954,6 +954,9 @@ pub struct Provider {
     resolved_url: Option<String>,
     #[serde(skip)]
     resolved_headers: BTreeMap<String, String>,
+    /// Values of credential-named variables in `baseUrl` and `headers`.
+    #[serde(skip)]
+    connection_secrets: Vec<String>,
     #[serde(skip)]
     resolved_command: Option<ResolvedCommand>,
 }
@@ -984,6 +987,11 @@ impl Provider {
     }
     pub fn connection_headers(&self) -> &BTreeMap<String, String> {
         &self.resolved_headers
+    }
+    /// What credential-named variables put into `baseUrl` and `headers`, for
+    /// diagnostics to redact wherever it lands (a URL path, say).
+    pub fn connection_secrets(&self) -> &[String] {
+        &self.connection_secrets
     }
     pub fn connection_command(&self) -> Option<&ResolvedCommand> {
         self.resolved_command.as_ref()
@@ -1098,6 +1106,20 @@ impl Provider {
         next.resolve()?;
         Ok(next)
     }
+    /// Expand `baseUrl` and `headers`, keeping what credential-named
+    /// variables put into them (see `connection_secrets`).
+    fn resolve_connection(&mut self, mut lookup: impl FnMut(&str) -> Result<String>) -> Result<()> {
+        let mut secrets = Vec::new();
+        let mut expand = |s: &str| expand_command_with(s, &mut secrets, &mut lookup);
+        self.resolved_url = self.base_url.as_deref().map(&mut expand).transpose()?;
+        self.resolved_headers = self
+            .headers
+            .iter()
+            .map(|(name, value)| Ok((name.clone(), expand(value)?)))
+            .collect::<Result<_>>()?;
+        self.connection_secrets = secrets;
+        Ok(())
+    }
     fn resolve(&mut self) -> Result<()> {
         login::validate_kind(
             self.auth.is_some(),
@@ -1181,8 +1203,9 @@ impl Provider {
                 ));
             }
         }
-        self.resolved_url = self.base_url.as_deref().map(expand).transpose()?;
-        self.resolved_headers = expand_map(&self.headers)?;
+        self.resolve_connection(|name| {
+            env::var(name).map_err(|_| ConfigError::MissingVariable(name.into()))
+        })?;
         login::validate_origin(self.auth.as_ref(), self.resolved_url.as_deref())
             .map_err(ConfigError::Invalid)?;
 
@@ -1848,86 +1871,48 @@ mod tests {
     }
 
     #[test]
-    fn credential_names_match_whole_tokens_and_exclude_auth_socket() {
-        for name in [
-            "KEY",
-            "APIKEY",
-            "TOKEN",
-            "SECRET",
-            "PASSWORD",
-            "PASSWD",
-            "CREDENTIAL",
-            "CREDENTIALS",
-            "AUTH",
-            "OPENAI_API_KEY",
-            "GITHUB_TOKEN",
-            "AUTH_TOKEN",
-            "ANTHROPIC_AUTH_TOKEN",
-            "client_SeCrEt",
-            "service_credentials_path",
-            "GITHUBTOKEN",
-            "ACCESSTOKEN",
-            "DBPASSWORD",
-            "PGPASSWORD",
-            "GH_PAT",
-            "DB_PASS",
-            "MYSQL_PWD",
-        ] {
-            assert!(is_credential_name(name), "{name}");
-        }
-        for name in [
-            "HOME",
-            "PATH",
-            "GIT_AUTHOR_NAME",
-            "SSH_AUTH_SOCK",
-            "ssh_auth_sock",
-            "XAUTHORITY",
-            "AUTHORIZATION",
-            "MONKEY",
-            "TOKENIZER",
-            "SECRETARY",
-            "PWD",
-            "OLDPWD",
-            "PATH_INFO",
-        ] {
-            assert!(!is_credential_name(name), "{name}");
-        }
-    }
-
-    #[test]
-    fn command_expansions_collect_only_credential_values_of_at_least_eight_bytes() {
-        let mut secrets = Vec::new();
-        let expanded = expand_command_with(
-            "${HOME}/bin/adapter ${OPENAI_API_KEY} ${APIKEY} ${SHORT_TOKEN} ${SSH_AUTH_SOCK} ${GIT_AUTHOR_NAME} ${XAUTHORITY}",
-            &mut secrets,
-            |name| Ok(match name {
-                "HOME" => "/home/alice",
-                "OPENAI_API_KEY" => "expanded-secret",
-                "APIKEY" => "12345678",
-                "SHORT_TOKEN" => "1234567",
-                "SSH_AUTH_SOCK" => "/tmp/auth-socket",
-                "GIT_AUTHOR_NAME" => "Alice Example",
-                "XAUTHORITY" => "/home/alice/.Xauthority",
-                _ => panic!("unexpected variable"),
-            }.into()),
-        ).unwrap();
-        assert!(expanded.starts_with("/home/alice/bin/adapter expanded-secret"));
-        assert_eq!(secrets, ["expanded-secret", "12345678"]);
-    }
-
-    #[test]
-    fn environment_expansion_keeps_substituted_values_opaque() {
-        let result = expand_with("prefix-${VALUE}-${SHORT}", |name| {
-            Ok(match name {
-                "VALUE" => "secret-${NESTED}",
-                "SHORT" => "tiny",
-                _ => panic!("expanded a substituted value"),
-            }
-            .into())
-        })
+    fn connection_expansions_record_only_credential_values() {
+        // As for commands: the existing PATH, no mutated environment.
+        let value = env::var("PATH").unwrap();
+        let mut provider: Provider = serde_json::from_value(serde_json::json!({
+            "type":"openai-chat",
+            "baseUrl":"http://127.0.0.1:9/${PATH}/v1",
+            "headers":{"x-route":"${PATH}"},
+        }))
         .unwrap();
-        assert_eq!(result, "prefix-secret-${NESTED}-tiny");
-        assert!(expand_with("${OPEN", |_| panic!("unexpected lookup")).is_err());
+        provider.resolve().unwrap();
+        assert!(provider.connection_secrets().is_empty());
+        assert_eq!(provider.connection_headers()["x-route"], value);
+        assert!(provider.connection_url().unwrap().contains(&value));
+        assert!(!serde_json::to_string(&provider).unwrap().contains(&value));
+        // Credential-named variables are kept, in the URL and in headers.
+        let mut provider: Provider = serde_json::from_value(serde_json::json!({
+            "type":"openai-chat",
+            "baseUrl":"http://127.0.0.1:9/${GW_KEY}/v1?route=${ROUTE}",
+            "headers":{"x-api-key":"${API_TOKEN}", "x-short":"${SHORT_KEY}"},
+        }))
+        .unwrap();
+        provider
+            .resolve_connection(|name| {
+                Ok(match name {
+                    "GW_KEY" => "gw^secret-0042",
+                    "ROUTE" => "visible-route",
+                    "API_TOKEN" => "header-token-77",
+                    "SHORT_KEY" => "short",
+                    _ => panic!("unexpected variable {name}"),
+                }
+                .into())
+            })
+            .unwrap();
+        assert_eq!(
+            provider.connection_secrets(),
+            ["gw^secret-0042", "header-token-77"]
+        );
+        assert!(
+            !serde_json::to_string(&provider)
+                .unwrap()
+                .contains("gw^secret")
+        );
     }
 
     #[test]

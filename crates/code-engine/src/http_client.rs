@@ -59,6 +59,10 @@ fn shared_with_routing(
     if let Some(client) = clients.get(&key) {
         return Ok(client.clone());
     }
+    if !direct {
+        // Read as the client reads them while it is built.
+        proxies();
+    }
     let client = http_client(|| {
         let builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -67,6 +71,38 @@ fn shared_with_routing(
     })?;
     clients.insert(key, client.clone());
     Ok(client)
+}
+
+/// The proxy rules reqwest builds a proxying client with, the same way
+/// (`Matcher::from_system`), taken once: nothing here changes them.
+fn proxies() -> &'static hyper_util::client::proxy::matcher::Matcher {
+    static PROXIES: OnceLock<hyper_util::client::proxy::matcher::Matcher> = OnceLock::new();
+    PROXIES.get_or_init(hyper_util::client::proxy::matcher::Matcher::from_system)
+}
+
+/// What a request to `url` authenticates to its proxy with, which reqwest
+/// adds itself: the `Proxy-Authorization` value, or a raw user and password.
+pub(crate) fn proxy_credentials(url: &reqwest::Url) -> Vec<String> {
+    let Ok(uri) = url.as_str().parse::<http::Uri>() else {
+        return vec![];
+    };
+    let Some(proxy) = proxies().intercept(&uri) else {
+        return vec![];
+    };
+    let header = proxy
+        .basic_auth()
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
+    let raw = proxy.raw_auth().map(|(user, password)| {
+        [
+            user.to_owned(),
+            password.to_owned(),
+            format!("{user}:{password}"),
+        ]
+    });
+    header
+        .into_iter()
+        .chain(raw.into_iter().flatten())
+        .collect()
 }
 
 #[cfg(test)]

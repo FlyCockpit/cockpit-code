@@ -82,3 +82,91 @@ pub(super) fn expand_map(map: &BTreeMap<String, String>) -> Result<BTreeMap<Stri
         .map(|(k, v)| Ok((k.clone(), expand(v)?)))
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credential_names_match_whole_tokens_and_exclude_auth_socket() {
+        for name in [
+            "KEY",
+            "APIKEY",
+            "TOKEN",
+            "SECRET",
+            "PASSWORD",
+            "PASSWD",
+            "CREDENTIAL",
+            "CREDENTIALS",
+            "AUTH",
+            "OPENAI_API_KEY",
+            "GITHUB_TOKEN",
+            "AUTH_TOKEN",
+            "ANTHROPIC_AUTH_TOKEN",
+            "client_SeCrEt",
+            "service_credentials_path",
+            "GITHUBTOKEN",
+            "ACCESSTOKEN",
+            "DBPASSWORD",
+            "PGPASSWORD",
+            "GH_PAT",
+            "DB_PASS",
+            "MYSQL_PWD",
+        ] {
+            assert!(is_credential_name(name), "{name}");
+        }
+        for name in [
+            "HOME",
+            "PATH",
+            "GIT_AUTHOR_NAME",
+            "SSH_AUTH_SOCK",
+            "ssh_auth_sock",
+            "XAUTHORITY",
+            "AUTHORIZATION",
+            "MONKEY",
+            "TOKENIZER",
+            "SECRETARY",
+            "PWD",
+            "OLDPWD",
+            "PATH_INFO",
+        ] {
+            assert!(!is_credential_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn command_expansions_collect_only_credential_values_of_at_least_eight_bytes() {
+        let mut secrets = Vec::new();
+        let expanded = expand_command_with(
+            "${HOME}/bin/adapter ${OPENAI_API_KEY} ${APIKEY} ${SHORT_TOKEN} ${SSH_AUTH_SOCK} ${GIT_AUTHOR_NAME} ${XAUTHORITY}",
+            &mut secrets,
+            |name| Ok(match name {
+                "HOME" => "/home/alice",
+                "OPENAI_API_KEY" => "expanded-secret",
+                "APIKEY" => "12345678",
+                "SHORT_TOKEN" => "1234567",
+                "SSH_AUTH_SOCK" => "/tmp/auth-socket",
+                "GIT_AUTHOR_NAME" => "Alice Example",
+                "XAUTHORITY" => "/home/alice/.Xauthority",
+                _ => panic!("unexpected variable"),
+            }.into()),
+        ).unwrap();
+        assert!(expanded.starts_with("/home/alice/bin/adapter expanded-secret"));
+        assert_eq!(secrets, ["expanded-secret", "12345678"]);
+    }
+
+    #[test]
+    fn environment_expansion_keeps_substituted_values_opaque() {
+        let result = expand_with("prefix-${VALUE}-${SHORT}", |name| {
+            Ok(match name {
+                "VALUE" => "secret-${NESTED}",
+                "SHORT" => "tiny",
+                _ => panic!("expanded a substituted value"),
+            }
+            .into())
+        })
+        .unwrap();
+        assert_eq!(result, "prefix-secret-${NESTED}-tiny");
+        assert!(expand_with("${OPEN", |_| panic!("unexpected lookup")).is_err());
+    }
+}

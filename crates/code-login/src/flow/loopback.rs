@@ -254,7 +254,7 @@ mod tests {
             )
             .await
         });
-        let _stalled = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut stalled = tokio::net::TcpStream::connect(address).await.unwrap();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         assert_eq!(
             client
@@ -271,7 +271,11 @@ mod tests {
             .await
             .unwrap();
         assert!(task.await.unwrap().unwrap().expose() == "secret");
-        assert!(tokio::net::TcpStream::connect(address).await.is_err());
+        // Closing the listener ends the connection still waiting on it. A new
+        // connect would not show that: another test can be given the port.
+        let mut byte = [0; 1];
+        let ended = tokio::time::timeout(Duration::from_secs(2), stalled.read(&mut byte)).await;
+        assert!(matches!(ended, Ok(Ok(0) | Err(_))), "{ended:?}");
     }
     #[test]
     fn callback_state_issuer_denial_and_missing_code() {

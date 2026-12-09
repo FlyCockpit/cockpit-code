@@ -164,7 +164,7 @@ async fn execute_with(mut ctx: Context<'_>, limits: Limits) -> Result<Generated>
             let (value, document, usage) = tokio::select! {
                 _ = ctx.cancel.cancelled() => bail!("cancelled"),
                 r = tokio::time::timeout_at(deadline, send(kind_wire, &provider, &model, request, &ctx.temp, limits, ctx.cancel, async |client, request| {
-                    crate::model::bearer::send(&client, provider.login(), request, crate::model::connect_timeout(provider.timeouts.first_token_secs)).await
+                    crate::model::bearer::send(&client, provider.login(), request, crate::model::connect_timeout(provider.timeouts.first_token_secs)).await.map(|(response, _)| response)
                 })) =>
                     r.map_err(|_| timed_out())??,
             };

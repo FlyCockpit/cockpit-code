@@ -8,13 +8,15 @@ use reqwest::{
 };
 
 type Result<T> = std::result::Result<T, EngineError>;
+/// The response, and what authenticated the request it answers.
+type Sent = (Response, super::provider_error::Credentials);
 
 pub(crate) async fn send(
     client: &Client,
     login: Option<LoginRef>,
     request: RequestBuilder,
     connect_timeout: std::time::Duration,
-) -> Result<Response> {
+) -> Result<Sent> {
     let selected = match &login {
         Some(login) => {
             crate::http_client::for_login_origin(client, login.origin(), connect_timeout)
@@ -56,12 +58,12 @@ pub(crate) async fn send_with<F, Fut, R, Rejected>(
     authenticated: bool,
     mut token: F,
     reject: R,
-) -> Result<Response>
+) -> Result<Sent>
 where
     F: FnMut(Option<Secret>) -> Fut,
     Fut: std::future::Future<Output = std::result::Result<Secret, TokenError>>,
     R: FnOnce(Secret) -> Rejected,
-    Rejected: std::future::Future<Output = std::result::Result<Response, TokenError>>,
+    Rejected: std::future::Future<Output = std::result::Result<Sent, TokenError>>,
 {
     let mut request = request
         .build()
@@ -71,6 +73,8 @@ where
     } else {
         None
     };
+    // A token the server refused is still not for its errors to repeat.
+    let mut rejected: Option<Secret> = None;
     for attempt in 0..=1 {
         if let Some(used) = &used {
             request.headers_mut().insert(AUTHORIZATION, bearer(used)?);
@@ -86,7 +90,9 @@ where
             }
         })?;
         if response.status() != StatusCode::UNAUTHORIZED || !authenticated {
-            return Ok(response);
+            let rejected = rejected.as_ref().map(Secret::expose);
+            let credentials = super::provider_error::Credentials::sent(&request, rejected);
+            return Ok((response, credentials));
         }
         drop(response);
         if attempt == 1 {
@@ -94,6 +100,7 @@ where
                 .await
                 .map_err(token_error);
         }
+        rejected = used.clone();
         used = Some(token(used).await.map_err(token_error)?);
     }
     unreachable!("two request attempts return a response")
@@ -243,7 +250,7 @@ pub(crate) mod tests {
                 assert!(!error.retryable);
                 assert!(error.message.contains("/login wsmp"));
             } else {
-                assert_eq!(response.unwrap().status().as_u16(), last);
+                assert_eq!(response.unwrap().0.status().as_u16(), last);
             }
             assert_eq!(calls, vec![None, Some(Secret::new("first"))]);
             let requests = server.join().unwrap();
@@ -254,6 +261,36 @@ pub(crate) mod tests {
                 assert!(request.ends_with("same request body"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_rejection_never_quotes_the_login_token_it_was_sent_with() {
+        let reason = r#"{"message":"token first-login-token refreshed-login-token"}"#;
+        let (url, server) = server_with_body(vec![401, 400], reason);
+        let client = Client::builder().no_proxy().build().unwrap();
+        let (response, credentials) = send_with(
+            &client,
+            client.post(url).body("{}"),
+            true,
+            |rejected| {
+                let token = if rejected.is_some() {
+                    "refreshed-login-token"
+                } else {
+                    "first-login-token"
+                };
+                std::future::ready(Ok(Secret::new(token)))
+            },
+            |_| async { unreachable!("the refreshed token was accepted") },
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        server.join().unwrap();
+        let error = super::super::provider_error::classify(400, reason, &credentials);
+        assert_eq!(
+            error.message,
+            "provider HTTP 400: request rejected: token [redacted] [redacted]"
+        );
     }
 
     #[tokio::test]
@@ -451,7 +488,7 @@ pub(crate) mod tests {
             )
             .await;
             if final_status == 200 {
-                assert_eq!(result.unwrap().status(), StatusCode::OK);
+                assert_eq!(result.unwrap().0.status(), StatusCode::OK);
             } else {
                 let error = result.unwrap_err();
                 assert_eq!(error.kind, ErrorKind::Auth);

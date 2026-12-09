@@ -57,6 +57,11 @@ tiktoken-rs = "0.12"
 brush-parser = "0.4"
 htmd = "0.5"
 base64 = "0.23"
+unicode-general-category = "1.1"
+percent-encoding = "2.3"
+# The proxy matcher reqwest builds its clients with, to know what it sends.
+hyper-util = { version = "0.1.21", default-features = false, features = ["client-proxy"] }
+http = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 
 monty = "1.6"

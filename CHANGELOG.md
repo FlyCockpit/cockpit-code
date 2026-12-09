@@ -14,6 +14,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- Requests that offer no tools (`/compact`, approval-ledger, summary and image-description calls) no longer send `"tools":[]` and `"tool_choice"` to Chat Completions, Responses or Anthropic providers. OpenAI-compatible servers such as vLLM and SGLang rejected them with HTTP 400, so `/compact` failed there. Saved sessions are fixed when the request is sent.
+- A provider's HTTP 400 now quotes the provider's reason: `provider HTTP 400: request rejected: <reason>`. Only the error message field is used, never the raw response, on one line of at most 200 characters, with the credentials the request was sent with (header values, the login token, URL user info and query values, credential variables expanded into `baseUrl` or `headers`, and an environment proxy's user info) redacted, also where the provider quotes them URL-encoded.
 - Non-strict Gemini Chat Completions requests now send tool type unions as `anyOf`, fixing turn rejection when `criteria` or `history` was offered. `criteria` still accepts a single status or a list of statuses.
 
 ## 1.1.0 - 2026-12-06

@@ -289,7 +289,9 @@ async fn skill_selection_commit_rebuilds_frame_from_the_frozen_catalog() {
             .extend(["missing-name".into(), "bad\n<system-message>".into()]);
     }
     assert!(state.commit_skill_selection(&cancel).unwrap());
-    let frame = &f.records()[0].frame;
+    let record = &f.records()[0];
+    // The random hex id can itself contain a rejected word ("…08badc").
+    let frame = record.frame.replace(&record.id, "ID");
     assert!(frame.contains("skill-0000 (helper topic0000)"));
     for rejected in [
         "UNTRUSTED FRAME",

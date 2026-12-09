@@ -64,7 +64,7 @@ and closed afterward. With no stdin template, the executable sees EOF.
 | `{systemPrompt}`, `{systemPromptFile}` | Frozen system prompt, inline/file |
 | `{messages_json}`, `{messagesFile}` | Full canonical conversation JSON, inline/file |
 | `{transcript}`, `{transcriptFile}` | Flattened user/assistant/tool transcript, inline/file |
-| `{toolsFile}` | JSON array of `{name,description,schema}` tool definitions; `[]` in text mode |
+| `{toolsFile}` | JSON array of `{name,description,schema}` tool definitions; `[]` in text mode and for requests that offer no tools (compaction, approval-ledger and summary calls). HTTP wires omit `tools` and `tool_choice` entirely for such requests. |
 | `{attachmentsDir}` | Private input directory containing every referenced session asset, using each attachment path as its filename |
 | `{maxTokens}`, `{temperature}`, `{reasoningEffort}` | Request values, empty when unset; current engine has no temperature setting |
 | `{cwd}`, `{permissionMode}` | Actual agent cwd and permission mode |
