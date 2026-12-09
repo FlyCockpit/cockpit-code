@@ -528,7 +528,11 @@ mod tests {
         let mut found = std::collections::BTreeMap::new();
         for entry in ignore::Walk::new(root).flatten() {
             let path = entry.path();
-            let name = path.strip_prefix(root).unwrap().display().to_string();
+            let name = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/");
             if !(name.ends_with(".rs") || name.ends_with(".md"))
                 || ABOUT_SHELLS.iter().any(|about| name.starts_with(about))
             {

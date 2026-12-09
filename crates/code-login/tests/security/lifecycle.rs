@@ -5,6 +5,7 @@ use std::{
 };
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn drain_waits_for_slow_refresh_and_saves_rotation() {
     let server = Server::start().await;
     let tmp = tempfile::tempdir().unwrap();
@@ -91,6 +92,7 @@ impl CredentialStore for FailOnce {
     }
 }
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn failed_rotation_save_retries_before_use_without_refreshing_again() {
     for shutdown in [false, true] {
         let server = Server::start().await;
@@ -172,6 +174,7 @@ async fn discovery_requires_same_origin_revocation_endpoint() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn reject_revokes_matching_refresh_token_and_reports_store_failure() {
     let server = Server::start().await;
     let tmp = tempfile::tempdir().unwrap();
@@ -195,6 +198,7 @@ async fn reject_revokes_matching_refresh_token_and_reports_store_failure() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn subprocess_access_token_helper() {
     let Ok(data) = std::env::var("WSMP_TEST_PROCESS_DATA") else {
         return;
@@ -247,6 +251,7 @@ async fn subprocess_access_token_helper() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn two_processes_share_one_refresh_and_both_read_rotated_token() {
     let server = Server::start().await;
     let tmp = tempfile::tempdir().unwrap();
@@ -336,6 +341,7 @@ impl CredentialStore for UnavailableStore {
     }
 }
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn unavailable_keychain_reports_incomplete_cleanup_but_deletes_file() {
     let server = Server::start().await;
     let tmp = tempfile::tempdir().unwrap();
@@ -353,6 +359,7 @@ async fn unavailable_keychain_reports_incomplete_cleanup_but_deletes_file() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn unreadable_old_credential_allows_approved_relogin_with_dashboard_notice() {
     let server = Server::start().await;
     let tmp = tempfile::tempdir().unwrap();
@@ -414,6 +421,7 @@ impl LoginUi for LockQuestion {
     }
 }
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn logout_releases_lock_before_removal_question() {
     let server = Server::start().await;
     let tmp = tempfile::tempdir().unwrap();
@@ -436,6 +444,7 @@ async fn logout_releases_lock_before_removal_question() {
     assert!(ui.asked.load(Ordering::SeqCst) && outcome.provider_removed);
 }
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn unavailable_keychain_still_offers_provider_removal_and_reports_remaining_item() {
     let server = Server::start().await;
     let tmp = tempfile::tempdir().unwrap();
@@ -468,6 +477,7 @@ async fn unavailable_keychain_still_offers_provider_removal_and_reports_remainin
     );
 }
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn malformed_provider_logout_recovers_credential_and_revokes_its_own_origin() {
     let server = Server::start().await;
     let tmp = tempfile::tempdir().unwrap();
@@ -496,6 +506,7 @@ async fn malformed_provider_logout_recovers_credential_and_revokes_its_own_origi
     assert!(server.saw_revocation("refresh-secret-0"));
 }
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires Linux Secret Service")]
 async fn secret_service_provider_recovery_when_enabled() {
     if std::env::var("COCKPIT_CODE_TEST_SECRET_SERVICE").as_deref() != Ok("1") {
         return;
@@ -544,15 +555,55 @@ async fn secret_service_provider_recovery_when_enabled() {
     }
 }
 
+#[cfg(windows)]
+#[derive(Clone)]
+struct MemoryStore(Arc<tokio::sync::Mutex<Option<Credential>>>);
+#[cfg(windows)]
+#[async_trait::async_trait]
+impl CredentialStore for MemoryStore {
+    async fn load(&self) -> Result<Option<Credential>, LoginError> {
+        Ok(self.0.lock().await.clone())
+    }
+    async fn save(&self, credential: &Credential) -> Result<(), LoginError> {
+        *self.0.lock().await = Some(credential.clone());
+        Ok(())
+    }
+    async fn delete(&self) -> Result<(), LoginError> {
+        *self.0.lock().await = None;
+        Ok(())
+    }
+}
+
+async fn transaction_stores(
+    server: &Server,
+    data: &std::path::Path,
+) -> (Box<dyn CredentialStore>, Box<dyn CredentialStore>) {
+    #[cfg(not(windows))]
+    {
+        let login = seed(server, data, 600).await;
+        (
+            store::backend(&login).unwrap(),
+            store::backend(&login).unwrap(),
+        )
+    }
+    #[cfg(windows)]
+    {
+        let _ = data;
+        let store = MemoryStore(Arc::new(tokio::sync::Mutex::new(Some(
+            test_credential(server, 600).await,
+        ))));
+        (Box::new(store.clone()), Box::new(store))
+    }
+}
+
 #[tokio::test]
 async fn provider_eexist_after_save_rolls_back_same_location_without_delete() {
     let old = Server::start().await;
     let new = Server::start().await;
     let tmp = tempfile::tempdir().unwrap();
-    let login = seed(&old, tmp.path(), 600).await;
-    let backend = store::backend(&login).unwrap();
+    let (backend, previous_backend) = transaction_stores(&old, tmp.path()).await;
     let previous = backend.load().await.unwrap().unwrap();
-    let original = (previous, store::backend(&login).unwrap(), false);
+    let original = (previous, previous_backend, false);
     let instance = instance(&new).await;
     let tokens = serde_json::from_value(json!({"access_token":"new-access", "refresh_token":"new-refresh", "token_type":"Bearer", "expires_in":600})).unwrap();
     let credential = Credential::new(&instance, tokens).unwrap();
@@ -608,12 +659,11 @@ impl CredentialStore for RefuseRestore {
 async fn failed_same_location_restore_never_deletes_the_credential() {
     let server = Server::start().await;
     let tmp = tempfile::tempdir().unwrap();
-    let login = seed(&server, tmp.path(), 600).await;
-    let backend = store::backend(&login).unwrap();
+    let (backend, previous_backend) = transaction_stores(&server, tmp.path()).await;
     let credential = backend.load().await.unwrap().unwrap();
     let deletes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let failing: Box<dyn CredentialStore> = Box::new(RefuseRestore {
-        inner: store::backend(&login).unwrap(),
+        inner: previous_backend,
         deletes: deletes.clone(),
     });
     let previous = (credential.clone(), failing, false);
@@ -623,21 +673,14 @@ async fn failed_same_location_restore_never_deletes_the_credential() {
         })
         .await;
     assert!(result.is_err());
-    assert!(store::credential_path(&login).unwrap().exists());
+    assert!(backend.load().await.unwrap().is_some());
     assert_eq!(deletes.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
 async fn successful_revocation_is_not_reported_as_failed_when_old_store_cleanup_fails() {
     let server = Server::start().await;
-    let tmp = tempfile::tempdir().unwrap();
-    let login = seed(&server, tmp.path(), 600).await;
-    let credential = store::backend(&login)
-        .unwrap()
-        .load()
-        .await
-        .unwrap()
-        .unwrap();
+    let credential = test_credential(&server, 600).await;
     let (revoke_failed, cleanup_failed) = session::retire_previous(
         (credential, Box::new(UnavailableStore), true),
         &server.client(),
@@ -648,6 +691,7 @@ async fn successful_revocation_is_not_reported_as_failed_when_old_store_cleanup_
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn reject_validates_token_destination_before_revoking() {
     let server = Server::start().await;
     let other = Server::start().await;
@@ -686,6 +730,7 @@ async fn device_issued_grant_is_accepted_when_response_straddles_local_deadline(
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn normal_process_exit_drains_refresh_before_runtime_shutdown() {
     let server = Server::start().await;
     let tmp = tempfile::tempdir().unwrap();
@@ -738,6 +783,7 @@ impl CredentialStore for DeleteFailure {
     }
 }
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn reject_preserves_deletion_failure_message_after_best_effort_revocation() {
     let server = Server::start().await;
     let tmp = tempfile::tempdir().unwrap();
@@ -758,6 +804,7 @@ async fn reject_preserves_deletion_failure_message_after_best_effort_revocation(
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn grace_recovery_in_another_process_never_revokes_pending_rotation() {
     // Pending rotations are process-wide, and other tests' drains would save
     // this one first; run the scenario alone in a fresh process.
@@ -822,6 +869,7 @@ async fn grace_recovery_in_another_process_never_revokes_pending_rotation() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn http_login_discovery_refresh_models_and_revoke_bypass_supplied_proxy() {
     let server = Server::start().await;
     let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -877,6 +925,7 @@ async fn http_login_discovery_refresh_models_and_revoke_bypass_supplied_proxy() 
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn separate_process_logout_and_relogin_invalidate_cached_token() {
     let server = Server::start().await;
     let tmp = tempfile::tempdir().unwrap();

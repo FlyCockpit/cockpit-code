@@ -20,6 +20,7 @@ async fn wait_revoked(server: &Server) {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn replacement_model_failure_preserves_old_login() {
     let old = Server::start().await;
     let new = Server::start().await;
@@ -57,6 +58,7 @@ async fn replacement_provider_write_failure_restores_old_login() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn dropped_model_listing_revokes_new_and_preserves_old_login() {
     for drop_future in [false, true] {
         let old = Server::start().await;
@@ -96,6 +98,7 @@ async fn dropped_model_listing_revokes_new_and_preserves_old_login() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn provider_created_or_changed_after_choice_aborts_install() {
     for existed in [false, true] {
         let server = Server::start().await;
@@ -134,6 +137,7 @@ async fn provider_created_or_changed_after_choice_aborts_install() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn dropped_install_completes_replaced_grant_revocation() {
     let old = Server::start().await;
     let new = Server::start().await;
@@ -166,6 +170,7 @@ async fn dropped_install_completes_replaced_grant_revocation() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn dropped_refresh_saves_rotated_token() {
     let server = Server::start().await;
     let tmp = tempfile::tempdir().unwrap();
@@ -186,6 +191,7 @@ async fn dropped_refresh_saves_rotated_token() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn external_delete_and_relogin_invalidate_cached_token() {
     let server = Server::start().await;
     let tmp = tempfile::tempdir().unwrap();
@@ -219,6 +225,7 @@ async fn external_delete_and_relogin_invalidate_cached_token() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn reject_deletes_only_matching_current_token() {
     let server = Server::start().await;
     let tmp = tempfile::tempdir().unwrap();
@@ -238,6 +245,7 @@ async fn reject_deletes_only_matching_current_token() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn corrupt_mismatched_and_orphaned_logout_removes_credentials() {
     for case in ["corrupt", "mismatched", "missing-provider"] {
         let server = Server::start().await;
@@ -382,8 +390,23 @@ async fn cancellation_ends_origin_and_replacement_questions() {
         let server = Server::start().await;
         let tmp = tempfile::tempdir().unwrap();
         if replace {
+            #[cfg(not(windows))]
             run_login(&server, &tmp, &Ui::new()).await.unwrap();
+            #[cfg(windows)]
+            {
+                let path = tmp.path().join("config/providers/wsmp.json");
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(
+                    path,
+                    serde_json::to_vec(&json!({
+                        "auth": {"type": "wsmp", "origin": server.origin(), "store": "file"}
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            }
         }
+        let device_requests = usize::from(replace && !cfg!(windows));
         let cancel = CancellationToken::new();
         let ui = CancelQuestion {
             cancel: cancel.clone(),
@@ -402,6 +425,6 @@ async fn cancellation_ends_origin_and_replacement_questions() {
         .await
         .unwrap();
         assert!(matches!(result, Err(LoginError::Cancelled)));
-        assert_eq!(server.count("/api/auth/device/code"), usize::from(replace));
+        assert_eq!(server.count("/api/auth/device/code"), device_requests);
     }
 }

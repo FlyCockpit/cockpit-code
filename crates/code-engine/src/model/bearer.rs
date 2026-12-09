@@ -321,6 +321,7 @@ pub(crate) mod tests {
 
     /// Exercises production send -> login token layer -> private file store,
     /// including the persistence boundary before the second model request.
+    #[cfg(unix)]
     #[tokio::test]
     async fn login_store_retry_persists_rotation_and_second_401_cleans_up() {
         use code_config::{AuthKind, CredentialStoreKind, ProviderAuth};

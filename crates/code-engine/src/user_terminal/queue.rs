@@ -539,6 +539,7 @@ impl Control {
     }
 
     /// Replay any finalized user-queue results whose delivery was interrupted by a crash.
+    #[cfg(unix)]
     pub(crate) fn replay_pending_user_queue_deliveries(self: &Arc<Self>) {
         let pending = {
             let j = self.journal.lock().unwrap();

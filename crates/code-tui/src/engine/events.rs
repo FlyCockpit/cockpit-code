@@ -10,6 +10,8 @@ use super::views::{
 };
 use super::{goal, terminal, tree};
 use code_engine::Session;
+#[cfg(windows)]
+use code_engine::schema::{ApprovalDecision, ApprovalRequest, EngineError, ErrorKind};
 use code_engine::schema::{EngineEvent, EventEnvelope, HistoryEvent};
 use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
@@ -301,6 +303,18 @@ pub(super) fn subscribe(session: &Session, assets: PathBuf) -> EventRx {
     tokio::spawn(async move {
         let mut compacted_turn = None;
         while let Some(event) = rx.recv().await {
+            #[cfg(windows)]
+            if let Some(request) = approval_request(&event) {
+                // Console records do not authenticate their sender. Resolve the
+                // request here before it can become an interactive prompt.
+                if let Some(event) = deny_console_approval(request, |id, decision| {
+                    session.respond_approval(id, decision)
+                }) && tx.send(event).is_err()
+                {
+                    break;
+                }
+                continue;
+            }
             if let EngineEvent::Committed { envelope } = &event
                 && envelope.agent_id == "root"
             {
@@ -340,6 +354,94 @@ pub(super) fn subscribe(session: &Session, assets: PathBuf) -> EventRx {
         }
     });
     out
+}
+
+#[cfg(windows)]
+fn approval_request(event: &EngineEvent) -> Option<&ApprovalRequest> {
+    match event {
+        EngineEvent::ApprovalRequest { request } => Some(request),
+        EngineEvent::AgentEvent { event, .. } => approval_request(event),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn deny_console_approval(
+    request: &ApprovalRequest,
+    respond: impl FnOnce(&str, ApprovalDecision) -> Result<(), EngineError>,
+) -> Option<UiEvent> {
+    const REASON: &str =
+        "Windows TUI tool approvals are unavailable because console input cannot be authenticated";
+    let decision = ApprovalDecision::Deny {
+        feedback: REASON.into(),
+    };
+    let status = match respond(&request.id, decision) {
+        Ok(()) => Ok(format!("{} denied. {REASON}", request.tool)),
+        // Cancellation or an engine decision can retire the request in flight.
+        Err(error)
+            if error.kind == ErrorKind::BadRequest
+                && matches!(
+                    error.message.as_str(),
+                    "approval is not pending" | "approval caller ended"
+                ) =>
+        {
+            return None;
+        }
+        // A journal error can leave the request pending. Exit the event loop
+        // so the frontend shuts down the entire session and cancels its waiters.
+        Err(error) => Err(format!(
+            "Could not deny {} approval. Closing the session. {error}",
+            request.tool
+        )),
+    };
+    Some(UiEvent::ConsoleDecision(status))
+}
+
+#[cfg(windows)]
+impl super::Engine {
+    pub(crate) fn decline_console_ledger(&self, id: &str) -> Option<Result<String, String>> {
+        console_decline_status(
+            "approval ledger request",
+            self.session.resolve_ledger_request(id, false),
+            |_| {
+                !self
+                    .session
+                    .pending_ledger_requests()
+                    .iter()
+                    .any(|r| r.id == id)
+            },
+        )
+    }
+
+    pub(crate) fn decline_console_guidance(&self, id: &str) -> Option<Result<String, String>> {
+        console_decline_status(
+            "project guidance trust request",
+            self.session.resolve_reviewer_guidance(id, false),
+            |error| {
+                // A saved request can also arrive on the subscription. Only a
+                // missing request is benign: a failed save can remove it in memory.
+                error.kind == ErrorKind::BadRequest
+                    && error.message == "reviewer guidance request not found"
+            },
+        )
+    }
+}
+
+#[cfg(windows)]
+fn console_decline_status(
+    request: &str,
+    result: Result<(), EngineError>,
+    already_closed: impl FnOnce(&EngineError) -> bool,
+) -> Option<Result<String, String>> {
+    match result {
+        Ok(()) => Some(Ok(format!(
+            "Declined {request} because Windows TUI console input cannot be authenticated"
+        ))),
+        Err(error) if already_closed(&error) => None,
+        Err(error) => Some(Err(format!(
+            "Could not decline {request}. Closing the session. {error}"
+        ))),
+    }
 }
 
 /// The agent and event id of a compaction's summary.
@@ -700,10 +802,18 @@ pub(super) fn translate(event: EngineEvent) -> Option<UiEvent> {
         }
         EngineEvent::AgentEvent {
             agent_id, event, ..
-        } => UiEvent::Child {
-            id: agent_id,
-            event: Box::new(translate(*event)?),
-        },
+        } => {
+            let event = translate(*event)?;
+            #[cfg(windows)]
+            if matches!(event, UiEvent::LedgerRequest(_) | UiEvent::GuidanceTrust(_)) {
+                // The owning App declines these even if the child has no view.
+                return Some(event);
+            }
+            UiEvent::Child {
+                id: agent_id,
+                event: Box::new(event),
+            }
+        }
         // A partial report renders from its durable event (replaced in place).
         EngineEvent::AgentMessage { text, .. } if text.starts_with("Partial report: ") => {
             return None;
@@ -762,6 +872,52 @@ pub(super) fn translate(event: EngineEvent) -> Option<UiEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_console_denies_received_approval_requests() {
+        let request: ApprovalRequest = serde_json::from_value(serde_json::json!({
+            "id": "approval",
+            "callId": "call",
+            "agentId": "child",
+            "breadcrumb": "root › child",
+            "tool": "shell",
+            "requested": {},
+            "resolved": {},
+            "reason": "fixture",
+            "grantKey": "a session grant",
+            "safetyUnavailable": true
+        }))
+        .unwrap();
+        let event = EngineEvent::AgentEvent {
+            agent_id: request.agent_id.clone(),
+            breadcrumb: request.breadcrumb.clone(),
+            event: Box::new(EngineEvent::ApprovalRequest { request }),
+        };
+        let request = approval_request(&event).expect("the child request reaches the root TUI");
+        let notice = deny_console_approval(request, |id, decision| {
+            assert_eq!(id, "approval");
+            assert!(matches!(
+                decision,
+                ApprovalDecision::Deny { feedback }
+                    if feedback.contains("console input cannot be authenticated")
+            ));
+            Ok(())
+        });
+        assert!(matches!(
+            notice,
+            Some(UiEvent::ConsoleDecision(Ok(text))) if text.starts_with("shell denied.")
+        ));
+        for message in ["approval is not pending", "approval caller ended"] {
+            assert!(
+                deny_console_approval(request, |_, _| Err(EngineError::bad(message))).is_none()
+            );
+        }
+        assert!(matches!(
+            deny_console_approval(request, |_, _| Err(EngineError::bad("journal error"))),
+            Some(UiEvent::ConsoleDecision(Err(error))) if error.contains("Closing the session")
+        ));
+    }
 
     #[test]
     fn skill_suggestion_replay_deduplicates_suggestion_ids() {

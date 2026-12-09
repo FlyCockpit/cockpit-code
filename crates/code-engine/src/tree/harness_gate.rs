@@ -493,6 +493,12 @@ async fn authorize_action_inner(
     if cancel.is_cancelled() {
         return ExternalGateDecision::Cancel;
     }
+    // The harness executes after the approval response, beyond the engine's launch checks.
+    if cfg!(windows) && req.action_kind == ExternalActionKind::Execute {
+        return ExternalGateDecision::Reject(
+            "external harness execution is unavailable on Windows because the engine cannot enforce approval at launch".into(),
+        );
+    }
     let resolved_pairs = match resolve_harness_paths(cwd, &req.paths) {
         Ok(pairs) => pairs,
         Err(reason) => return ExternalGateDecision::Reject(reason),

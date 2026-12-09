@@ -113,9 +113,14 @@ impl Index {
         let mut bytes = 0;
         let mut skipped = 0;
         let resolver = crate::paths::Resolver::new(root.into());
-        let mut walker = ignore::WalkBuilder::new(root);
-        walker.hidden(false).follow_links(false);
-        let mut walker = ignore_files::walk(walker, root, ignore_files::STALL, cancel)?;
+        #[cfg(unix)]
+        let mut walker = {
+            let mut walker = ignore::WalkBuilder::new(root);
+            walker.hidden(false).follow_links(false);
+            ignore_files::walk(walker, root, ignore_files::STALL, cancel)?
+        };
+        #[cfg(windows)]
+        let mut walker = ignore_files::walk_local(root, ignore_files::STALL, cancel, false, None)?;
         for entry in walker.by_ref() {
             check(cancel)?;
             let entry = match entry {
@@ -529,6 +534,7 @@ mod tests {
         assert!(!NAMES.contains(&"search"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_ignore_file_that_blocks_cannot_hang_the_index() {
         use ignore_files::tests::{blocking_tree, in_time};

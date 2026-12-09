@@ -655,19 +655,33 @@ async fn resolve(
                     ));
                 }
             }
-            let actual = std::fs::read(&request.path).map(|b| crate::context::digest(&b));
-            let actual = match actual {
-                Ok(hash) => Some(hash),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(EngineError::bad(e.to_string())),
+            let unchanged = match scope_target_changed(
+                &request.path,
+                request.expected_hash.as_deref(),
+            ) {
+                Ok(false) => true,
+                Ok(true) => {
+                    request.status = "stale".into();
+                    request.reason = Some(
+                        "File changed while awaiting the owner. Re-read and submit a fresh edit."
+                            .into(),
+                    );
+                    false
+                }
+                Err(error) => {
+                    #[cfg(unix)]
+                    return Err(EngineError::bad(error.to_string()));
+                    #[cfg(windows)]
+                    {
+                        request.status = "failed".into();
+                        request.reason = Some(format!(
+                            "File could not be verified while awaiting the owner. Re-read and submit a fresh edit. {error}"
+                        ));
+                        false
+                    }
+                }
             };
-            if actual != request.expected_hash {
-                request.status = "stale".into();
-                request.reason = Some(
-                    "File changed while awaiting the owner. Re-read and submit a fresh edit."
-                        .into(),
-                );
-            } else {
+            if unchanged {
                 request.status = "applying".into();
                 request = control.save_scope_request(request)?;
                 let mut tools = ToolBox::attached(request.cwd.clone(), gate.clone(), &control);
@@ -727,15 +741,8 @@ async fn resolve(
                 let stale = output.is_error
                     && (output.output.contains("scope request changed")
                         || output.output.contains("file changed")
-                        || match std::fs::read(&request.path) {
-                            Ok(bytes) => {
-                                Some(crate::context::digest(&bytes)) != request.expected_hash
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                                request.expected_hash.is_some()
-                            }
-                            Err(_) => false,
-                        });
+                        || scope_target_changed(&request.path, request.expected_hash.as_deref())
+                            .unwrap_or(false));
                 request.status = if stale {
                     "stale"
                 } else if output.is_error {
@@ -1161,9 +1168,109 @@ impl Control {
     }
 }
 
+fn scope_target_changed(path: &Path, expected: Option<&str>) -> std::io::Result<bool> {
+    use std::io::ErrorKind;
+    match read_scope_target(path) {
+        Ok(bytes) => Ok(Some(crate::context::digest(&bytes).as_str()) != expected),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(expected.is_some()),
+        #[cfg(windows)]
+        Err(error) if error.kind() == ErrorKind::FileTooLarge => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+fn read_scope_target(path: &Path) -> std::io::Result<Vec<u8>> {
+    #[cfg(unix)]
+    return std::fs::read(path);
+    #[cfg(windows)]
+    crate::tools::read_bytes(path).map_err(|error| {
+        error
+            .downcast::<std::io::Error>()
+            .unwrap_or_else(std::io::Error::other)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn pending_scope_target_resolves_stale_when_it_outgrows_the_limit() {
+        let (temp, store) = crate::test_support::store(json!({}));
+        let cwd = crate::paths::existing(temp.path()).unwrap();
+        let session = Session::create(store, cwd.clone(), Default::default()).unwrap();
+        {
+            let mut journal = session.control.journal.lock().unwrap();
+            let mut child = journal.agents["root"].clone();
+            child.agent_id = "child".into();
+            child.parent_id = Some("root".into());
+            journal.agents.insert("child".into(), child);
+            journal.contexts.insert("child".into(), 1);
+        }
+        let parent = temp.path().join("pending");
+        let elsewhere = temp.path().join("elsewhere");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::create_dir(&elsewhere).unwrap();
+        let path = parent.join("file");
+        assert_eq!(
+            read_scope_target(&path).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        std::fs::write(&path, "before").unwrap();
+        let id = String::from("growing-file");
+        session
+            .control
+            .save_scope_request(ScopeRequest {
+                id: id.clone(),
+                requester: "child".into(),
+                owner: "root".into(),
+                path: path.clone(),
+                cwd,
+                call: ToolCall {
+                    id: "write".into(),
+                    name: "write".into(),
+                    arguments: json!({"path": path, "content": "after"}),
+                    complete: true,
+                },
+                requested_old_string: None,
+                requested_path: None,
+                expected_hash: Some(crate::context::digest(b"before")),
+                job_id: None,
+                parent_call_id: None,
+                status: "pending".into(),
+                resolved_by: None,
+                escalation: Some("Apply the requested edit".into()),
+                wait: true,
+                reason: None,
+                output: None,
+                created: sessions::now(),
+                updated: sessions::now(),
+            })
+            .unwrap();
+        let too_large = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        too_large.set_len(32 * 1024 * 1024 + 1).unwrap();
+        drop(too_large);
+        let result = session
+            .resolve_scope_request(&id, ScopeDecision::Apply)
+            .await
+            .unwrap();
+        assert_eq!(result.status, "stale");
+        assert_eq!(result.resolved_by.as_deref(), Some("user"));
+        assert!(session.pending_scope_requests().is_empty());
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            32 * 1024 * 1024 + 1
+        );
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&parent).unwrap();
+
+        std::fs::write(elsewhere.join("file"), "redirected").unwrap();
+        crate::guidance::windows_tests::local_junction(&parent, &elsewhere);
+        let error = read_scope_target(&path).unwrap_err();
+        assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
+        session.shutdown().await.unwrap();
+    }
 
     #[tokio::test]
     async fn restore_repairs_current_requester_owner_append_gap_once() {
@@ -1321,6 +1428,7 @@ mod tests {
         session.shutdown().await.unwrap();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn applying_a_write_judges_the_requested_name() {
         let (temp, store) = crate::test_support::store(json!({}));

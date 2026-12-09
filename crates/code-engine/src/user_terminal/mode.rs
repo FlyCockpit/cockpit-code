@@ -13,6 +13,20 @@ impl Control {
     pub(crate) fn unattended(&self) -> bool {
         self.mode() == code_config::PermissionMode::Unattended
     }
+    /// Serializes Windows shell launch with a change to unattended mode.
+    #[cfg(windows)]
+    pub(crate) fn with_attended_shell<T>(
+        &self,
+        action: impl FnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let _approvals = self.approvals.lock().unwrap();
+        if self.unattended() {
+            anyhow::bail!(
+                "permission denied: Windows shell actions require explicit approval in an attended session"
+            );
+        }
+        action()
+    }
     /// Run `commit`, which changes the mode. If that makes the session
     /// unattended, close every user terminal and refuse the approvals only the
     /// user could give: nobody is there. Terminal starts and results, answers

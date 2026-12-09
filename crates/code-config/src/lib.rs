@@ -2,10 +2,22 @@
 mod assets;
 mod default_model;
 mod directories;
-pub use directories::Directories;
+pub use directories::{Directories, user_home};
 pub mod discovery;
+#[path = "discovery/process.rs"]
+mod discovery_process;
+mod variables;
+pub use variables::{expand, is_credential_name};
+use variables::{expand_command_with, expand_map, expand_with};
+
 pub mod goal;
 pub mod harnesses;
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod windows_acl;
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod windows_path;
 pub use harnesses::{
     HARNESS_MODEL_PREFIX, HarnessKind, HarnessOverride, HarnessRegistryMeta, HarnessesConfig,
     McpSharingConfig, ResolvedHarnessConfig, harness_model_id, harness_provider_key,
@@ -945,6 +957,20 @@ pub struct Provider {
     #[serde(skip)]
     resolved_command: Option<ResolvedCommand>,
 }
+fn merge_provider_models(base: &mut serde_json::Value, overrides: &serde_json::Value) {
+    if let (Some(base), Some(overrides)) = (base.as_object_mut(), overrides.as_object()) {
+        for (key, value) in overrides {
+            if let Some(old) = base.get_mut(key) {
+                merge_provider_models(old, value);
+            } else {
+                base.insert(key.clone(), value.clone());
+            }
+        }
+    } else {
+        *base = overrides.clone();
+    }
+}
+
 impl Provider {
     pub fn login(&self) -> Option<LoginRef> {
         let (id, data) = self.resolved_login.as_ref()?;
@@ -1057,6 +1083,20 @@ impl Provider {
     /// The soft spending budget, if one is set.
     pub fn budget(&self) -> Option<Budget> {
         self.budget.clone()
+    }
+    /// The provider file `source` with the models of the discovery document
+    /// `value`; the file's own models override them field by field.
+    fn with_discovered_models(source: &Path, value: &serde_json::Value) -> Result<Provider> {
+        let mut raw: serde_json::Value = parse(source)?;
+        let mut models = value["models"].clone();
+        if raw["models"].is_object() {
+            merge_provider_models(&mut models, &raw["models"]);
+        }
+        raw["models"] = models;
+        let mut next: Provider = serde_json::from_value(raw)
+            .map_err(|_| ConfigError::Invalid("invalid discovered model schema".into()))?;
+        next.resolve()?;
+        Ok(next)
     }
     fn resolve(&mut self) -> Result<()> {
         login::validate_kind(
@@ -1337,84 +1377,6 @@ pub fn subagent_eligible(
         && !toggles
             .disabled_models
             .contains(&format!("{provider_id}/{model_id}"))
-}
-
-pub fn expand(s: &str) -> Result<String> {
-    expand_with(s, |name| {
-        env::var(name).map_err(|_| ConfigError::MissingVariable(name.into()))
-    })
-}
-
-/// Environment names whose values should be hidden in command diagnostics:
-/// an exact `_`-separated token (or the whole name) such as `KEY`, `TOKEN` or
-/// `PAT`, or a name ending in `TOKEN`, `SECRET`, `PASSWORD` or `PASSWD`
-/// (`GITHUBTOKEN`, `DBPASSWORD`). Socket paths and the working-directory
-/// variables are excluded.
-pub fn is_credential_name(name: &str) -> bool {
-    let name = name.to_ascii_uppercase();
-    if matches!(name.as_str(), "SSH_AUTH_SOCK" | "PWD" | "OLDPWD") {
-        return false;
-    }
-    ["TOKEN", "SECRET", "PASSWORD", "PASSWD"]
-        .iter()
-        .any(|suffix| name.ends_with(suffix))
-        || std::iter::once(name.as_str())
-            .chain(name.split('_'))
-            .any(|token| {
-                matches!(
-                    token,
-                    "KEY"
-                        | "APIKEY"
-                        | "TOKEN"
-                        | "SECRET"
-                        | "PASSWORD"
-                        | "PASSWD"
-                        | "PASS"
-                        | "PWD"
-                        | "PAT"
-                        | "CREDENTIAL"
-                        | "CREDENTIALS"
-                        | "AUTH"
-                )
-            })
-}
-
-fn expand_command_with(
-    s: &str,
-    redaction_values: &mut Vec<String>,
-    mut lookup: impl FnMut(&str) -> Result<String>,
-) -> Result<String> {
-    expand_with(s, |name| {
-        let value = lookup(name)?;
-        if is_credential_name(name) && value.len() >= 8 {
-            redaction_values.push(value.clone());
-        }
-        Ok(value)
-    })
-}
-
-fn expand_with(s: &str, mut lookup: impl FnMut(&str) -> Result<String>) -> Result<String> {
-    let mut result = String::new();
-    let mut rest = s;
-    while let Some(start) = rest.find("${") {
-        result.push_str(&rest[..start]);
-        rest = &rest[start + 2..];
-        let Some(end) = rest.find('}') else {
-            return Err(ConfigError::Invalid(
-                "unterminated environment reference".into(),
-            ));
-        };
-        let name = &rest[..end];
-        result.push_str(&lookup(name)?);
-        rest = &rest[end + 1..];
-    }
-    result.push_str(rest);
-    Ok(result)
-}
-fn expand_map(map: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
-    map.iter()
-        .map(|(k, v)| Ok((k.clone(), expand(v)?)))
-        .collect()
 }
 
 /// One consistent version of the loaded configuration.

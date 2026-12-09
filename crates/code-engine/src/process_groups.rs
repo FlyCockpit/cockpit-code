@@ -5,11 +5,16 @@
 //! are what normally kill them. A forced exit (`std::process::exit`) skips every
 //! destructor, so the CLI calls [`kill_all`] first.
 
+#[cfg(unix)]
 use std::collections::BTreeSet;
+use std::io;
+#[cfg(unix)]
 use std::sync::Mutex;
 
+#[cfg(unix)]
 static GROUPS: Mutex<BTreeSet<i32>> = Mutex::new(BTreeSet::new());
 
+#[cfg(unix)]
 fn groups() -> std::sync::MutexGuard<'static, BTreeSet<i32>> {
     GROUPS
         .lock()
@@ -17,6 +22,7 @@ fn groups() -> std::sync::MutexGuard<'static, BTreeSet<i32>> {
 }
 
 /// Records a live process group id (the group leader's pid).
+#[cfg(unix)]
 pub(crate) fn track(pgid: i32) {
     if pgid > 0 {
         groups().insert(pgid);
@@ -24,6 +30,7 @@ pub(crate) fn track(pgid: i32) {
 }
 
 /// Forgets a process group once its owner has killed or reaped it.
+#[cfg(unix)]
 pub(crate) fn forget(pgid: i32) {
     groups().remove(&pgid);
 }
@@ -35,29 +42,106 @@ pub(crate) fn forget(pgid: i32) {
 /// halfway through. A group whose leader was already reaped carries the same
 /// pid-reuse caveat as the owner's own `Drop` guard, which also kills by group id.
 pub fn kill_all() {
-    let mut tracked = groups();
-    signal_groups(&tracked, KILL);
-    tracked.clear();
+    #[cfg(unix)]
+    {
+        let mut tracked = groups();
+        signal_groups(&tracked, libc::SIGKILL);
+        tracked.clear();
+    }
+    #[cfg(windows)]
+    crate::windows_process::kill_all();
 }
 
 #[cfg(unix)]
-const KILL: i32 = libc::SIGKILL;
-#[cfg(not(unix))]
-const KILL: i32 = 9;
-
 fn signal_groups(groups: &BTreeSet<i32>, signal: i32) {
-    #[cfg(unix)]
     for &pgid in groups {
         // SAFETY: kill(2) with a negative pid only signals that process group.
-        unsafe {
-            libc::kill(-pgid, signal);
-        }
+        unsafe { libc::kill(-pgid, signal) };
     }
-    #[cfg(not(unix))]
-    let _ = (groups, signal);
 }
 
-#[cfg(test)]
+/// The lifetime of the subprocess tree, including descendants after the
+/// leader exits. A PTY command creates its own group while opening the PTY.
+pub(crate) struct ProcessGroup {
+    #[cfg(unix)]
+    pid: i32,
+    #[cfg(windows)]
+    job: crate::windows_process::Job,
+}
+
+impl ProcessGroup {
+    pub(crate) fn spawn(
+        command: &mut tokio::process::Command,
+        new_group: bool,
+    ) -> io::Result<(tokio::process::Child, Self)> {
+        #[cfg(unix)]
+        {
+            if new_group {
+                command.process_group(0);
+            }
+            let child = command.spawn()?;
+            let pid = child
+                .id()
+                .ok_or_else(|| io::Error::other("missing child pid"))? as i32;
+            track(pid);
+            Ok((child, Self { pid }))
+        }
+        #[cfg(windows)]
+        {
+            if !new_group {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "PTY process groups are unavailable on Windows",
+                ));
+            }
+            let (child, job) = crate::windows_process::Job::spawn(command)?;
+            Ok((child, Self { job }))
+        }
+    }
+
+    #[cfg(unix)]
+    fn signal(&self, signal: i32) {
+        // SAFETY: pid is a child group leader created by this process.
+        unsafe { libc::kill(-self.pid, signal) };
+    }
+
+    pub(crate) fn interrupt(&self) {
+        #[cfg(unix)]
+        self.signal(libc::SIGINT);
+        #[cfg(windows)]
+        self.kill();
+    }
+
+    pub(crate) fn hangup(&self) {
+        #[cfg(unix)]
+        self.signal(libc::SIGHUP);
+        #[cfg(windows)]
+        self.kill();
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn is_alive(&self) -> bool {
+        // SAFETY: signal zero only checks the named process group.
+        unsafe { libc::kill(-self.pid, 0) == 0 }
+    }
+
+    pub(crate) fn kill(&self) {
+        #[cfg(unix)]
+        self.signal(libc::SIGKILL);
+        #[cfg(windows)]
+        self.job.terminate();
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        self.kill();
+        forget(self.pid);
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -84,7 +168,7 @@ mod tests {
             .spawn()
             .unwrap();
         let pgid = child.id() as i32;
-        signal_groups(&BTreeSet::from([pgid]), KILL);
+        signal_groups(&BTreeSet::from([pgid]), libc::SIGKILL);
         assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
     }
 }

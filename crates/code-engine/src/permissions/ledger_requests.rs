@@ -216,7 +216,7 @@ impl Control {
     pub(crate) fn holds_data(&self, path: &std::path::Path) -> bool {
         let canonical = |p: &std::path::Path| {
             p.ancestors().find_map(|a| {
-                std::fs::canonicalize(a)
+                crate::paths::existing(a)
                     .ok()
                     .map(|c| c.join(p.strip_prefix(a).unwrap_or(p)))
             })

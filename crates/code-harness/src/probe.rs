@@ -198,6 +198,8 @@ impl HarnessProbeCache {
                 }
             }
         }
+        #[cfg(windows)]
+        lock_file.lock()?;
         let mut cache = Self::load(cache_dir);
         mutate(&mut cache);
         let save_res = cache.save(cache_dir);

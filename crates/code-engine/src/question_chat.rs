@@ -955,6 +955,7 @@ mod tests {
     /// The fork chat's live events until it is idle; each one is checked
     /// against the saved record as it arrives: what it reports is already
     /// saved (a reopen's snapshot would have it).
+    #[cfg(unix)]
     async fn until_idle(
         session: &Session,
         events: &mut tokio::sync::mpsc::UnboundedReceiver<EngineEvent>,
@@ -984,6 +985,7 @@ mod tests {
         seen
     }
 
+    #[cfg(unix)]
     fn roles(session: &Session, fork: &str) -> Vec<(String, String)> {
         session
             .question_fork(fork)

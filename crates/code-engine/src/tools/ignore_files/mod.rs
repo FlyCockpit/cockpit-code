@@ -2,18 +2,33 @@
 //! FIFO, a terminal) or never end (a device): such an open cannot be cancelled.
 //! What still blocks, a file swapped in meanwhile or one of the user's own git
 //! files, is left behind on its thread.
+#[cfg(unix)]
 use super::read_bytes;
 use anyhow::{Result, bail};
-use ignore::{DirEntry, WalkBuilder};
+#[cfg(unix)]
+pub(crate) use ignore::DirEntry as WalkEntry;
+#[cfg(unix)]
+use ignore::WalkBuilder;
 use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        mpsc::{Receiver, RecvTimeoutError, sync_channel},
+        mpsc::{Receiver, RecvTimeoutError},
     },
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::walk_local;
+
+#[cfg(windows)]
+pub(crate) struct WalkEntry {
+    path: PathBuf,
+    metadata: std::fs::Metadata,
+}
 
 /// Ignore files above this count as unending.
 const MAX_BYTES: u64 = 1024 * 1024;
@@ -24,7 +39,7 @@ const POLL: Duration = Duration::from_millis(50);
 
 /// The entries of a walk that cannot hang its caller.
 pub(crate) struct Walk {
-    entries: Receiver<Result<DirEntry, ignore::Error>>,
+    entries: Receiver<Result<WalkEntry, ignore::Error>>,
     refused: Arc<Mutex<Vec<PathBuf>>>,
     cancel: CancellationToken,
     stall: Duration,
@@ -33,6 +48,7 @@ pub(crate) struct Walk {
 
 /// Walks `root` past directories whose ignore files could block. Fails when
 /// the walk could not even start. Replaces the builder's entry filter.
+#[cfg(unix)]
 pub(crate) fn walk(
     mut builder: WalkBuilder,
     root: &Path,
@@ -40,7 +56,7 @@ pub(crate) fn walk(
     cancel: &CancellationToken,
 ) -> Result<Walk> {
     let refused = guard(&mut builder, root)?;
-    let (tx, entries) = sync_channel(64);
+    let (tx, entries) = std::sync::mpsc::sync_channel(64);
     std::thread::Builder::new()
         .name("directory-walk".into())
         .spawn(move || {
@@ -60,7 +76,7 @@ pub(crate) fn walk(
 }
 
 impl Iterator for Walk {
-    type Item = Result<DirEntry, ignore::Error>;
+    type Item = Result<WalkEntry, ignore::Error>;
     /// Ends early when the walk stalls or is cancelled.
     fn next(&mut self) -> Option<Self::Item> {
         let began = Instant::now();
@@ -98,6 +114,7 @@ impl Walk {
 /// Makes `walk` pass over every directory below `root` with such an ignore
 /// file; they are listed once the walk is done. Fails when the walk could not
 /// even start. Replaces the walk's entry filter.
+#[cfg(unix)]
 fn guard(walk: &mut WalkBuilder, root: &Path) -> Result<Arc<Mutex<Vec<PathBuf>>>> {
     // A directory's ignore files are read with those of all its parents.
     if root.is_dir() {
@@ -123,16 +140,19 @@ fn guard(walk: &mut WalkBuilder, root: &Path) -> Result<Arc<Mutex<Vec<PathBuf>>>
 
 /// The first of the files the walker opens for `dir` that is no small regular
 /// file. Missing ones and directories end its read at once.
+#[cfg(unix)]
 fn unreadable(dir: &Path) -> Option<PathBuf> {
     opened_in(dir).into_iter().find(|path| blocks(path))
 }
 
+#[cfg(unix)]
 fn blocks(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| !m.is_dir() && !(m.is_file() && m.len() <= MAX_BYTES))
 }
 
 /// An ignore file's bytes, without ever blocking on it. None when there is
 /// nothing to read; an error when it is no small regular file.
+#[cfg(unix)]
 pub(crate) fn read_small(path: &Path) -> Result<Option<Vec<u8>>> {
     use std::io::ErrorKind;
     let path = match std::fs::canonicalize(path) {
@@ -151,6 +171,7 @@ pub(crate) fn read_small(path: &Path) -> Result<Option<Vec<u8>>> {
 }
 
 /// The files the walker opens for `dir`.
+#[cfg(unix)]
 pub(crate) fn opened_in(dir: &Path) -> Vec<PathBuf> {
     let first_line = |path: &Path| {
         let bytes = read_small(path).ok()??;
@@ -185,7 +206,36 @@ pub(crate) fn opened_in(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-#[cfg(test)]
+#[cfg(windows)]
+pub(crate) fn read_small(path: &Path) -> Result<Option<Vec<u8>>> {
+    use std::io::{ErrorKind, Read};
+    let path = std::path::absolute(path)?;
+    let file = match crate::file_text::open_nofollow(&path) {
+        Ok(file) => file,
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::IsADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        bail!("ignore file {} is not a small regular file", path.display());
+    }
+    Ok(Some(bytes))
+}
+
+#[cfg(windows)]
+pub(crate) fn opened_in(dir: &Path) -> Vec<PathBuf> {
+    vec![dir.join(".ignore"), dir.join(".gitignore")]
+}
+
+#[cfg(all(test, unix))]
 pub(crate) mod tests {
     use super::*;
 

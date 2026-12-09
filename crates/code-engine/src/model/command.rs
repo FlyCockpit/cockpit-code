@@ -145,12 +145,22 @@ fn io_error(_: impl std::fmt::Display) -> EngineError {
 /// spill to a file: more than `cap` bytes is refused instead of read.
 async fn read_text_output(path: &std::path::Path, cap: u64) -> Result<String> {
     // Nonblocking, so a FIFO left at the path cannot hang the turn.
+    #[cfg(unix)]
     let file = tokio::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)
         .await
         .map_err(io_error)?;
+    #[cfg(windows)]
+    let file = {
+        let path = path.to_owned();
+        let file = tokio::task::spawn_blocking(move || crate::file_text::open(&path))
+            .await
+            .map_err(io_error)?
+            .map_err(io_error)?;
+        tokio::fs::File::from_std(file)
+    };
     if !file.metadata().await.map_err(io_error)?.is_file() {
         return Err(EngineError::bad(
             "command provider outputFile is not a regular file",
@@ -431,42 +441,28 @@ fn prepare(model: &Target<'_>, request: &PreparedRequest) -> Result<Invocation> 
     })
 }
 
-pub(crate) struct ProcessGroup(pub(crate) u32);
-impl ProcessGroup {
-    pub(crate) fn new(pgid: u32) -> Self {
-        crate::process_groups::track(pgid as i32);
-        Self(pgid)
-    }
-    fn signal(&self, signal: i32) {
-        #[cfg(unix)]
-        unsafe {
-            libc::kill(-(self.0 as i32), signal);
-        }
-    }
-    async fn stop(&self, child: &mut tokio::process::Child, grace: Duration) {
-        self.signal(libc::SIGINT);
+async fn stop(
+    group: &crate::process_groups::ProcessGroup,
+    child: &mut tokio::process::Child,
+    grace: Duration,
+) {
+    group.interrupt();
+    #[cfg(unix)]
+    {
         let deadline = Instant::now() + grace;
         loop {
             let _ = child.try_wait();
-            #[cfg(unix)]
-            let alive = unsafe { libc::kill(-(self.0 as i32), 0) == 0 };
-            #[cfg(not(unix))]
-            let alive = false;
-            if !alive || Instant::now() >= deadline {
+            if !group.is_alive() || Instant::now() >= deadline {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        self.signal(libc::SIGKILL);
-        let _ = child.kill().await;
-        let _ = child.wait().await;
     }
-}
-impl Drop for ProcessGroup {
-    fn drop(&mut self) {
-        self.signal(libc::SIGKILL);
-        crate::process_groups::forget(self.0 as i32);
-    }
+    #[cfg(windows)]
+    let _ = grace;
+    group.kill();
+    let _ = child.kill().await;
+    let _ = child.wait().await;
 }
 
 /// Assistant text from a command provider (stdout, JSONL `text` events or
@@ -778,15 +774,11 @@ pub(super) async fn attempt(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
     if cancel.is_cancelled() {
         return Err(EngineError::cancelled());
     }
-    let mut child = cmd
-        .spawn()
+    let (mut child, group) = crate::process_groups::ProcessGroup::spawn(&mut cmd, true)
         .map_err(|_| EngineError::bad("could not spawn command provider (check argv/cwd)"))?;
-    let group = ProcessGroup::new(child.id().unwrap());
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
@@ -858,7 +850,7 @@ pub(super) async fn attempt(
                 "safety" | "improve" | "self_eval" | "describe" => Duration::ZERO,
                 _ => Duration::from_secs(5),
             };
-            group.stop(&mut child, grace).await;
+            stop(&group, &mut child, grace).await;
             Err(error)
         }
     };
@@ -1088,6 +1080,7 @@ mod tests {
 
     /// Runs a JSONL command provider whose stdout comes from `script`
     /// (stdin is drained first) and returns its error.
+    #[cfg(unix)]
     async fn jsonl_script_error(script: impl FnOnce(&std::path::Path) -> String) -> EngineError {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("providers")).unwrap();

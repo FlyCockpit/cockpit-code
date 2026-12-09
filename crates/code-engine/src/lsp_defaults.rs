@@ -21,6 +21,7 @@ pub struct Detection {
     pub hints: Vec<String>,
     pub scan_truncated: bool,
 }
+#[cfg(unix)]
 fn executable(command: &str) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let check = |p: &Path| {
@@ -32,6 +33,27 @@ fn executable(command: &str) -> bool {
     }
     std::env::var_os("PATH")
         .is_some_and(|paths| std::env::split_paths(&paths).any(|p| check(&p.join(command))))
+}
+#[cfg(windows)]
+fn executable(command: &str) -> bool {
+    let path = Path::new(command);
+    let exists = |path: &Path| {
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        {
+            path.is_file()
+        } else {
+            let mut name = path.as_os_str().to_owned();
+            name.push(".exe");
+            Path::new(&name).is_file()
+        }
+    };
+    if path.components().count() > 1 {
+        return exists(path);
+    }
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| exists(&dir.join(path))))
 }
 fn matches(server: &LspServer, path: &Path) -> bool {
     server.file_globs.iter().any(|pattern| {
@@ -84,9 +106,15 @@ pub fn resolve(config: &LspConfig, cwd: &Path) -> Detection {
     let mut observed = std::collections::BTreeSet::new();
     let mut count = 0;
     let mut scan_truncated = false;
-    let mut walk = ignore::WalkBuilder::new(cwd);
-    walk.hidden(false).follow_links(false);
-    let mut walk = ignore_files::walk(walk, cwd, ignore_files::STALL, &CancellationToken::new());
+    let cancel = CancellationToken::new();
+    #[cfg(unix)]
+    let mut walk = {
+        let mut walk = ignore::WalkBuilder::new(cwd);
+        walk.hidden(false).follow_links(false);
+        ignore_files::walk(walk, cwd, ignore_files::STALL, &cancel)
+    };
+    #[cfg(windows)]
+    let mut walk = ignore_files::walk_local(cwd, ignore_files::STALL, &cancel, false, None);
     for entry in walk.iter_mut().flatten().flatten() {
         count += 1;
         if count > 100_000 {
@@ -126,7 +154,7 @@ pub fn resolve(config: &LspConfig, cwd: &Path) -> Detection {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use ignore_files::tests::{blocking_tree, in_time};

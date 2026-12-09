@@ -6,7 +6,9 @@
 use super::App;
 use crate::engine::LocalRun;
 use std::io::Read;
-use std::process::{Command, Stdio};
+#[cfg(not(windows))]
+use std::process::Command;
+use std::process::Stdio;
 use std::sync::mpsc;
 
 /// Output kept per stream.
@@ -46,10 +48,16 @@ impl App {
         let cwd = self.engine.cwd().to_path_buf();
         std::thread::spawn(move || {
             let started = std::time::Instant::now();
-            let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".into());
-            let child = Command::new(shell)
-                .arg("-c")
-                .arg(&cmd)
+            #[cfg(not(windows))]
+            let mut command = {
+                let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".into());
+                let mut command = Command::new(shell);
+                command.arg("-c").arg(&cmd);
+                command
+            };
+            #[cfg(windows)]
+            let mut command = crate::windows::shell_command(&cmd);
+            let child = command
                 .current_dir(&cwd)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())

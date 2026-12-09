@@ -51,19 +51,21 @@ struct ProjectRoot {
 }
 impl ProjectRoot {
     fn capture(root: &Path, cwd: &Path) -> std::io::Result<Self> {
-        let path = root.canonicalize()?;
-        let cwd = cwd.canonicalize()?;
+        let path = crate::paths::existing(root)?;
+        let cwd = crate::paths::existing(cwd)?;
         if !path.starts_with(&cwd) {
             return Err(std::io::Error::other("skill root resolves outside project"));
         }
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
         #[cfg(unix)]
-        {
+        let directory = {
             use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
-        }
-        let directory = options.open(&cwd)?;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+                .open(&cwd)?
+        };
+        #[cfg(windows)]
+        let directory = crate::windows_fs::open_directory(&cwd)?;
         let anchor = Self {
             #[cfg(not(unix))]
             path: cwd.clone(),
@@ -114,24 +116,40 @@ impl ProjectRoot {
             }
             Ok(directory)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            let _ = directory_last;
             if relative.as_os_str().is_empty() {
                 return self.directory.try_clone();
             }
-            let path = self.path.join(relative);
-            let mut component = self.path.clone();
-            for part in relative.components() {
-                component.push(part);
-                if std::fs::symlink_metadata(&component)?
-                    .file_type()
-                    .is_symlink()
-                {
-                    return Err(std::io::Error::other("linked project skill"));
+            let original_root = crate::windows_fs::identity(&self.directory)?;
+            if crate::windows_fs::identity(&crate::windows_fs::open_directory(&self.path)?)?
+                != original_root
+            {
+                return Err(std::io::Error::other("project skill root changed"));
+            }
+            let mut path = self.path.clone();
+            let mut components = relative.components().peekable();
+            let mut opened = self.directory.try_clone()?;
+            while let Some(part) = components.next() {
+                let std::path::Component::Normal(part) = part else {
+                    return Err(std::io::Error::other("invalid skill path component"));
+                };
+                path.push(part);
+                opened = if directory_last || components.peek().is_some() {
+                    crate::windows_fs::open_directory(&path)?
+                } else {
+                    crate::file_text::open_nofollow(&path)?
+                };
+                if crate::paths::opened_path(&opened).as_ref() != Some(&path) {
+                    return Err(std::io::Error::other("project skill left its directory"));
                 }
             }
-            File::open(path)
+            if crate::windows_fs::identity(&crate::windows_fs::open_directory(&self.path)?)?
+                != original_root
+            {
+                return Err(std::io::Error::other("project skill root changed"));
+            }
+            Ok(opened)
         }
     }
 }
@@ -140,6 +158,8 @@ struct FilePin {
     project: Option<Arc<ProjectRoot>>,
     #[cfg(unix)]
     identity: (u64, u64),
+    #[cfg(windows)]
+    identity: (u64, u128),
 }
 impl FilePin {
     fn capture(skill: &Skill, project: Option<Arc<ProjectRoot>>) -> std::io::Result<Self> {
@@ -163,7 +183,7 @@ impl FilePin {
                 .map_err(std::io::Error::other)?
                 .to_path_buf()
         } else {
-            skill.path.canonicalize()?
+            crate::paths::existing(&skill.path)?
         };
         resolved();
         let file = if let Some(root) = &project {
@@ -176,7 +196,7 @@ impl FilePin {
         if !metadata.is_file() {
             return Err(std::io::Error::other("skill must be a regular file"));
         }
-        if project.is_none() && skill.path.canonicalize()? != path {
+        if project.is_none() && crate::paths::existing(&skill.path)? != path {
             return Err(std::io::Error::other("skill changed during indexing"));
         }
         Ok(Self {
@@ -187,6 +207,8 @@ impl FilePin {
                 use std::os::unix::fs::MetadataExt;
                 (metadata.dev(), metadata.ino())
             },
+            #[cfg(windows)]
+            identity: crate::windows_fs::identity(&file)?,
         })
     }
     fn read(&self) -> std::io::Result<String> {
@@ -202,6 +224,10 @@ impl FilePin {
             if (opened.dev(), opened.ino()) != self.identity {
                 return Err(std::io::Error::other("skill changed since indexing"));
             }
+        }
+        #[cfg(windows)]
+        if crate::windows_fs::identity(&file)? != self.identity {
+            return Err(std::io::Error::other("skill changed since indexing"));
         }
         read_bounded(file)
     }
@@ -276,7 +302,8 @@ impl SkillIndex {
             .collect();
         // Capture all roots before resolving skill paths, rather than recanonicalizing
         // a potentially replaced root on each read.
-        let global = home.and_then(|home| home.join(".agents/skills").canonicalize().ok());
+        let global =
+            home.and_then(|home| crate::paths::existing(&home.join(".agents/skills")).ok());
         enum Root {
             Global,
             Project(Arc<ProjectRoot>),
@@ -289,7 +316,7 @@ impl SkillIndex {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .map(|root| {
-                let captured = match root.canonicalize() {
+                let captured = match crate::paths::existing(&root) {
                     Ok(path) if global.as_ref() == Some(&path) => Root::Global,
                     Ok(path) => ProjectRoot::capture(&path, cwd)
                         .map(|root| Root::Project(Arc::new(root)))

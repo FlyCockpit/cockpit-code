@@ -7,10 +7,13 @@
 //! success, error, cancellation and even a crash.
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde_json::{Map, Value};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+#[cfg(windows)]
+use std::os::windows::fs::FileExt;
 use std::{
     fs::File,
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
-    os::unix::fs::FileExt,
     path::{Path, PathBuf},
 };
 use tokio_util::sync::CancellationToken;
@@ -49,6 +52,7 @@ pub(crate) fn ceiling_error(what: &str, ceiling: u64) -> anyhow::Error {
 }
 
 /// The session's private temp directory: created 0700 on first spill.
+#[cfg(unix)]
 fn private_dir(path: &Path) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new()
@@ -69,6 +73,29 @@ fn private_dir(path: &Path) -> Result<()> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
+}
+
+fn spill_file(dir: &Path, what: &str) -> Result<File> {
+    #[cfg(unix)]
+    private_dir(dir)?;
+    #[cfg(windows)]
+    let _private = {
+        match crate::windows_fs::create_private_dir(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+        crate::windows_fs::private_dir(dir)?
+    };
+    // Unnamed (O_TMPFILE where supported), with owner-only permissions.
+    let file =
+        tempfile::tempfile_in(dir).with_context(|| format!("spill {what} to {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
 }
 
 /// A growing buffer: memory up to `cap` bytes, then an unnamed temp file.
@@ -99,15 +126,7 @@ impl Spill {
             return Err(ceiling_error(self.what, self.ceiling));
         }
         if self.file.is_none() && len > self.cap {
-            private_dir(&self.dir)?;
-            // Unnamed (O_TMPFILE where supported), but its mode still follows
-            // the umask, so it is narrowed to 0600 explicitly.
-            let mut file = tempfile::tempfile_in(&self.dir)
-                .with_context(|| format!("spill {} to {}", self.what, self.dir.display()))?;
-            {
-                use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            }
+            let mut file = spill_file(&self.dir, self.what)?;
             file.write_all(&self.memory)?;
             self.memory = Vec::new();
             self.file = Some(file);
@@ -196,7 +215,10 @@ impl Read for Range<'_> {
         if want == 0 {
             return Ok(0);
         }
+        #[cfg(unix)]
         let n = self.file.read_at(&mut buf[..want], self.pos)?;
+        #[cfg(windows)]
+        let n = self.file.seek_read(&mut buf[..want], self.pos)?;
         if n == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
@@ -889,6 +911,7 @@ mod tests {
         assert!(!dir.exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn spill_one_byte_over_the_cap_moves_to_a_private_unnamed_file() {
         use std::os::unix::fs::PermissionsExt;
@@ -1313,6 +1336,7 @@ mod tests {
         assert_eq!(entries(root.path()), 0);
     }
 
+    #[cfg(unix)]
     #[test]
     fn private_dir_refuses_symlinks_and_tightens_loose_modes() {
         use std::os::unix::fs::PermissionsExt;

@@ -197,7 +197,7 @@ impl SessionGate {
                 let j = self.control.journal.lock().unwrap();
                 attach_unread_user_messages(&mut context, &j);
             }
-            let data = std::fs::canonicalize(&self.control.data_dir)
+            let data = crate::paths::existing(&self.control.data_dir)
                 .ok()
                 .filter(|c| c != &self.control.data_dir)
                 .map_or_else(
@@ -364,7 +364,7 @@ impl SessionGate {
             "contract": contract,
             "latestMessage": latest_text,
             "latestMessageFrom": latest_from,
-            "scratch": self.control.spaces.scratch(),
+            "scratch": self.control.spaces.scratch_location(),
             "tempDirs": self.control.spaces.temp(),
             "ownDirs": self.control.spaces.own(),
         });

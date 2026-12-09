@@ -4,18 +4,30 @@
 //! from Tokio workers.
 
 use crate::types::{HarnessError, RelayToken, Result};
+#[cfg(windows)]
+#[path = "client_fs/windows.rs"]
+mod windows;
+
 use async_trait::async_trait;
 use code_engine::paths::Resolver;
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
+#[cfg(any(unix, test))]
+use std::fs;
+#[cfg(unix)]
 use std::{
     collections::HashMap,
-    fs::{self, File},
-    io::{Read, Write},
-    path::{Component, Path, PathBuf},
+    io::Write,
     sync::{
-        Arc, Mutex, OnceLock, Weak,
+        Mutex, OnceLock, Weak,
         atomic::{AtomicU64, Ordering},
     },
+};
+use std::{
+    fs::File,
+    io::Read,
+    path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -113,6 +125,8 @@ pub struct ClientFsHandler {
     session_root: PathBuf,
     #[cfg(unix)]
     root_fd: Option<Arc<OwnedDirFd>>,
+    #[cfg(windows)]
+    root_handle: Option<Arc<File>>,
     allow_read: bool,
     allow_write: bool,
     toolless: bool,
@@ -122,13 +136,25 @@ pub struct ClientFsHandler {
 
 impl ClientFsHandler {
     pub fn new(session_root: PathBuf, allow_write: bool, gate: Arc<dyn FsGate>) -> Self {
+        #[cfg(unix)]
         let canonical_root = fs::canonicalize(&session_root).unwrap_or(session_root);
+        #[cfg(windows)]
+        let (canonical_root, root_handle) = match code_config::windows_path::resolve(&session_root)
+        {
+            Ok((root, true)) => {
+                let handle = windows::open_root(&root).ok().map(Arc::new);
+                (root, handle)
+            }
+            _ => (session_root, None),
+        };
         #[cfg(unix)]
         let root_fd = open_root_dir_fd(&canonical_root);
         Self {
             session_root: canonical_root,
             #[cfg(unix)]
             root_fd,
+            #[cfg(windows)]
+            root_handle,
             allow_read: true,
             allow_write,
             toolless: false,
@@ -155,11 +181,14 @@ impl ClientFsHandler {
     }
 
     pub fn allow_read(&self) -> bool {
+        #[cfg(windows)]
+        return self.allow_read && self.root_handle.is_some();
+        #[cfg(not(windows))]
         self.allow_read
     }
 
     pub fn allow_write(&self) -> bool {
-        self.allow_write
+        cfg!(unix) && self.allow_write
     }
 
     /// Resolve `raw_path` literally (no `~`, `file://`, or suffix salvage) and
@@ -196,7 +225,7 @@ impl ClientFsHandler {
             if cancel.is_cancelled() {
                 return Err(HarnessError::Cancelled);
             }
-            if !self.allow_read {
+            if !self.allow_read() {
                 if self.toolless {
                     reached_gate = true;
                     let _ = self
@@ -244,7 +273,11 @@ impl ClientFsHandler {
             let root_fd = self.root_fd.clone().ok_or_else(|| {
                 HarnessError::PathViolation("session root directory descriptor unavailable".into())
             })?;
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            let root_handle = self.root_handle.clone().ok_or_else(|| {
+                HarnessError::PathViolation("session root directory handle unavailable".into())
+            })?;
+            #[cfg(not(any(unix, windows)))]
             let root = self.session_root.clone();
             let cancel_bg = cancel.clone();
 
@@ -254,7 +287,9 @@ impl ClientFsHandler {
                 }
                 #[cfg(unix)]
                 let file = open_readonly_from_root_fd(root_fd.0, &rel)?;
-                #[cfg(not(unix))]
+                #[cfg(windows)]
+                let file = windows::open_readonly(&root_handle, &rel)?;
+                #[cfg(not(any(unix, windows)))]
                 let file = open_readonly_anchored_non_unix(&root, &rel)?;
 
                 let meta = file.metadata()?;
@@ -492,6 +527,8 @@ fn resolve_contained_sync(session_root: &Path, raw_path: &str) -> Result<PathBuf
             "client fs path is empty or contains NUL".into(),
         ));
     }
+    #[cfg(windows)]
+    windows::validate_path(Path::new(raw_path))?;
     let resolver = Resolver::new(session_root.to_path_buf());
     let resolved = resolver
         .resolve_literal(raw_path)
@@ -790,7 +827,7 @@ fn map_open_error(err: std::io::Error) -> HarnessError {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn open_readonly_anchored_non_unix(root: &Path, parts: &[String]) -> Result<File> {
     let mut path = root.to_path_buf();
     for part in parts {
@@ -924,24 +961,38 @@ mod tests {
             );
         }
 
-        // Write works when allowed.
-        handler
-            .write_text_file("sub/new.txt", "created", &cancel)
-            .await
-            .unwrap();
-        assert_eq!(
-            fs::read_to_string(root.path().join("sub/new.txt")).unwrap(),
-            "created"
-        );
+        #[cfg(unix)]
+        {
+            // Write works when allowed.
+            handler
+                .write_text_file("sub/new.txt", "created", &cancel)
+                .await
+                .unwrap();
+            assert_eq!(
+                fs::read_to_string(root.path().join("sub/new.txt")).unwrap(),
+                "created"
+            );
 
-        // Cancelled write aborts cleanly before writing.
-        let cancelled = CancellationToken::new();
-        cancelled.cancel();
-        assert!(matches!(
-            handler.write_text_file("never.txt", "x", &cancelled).await,
-            Err(HarnessError::Cancelled)
-        ));
-        assert!(!root.path().join("never.txt").exists());
+            // Cancelled write aborts cleanly before writing.
+            let cancelled = CancellationToken::new();
+            cancelled.cancel();
+            assert!(matches!(
+                handler.write_text_file("never.txt", "x", &cancelled).await,
+                Err(HarnessError::Cancelled)
+            ));
+            assert!(!root.path().join("never.txt").exists());
+        }
+        #[cfg(not(unix))]
+        {
+            assert!(!handler.allow_write());
+            assert!(matches!(
+                handler
+                    .write_text_file("sub/new.txt", "created", &cancel)
+                    .await,
+                Err(HarnessError::PermissionDenied(_))
+            ));
+            assert!(!root.path().join("sub").exists());
+        }
 
         // Write disabled (e.g., agy) refuses writes cleanly.
         let no_write = ClientFsHandler::new(root.path().to_path_buf(), false, gate);
@@ -983,6 +1034,7 @@ mod tests {
         assert_eq!(text, "real");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn write_passes_content_to_gate_and_rejects_concurrent_modification() {
         use std::sync::Mutex;

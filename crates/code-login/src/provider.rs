@@ -17,10 +17,29 @@ pub(crate) fn validate_id(id: &str) -> Result<(), LoginError> {
     {
         return Err(LoginError::Store("invalid provider id; use 1–64 letters, digits, dots, underscores or hyphens, starting with a letter or digit".into()));
     }
+    #[cfg(windows)]
+    if is_dos_device(id) {
+        return Err(LoginError::Store(
+            "provider id is a reserved Windows device name. Choose another provider id".into(),
+        ));
+    }
     Ok(())
 }
+#[cfg(windows)]
+fn is_dos_device(id: &str) -> bool {
+    let stem = id
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || matches!(
+            stem.as_bytes(),
+            [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']
+        )
+}
 pub(crate) fn path(config: &Path, id: &str) -> Result<PathBuf, LoginError> {
-    validate_id(id).map_err(|_| LoginError::Config("invalid provider id; use 1–64 letters, digits, dots, underscores or hyphens, starting with a letter or digit".into()))?;
+    validate_id(id).map_err(|error| LoginError::Config(error.to_string()))?;
     Ok(config.join("providers").join(format!("{id}.json")))
 }
 pub(crate) async fn read_login(
@@ -35,7 +54,7 @@ pub(crate) async fn read_login(
             path.display()
         ))
     };
-    let bytes = tokio::fs::read(&path).await.map_err(|_| fail())?;
+    let bytes = read_path(&path).await.map_err(|_| fail())?;
     let value: Value = serde_json::from_slice(&bytes).map_err(|_| fail())?;
     let auth: ProviderAuth =
         serde_json::from_value(value.get("auth").cloned().ok_or_else(fail)?).map_err(|_| fail())?;
@@ -90,13 +109,28 @@ pub(crate) async fn choose_id(
     Ok((id, revision))
 }
 pub(crate) async fn revision(config: &Path, id: &str) -> Result<Option<[u8; 32]>, LoginError> {
-    match tokio::fs::read(path(config, id)?).await {
+    match read_path(&path(config, id)?).await {
         Ok(bytes) => Ok(Some(Sha256::digest(bytes).into())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(LoginError::Config(
             "cannot read provider file; check config directory permissions".into(),
         )),
     }
+}
+async fn read_path(path: &Path) -> std::io::Result<Vec<u8>> {
+    #[cfg(not(windows))]
+    return tokio::fs::read(path).await;
+    #[cfg(windows)]
+    {
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || persistence::windows::read_plain_file(&path)).await?
+    }
+}
+pub(crate) fn open_snapshot(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(not(windows))]
+    return std::fs::File::open(path);
+    #[cfg(windows)]
+    persistence::windows::open_plain_file(path, std::fs::OpenOptions::new().read(true))
 }
 pub(crate) async fn models(
     request: reqwest::RequestBuilder,
@@ -147,7 +181,10 @@ pub(crate) async fn write(
         let fail = || LoginError::Config("cannot write provider file; check config permissions or run login again if another login changed it".into());
         if let Some(expected) = expected {
             persistence::atomic_publish(&path, &bytes, |temp, path| {
+                #[cfg(not(windows))]
                 let current = std::fs::read(path).map_err(|_| fail())?;
+                #[cfg(windows)]
+                let current = persistence::windows::read_plain_file(path).map_err(|_| fail())?;
                 if <[u8; 32]>::from(Sha256::digest(current)) != expected {
                     return Err(LoginError::Config("provider changed; run login again".into()));
                 }
@@ -181,6 +218,7 @@ fn logout_lock_result(
 ) -> Result<Option<std::fs::File>, LoginError> {
     match result {
         Ok(file) => Ok(Some(file)),
+        #[cfg(not(windows))]
         Err(LockFailure::Create(error))
             if error.raw_os_error().is_some_and(|code| {
                 [libc::EROFS, libc::EACCES, libc::EPERM, libc::ELOOP].contains(&code)
@@ -193,6 +231,7 @@ fn logout_lock_result(
 }
 
 enum LockFailure {
+    #[cfg(not(windows))]
     Create(std::io::Error),
     Busy,
     Other(LoginError),
@@ -203,6 +242,7 @@ impl LockFailure {
             LockFailure::Busy => LoginError::Config(
                 "provider lock busy (timeout); wait a minute and try logout or login again".into(),
             ),
+            #[cfg(not(windows))]
             LockFailure::Create(_) => LoginError::Config(
                 "could not create the provider lock; check config permissions and try again".into(),
             ),
@@ -225,23 +265,34 @@ async fn lock_inner(
                 "provider is busy or unavailable; check config permissions and try again".into(),
             )
         };
+        #[cfg(not(windows))]
+        let create_failure = LockFailure::Create;
+        #[cfg(windows)]
+        let create_failure = |_| LockFailure::Other(LoginError::Config(
+            "could not open a safe provider lock on Windows. Check config permissions and use a regular directory and lock file without reparse points".into(),
+        ));
         std::fs::create_dir_all(lock.parent().ok_or_else(|| LockFailure::Other(fail()))?)
-            .map_err(LockFailure::Create)?;
+            .map_err(create_failure)?;
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
         options
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        let file = options.open(lock).map_err(LockFailure::Create)?;
-        if !file
-            .metadata()
-            .map_err(|_| LockFailure::Other(fail()))?
-            .is_file()
+        #[cfg(windows)]
+        return persistence::windows::open_lock(&lock, &mut options).map_err(create_failure);
+        #[cfg(not(windows))]
         {
-            return Err(LockFailure::Other(fail()));
+            let file = options.open(lock).map_err(create_failure)?;
+            if !file
+                .metadata()
+                .map_err(|_| LockFailure::Other(fail()))?
+                .is_file()
+            {
+                return Err(LockFailure::Other(fail()));
+            }
+            Ok(file)
         }
-        Ok(file)
     })
     .await
     .map_err(|_| {
@@ -259,8 +310,18 @@ async fn lock_inner(
             use std::os::fd::AsRawFd;
             (unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }) == 0
         };
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let acquired = file.try_lock().is_ok();
+        #[cfg(windows)]
+        let acquired = match file.try_lock() {
+            Ok(()) => true,
+            Err(std::fs::TryLockError::WouldBlock) => false,
+            Err(std::fs::TryLockError::Error(_)) => {
+                return Err(LockFailure::Other(LoginError::Config(
+                    "cannot lock the provider file. Check config permissions and filesystem support".into(),
+                )));
+            }
+        };
         if acquired {
             return Ok(file);
         }
@@ -279,6 +340,7 @@ async fn lock_inner(
 }
 
 pub(crate) fn same_file(original: &std::fs::File, path: &Path) -> bool {
+    #[cfg(not(windows))]
     let (Ok(old), Ok(current)) = (original.metadata(), std::fs::metadata(path)) else {
         return false;
     };
@@ -287,7 +349,20 @@ pub(crate) fn same_file(original: &std::fs::File, path: &Path) -> bool {
         use std::os::unix::fs::MetadataExt;
         old.dev() == current.dev() && old.ino() == current.ino()
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let Ok(current) = open_snapshot(path) else {
+            return false;
+        };
+        let (Ok(original), Ok(current)) = (
+            persistence::windows::file_id(original),
+            persistence::windows::file_id(&current),
+        ) else {
+            return false;
+        };
+        original == current
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         // Non-Unix releases are unsupported; conservatively retain config.
         let _ = (old, current);
@@ -333,6 +408,39 @@ impl Drop for LockWaiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn provider_ids_cannot_name_windows_devices() {
+        for id in ["CoN", "nul.json", "COM1", "lpt9.backup"] {
+            assert!(validate_id(id).is_err());
+        }
+        for id in ["console", "com10", "wsmp.nul"] {
+            assert!(validate_id(id).is_ok());
+        }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn snapshot_identity_survives_a_rename_and_distinguishes_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("wsmp.json");
+        let renamed = temp.path().join("old.json");
+        std::fs::write(&path, b"same bytes").unwrap();
+        let snapshot = open_snapshot(&path).unwrap();
+        assert!(same_file(&snapshot, &path));
+        std::fs::rename(&path, &renamed).unwrap();
+        assert!(same_file(&snapshot, &renamed));
+        assert!(!same_file(&snapshot, &path));
+        std::fs::write(&path, b"same bytes").unwrap();
+        assert!(!same_file(&snapshot, &path));
+    }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn invalid_lock_path_does_not_allow_unlocked_logout() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("providers/.wsmp.lock")).unwrap();
+        let error = logout_lock(temp.path(), "wsmp").await.unwrap_err();
+        assert!(error.to_string().contains("safe provider lock on Windows"));
+    }
     #[tokio::test]
     async fn logout_lock_timeout_is_busy_and_never_falls_back_to_unlocked_cleanup() {
         let temp = tempfile::tempdir().unwrap();
@@ -344,6 +452,7 @@ mod tests {
         );
     }
     #[test]
+    #[cfg(not(windows))]
     fn logout_lock_falls_back_only_for_permission_or_read_only_errors() {
         for code in [libc::EROFS, libc::EACCES, libc::EPERM, libc::ELOOP] {
             assert!(matches!(

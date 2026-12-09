@@ -1,6 +1,9 @@
 use super::*;
+use crate::merge_provider_models as merge;
 use serde_json::{Value, json};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+use std::time::Instant;
 
 struct Temp(PathBuf);
 impl Temp {
@@ -26,12 +29,42 @@ impl Temp {
     /// The provider file `p`, whose discover command is `script`; every run
     /// of it adds a line to `runs`.
     fn provider(&self, script: &str, extra: Value) {
-        let runs = self.0.join("runs");
-        let script = format!("echo run >> '{}'; {script}", runs.display());
         let mut file = json!({"type":"command","command":{
-            "argv":["false"],"discover":{"argv":["sh","-c",script]}}});
+            "argv":["false"],"discover":{"argv":self.argv(script)}}});
         merge(&mut file, &extra);
         fs::write(source_path(&self.dirs(), "p"), file.to_string()).unwrap();
+    }
+    #[cfg(unix)]
+    fn argv(&self, script: &str) -> Vec<String> {
+        let runs = self.0.join("runs");
+        vec![
+            "sh".into(),
+            "-c".into(),
+            format!("echo run >> '{}'; {script}", runs.display()),
+        ]
+    }
+    #[cfg(windows)]
+    fn argv(&self, script: &str) -> Vec<String> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        script.hash(&mut hash);
+        let path = self.0.join(format!("fixture-{}.ps1", hash.finish()));
+        let runs = ps_path(&self.0.join("runs"));
+        let script = format!(
+            "\u{feff}$ErrorActionPreference = 'Stop'\n[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n[IO.File]::AppendAllText({runs}, \"run`n\")\n{script}"
+        );
+        fs::write(&path, script).unwrap();
+        let powershell = PathBuf::from(env::var_os("SystemRoot").unwrap())
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        vec![
+            powershell.to_str().unwrap().into(),
+            "-NoProfile".into(),
+            "-NonInteractive".into(),
+            "-ExecutionPolicy".into(),
+            "Bypass".into(),
+            "-File".into(),
+            path.to_str().unwrap().into(),
+        ]
     }
     fn runs(&self) -> usize {
         fs::read_to_string(self.0.join("runs")).map_or(0, |t| t.lines().count())
@@ -64,7 +97,25 @@ impl Drop for Temp {
     }
 }
 fn list(model: &str) -> String {
-    format!("printf '%s' '{{\"protocol\":\"{PROTOCOL}\",\"models\":{{\"{model}\":{{}}}}}}'")
+    let json = format!("{{\"protocol\":\"{PROTOCOL}\",\"models\":{{\"{model}\":{{}}}}}}");
+    if cfg!(windows) {
+        format!("[Console]::Write('{json}')")
+    } else {
+        format!("printf '%s' '{json}'")
+    }
+}
+fn answer_file(path: &Path) -> String {
+    if cfg!(windows) {
+        let path = ps_path(path);
+        format!(
+            "if (-not [IO.File]::Exists({path})) {{ exit 1 }}; [Console]::Write([IO.File]::ReadAllText({path}))"
+        )
+    } else {
+        format!("cat '{}'", path.display())
+    }
+}
+fn ps_path(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "''"))
 }
 fn models(store: &ConfigStore) -> Vec<String> {
     store.models().map(|(_, _, id, _)| id.clone()).collect()
@@ -88,7 +139,7 @@ fn a_cold_start_runs_once_and_a_fresh_cache_never_runs() {
 fn an_expired_list_is_used_until_its_refresh_succeeds() {
     let temp = Temp::new("stale-success");
     let answer = temp.0.join("answer");
-    temp.provider(&format!("cat '{}'", answer.display()), json!({}));
+    temp.provider(&answer_file(&answer), json!({}));
     fs::write(
         &answer,
         json!({"protocol":PROTOCOL,"models":{"one":{}}}).to_string(),
@@ -112,7 +163,7 @@ fn an_expired_list_is_used_until_its_refresh_succeeds() {
 fn a_failed_refresh_keeps_the_last_good_list_and_backs_off() {
     let temp = Temp::new("stale-failure");
     let answer = temp.0.join("answer");
-    temp.provider(&format!("cat '{}'", answer.display()), json!({}));
+    temp.provider(&answer_file(&answer), json!({}));
     fs::write(
         &answer,
         json!({"protocol":PROTOCOL,"models":{"one":{}}}).to_string(),
@@ -148,7 +199,7 @@ fn a_failed_refresh_keeps_the_last_good_list_and_backs_off() {
 fn a_failed_forced_refresh_keeps_a_fresh_list() {
     let temp = Temp::new("forced");
     let answer = temp.0.join("answer");
-    temp.provider(&format!("cat '{}'", answer.display()), json!({}));
+    temp.provider(&answer_file(&answer), json!({}));
     fs::write(
         &answer,
         json!({"protocol":PROTOCOL,"models":{"one":{}}}).to_string(),
@@ -179,7 +230,14 @@ fn a_changed_command_drops_the_old_list_even_with_an_older_file() {
     temp.provider(&list("one"), json!({"label":"Renamed"}));
     assert_eq!(models(&temp.store()), ["one"]);
     for extra in [json!({}), json!({"command":{"env":{"ACCOUNT":"other"}}})] {
-        temp.provider(if extra == json!({}) { "exit 1" } else { "true" }, extra);
+        let script = if extra == json!({}) {
+            "exit 1"
+        } else if cfg!(windows) {
+            "exit 0"
+        } else {
+            "true"
+        };
+        temp.provider(script, extra);
         temp.age(&source_path(&temp.dirs(), "p"));
         let store = temp.store();
         assert!(models(&store).is_empty());
@@ -201,27 +259,48 @@ fn a_disabled_provider_is_never_due() {
 #[test]
 fn a_failure_explains_itself_without_secrets() {
     let temp = Temp::new("explain");
+    let (script, home) = if cfg!(windows) {
+        (
+            r#"[Console]::Error.WriteLine("boom $env:TOKEN hdr-token-99 $([char]27)[31m`nhome $env:HOME`npin $env:PIN 12ab34"); exit 3"#,
+            "USERPROFILE",
+        )
+    } else {
+        (
+            "printf 'boom %s %s \\033[31m\\nhome %s\\npin %s 12ab34\\n' \"$TOKEN\" hdr-token-99 \"$HOME\" \"$PIN\" >&2; exit 3",
+            "HOME",
+        )
+    };
     temp.provider(
-        "printf 'boom %s %s \\033[31m\\nhome %s\\npin %s 12ab34\\n' \"$TOKEN\" hdr-token-99 \"$HOME\" \"$PIN\" >&2; exit 3",
+        script,
         json!({
             "headers":{"authorization":"Bearer hdr-token-99"},
-            "command":{"env":{"TOKEN":"literal-secret-1","HOME":"${HOME}","PIN":"ab"}}
+            "command":{"env":{"TOKEN":"literal-secret-1","HOME":format!("${{{home}}}"),"PIN":"ab"}}
         }),
     );
     let store = temp.refresh(true);
     let error = store.discovery_error("p").unwrap();
     let text = error.explain();
     assert!(
-        text.contains("discovery exited unsuccessfully: `sh` was found on PATH at /"),
+        text.starts_with("discovery exited unsuccessfully: "),
         "{text}"
     );
-    assert!(text.contains("exit status: 3"), "{text}");
+    #[cfg(unix)]
+    assert!(text.contains("`sh` was found on PATH at /"), "{text}");
+    #[cfg(windows)]
+    assert!(
+        text.to_ascii_lowercase().contains("powershell.exe"),
+        "{text}"
+    );
+    assert!(
+        text.contains("exit status: 3") || text.contains("exit code: 3"),
+        "{text}"
+    );
     assert!(text.contains("boom [redacted] [redacted]"), "{text}");
-    assert!(text.contains("home ${HOME}"), "{text}");
+    assert!(text.contains(&format!("home ${{{home}}}")), "{text}");
     assert!(text.contains("pin [redacted] 12ab34"), "{text}");
     let shown = serde_json::to_string(error).unwrap() + &text;
     assert!(!shown.contains("literal-secret-1") && !shown.contains("hdr-token-99"));
-    assert!(!shown.contains(&env::var("HOME").unwrap()) && !text.contains('\u{1b}'));
+    assert!(!shown.contains(&env::var(home).unwrap()) && !text.contains('\u{1b}'));
     let written = fs::read_to_string(failure_path(&cache_path(&temp.dirs(), "p"))).unwrap();
     assert!(
         !written.contains("boom") && !written.contains("sh"),
@@ -239,7 +318,12 @@ fn a_failure_explains_itself_without_secrets() {
 #[test]
 fn inherited_environment_values_are_hidden_by_name() {
     let temp = Temp::new("inherited");
-    temp.provider("printf 'p %s\\n' \"$PATH\" >&2; echo nope", json!({}));
+    let script = if cfg!(windows) {
+        r#"[Console]::Error.WriteLine("p $env:PATH"); [Console]::Write('nope')"#
+    } else {
+        "printf 'p %s\\n' \"$PATH\" >&2; echo nope"
+    };
+    temp.provider(script, json!({}));
     let store = temp.refresh(true);
     let text = store.discovery_error("p").unwrap().explain();
     assert!(text.starts_with("invalid discovery JSON"), "{text}");
@@ -250,8 +334,13 @@ fn inherited_environment_values_are_hidden_by_name() {
 #[test]
 fn a_multi_line_secret_is_hidden_even_in_part() {
     let temp = Temp::new("pem");
+    let script = if cfg!(windows) {
+        "[Console]::Error.WriteLine($env:KEY.Split([char]10)[-1]); [Console]::Error.Write($env:KEY); exit 1"
+    } else {
+        "printf '%s\\n' \"$KEY\" | tail -n 1 >&2; printf '%s' \"$KEY\" >&2; exit 1"
+    };
     temp.provider(
-        "printf '%s\\n' \"$KEY\" | tail -n 1 >&2; printf '%s' \"$KEY\" >&2; exit 1",
+        script,
         json!({"command":{"env":{"KEY":"-----BEGIN-----\r\nabcdefghij\r\nklmno"}}}),
     );
     let store = temp.refresh(true);
@@ -265,10 +354,14 @@ fn a_multi_line_secret_is_hidden_even_in_part() {
 #[test]
 fn a_model_that_fails_the_schema_is_explained_too() {
     let temp = Temp::new("schema");
-    temp.provider(
-        "echo hint >&2; printf '%s' '{\"protocol\":\"cockpit-code.provider/1\",\"models\":{\"m\":{\"contextWindow\":\"big\"}}}'",
-        json!({}),
-    );
+    let invalid =
+        r#"{"protocol":"cockpit-code.provider/1","models":{"m":{"contextWindow":"big"}}}"#;
+    let script = if cfg!(windows) {
+        format!("[Console]::Error.WriteLine('hint'); [Console]::Write('{invalid}')")
+    } else {
+        format!("echo hint >&2; printf '%s' '{invalid}'")
+    };
+    temp.provider(&script, json!({}));
     let store = temp.refresh(true);
     let error = store.discovery_error("p").unwrap();
     assert_eq!(error.kind, DiscoveryErrorKind::Schema);
@@ -281,12 +374,22 @@ fn an_edit_during_discovery_publishes_nothing() {
         let temp = Temp::new("edit");
         let source = source_path(&temp.dirs(), "p");
         let next = temp.0.join("next.json");
-        temp.provider(
-            &format!("mv '{}' '{}'; {}", next.display(), source.display(), old),
-            json!({}),
-        );
+        let script = if cfg!(windows) {
+            format!(
+                "[IO.File]::Delete({source}); [IO.File]::Move({next}, {source}); {old}",
+                source = ps_path(&source),
+                next = ps_path(&next)
+            )
+        } else {
+            format!("mv '{}' '{}'; {old}", next.display(), source.display())
+        };
+        temp.provider(&script, json!({}));
         let mut file: Value = parse(&source).unwrap();
-        file["command"]["discover"]["argv"] = json!(["sh", "-c", list("new")]);
+        #[cfg(unix)]
+        let next_argv = vec!["sh".into(), "-c".into(), list("new")];
+        #[cfg(windows)]
+        let next_argv = temp.argv(&list("new"));
+        file["command"]["discover"]["argv"] = json!(next_argv);
         fs::write(&next, file.to_string()).unwrap();
         let store = temp.refresh(false);
         assert!(models(&store).is_empty());
@@ -346,7 +449,7 @@ fn a_failure_the_cache_could_not_keep_is_adopted() {
 fn an_unkept_failure_over_a_fresh_list_is_adopted_and_retried_after_a_restart() {
     let temp = Temp::new("fresh-failure");
     let answer = temp.0.join("answer");
-    temp.provider(&format!("cat '{}'", answer.display()), json!({}));
+    temp.provider(&answer_file(&answer), json!({}));
     fs::write(
         &answer,
         json!({"protocol":PROTOCOL,"models":{"one":{}}}).to_string(),
@@ -392,26 +495,43 @@ fn a_missing_or_unstartable_program_is_named() {
         text.starts_with("discovery spawn failed: `no-such-cli-0` was not found on PATH; "),
         "{text}"
     );
-    let plain = temp.0.join("plain");
-    fs::write(&plain, "#!/bin/sh\n").unwrap();
-    fs::set_permissions(&plain, fs::Permissions::from_mode(0o644)).unwrap();
-    let text = explain(plain.to_str().unwrap(), json!({}));
-    assert!(
-        text.contains("does not exist or is not executable"),
-        "{text}"
-    );
+    #[cfg(unix)]
+    {
+        let plain = temp.0.join("plain");
+        fs::write(&plain, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&plain, fs::Permissions::from_mode(0o644)).unwrap();
+        let text = explain(plain.to_str().unwrap(), json!({}));
+        assert!(
+            text.contains("does not exist or is not executable"),
+            "{text}"
+        );
+    }
+    #[cfg(windows)]
+    {
+        let batch = temp.0.join("plain.cmd");
+        fs::write(&batch, "@exit /b 0\r\n").unwrap();
+        let text = explain(batch.to_str().unwrap(), json!({}));
+        assert!(
+            text.contains("does not exist or is not executable"),
+            "{text}"
+        );
+    }
     let text = explain(
         "alpha\rbravo",
         json!({"command":{"env":{"KEY":"alpha\rbravo"}}}),
     );
     assert!(text.contains("`[redacted]` was not found"), "{text}");
-    let text = explain("sh", json!({"command":{"cwd":"/no/such/dir"}}));
+    let text = explain(
+        "no-such-cli-0",
+        json!({"command":{"cwd":temp.0.join("missing")}}),
+    );
     assert!(
         text.ends_with("its working directory does not exist"),
         "{text}"
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_descendant_holding_the_pipes_does_not_block() {
     let temp = Temp::new("pipes");
@@ -431,7 +551,12 @@ fn a_descendant_holding_the_pipes_does_not_block() {
 #[test]
 fn cancelling_stops_the_command_and_caches_no_failure() {
     let temp = Temp::new("cancel");
-    temp.provider("sleep 30", json!({}));
+    let script = if cfg!(windows) {
+        "Start-Sleep -Seconds 30"
+    } else {
+        "sleep 30"
+    };
+    temp.provider(script, json!({}));
     let mut store = temp.store();
     let started = Instant::now();
     store

@@ -1,27 +1,35 @@
 //! Files a shell action names to run or feed in. The safety reviewer may read
 //! exactly these even outside its read scope, and its approval holds only
 //! while what it saw of them stays as it was.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use super::credential_path;
+#[cfg(unix)]
 use super::{classify, credential_below};
 mod gate;
+#[cfg(unix)]
 mod programs;
+#[cfg(unix)]
 mod scan;
 use crate::read_only::Receipt;
+#[cfg(unix)]
 use programs::kernel;
+#[cfg(unix)]
 use scan::Scanned;
+#[cfg(unix)]
 pub(crate) use scan::plain_for_any_shell;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    os::unix::fs::MetadataExt,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 /// The largest named file outside its scope the reviewer may read.
 pub(crate) const MAX_BYTES: u64 = 128 * 1024;
 
 /// A file's device and inode: what the reviewer opens must be this file.
+#[cfg(unix)]
 pub(crate) type FileId = (u64, u64);
+#[cfg(windows)]
+pub(crate) type FileId = (u64, u128);
 
 /// The files an action names, symlinks resolved.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -61,6 +69,7 @@ impl Referenced {
 /// The files `command`, run by `shell` in `cwd` with the environment `env`,
 /// names to run or feed in. A shell that runs them must be found outside
 /// `untrusted`, the directories the agent may write in.
+#[cfg(unix)]
 pub(crate) fn files(
     shell: &str,
     command: &str,
@@ -68,6 +77,7 @@ pub(crate) fn files(
     env: classify::Env<'_>,
     untrusted: &[PathBuf],
 ) -> Referenced {
+    use std::os::unix::fs::MetadataExt;
     let resolver = crate::paths::Resolver::new(cwd.to_owned());
     let real = |word: &str| std::fs::canonicalize(cwd.join(word)).ok();
     // The project: the directory it runs in and its git root, as spelled and
@@ -251,18 +261,17 @@ pub(crate) fn files(
 
 /// The metadata of the file at `path` as opened there: not through a link,
 /// not waiting on a FIFO, and only if the opened file really is at `path`.
+#[cfg(unix)]
 fn opened(path: &Path) -> Option<std::fs::Metadata> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-        .open(path)
-        .ok()?;
+    let file = crate::file_text::open_nofollow(path).ok()?;
     (crate::paths::opened_path(&file)? == path).then_some(file.metadata().ok()?)
 }
 
 /// `path` and each path the symlinks on its way lead to, as they spell it.
+#[cfg(unix)]
 pub(crate) fn links(path: &Path) -> Vec<PathBuf> {
+    use std::path::Component;
+
     let mut found = vec![path.to_owned()];
     let mut current = path.to_owned();
     'hops: for _ in 0..40 {
@@ -282,6 +291,13 @@ pub(crate) fn links(path: &Path) -> Vec<PathBuf> {
         break;
     }
     found
+}
+
+/// Guarded Windows opens refuse reparse traversal. Do not probe the unchecked
+/// link targets when collecting additional names for the policy.
+#[cfg(windows)]
+pub(crate) fn links(path: &Path) -> Vec<PathBuf> {
+    vec![path.to_owned()]
 }
 
 /// What an approval rests on: what each word the action named resolved to
@@ -351,5 +367,5 @@ impl Pins {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

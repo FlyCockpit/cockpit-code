@@ -22,6 +22,7 @@ fn path(login: &LoginRef) -> PathBuf {
         .join(format!("{}.gen", login.provider_id()))
 }
 pub(crate) async fn read(login: &LoginRef) -> Option<Vec<u8>> {
+    super::require_supported().ok()?;
     tokio::fs::read(path(login))
         .await
         .ok()

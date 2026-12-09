@@ -28,6 +28,10 @@ pub(super) fn takes_no_options_from(program: &str, env: Env) -> bool {
 
 /// No file that a search of `root` may open looks like a credential.
 pub(super) fn holds_no_credentials(root: &Path, env: Env) -> bool {
+    if cfg!(windows) {
+        // Git's external configuration can redirect an otherwise local walk.
+        return false;
+    }
     let Ok(meta) = std::fs::metadata(root) else {
         return false;
     };
@@ -201,6 +205,6 @@ fn personal_files(env: Env) -> anyhow::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "searched_tests.rs"]
 mod tests;

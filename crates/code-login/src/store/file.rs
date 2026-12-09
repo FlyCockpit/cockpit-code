@@ -2,12 +2,11 @@ use super::{Credential, CredentialStore, failure};
 use crate::LoginError;
 use crate::persistence::{atomic_write, secure_directory, sync_directory};
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::{
-    fs::{self, OpenOptions},
-    io::Read,
-    path::PathBuf,
+    fs,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
 };
+use std::{fs::OpenOptions, io::Read, path::PathBuf};
 
 pub(super) struct FileStore {
     path: PathBuf,
@@ -20,6 +19,7 @@ impl FileStore {
 #[async_trait::async_trait]
 impl CredentialStore for FileStore {
     async fn load(&self) -> Result<Option<Credential>, LoginError> {
+        super::require_supported()?;
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || {
             if let Some(parent) = path.parent().filter(|p| p.exists()) {
@@ -60,6 +60,7 @@ impl CredentialStore for FileStore {
         .map_err(|_| failure())?
     }
     async fn save(&self, credential: &Credential) -> Result<(), LoginError> {
+        super::require_supported()?;
         super::generation::bump(&self.path.with_extension("gen")).await?;
         let bytes = credential.encode()?;
         let path = self.path.clone();
@@ -71,6 +72,7 @@ impl CredentialStore for FileStore {
         .map_err(|_| failure())?
     }
     async fn delete(&self) -> Result<(), LoginError> {
+        super::require_supported()?;
         super::generation::bump(&self.path.with_extension("gen")).await?;
         match tokio::fs::remove_file(&self.path).await {
             Ok(()) => Ok(()),
@@ -81,6 +83,7 @@ impl CredentialStore for FileStore {
 }
 #[cfg(test)]
 mod tests {
+    #[cfg(not(windows))]
     use super::*;
     #[cfg(unix)]
     #[tokio::test]
@@ -108,6 +111,7 @@ mod tests {
         assert!(atomic_write(&symlink, b"no").is_err());
     }
     #[tokio::test]
+    #[cfg(not(windows))]
     async fn missing_credential_does_not_require_a_directory_sync() {
         let tmp = tempfile::tempdir().unwrap();
         let _failure = crate::persistence::DirectorySyncFailure::after(tmp.path(), 0);

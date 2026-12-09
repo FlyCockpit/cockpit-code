@@ -3,16 +3,22 @@ mod harnesses_cli;
 mod init;
 mod login;
 mod mcp_cli;
+#[cfg(windows)]
+mod windows;
 use clap::{Parser, Subcommand};
 use code_config::{ConfigStore, Directories, PermissionMode, ProviderType, ThinkingMode};
+#[cfg(not(windows))]
+use code_engine::schema::ApprovalDecision;
 use code_engine::{
     Session, SessionOptions,
     model::Model,
-    schema::{ApprovalDecision, EngineEvent, HistoryEvent},
+    schema::{EngineEvent, HistoryEvent},
     sessions::{self, ForkPoint},
 };
+#[cfg(not(windows))]
+use std::io::BufRead;
 use std::{
-    io::{self, BufRead, Write},
+    io::{self, Write},
     path::PathBuf,
 };
 /// Help heading for the global flags that only a session (TUI, -p, acp) uses.
@@ -742,8 +748,12 @@ fn parse_fork(s: &str) -> Result<(String, Option<ForkPoint>), Box<dyn std::error
         }),
     ))
 }
+#[cfg(not(windows))]
+const CONTROLLING_TERMINAL: &str = "controlling /dev/tty";
+
+#[cfg(not(windows))]
 async fn tty_line(prompt: String) -> Option<String> {
-    tokio::task::spawn_blocking(move || {
+    let read = move || {
         let mut tty = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -756,11 +766,10 @@ async fn tty_line(prompt: String) -> Option<String> {
             return None;
         }
         Some(line.trim().into())
-    })
-    .await
-    .ok()
-    .flatten()
+    };
+    tokio::task::spawn_blocking(read).await.ok().flatten()
 }
+#[cfg(not(windows))]
 async fn tty_question(
     spec: &code_engine::schema::QuestionSpec,
 ) -> code_engine::schema::QuestionAnswer {
@@ -967,6 +976,12 @@ async fn consume(
             EngineEvent::SafetyReview { phase, model, .. } if !json && phase == "discovering" => {
                 eprintln!("Discovering safety model… ({model})")
             }
+            #[cfg(windows)]
+            EngineEvent::ApprovalRequest { request } => {
+                let decision = windows::headless_approval_denial(&request.reason);
+                resolve_tty_dialog(session.respond_approval(&request.id, decision))?;
+            }
+            #[cfg(not(windows))]
             EngineEvent::ApprovalRequest { request } => {
                 // Only a real grant is offered; anything else can be allowed once.
                 let offered = request.grant_key.as_deref().map(|key| {
@@ -1025,7 +1040,7 @@ async fn consume(
                     Some(feedback) => ApprovalDecision::Deny { feedback },
                     None => ApprovalDecision::Deny {
                         feedback: format!(
-                            "{}: user unavailable: no controlling /dev/tty",
+                            "{}: user unavailable: no {CONTROLLING_TERMINAL}",
                             request.reason
                         ),
                     },
@@ -1041,7 +1056,10 @@ async fn consume(
             {
                 let mut answers = Vec::new();
                 for spec in &question.questions {
+                    #[cfg(not(windows))]
                     answers.push(tty_question(spec).await);
+                    #[cfg(windows)]
+                    answers.push(windows::headless_question_answer(spec));
                 }
                 if session.question_answer(&question.id).is_none() {
                     resolve_tty_dialog(session.answer_questions(&question.id, answers))?;
@@ -1241,7 +1259,7 @@ async fn provider_test(
 /// First run: install the bundled config skill into `~/.agents/skills/`.
 /// Failures are reported but never block startup.
 fn install_bundled_skills() {
-    let (Some(home), Ok(dirs)) = (std::env::var_os("HOME"), Directories::resolve()) else {
+    let (Some(home), Ok(dirs)) = (home_dir(), Directories::resolve()) else {
         return;
     };
     if dirs.config.join("tools.json").exists()
@@ -1249,7 +1267,7 @@ fn install_bundled_skills() {
     {
         eprintln!("cockpit-code: could not refresh tool defaults: {e}");
     }
-    match code_engine::bundled_skills::install(std::path::Path::new(&home), &dirs.data) {
+    match code_engine::bundled_skills::install(&home, &dirs.data) {
         Ok(created) => {
             for dir in created {
                 eprintln!("cockpit-code: installed bundled skill {}", dir.display());
@@ -1257,6 +1275,10 @@ fn install_bundled_skills() {
         }
         Err(e) => eprintln!("cockpit-code: could not install bundled skills: {e}"),
     }
+}
+
+fn home_dir() -> Option<PathBuf> {
+    code_config::user_home()
 }
 
 #[derive(Debug)]

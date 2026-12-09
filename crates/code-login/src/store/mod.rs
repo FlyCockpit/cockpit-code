@@ -183,6 +183,7 @@ fn failure() -> LoginError {
             .into(),
     )
 }
+pub(crate) use crate::persistence::require_secure_storage as require_supported;
 pub(crate) fn credential_path(login: &LoginRef) -> Result<PathBuf, LoginError> {
     crate::provider::validate_id(login.provider_id())?;
     Ok(login
@@ -202,6 +203,7 @@ pub(crate) trait CredentialStore: Send + Sync {
     async fn delete(&self) -> Result<(), LoginError>;
 }
 pub(crate) fn backend(login: &LoginRef) -> Result<Box<dyn CredentialStore>, LoginError> {
+    require_supported()?;
     crate::provider::validate_id(login.provider_id())?;
     Ok(match login.store() {
         CredentialStoreKind::File => Box::new(file::FileStore::new(credential_path(login)?)),
@@ -221,6 +223,7 @@ pub(crate) async fn choose_kind() -> Result<CredentialStoreKind, LoginError> {
     .await
 }
 async fn choose_with_override(value: Option<&str>) -> Result<CredentialStoreKind, LoginError> {
+    require_supported()?;
     match value {
         Some("file") => return Ok(CredentialStoreKind::File),
         Some("keychain") => {
@@ -249,6 +252,7 @@ pub(crate) async fn recovery_backends(
     login: &LoginRef,
     recover: bool,
 ) -> Result<Vec<Box<dyn CredentialStore>>, LoginError> {
+    require_supported()?;
     let mut stores: Vec<Box<dyn CredentialStore>> =
         vec![Box::new(file::FileStore::new(credential_path(login)?))];
     if login.store() == CredentialStoreKind::Keychain || (recover && keychain::available().await) {
@@ -262,6 +266,15 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn explicit_store_choice_and_invalid_override() {
+        if cfg!(windows) {
+            for value in [None, Some("file"), Some("keychain"), Some("other")] {
+                assert_eq!(
+                    choose_with_override(value).await.unwrap_err().to_string(),
+                    require_supported().unwrap_err().to_string()
+                );
+            }
+            return;
+        }
         assert_eq!(
             choose_with_override(Some("file")).await.unwrap(),
             CredentialStoreKind::File

@@ -35,13 +35,8 @@ impl Receipt {
     }
 }
 pub(crate) fn digest(path: &std::path::Path) -> Option<String> {
-    use std::os::unix::fs::OpenOptionsExt;
     // Never through a link, and never blocking on a FIFO put in its place.
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-        .open(path)
-        .ok()?;
+    let file = crate::file_text::open_nofollow(path).ok()?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > 32 * 1024 * 1024 {
         return None;
@@ -155,7 +150,7 @@ impl ReadOnly {
                 let real = self
                     .roots
                     .iter()
-                    .filter_map(|r| std::fs::canonicalize(r).ok());
+                    .filter_map(|r| crate::paths::existing(r).ok());
                 self.roots.iter().cloned().chain(real).collect()
             }),
         };
@@ -193,7 +188,10 @@ impl ReadOnly {
     }
     pub fn new(cwd: PathBuf) -> Self {
         let mut roots = vec![cwd.clone()];
-        if let Some(root) = cwd.ancestors().find(|p| p.join(".git").exists()) {
+        if let Some(root) = cwd
+            .ancestors()
+            .find(|p| crate::paths::metadata(&p.join(".git")).is_ok())
+        {
             roots.push(root.to_owned());
         }
         Self {
@@ -360,7 +358,7 @@ impl ReadOnly {
     fn named(&self, raw: &str) -> Option<(PathBuf, Option<FileId>)> {
         let requested = self.resolver.named(raw).ok()?;
         let resolved = self.resolver.resolve(raw).ok();
-        let real = std::fs::canonicalize(&requested).ok();
+        let real = crate::paths::existing(&requested).ok();
         let key = referenced::links(&requested)
             .into_iter()
             .chain(resolved)
@@ -380,7 +378,7 @@ impl ReadOnly {
             return false;
         };
         let resolved = self.resolver.resolve(raw).ok();
-        let real = std::fs::canonicalize(&requested).ok();
+        let real = crate::paths::existing(&requested).ok();
         referenced::links(&requested)
             .into_iter()
             .chain(resolved)
@@ -399,7 +397,7 @@ impl ReadOnly {
         let Ok(requested) = self.resolver.named(raw) else {
             return true;
         };
-        let Ok(real) = std::fs::canonicalize(&requested) else {
+        let Ok(real) = crate::paths::existing(&requested) else {
             return false;
         };
         let names = self.names.keys().chain(self.files.keys());
@@ -605,7 +603,6 @@ impl ReadOnly {
 }
 /// The bytes of the regular file `id` at `path`, up to `limit`.
 fn named_bytes(path: &Path, id: FileId, limit: u64) -> Result<Vec<u8>> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let too_large = |len: u64| {
         anyhow::anyhow!(
             "{} holds {len} bytes; a file the action names may be read only up to {} KiB here",
@@ -613,13 +610,17 @@ fn named_bytes(path: &Path, id: FileId, limit: u64) -> Result<Vec<u8>> {
             limit / 1024
         )
     };
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-        .open(path)?;
+    let file = crate::file_text::open_nofollow(path)?;
     let meta = file.metadata()?;
+    #[cfg(unix)]
+    let actual = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(windows)]
+    let actual = crate::windows_fs::identity(&file)?;
     if !meta.is_file()
-        || (meta.dev(), meta.ino()) != id
+        || actual != id
         || crate::paths::opened_path(&file).is_none_or(|real| real != path)
     {
         bail!("{} is no longer the file the action names", path.display());

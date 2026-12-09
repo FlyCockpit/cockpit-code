@@ -13,7 +13,7 @@ impl Temp {
     /// worth protecting.
     pub(super) fn new(candidates: Vec<PathBuf>, own: Vec<PathBuf>, project: &Path) -> Self {
         let own: Vec<_> = own.iter().map(|dir| resolve(dir)).collect();
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = code_config::user_home();
         let sensitive: Vec<_> = sensitive(home.as_deref())
             .iter()
             .map(|dir| resolve(dir))
@@ -55,6 +55,7 @@ impl Temp {
     }
     /// Whether a symlink in a root, on the way `named` takes, leads out of
     /// every root.
+    #[cfg(unix)]
     pub(super) fn escapes(&self, named: &Path) -> bool {
         let inside = |path: &Path| self.roots.iter().any(|root| path.starts_with(root));
         let mut at = PathBuf::new();
@@ -120,7 +121,7 @@ fn sensitive(home: Option<&Path>) -> Vec<PathBuf> {
     dirs
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};

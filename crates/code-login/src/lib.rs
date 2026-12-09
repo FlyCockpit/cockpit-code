@@ -9,6 +9,8 @@
 //!   browser can open, the device grant (RFC 8628) otherwise or when forced.
 //! - The credential store: the OS keychain where there is one (not macOS for
 //!   now), else a 0600 file in the data directory; one interface.
+//!   Windows credential operations return an error until private, durable
+//!   storage is available.
 //! - [`access_token`]: the token layer the model client calls per request:
 //!   refreshes shortly before expiry or once after a 401, saves the rotated
 //!   refresh token before it uses the new access token, single-flight per

@@ -2,6 +2,7 @@
 //! resolution, the clipboard image, and opening a file in the system
 //! viewer. Chips travel as `<attachment>` tags (`paste.rs`).
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 
 /// The input type an attachment needs: image, pdf, audio, video, text (a
@@ -68,7 +69,7 @@ pub fn resolve(raw: &str, cwd: &Path) -> Option<PathBuf> {
         && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
     {
         s = s[1..s.len() - 1].to_string();
-    } else {
+    } else if !cfg!(windows) {
         // Terminal drag-and-drop escapes spaces and shell characters.
         let mut out = String::new();
         let mut chars = s.chars();
@@ -82,15 +83,33 @@ pub fn resolve(raw: &str, cwd: &Path) -> Option<PathBuf> {
             }
         }
         s = out;
+    } else {
+        // Backslashes separate native components. Only the escape used for
+        // spaces in composer mentions is removed on Windows.
+        s = s.replace("\\ ", " ");
     }
     if let Some(rest) = s.strip_prefix("file://") {
         s = percent_decode(rest);
+        #[cfg(windows)]
+        {
+            if let Some(drive) = s.strip_prefix('/')
+                && drive.as_bytes().get(1) == Some(&b':')
+            {
+                s = drive.to_owned();
+            } else if !s.starts_with('/') && s.as_bytes().get(1) != Some(&b':') {
+                s.insert_str(0, "//");
+            }
+        }
     }
     if s.is_empty() {
         return None;
     }
-    let path = if let Some(rest) = s.strip_prefix("~/") {
-        PathBuf::from(std::env::var_os("HOME")?).join(rest)
+    let home_path = s.strip_prefix("~/");
+    #[cfg(windows)]
+    let home_path = home_path.or_else(|| s.strip_prefix("~\\"));
+    let path = if let Some(rest) = home_path {
+        let home = code_config::user_home();
+        home?.join(rest)
     } else {
         let p = PathBuf::from(&s);
         if p.is_absolute() { p } else { cwd.join(p) }
@@ -186,6 +205,9 @@ pub fn clipboard_image(dir: &Path) -> Result<PathBuf, String> {
         chrono::Local::now().format("%Y%m%d-%H%M%S-%3f")
     );
     let path = dir.join(name);
+    #[cfg(windows)]
+    let ok = crate::windows::clipboard_image(&path);
+    #[cfg(not(windows))]
     let ok = if cfg!(target_os = "macos") {
         let script = format!(
             "set f to open for access POSIX file \"{}\" with write permission\n\
@@ -232,19 +254,60 @@ pub fn open(path: &Path) -> Result<(), String> {
         );
         return Err(format!("{name} no longer exists"));
     }
-    let opener = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    Command::new(opener)
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("{opener}: {e}"))
+    #[cfg(windows)]
+    return crate::windows::open_attachment(path);
+    #[cfg(not(windows))]
+    {
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        Command::new(opener)
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("{opener}: {e}"))
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_native_windows_paths_and_file_urls() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = crate::engine::test_support::TestDir(std::env::temp_dir().join(format!(
+            "cockpit-code-attachment-{}-{nonce}",
+            std::process::id()
+        )));
+        std::fs::create_dir(&root.0).unwrap();
+        let path = root.0.join("two words.txt");
+        std::fs::write(&path, "test").unwrap();
+        let canonical = std::fs::canonicalize(&path).unwrap();
+        assert_eq!(
+            resolve(&path.to_string_lossy(), &root.0),
+            Some(canonical.clone())
+        );
+        let url = format!(
+            "file:///{}",
+            path.to_string_lossy()
+                .replace('\\', "/")
+                .replace(' ', "%20")
+        );
+        assert_eq!(resolve(&url, &root.0), Some(canonical.clone()));
+        assert_eq!(
+            mentions(&mention(&path.to_string_lossy()), &root.0, &[], false)[0].2,
+            canonical
+        );
+    }
 }
 
 /// `@path` mentions in `text` outside `skip` ranges whose path is an

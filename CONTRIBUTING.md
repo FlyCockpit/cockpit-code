@@ -14,7 +14,7 @@ Cockpit Code is licensed under the MIT License (see [LICENSE](./LICENSE)). Contr
 
 ## Development setup
 
-You need Rust 1.99 or newer (2024 edition), installed with [rustup](https://rustup.rs). The code is Unix-only (Linux and macOS). The [README](./README.md#development) lists the common commands, and [Workspace layout](./README.md#workspace-layout) describes the crates.
+You need Rust 1.99 or newer (2024 edition), installed with [rustup](https://rustup.rs). The [README](./README.md#development) lists the common commands, and [Workspace layout](./README.md#workspace-layout) describes the crates.
 
 ## Checks
 
@@ -26,6 +26,15 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --locked
 cargo build -p cockpit-code --no-default-features --locked   # headless and ACP only
 ```
+
+For Windows portability changes, install the `x86_64-pc-windows-gnu` Rust target and MinGW-w64, then check both feature sets:
+
+```sh
+cargo check --target x86_64-pc-windows-gnu --workspace --all-targets --locked
+cargo check --target x86_64-pc-windows-gnu --workspace --all-targets --all-features --locked
+```
+
+Windows session storage requires a local filesystem that enforces owner-only ACLs. Agent and harness file resolution refuses network drives and reparse points. Managed provider login, private terminals, shell PTYs, harness client filesystem writes, and scratch and temporary directory write exemptions are unavailable on Windows. Windows console input can be synthesized by other processes in the logged-in user's session. The TUI and headless mode deny approval requests. Attended ACP clients can provide explicit approval for native shell actions. Unattended sessions refuse those actions, and external harness execution and model-driven terminal input are disabled on Windows. Replacing a file with named data streams or file encryption is refused on Windows. Interrupting an engine-owned subprocess terminates its Windows job.
 
 CI runs the same checks on Linux and macOS, plus `cargo deny check` (licenses, bans, sources and RustSec advisories; see [deny.toml](./deny.toml)). Tests must not need network access, real provider accounts or your real config directory: use temporary directories and fake providers.
 

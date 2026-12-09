@@ -1457,7 +1457,7 @@ pub(crate) async fn start_external_harness(
     let cwd = resolver
         .resolve(args["cwd"].as_str().unwrap_or("."))
         .map_err(|e| EngineError::bad(e.to_string()))?;
-    if !cwd.is_dir() {
+    if !crate::paths::metadata(&cwd).is_ok_and(|meta| meta.is_dir()) {
         return Err(EngineError::bad("child cwd is not a directory"));
     }
     resolver
@@ -1509,7 +1509,7 @@ fn start_external_harness_detached(
         let cwd = resolver
             .resolve(args["cwd"].as_str().unwrap_or("."))
             .map_err(|e| EngineError::bad(e.to_string()))?;
-        if !cwd.is_dir() {
+        if !crate::paths::metadata(&cwd).is_ok_and(|meta| meta.is_dir()) {
             return Err(EngineError::bad("child cwd is not a directory"));
         }
         resolver

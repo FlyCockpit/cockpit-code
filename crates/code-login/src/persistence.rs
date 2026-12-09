@@ -6,11 +6,26 @@ use std::{
     io::Write,
     path::Path,
 };
+#[cfg(windows)]
+pub(crate) mod windows;
+
 fn failure() -> LoginError {
     LoginError::Store("cannot persist the file; check directory permissions and try again".into())
 }
 
+pub(crate) fn require_secure_storage() -> Result<(), LoginError> {
+    if cfg!(windows) {
+        // The file store relies on owner-only permissions and durable directory
+        // updates. Inherited Windows ACLs and a file flush cannot establish both.
+        return Err(LoginError::Store(
+            "wsmp credential storage is unavailable on Windows until private, durable storage is supported. Use a supported system or manage grants in the wsmp dashboard".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn secure_directory(path: &Path) -> Result<(), LoginError> {
+    require_secure_storage()?;
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -25,6 +40,7 @@ pub(crate) fn secure_directory(path: &Path) -> Result<(), LoginError> {
     Ok(())
 }
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), LoginError> {
+    require_secure_storage()?;
     write_file(
         path,
         bytes,
@@ -43,6 +59,7 @@ fn atomic_create_with(
 ) -> Result<(), LoginError> {
     atomic_publish(path, bytes, |temp, path| match link(temp, path) {
         Ok(()) => Ok(()),
+        #[cfg(not(windows))]
         Err(error)
             if error.kind() == std::io::ErrorKind::Unsupported
                 || error.raw_os_error().is_some_and(|code| {
@@ -95,9 +112,18 @@ pub(crate) fn sync_directory(parent: &Path) -> Result<(), LoginError> {
         }
         *remaining -= 1;
     }
-    let directory = fs::File::open(parent).map_err(|_| failure())?;
-    directory_sync_result(directory.sync_all())
+    #[cfg(not(windows))]
+    {
+        let directory = fs::File::open(parent).map_err(|_| failure())?;
+        directory_sync_result(directory.sync_all())
+    }
+    #[cfg(windows)]
+    {
+        let directory = windows::open_directory(parent).map_err(|_| failure())?;
+        directory.sync_all().map_err(|_| failure())
+    }
 }
+#[cfg(not(windows))]
 fn directory_sync_result(result: std::io::Result<()>) -> Result<(), LoginError> {
     match result {
         Ok(()) => Ok(()),
@@ -126,6 +152,15 @@ fn write_file(
     durable: bool,
 ) -> Result<(), LoginError> {
     let parent = path.parent().ok_or_else(failure)?;
+    #[cfg(windows)]
+    let _directory = windows::open_directory(parent).map_err(|_| failure())?;
+    #[cfg(windows)]
+    match fs::symlink_metadata(path) {
+        Ok(meta) if windows::is_plain_file(&meta) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Err(failure()),
+    }
+    #[cfg(not(windows))]
     if let Ok(meta) = fs::symlink_metadata(path)
         && (meta.file_type().is_symlink() || !meta.is_file())
     {
@@ -162,7 +197,27 @@ fn write_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
     #[test]
+    fn credential_writes_and_directory_creation_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("credentials");
+        let path = dir.join("wsmp.json");
+        let expected = require_secure_storage().unwrap_err().to_string();
+        assert_eq!(secure_directory(&dir).unwrap_err().to_string(), expected);
+        assert_eq!(
+            atomic_write(&path, b"unused").unwrap_err().to_string(),
+            expected
+        );
+        assert!(!dir.exists());
+        fs::create_dir(&dir).unwrap();
+        fs::write(&path, b"existing").unwrap();
+        assert!(atomic_write(&path, b"unused").is_err());
+        assert_eq!(fs::read(path).unwrap(), b"existing");
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+    }
+    #[test]
+    #[cfg(not(windows))]
     fn unsupported_directory_sync_is_allowed_but_io_failure_is_not() {
         for code in [libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP] {
             assert!(directory_sync_result(Err(std::io::Error::from_raw_os_error(code))).is_ok());
@@ -184,6 +239,7 @@ mod tests {
         assert_eq!(fs::read(path).unwrap(), b"published");
     }
     #[test]
+    #[cfg(not(windows))]
     fn credential_directory_sync_failure_is_reported_after_rename() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("credential.json");
@@ -193,6 +249,7 @@ mod tests {
         assert_eq!(fs::read(path).unwrap(), b"credential");
     }
     #[test]
+    #[cfg(not(windows))]
     fn unsupported_hard_links_publish_completed_file_by_rename() {
         for code in [libc::ENOTSUP, libc::EOPNOTSUPP, libc::EPERM, libc::EXDEV] {
             let tmp = tempfile::tempdir().unwrap();
@@ -226,6 +283,20 @@ mod tests {
             .is_err()
         );
         assert!(!path.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unsupported_hard_links_do_not_publish_provider() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("provider.json");
+        assert!(
+            atomic_create_with(&path, b"unpublished", |_, _| Err(std::io::Error::from(
+                std::io::ErrorKind::Unsupported
+            )))
+            .is_err()
+        );
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
     #[test]
     fn atomic_create_never_replaces_existing_provider() {

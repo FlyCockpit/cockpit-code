@@ -2,15 +2,17 @@
 //! statuses and whether each was the proposed command. The shell hook
 //! (hook.bash, hook.zsh) compares inside the shell, so no command text leaves it.
 use serde::Serialize;
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::{
     io::{Read, Seek, SeekFrom},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 use tokio::process::Command;
 
 /// Only the last ones are reported.
 const MAX: usize = 50;
+#[cfg(unix)]
 const PREFIX: &str = "terminal-";
 const READ_CAP: u64 = 256 * 1024;
 
@@ -25,6 +27,7 @@ pub(super) struct CommandStatus {
 pub(super) struct StatusFile(tempfile::TempDir);
 impl StatusFile {
     /// Those a crashed process left; only while no terminal is open.
+    #[cfg(unix)]
     pub(super) fn remove_stale(session: &Path) {
         for entry in std::fs::read_dir(session).into_iter().flatten().flatten() {
             let ours = entry.file_name().to_string_lossy().starts_with(PREFIX);
@@ -34,6 +37,7 @@ impl StatusFile {
         }
     }
     /// For the hook in `shell`.
+    #[cfg(unix)]
     pub(super) fn create(session: &Path, shell: &mut Command) -> std::io::Result<Self> {
         let dir = tempfile::Builder::new()
             .prefix(PREFIX)
@@ -48,6 +52,13 @@ impl StatusFile {
         shell.env("COCKPIT_TERMINAL_STATUS", file.path());
         Ok(file)
     }
+    #[cfg(windows)]
+    pub(super) fn create(_: &Path, _: &mut Command) -> std::io::Result<Self> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "private terminals are unavailable on Windows",
+        ))
+    }
     fn path(&self) -> PathBuf {
         self.0.path().join("status")
     }
@@ -55,10 +66,13 @@ impl StatusFile {
     /// proposed command.
     pub(super) fn read(&self, proposed: bool) -> Vec<CommandStatus> {
         let mut text = String::new();
+        #[cfg(unix)]
         let open = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
             .open(self.path());
+        #[cfg(windows)]
+        let open = crate::file_text::open_nofollow(&self.path());
         let read = open.and_then(|file| {
             if !file.metadata()?.is_file() {
                 return Ok(());
@@ -100,7 +114,7 @@ fn parse(line: &str, proposed: bool) -> Option<CommandStatus> {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;

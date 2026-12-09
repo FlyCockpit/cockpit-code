@@ -81,9 +81,20 @@ pub async fn run(options: Options) -> Result<(), String> {
         caps: ClientCaps::default(),
         sessions: HashMap::new(),
     };
+    #[cfg(unix)]
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    let mut ctrl_break = tokio::signal::windows::ctrl_break().map_err(|e| e.to_string())?;
     loop {
+        let shutdown = async {
+            #[cfg(unix)]
+            term.recv().await;
+            #[cfg(windows)]
+            ctrl_break.recv().await;
+            #[cfg(not(any(unix, windows)))]
+            std::future::pending::<()>().await;
+        };
         tokio::select! {
             frame = inbound.recv() => match frame {
                 None => break,
@@ -94,7 +105,7 @@ pub async fn run(options: Options) -> Result<(), String> {
                     out.fail(&Value::Null, RpcError::new(-32700, e.to_string()));
                 }
             },
-            _ = term.recv() => break,
+            _ = shutdown => break,
             _ = tokio::signal::ctrl_c() => break,
         }
     }
@@ -840,6 +851,7 @@ mod tests {
         }
 
         /// One turn, which must send exactly one new build-agent model request.
+        #[cfg(unix)]
         async fn prompt(&mut self, sid: &str) {
             let before = self.build_requests().len();
             let result = self
@@ -857,6 +869,7 @@ mod tests {
         }
 
         /// System prompts of the build-agent requests logged so far.
+        #[cfg(unix)]
         fn build_requests(&self) -> Vec<String> {
             let log = std::fs::read_to_string(self.root.join("requests.log")).unwrap_or_default();
             log.split("<<<request agent=")
@@ -871,6 +884,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn text_prompt(mode: &str, text: &str) -> Value {
         json!({"mode": mode, "content": [{"type": "text", "text": text}]})
     }

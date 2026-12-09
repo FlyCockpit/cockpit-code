@@ -302,12 +302,7 @@ fn choose(
 
 /// Opens a reference input without blocking on a FIFO or device.
 fn open_regular(path: &Path) -> Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .with_context(|| format!("{}", path.display()))?;
+    let file = crate::file_text::open(path).with_context(|| format!("{}", path.display()))?;
     if !file.metadata()?.is_file() {
         bail!("{} is not a regular file", path.display());
     }
@@ -739,10 +734,8 @@ fn stage(
     ceiling: u64,
     what: &str,
     cancel: &CancellationToken,
-) -> Result<(tempfile::NamedTempFile, u64)> {
-    super::create_parents(space, path)?;
-    let parent = path.parent().context("path has no parent")?;
-    let mut temp = super::new_file_temp(parent)?;
+) -> Result<(super::file_write::StagedFile, u64)> {
+    let temp = super::stage_file(space, path, None)?;
     let mut buf = vec![0; 64 * 1024];
     let mut total = 0u64;
     loop {
@@ -759,7 +752,7 @@ fn stage(
         if total > ceiling {
             return Err(spill::ceiling_error(what, ceiling));
         }
-        temp.write_all(&buf[..n])?;
+        temp.as_file().write_all(&buf[..n])?;
     }
     temp.as_file().sync_all()?;
     Ok((temp, total))
@@ -814,7 +807,7 @@ async fn write_new_async(
 }
 
 fn publish(
-    temp: tempfile::NamedTempFile,
+    temp: super::file_write::StagedFile,
     path: &Path,
     space: Option<&Space>,
     barrier: &CommitBarrier,
@@ -827,9 +820,8 @@ fn publish(
                 bail!("cancelled before commit");
             }
             super::check_space(space, path)?;
-            temp.persist_noclobber(path)
-                .map_err(|e| anyhow::anyhow!("{}: {}", path.display(), e.error))?;
-            Ok(())
+            super::publish_file(temp, path, None)
+                .map_err(|e| anyhow::anyhow!("{}: {e:#}", path.display()))
         }))
     })
 }
@@ -933,19 +925,24 @@ async fn command_provider(
     }
     // Streamed straight from the provider's private tempdir to the
     // destination; only the first bytes are read for type sniffing.
-    let mut file = {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&output)
-            .context("command outputFile must be a nonempty regular file")?;
-        let opened = file.metadata()?;
-        if !opened.is_file() || (opened.dev(), opened.ino()) != (metadata.dev(), metadata.ino()) {
-            bail!("command outputFile changed while it was being read");
-        }
-        file
+    let mut file = crate::file_text::open_nofollow(&output)
+        .context("command outputFile must be a nonempty regular file")?;
+    let opened = file.metadata()?;
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt;
+        (opened.dev(), opened.ino()) == (metadata.dev(), metadata.ino())
     };
+    #[cfg(windows)]
+    let same = {
+        let current = crate::file_text::open_nofollow(&output)?;
+        crate::windows_fs::identity(&file)? == crate::windows_fs::identity(&current)?
+            && crate::windows_fs::hard_links(&file)? == 1
+            && crate::paths::opened_path(&file) == Some(output.canonicalize()?)
+    };
+    if !opened.is_file() || !same {
+        bail!("command outputFile changed while it was being read");
+    }
     let mut bytes = Vec::new();
     (&mut file).take(16).read_to_end(&mut bytes)?;
     file.rewind()?;
@@ -1003,7 +1000,6 @@ async fn command_provider(
 
 // Generation with a wsmp login (bearer, retry, logout).
 #[cfg(test)]
-#[path = "generate_login_tests.rs"]
 mod login_tests;
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! Which agent wrote a file. Files that change while an agent's shell command runs count as
 //! that command's changes, unless the engine knows another agent wrote them.
-use super::{ToolBox, hash, path_barrier, read_bytes};
+use super::{OpenedFile, ToolBox, hash, path_barrier, read_bytes};
 use crate::{jobs::JobHandle, subscriptions::CommandStart};
 use anyhow::{Result, anyhow};
 use serde_json::Value;
@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Default)]
 pub(crate) struct Hidden {
     /// (device, inode) of each.
-    pub files: std::collections::BTreeSet<(u64, u64)>,
+    pub files: BTreeSet<crate::permissions::referenced::FileId>,
     /// Paths whatever file they hold now.
     pub paths: std::collections::BTreeSet<PathBuf>,
     /// Whether credential stores are hidden too, by their names below these
@@ -54,13 +54,8 @@ impl ToolBox {
             ),
         }
     }
-    pub(super) fn refuse_hidden(
-        &self,
-        path: &Path,
-        real: Option<&Path>,
-        meta: &std::fs::Metadata,
-    ) -> Result<()> {
-        if self.hides(path, real, meta) {
+    pub(super) fn refuse_hidden(&self, path: &Path, opened: &OpenedFile) -> Result<()> {
+        if self.hides(path, opened) {
             return Err(anyhow!(
                 "{} is hidden from this review: a credential store, or a file the reviewed action names (read that by the path it names)",
                 path.display()
@@ -71,13 +66,13 @@ impl ToolBox {
     /// Whether the file opened at `path`, really at `real`, is hidden: by its
     /// id, by either path, and, where credential stores are hidden, unless it
     /// really is inside the roots and no credential store there.
-    pub(super) fn hides(&self, path: &Path, real: Option<&Path>, meta: &std::fs::Metadata) -> bool {
-        use std::os::unix::fs::MetadataExt;
+    pub(super) fn hides(&self, path: &Path, opened: &OpenedFile) -> bool {
+        let real = opened.real.as_deref();
         self.hidden.as_ref().is_some_and(|hidden| {
             let named = |p: &Path| hidden.paths.contains(p);
-            hidden.files.contains(&(meta.dev(), meta.ino()))
+            (!hidden.files.is_empty() && opened.id.is_none_or(|id| hidden.files.contains(&id)))
                 // Another name of a credential store would pass by its name.
-                || (hidden.credentials.is_some() && meta.nlink() > 1)
+                || (hidden.credentials.is_some() && opened.links.is_none_or(|links| links > 1))
                 || named(path)
                 || real.is_some_and(named)
                 || hidden.credentials.as_ref().is_some_and(|roots| {
@@ -464,16 +459,20 @@ impl ToolBox {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Session, tools::YoloGate};
+    #[cfg(unix)]
     use crate::{
-        Session,
         schema::ToolCall,
-        tools::{CommitBarrier, ToolOutput, YoloGate},
+        tools::{CommitBarrier, ToolOutput},
     };
     use serde_json::json;
+    #[cfg(unix)]
     use std::time::Duration;
 
+    #[cfg(unix)]
     const WAIT: &str = "until [ -e go ]; do sleep 0.02; done";
 
+    #[cfg(unix)]
     async fn run(tools: &ToolBox, name: &str, arguments: Value) -> ToolOutput {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let call = ToolCall {
@@ -491,10 +490,12 @@ mod tests {
             )
             .await
     }
+    #[cfg(unix)]
     async fn shell(tools: &ToolBox, command: &str) -> String {
         run(tools, "shell", json!({"command":command})).await.output
     }
     /// A directory with the files `f` and `g`, both read.
+    #[cfg(unix)]
     async fn scene() -> (tempfile::TempDir, ToolBox) {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
@@ -505,11 +506,13 @@ mod tests {
         read(&tools).await;
         (dir, tools)
     }
+    #[cfg(unix)]
     async fn read(tools: &ToolBox) {
         for file in ["f", "g"] {
             assert!(!run(tools, "read", json!({"path":file})).await.is_error);
         }
     }
+    #[cfg(unix)]
     async fn until(what: &str, mut ready: impl FnMut() -> bool) {
         tokio::time::timeout(Duration::from_secs(20), async {
             while !ready() {
@@ -519,9 +522,11 @@ mod tests {
         .await
         .unwrap_or_else(|_| panic!("timed out: {what}"));
     }
+    #[cfg(unix)]
     fn running(tools: &ToolBox, count: usize) -> bool {
         tools.own_writes.lock().unwrap().running.len() == count
     }
+    #[cfg(unix)]
     fn observed(tools: &ToolBox) -> Vec<String> {
         tools
             .context_observations()
@@ -530,6 +535,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_commands_changes_are_its_agents_own() {
         let (_dir, tools) = scene().await;
@@ -543,6 +549,7 @@ mod tests {
         assert!(!shell(&tools, "cat f").await.contains("taken as"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn changes_outside_a_command_are_still_external() {
         let (_dir, tools) = scene().await;
@@ -555,6 +562,7 @@ mod tests {
         assert_eq!(observed(&tools), ["g"]);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn another_agents_write_is_never_taken() {
         let (_dir, tools) = scene().await;
@@ -585,6 +593,7 @@ mod tests {
         assert_eq!(observed(&tools), ["f"]);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn another_agents_write_is_not_taken_through_a_redirect() {
         let (dir, store) = crate::test_support::store(json!({}));
@@ -638,6 +647,7 @@ mod tests {
         session.shutdown().await.unwrap();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn dropped_records_leave_changes_external() {
         let (_dir, tools) = scene().await;
@@ -658,6 +668,7 @@ mod tests {
         assert!(output.contains("f changed"), "{output}");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn overlapping_commands_own_only_files_they_name() {
         let (_dir, tools) = scene().await;
@@ -677,6 +688,7 @@ mod tests {
         assert_eq!(observed(&other), ["g"]);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_background_command_reports_what_its_agent_was_not_told() {
         let (dir, store) = crate::test_support::store(json!({}));
@@ -716,6 +728,7 @@ mod tests {
     }
 
     /// A change the watcher already published while the command ran is not published again.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_published_change_is_not_published_again() {
         let (dir, store) = crate::test_support::store(json!({}));
@@ -750,6 +763,7 @@ mod tests {
         session.shutdown().await.unwrap();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn subscribed_files_a_command_changes_bring_no_notice() {
         let (dir, store) = crate::test_support::store(json!({}));

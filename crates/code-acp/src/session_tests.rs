@@ -93,6 +93,7 @@ fn approval_session(command: bool) -> (TestDir, Arc<AcpSession>, mpsc::Unbounded
     (root, acp, frames)
 }
 
+#[cfg(unix)]
 fn start_call(acp: &Arc<AcpSession>, view: &mut View, cwd: &Path) {
     acp.event(
         view,
@@ -106,6 +107,7 @@ fn start_call(acp: &Arc<AcpSession>, view: &mut View, cwd: &Path) {
     );
 }
 
+#[cfg(unix)]
 fn end_call(acp: &Arc<AcpSession>, view: &mut View, cwd: &Path, is_error: bool) {
     acp.event(
         view,

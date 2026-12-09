@@ -78,9 +78,9 @@ pub fn abs(cwd: &Path, path: &str) -> PathBuf {
     if p.is_absolute() {
         p
     } else if let Some(rest) = path.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME")
+        && let Some(home) = code_config::user_home()
     {
-        PathBuf::from(home).join(rest)
+        home.join(rest)
     } else {
         cwd.join(p)
     }

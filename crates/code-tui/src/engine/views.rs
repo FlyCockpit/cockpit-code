@@ -462,6 +462,8 @@ pub enum UiEvent {
         estimate: bool,
     },
     Approval(ApprovalView),
+    #[cfg(windows)]
+    ConsoleDecision(Result<String, String>),
     /// An approval was decided, by the user or by the engine.
     ApprovalResolved(String),
     Question(QuestionView),

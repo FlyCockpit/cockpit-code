@@ -161,7 +161,7 @@ struct Diagnostics {
 struct Client {
     stdin: Arc<AsyncMutex<ChildStdin>>,
     child: AsyncMutex<Child>,
-    group: super::ProcessGroup,
+    group: crate::process_groups::ProcessGroup,
     pending: Pending,
     next_id: std::sync::atomic::AtomicU64,
     broken: Arc<AtomicBool>,
@@ -182,11 +182,8 @@ impl Client {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        command.process_group(0);
-        let mut child = command
-            .spawn()
+        let (mut child, group) = crate::process_groups::ProcessGroup::spawn(&mut command, true)
             .with_context(|| format!("start LSP {}", server.command))?;
-        let group = super::ProcessGroup::new(child.id().context("LSP pid unavailable")? as i32);
         let stdin = Arc::new(AsyncMutex::new(
             child.stdin.take().context("LSP stdin unavailable")?,
         ));
@@ -377,11 +374,11 @@ impl Client {
             .await
             .is_err()
         {
-            self.group.signal(libc::SIGKILL);
+            self.group.kill();
             let _ = child.wait().await;
         }
         // Kill descendants even when the server exited successfully.
-        self.group.signal(libc::SIGKILL);
+        self.group.kill();
         let reader = self.reader.lock().unwrap().take();
         if let Some(reader) = reader {
             reader.abort();
@@ -392,7 +389,7 @@ impl Client {
 }
 impl Drop for Client {
     fn drop(&mut self) {
-        self.group.signal(libc::SIGKILL);
+        self.group.kill();
         if let Some(reader) = self.reader.lock().unwrap().take() {
             reader.abort();
         }

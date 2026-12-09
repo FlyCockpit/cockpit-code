@@ -572,18 +572,39 @@ pub fn apply_configured_env(
     entries: &BTreeMap<String, String>,
 ) -> LaunchPlan {
     for (k, v) in entries {
-        if SCRUBBED_PREFIXES.iter().any(|prefix| k.starts_with(prefix))
-            || plan.env_remove_prefixes().iter().any(|p| k.starts_with(p))
-            || plan.env_remove().iter().any(|r| r == k)
-            || SCRUBBED_CLAUDE_ENV_VARS.contains(&k.as_str())
-            || SCRUBBED_COPILOT_ENV_VARS.contains(&k.as_str())
-            || k == "OPENCODE_CONFIG_CONTENT"
+        if SCRUBBED_PREFIXES
+            .iter()
+            .any(|prefix| env_key_starts_with(k, prefix))
+            || plan
+                .env_remove_prefixes()
+                .iter()
+                .any(|p| env_key_starts_with(k, p))
+            || plan.env_remove().iter().any(|r| env_key_eq(k, r))
+            || SCRUBBED_CLAUDE_ENV_VARS.iter().any(|r| env_key_eq(k, r))
+            || SCRUBBED_COPILOT_ENV_VARS.iter().any(|r| env_key_eq(k, r))
+            || env_key_eq(k, "OPENCODE_CONFIG_CONTENT")
         {
             continue;
         }
         plan = plan.with_env(k.clone(), expand_env_vars(v));
     }
     plan
+}
+
+fn env_key_eq(key: &str, expected: &str) -> bool {
+    #[cfg(windows)]
+    return key.eq_ignore_ascii_case(expected);
+    #[cfg(not(windows))]
+    (key == expected)
+}
+
+pub(crate) fn env_key_starts_with(key: &str, prefix: &str) -> bool {
+    #[cfg(windows)]
+    return key
+        .get(..prefix.len())
+        .is_some_and(|part| env_key_eq(part, prefix));
+    #[cfg(not(windows))]
+    key.starts_with(prefix)
 }
 
 /// Expand `${VAR}` references against the host process environment without
@@ -644,20 +665,30 @@ pub fn build_claude_launch_plan(
 /// a different workspace file.
 pub fn find_executable(override_path: Option<&Path>, binary_name: &str) -> Option<PathBuf> {
     if let Some(path) = override_path {
-        let abs = absolutize_against_current_dir(path)?;
-        return is_executable_file(&abs).then_some(abs);
+        return executable_candidate(path);
     }
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
-        let candidate = dir.join(binary_name);
-        let Some(abs) = absolutize_against_current_dir(&candidate) else {
-            continue;
-        };
-        if is_executable_file(&abs) {
-            return Some(abs);
+        if let Some(path) = executable_candidate(&dir.join(binary_name)) {
+            return Some(path);
         }
     }
     None
+}
+
+fn executable_candidate(path: &Path) -> Option<PathBuf> {
+    let abs = absolutize_against_current_dir(path)?;
+    #[cfg(windows)]
+    {
+        if abs.extension().is_none() {
+            // Native executables and command shims, including npm's npx.cmd.
+            return ["com", "exe", "bat", "cmd"]
+                .into_iter()
+                .map(|ext| abs.with_extension(ext))
+                .find(|path| is_executable_file(path));
+        }
+    }
+    is_executable_file(&abs).then_some(abs)
 }
 
 fn absolutize_against_current_dir(path: &Path) -> Option<PathBuf> {
@@ -686,7 +717,17 @@ fn is_executable_file(path: &Path) -> bool {
         use std::os::unix::fs::PermissionsExt;
         meta.permissions().mode() & 0o111 != 0
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                ["com", "exe", "bat", "cmd"]
+                    .iter()
+                    .any(|supported| ext.eq_ignore_ascii_case(supported))
+            })
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         true
     }
@@ -696,6 +737,40 @@ fn is_executable_file(path: &Path) -> bool {
 mod tests {
     use super::*;
     use code_config::HarnessesConfig;
+
+    #[cfg(windows)]
+    #[test]
+    fn finds_windows_command_shims_without_accepting_text_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let stem = dir.path().join("npx");
+        std::fs::write(&stem, "plain file").unwrap();
+        assert!(find_executable(Some(&stem), "npx").is_none());
+        let shim = stem.with_extension("cmd");
+        std::fs::write(&shim, "@echo off").unwrap();
+        assert_eq!(
+            find_executable(Some(&stem), "npx").unwrap().file_name(),
+            shim.file_name()
+        );
+        let text = stem.with_extension("txt");
+        std::fs::write(&text, "plain file").unwrap();
+        assert!(find_executable(Some(&text), "npx").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn configured_env_cannot_restore_scrubbed_windows_keys_using_a_different_case() {
+        let plan = LaunchPlan::new_custom("demo", PathBuf::from("demo.exe"), vec![]);
+        let env = BTreeMap::from([
+            ("copilot_allow_all".to_owned(), "1".to_owned()),
+            ("openCode_config_content".to_owned(), "{}".to_owned()),
+            ("safe_key".to_owned(), "kept".to_owned()),
+        ]);
+        let plan = apply_configured_env(plan, &env);
+        assert!(!plan.env_set().contains_key("copilot_allow_all"));
+        assert!(!plan.env_set().contains_key("openCode_config_content"));
+        assert_eq!(plan.env_set().get("safe_key").unwrap(), "kept");
+        assert!(env_key_starts_with("claude_code_example", "CLAUDE_CODE_"));
+    }
 
     #[test]
     fn agy_never_advertises_write_text_file_and_forces_http_mcp() {

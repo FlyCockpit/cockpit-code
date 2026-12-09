@@ -189,6 +189,16 @@ pub fn claude_adapter_for_target(os: &str, arch: &str, musl: bool) -> Option<Ada
             "551a8407b52ccc475aee66c3e6bda66fe386aa0f6f364781830d6d5203c33a9f",
             ArchiveFormat::TarGz,
         ),
+        ("windows", "x86_64", _) => (
+            "claude-agent-acp-windows-x64.zip",
+            "dd494340aea9b7dce3d8c7a2b507fae12ed0351f80f5924094c2430968aca196",
+            ArchiveFormat::Zip,
+        ),
+        ("windows", "aarch64", _) => (
+            "claude-agent-acp-windows-arm64.zip",
+            "25d0df65e54aa3e5cab6cc11271d97b26a9aeb9c1995567a7450af521a8b0f0c",
+            ArchiveFormat::Zip,
+        ),
         _ => return None,
     };
     Some(AdapterArtifact::new(
@@ -199,7 +209,11 @@ pub fn claude_adapter_for_target(os: &str, arch: &str, musl: bool) -> Option<Ada
         ),
         sha256,
         format,
-        CLAUDE_ADAPTER_ID,
+        if os == "windows" {
+            "claude-agent-acp.exe"
+        } else {
+            CLAUDE_ADAPTER_ID
+        },
         CLAUDE_ADAPTER_NPX_PACKAGE,
     ))
 }
@@ -469,6 +483,20 @@ fn to_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_adapter_assets_use_the_executable_filename() {
+        for (arch, asset_arch) in [("x86_64", "x64"), ("aarch64", "arm64")] {
+            let artifact = claude_adapter_for_target("windows", arch, false).unwrap();
+            assert_eq!(artifact.binary_name(), "claude-agent-acp.exe");
+            assert!(
+                artifact
+                    .url()
+                    .ends_with(&format!("windows-{asset_arch}.zip"))
+            );
+            assert_eq!(artifact.format(), ArchiveFormat::Zip);
+        }
+    }
 
     #[test]
     fn host_metadata_supports_rust_macos_and_linux_targets() {

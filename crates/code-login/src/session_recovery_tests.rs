@@ -72,6 +72,7 @@ impl LoginUi for ReplaceDuringQuestion<'_> {
     }
 }
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn logout_retains_identical_json_relogin_same_or_different_data_dirs() {
     for different_data in [false, true] {
         let server = Server::start().await;
@@ -120,6 +121,7 @@ async fn logout_retains_identical_json_relogin_same_or_different_data_dirs() {
     }
 }
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn logout_generation_change_keeps_in_place_identical_provider() {
     let server = Server::start().await;
     let tmp = tempfile::tempdir().unwrap();
@@ -149,6 +151,7 @@ async fn logout_generation_change_keeps_in_place_identical_provider() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn config_lock_serializes_shared_config_across_different_data_dirs() {
     let server = Server::start().await;
     let tmp = tempfile::tempdir().unwrap();
@@ -197,6 +200,7 @@ impl CredentialStore for RefuseRestore {
     }
 }
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn failed_restore_repairs_working_new_grant_or_revokes_unreferenced_new_grant() {
     for (names_new, partial) in [(true, false), (false, false), (true, true)] {
         let old = Server::start().await;
@@ -280,6 +284,7 @@ async fn failed_restore_repairs_working_new_grant_or_revokes_unreferenced_new_gr
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn malformed_or_missing_provider_relogin_recovers_and_retires_old_origin() {
     for missing in [false, true] {
         let old = Server::start().await;
@@ -308,6 +313,7 @@ async fn malformed_or_missing_provider_relogin_recovers_and_retires_old_origin()
     }
 }
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn selected_storage_notice_precedes_device_authorization() {
     let server = Server::start().await;
     let tmp = tempfile::tempdir().unwrap();
@@ -330,6 +336,7 @@ async fn selected_storage_notice_precedes_device_authorization() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn malformed_or_missing_provider_logout_probes_only_available_keychain() {
     for missing in [false, true] {
         let server = Server::start().await;
@@ -361,6 +368,7 @@ async fn malformed_or_missing_provider_logout_probes_only_available_keychain() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn shared_config_replacement_accepts_one_stale_revision_and_revokes_loser() {
     let old = Server::start().await;
     let first = Server::start().await;
@@ -410,6 +418,7 @@ async fn shared_config_replacement_accepts_one_stale_revision_and_revokes_loser(
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires Linux Secret Service")]
 async fn secret_service_malformed_provider_relogin_retires_only_old_account_when_enabled() {
     if std::env::var("COCKPIT_CODE_TEST_SECRET_SERVICE").as_deref() != Ok("1") {
         return;
@@ -475,6 +484,7 @@ async fn secret_service_malformed_provider_relogin_retires_only_old_account_when
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires Linux Secret Service")]
 async fn secret_service_available_orphans_are_swept_for_file_provider_when_enabled() {
     if std::env::var("COCKPIT_CODE_TEST_SECRET_SERVICE").as_deref() != Ok("1") {
         return;
@@ -535,6 +545,7 @@ impl CredentialStore for UnreadableRestore {
     }
 }
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn failed_restore_with_unreadable_store_never_revokes_provider_referenced_grant() {
     let server = Server::start().await;
     let tmp = tempfile::tempdir().unwrap();
@@ -609,6 +620,7 @@ async fn logout_with_unwritable_provider_lock_still_revokes_and_deletes() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn logout_keeps_in_place_provider_edit_with_precise_notice() {
     struct EditedProvider {
         path: std::path::PathBuf,

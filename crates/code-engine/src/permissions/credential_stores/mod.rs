@@ -277,7 +277,7 @@ impl Scan<'_> {
         false
     }
     fn sensitive_directory(&self, path: &Path) -> bool {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = code_config::user_home();
         self.credentials.iter().any(|dir| {
             path.starts_with(dir)
                 || dir.parent().is_some_and(|data| {
@@ -844,7 +844,7 @@ fn expand_word(word: &str) -> String {
             .split_once('/')
             .map_or((&word[1..], ""), |(user, rest)| (user, rest));
         let home = if user.is_empty() {
-            std::env::var("HOME").ok()
+            code_config::user_home().and_then(|home| home.into_os_string().into_string().ok())
         } else {
             user_home(user)
         };
@@ -927,7 +927,7 @@ fn resolve_word(resolver: &Resolver, word: &str) -> Option<(PathBuf, bool)> {
 /// Inside the credentials directory, or (for a search) above it.
 /// Symlinks are followed, so an alias of the data directory counts too.
 fn touches(path: &Path, credentials: &[PathBuf], search: bool) -> bool {
-    let resolved = std::fs::canonicalize(path).ok();
+    let resolved = crate::paths::existing(path).ok();
     std::iter::once(path)
         .chain(resolved.as_deref())
         .any(|path| {
@@ -949,15 +949,15 @@ pub(crate) fn credential_below(roots: &[PathBuf], path: &Path) -> bool {
     // A root inside a secret store (`~/.aws`) keeps it one; only the
     // profile-directory names are left to the project. A root that holds the
     // home directory holds the profiles themselves: no exception there.
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = code_config::user_home();
     let homes = home
         .iter()
-        .flat_map(|home| [Some(home.clone()), std::fs::canonicalize(home).ok()]);
+        .flat_map(|home| [Some(home.clone()), crate::paths::existing(home).ok()]);
     let homes: Vec<PathBuf> = homes.flatten().collect();
     let holds_home = homes.iter().any(|home| {
         roots.iter().any(|root| {
             home.starts_with(root)
-                || std::fs::canonicalize(root).is_ok_and(|root| home.starts_with(root))
+                || crate::paths::existing(root).is_ok_and(|root| home.starts_with(root))
         })
     });
     match below {

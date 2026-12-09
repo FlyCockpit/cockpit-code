@@ -30,3 +30,6 @@ tokio.workspace = true
 clap = { version = "4", features = ["derive"] }
 
 tokio-util.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

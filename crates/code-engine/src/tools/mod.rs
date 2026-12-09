@@ -1,4 +1,6 @@
 //! Builtin tools. Every dispatch passes through PermissionGate; policy is external to tools.
+mod file_write;
+use file_write::{check_space, publish_file, stage_file};
 mod data_syntax;
 mod edit_match;
 pub(crate) mod elision;
@@ -23,13 +25,13 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{SearcherBuilder, sinks};
+#[cfg(unix)]
 use ignore::WalkBuilder;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    fs,
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, Weak},
@@ -547,7 +549,7 @@ impl ToolBox {
             let _ = launch.set(finished);
         }
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn with_spaces(mut self, spaces: Spaces) -> Self {
         self.spaces = Some(Arc::new(spaces));
         self
@@ -1338,20 +1340,14 @@ impl ToolBox {
     fn commit_write(&self, prepared: PreparedOperation, barrier: &CommitBarrier) -> Result<String> {
         let path = prepared.target.as_ref().context("missing target")?;
         let bytes = prepared.bytes.as_ref().context("missing prepared bytes")?;
-        let parent = path.parent().context("path has no parent")?;
         // No closure is abandoned: even slow staging finishes before the turn acknowledges cancel.
         self.resolver.validate(path)?;
-        create_parents(prepared.space.as_ref(), path)?;
-        // New files get the ordinary 0666 & !umask mode; replacements keep theirs.
-        let mut temp = new_file_temp(parent)?;
+        let expected = prepared.expected.as_deref();
+        let temp = stage_file(prepared.space.as_ref(), path, expected)?;
         if let Some(control) = self.control.upgrade() {
             control.subscription_stage(temp.path());
         }
-        if prepared.expected.is_some() {
-            temp.as_file()
-                .set_permissions(fs::metadata(path)?.permissions())?;
-        }
-        temp.write_all(bytes)?;
+        temp.as_file().write_all(bytes)?;
         temp.as_file().sync_all()?;
         let path_lock = path_barrier(path);
         let _path_guard = path_lock.lock().unwrap();
@@ -1363,20 +1359,11 @@ impl ToolBox {
                 Box::new(|| {
                     self.resolver.validate(path)?;
                     check_space(prepared.space.as_ref(), path)?;
-                    match &prepared.expected {
-                        Some(expected) if hash(&read_bytes(path)?) != *expected => {
-                            bail!("file changed during approval/preparation; read it again")
-                        }
-                        None if path.exists() => {
-                            bail!("file appeared during approval/preparation; read it first")
-                        }
-                        _ => {}
+                    #[cfg(unix)]
+                    if expected.is_none() && path.exists() {
+                        bail!("file appeared during approval/preparation; read it first");
                     }
-                    if prepared.expected.is_none() {
-                        temp.persist_noclobber(path).map_err(|e| e.error)?;
-                    } else {
-                        temp.persist(path).map_err(|e| e.error)?;
-                    }
+                    publish_file(temp, path, expected)?;
                     let has_secret_bytes = self.secret_redactor.is_some()
                         || self.contains_secret(&String::from_utf8_lossy(bytes));
                     self.saw(path, hash(bytes));
@@ -1416,14 +1403,15 @@ impl ToolBox {
         match call.name.as_str() {
             "read" => {
                 let path = self.path(args, false)?;
-                if path.is_dir() {
+                if crate::paths::metadata(&path).is_ok_and(|meta| meta.is_dir()) {
                     bail!(
                         "{} is a directory. Use glob with this path and pattern \"*\" to list files, or grep to search its contents.",
                         path.display()
                     );
                 }
-                let (bytes, meta, real) = read_file(&path)?;
-                self.refuse_hidden(&path, real.as_deref(), &meta)?;
+                let opened = read_file(&path)?;
+                self.refuse_hidden(&path, &opened)?;
+                let bytes = opened.bytes;
                 let body = text(&bytes)?;
                 self.saw(&path, hash(&bytes));
                 self.read_contents.lock().unwrap().remember(&path, &bytes);
@@ -1470,12 +1458,23 @@ impl ToolBox {
         } else {
             None
         };
-        let mut walk = WalkBuilder::new(&root);
-        walk.hidden(true)
-            .require_git(false)
-            .sort_by_file_path(|a, b| a.cmp(b))
-            .max_filesize(Some(32 * 1024 * 1024));
-        let mut walk = ignore_files::walk(walk, &root, ignore_files::STALL, cancel)?;
+        #[cfg(unix)]
+        let mut walk = {
+            let mut walk = WalkBuilder::new(&root);
+            walk.hidden(true)
+                .require_git(false)
+                .sort_by_file_path(|a, b| a.cmp(b))
+                .max_filesize(Some(32 * 1024 * 1024));
+            ignore_files::walk(walk, &root, ignore_files::STALL, cancel)?
+        };
+        #[cfg(windows)]
+        let mut walk = ignore_files::walk_local(
+            &root,
+            ignore_files::STALL,
+            cancel,
+            true,
+            Some(32 * 1024 * 1024),
+        )?;
         let mut errors = Vec::new();
         let mut hidden = 0;
         for entry in walk.by_ref() {
@@ -1505,11 +1504,11 @@ impl ToolBox {
                     .binary_detection(grep_searcher::BinaryDetection::quit(0))
                     .build();
                 let bytes = match read_file(path) {
-                    Ok((_, meta, real)) if self.hides(path, real.as_deref(), &meta) => {
+                    Ok(opened) if self.hides(path, &opened) => {
                         hidden += 1;
                         continue;
                     }
-                    Ok((b, ..)) => b,
+                    Ok(opened) => opened.bytes,
                     Err(e) => {
                         errors.push(format!("{}: {e}", path.display()));
                         continue;
@@ -1616,11 +1615,10 @@ impl ToolBox {
         cancel: &CancellationToken,
         job: Option<Arc<crate::jobs::JobHandle>>,
     ) -> Result<String> {
-        use std::os::unix::process::CommandExt;
         use std::process::Stdio;
         let command = field(args, "command")?;
         let cwd = self.resolver.resolve(args["cwd"].as_str().unwrap_or("."))?;
-        if !cwd.is_dir() {
+        if !crate::paths::metadata(&cwd).is_ok_and(|meta| meta.is_dir()) {
             bail!("`shell` cwd must be an existing directory");
         }
         let limits = ShellLimits::new(args)?;
@@ -1644,11 +1642,25 @@ impl ToolBox {
         let pty = if args["tty"] == true {
             Some(crate::pty::Pty::open(&mut cmd)?)
         } else {
-            cmd.as_std_mut().process_group(0);
             None
         };
-        let mut child = cmd.spawn().context("start shell")?;
-        let guard = ProcessGroup::new(child.id().context("missing child pid")? as i32);
+        #[cfg(unix)]
+        let (mut child, guard) =
+            crate::process_groups::ProcessGroup::spawn(&mut cmd, pty.is_none())
+                .context("start shell")?;
+        #[cfg(windows)]
+        let mut spawn = || {
+            if cancel.is_cancelled() {
+                bail!("shell launch cancelled");
+            }
+            crate::process_groups::ProcessGroup::spawn(&mut cmd, pty.is_none())
+                .context("start shell")
+        };
+        #[cfg(windows)]
+        let (mut child, guard) = match self.control.upgrade() {
+            Some(control) => control.with_attended_shell(spawn)?,
+            None => spawn()?,
+        };
         if own_run && let Some(foreground) = &self.foreground {
             foreground.started(Duration::from_millis(limits.wait_ms(SHELL_YIELD_MS)));
         }
@@ -1731,7 +1743,7 @@ impl ToolBox {
         let (status, reason) = tokio::select! {
             status = child.wait() => (status?,None),
             _ = cancel.cancelled() => {
-                guard.signal(libc::SIGINT);
+                guard.interrupt();
                 let interrupted = tokio::select! {
                     status = child.wait() => Some(status?),
                     _ = tokio::time::sleep(Duration::from_secs(5)) => None,
@@ -1739,11 +1751,11 @@ impl ToolBox {
                 };
                 let status = match interrupted {
                     Some(status) => status,
-                    None => { guard.signal(libc::SIGKILL); child.wait().await? }
+                    None => { guard.kill(); child.wait().await? }
                 };
                 (status,Some("cancelled"))
             },
-            _ = &mut expired => { guard.signal(libc::SIGKILL); (child.wait().await?,Some("timed out")) },
+            _ = &mut expired => { guard.kill(); (child.wait().await?,Some("timed out")) },
         };
         if let Some(job) = &job {
             job.close_input().await;
@@ -1892,32 +1904,54 @@ fn hash(bytes: &[u8]) -> Vec<u8> {
     Sha256::digest(bytes).to_vec()
 }
 pub(crate) fn read_bytes(path: &Path) -> Result<Vec<u8>> {
-    read_file(path).map(|(bytes, ..)| bytes)
+    read_file(path).map(|opened| opened.bytes)
 }
+struct OpenedFile {
+    bytes: Vec<u8>,
+    real: Option<PathBuf>,
+    id: Option<crate::permissions::referenced::FileId>,
+    links: Option<u64>,
+}
+
 /// The bytes and metadata of the regular file `path` names, not through a
 /// link, up to 32 MiB.
-fn read_file(path: &Path) -> Result<(Vec<u8>, fs::Metadata, Option<PathBuf>)> {
-    use std::os::unix::fs::OpenOptionsExt;
+fn read_file(path: &Path) -> Result<OpenedFile> {
     const MAX: u64 = 32 * 1024 * 1024;
-    if !fs::metadata(path)?.is_file() {
+    if !crate::paths::metadata(path)?.is_file() {
         bail!("only regular files can be read");
     }
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-        .open(path)
+    let file = crate::file_text::open_nofollow(path)
         .with_context(|| format!("read {}", path.display()))?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         bail!("only regular files can be read");
     }
     let real = crate::paths::opened_path(&file);
+    #[cfg(unix)]
+    let (id, links) = {
+        use std::os::unix::fs::MetadataExt;
+        (Some((meta.dev(), meta.ino())), Some(meta.nlink()))
+    };
+    #[cfg(windows)]
+    let (id, links) = (
+        crate::windows_fs::identity(&file).ok(),
+        crate::windows_fs::hard_links(&file).ok().map(u64::from),
+    );
     let mut bytes = Vec::new();
     file.take(MAX + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX {
-        bail!("file exceeds 32 MiB; read a range with `shell`");
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::FileTooLarge,
+            "file exceeds 32 MiB; read a range with `shell`",
+        )
+        .into());
     }
-    Ok((bytes, meta, real))
+    Ok(OpenedFile {
+        bytes,
+        real,
+        id,
+        links,
+    })
 }
 fn line_endings(body: &str, old: &[u8]) -> String {
     if old.windows(2).any(|w| w == b"\r\n") {
@@ -1926,31 +1960,7 @@ fn line_endings(body: &str, old: &[u8]) -> String {
         body.to_owned()
     }
 }
-/// The space a write was authorized in still holds `path`.
-fn check_space(space: Option<&Space>, path: &Path) -> Result<()> {
-    if space.is_some_and(|space| !space.holds(path)) {
-        bail!("prepared path changed; retry the operation");
-    }
-    Ok(())
-}
-fn create_parents(space: Option<&Space>, path: &Path) -> Result<()> {
-    check_space(space, path)?;
-    let parent = path.parent().context("path has no parent")?;
-    match space {
-        Some(space) => space.create_parents(path)?,
-        None => fs::create_dir_all(parent)?,
-    }
-    Ok(())
-}
-/// A staging file created with mode 0666 filtered by the process umask, so a
-/// file persisted from it looks like any newly created user file (tempfile's
-/// default is 0600).
-pub(crate) fn new_file_temp(dir: &Path) -> Result<tempfile::NamedTempFile> {
-    use std::os::unix::fs::PermissionsExt;
-    Ok(tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o666))
-        .tempfile_in(dir)?)
-}
+
 pub fn cap(body: &str) -> String {
     cap_at(body, 8192)
 }
@@ -1969,22 +1979,4 @@ fn cap_at(body: &str, limit: usize) -> String {
         tail += 1;
     }
     format!("{}{marker}{}", &body[..head], &body[tail..])
-}
-struct ProcessGroup(i32);
-impl ProcessGroup {
-    fn new(pgid: i32) -> Self {
-        crate::process_groups::track(pgid);
-        Self(pgid)
-    }
-    fn signal(&self, signal: i32) {
-        unsafe {
-            libc::kill(-self.0, signal);
-        }
-    }
-}
-impl Drop for ProcessGroup {
-    fn drop(&mut self) {
-        self.signal(libc::SIGKILL);
-        crate::process_groups::forget(self.0);
-    }
 }

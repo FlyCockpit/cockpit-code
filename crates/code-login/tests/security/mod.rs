@@ -17,10 +17,13 @@ async fn instance(server: &Server) -> Instance {
         .await
         .unwrap()
 }
-async fn seed(server: &Server, data: &std::path::Path, expires: u64) -> LoginRef {
+async fn test_credential(server: &Server, expires: u64) -> Credential {
     let instance = instance(server).await;
     let response = serde_json::from_value(json!({"access_token":"access-secret-0","refresh_token":"refresh-secret-0","token_type":"Bearer","expires_in":expires,"scope":"models:invoke offline_access"})).unwrap();
-    let credential = Credential::new(&instance, response).unwrap();
+    Credential::new(&instance, response).unwrap()
+}
+async fn seed(server: &Server, data: &std::path::Path, expires: u64) -> LoginRef {
+    let credential = test_credential(server, expires).await;
     let login = server.login_ref(data);
     store::backend(&login)
         .unwrap()
@@ -52,6 +55,60 @@ async fn run_login(
         Some((CredentialStoreKind::File, Flow::Device)),
     )
     .await
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_credential_operations_fail_before_network_or_storage_access() {
+    let server = Server::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let req = request(&server, &tmp);
+    let reference = server.login_ref(&req.data_dir);
+    let path = store::credential_path(&reference).unwrap();
+    let marker = path.with_extension("gen");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"existing file").unwrap();
+    std::fs::write(&marker, [42; 32]).unwrap();
+
+    let expected = store::require_supported().unwrap_err().to_string();
+    assert!(expected.contains("credential storage is unavailable on Windows"));
+    let client = server.client();
+    let ui = Ui::new();
+    let logout_request = LogoutRequest {
+        provider_id: None,
+        config_dir: req.config_dir.clone(),
+        data_dir: req.data_dir.clone(),
+    };
+    let config = req.config_dir.clone();
+    let results = [
+        login(&client, req, &ui, &CancellationToken::new())
+            .await
+            .unwrap_err()
+            .to_string(),
+        logout(&client, logout_request, &ui)
+            .await
+            .unwrap_err()
+            .to_string(),
+        access_token(&client, &reference, None)
+            .await
+            .unwrap_err()
+            .to_string(),
+        reject(&client, &reference, &Secret::new("unused"))
+            .await
+            .unwrap_err()
+            .to_string(),
+        describe(&reference).await,
+    ];
+    assert!(results.iter().all(|message| message == &expected));
+    assert!(store::generation(&reference).await.is_none());
+    assert!(ui.questions().is_empty() && ui.notices().is_empty());
+    assert_eq!(server.count("/.well-known/wsmp-model-api"), 0);
+    assert_eq!(server.count("/api/auth/oauth2/token"), 0);
+    assert_eq!(server.count("/api/auth/oauth2/revoke"), 0);
+    assert_eq!(std::fs::read(&path).unwrap(), b"existing file");
+    assert_eq!(std::fs::read(marker).unwrap(), [42; 32]);
+    assert!(!path.with_extension("lock").exists());
+    assert!(!config.exists());
 }
 
 #[tokio::test]
@@ -299,6 +356,7 @@ async fn device_off_origin_and_disabled_refused() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn refresh_before_expiry_rejected_and_newer_token() {
     let server = Server::start().await;
     let tmp = tempfile::tempdir().unwrap();
@@ -325,6 +383,7 @@ async fn refresh_before_expiry_rejected_and_newer_token() {
     assert_eq!(server.refresh_count(), 2);
 }
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn refresh_single_flight_with_process_and_file_locks() {
     for bypass_process_mutex in [false, true] {
         let server = Server::start().await;
@@ -349,6 +408,7 @@ async fn refresh_single_flight_with_process_and_file_locks() {
     }
 }
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn invalid_grant_deletes_and_missing_never_calls_network() {
     let server = Server::start().await;
     let tmp = tempfile::tempdir().unwrap();
@@ -372,6 +432,7 @@ async fn invalid_grant_deletes_and_missing_never_calls_network() {
     assert_eq!(server.refresh_count(), 1);
 }
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn refresh_missing_rotation_and_retryable_errors_preserve_credential() {
     for status in [None, Some(429), Some(500)] {
         let server = Server::start().await;
@@ -406,6 +467,7 @@ impl CredentialStore for FailingSave {
     }
 }
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn rotation_save_failure_never_returns_token() {
     let server = Server::start().await;
     let tmp = tempfile::tempdir().unwrap();
@@ -423,6 +485,7 @@ async fn rotation_save_failure_never_returns_token() {
     assert!(std::fs::read(store::credential_path(&login).unwrap()).unwrap() == before);
 }
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn tampered_origin_and_endpoint_never_send_tokens() {
     for field in ["origin", "tokenEndpoint", "revocationEndpoint"] {
         let server = Server::start().await;
@@ -441,6 +504,7 @@ async fn tampered_origin_and_endpoint_never_send_tokens() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn login_refresh_logout_and_no_secret_in_config() {
     for remove in [true, false] {
         let server = Server::start().await;
@@ -503,6 +567,7 @@ async fn login_refresh_logout_and_no_secret_in_config() {
     }
 }
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn fresh_token_is_cached_and_a_401_still_refreshes() {
     let server = Server::start().await;
     let tmp = tempfile::tempdir().unwrap();
@@ -531,6 +596,7 @@ async fn fresh_token_is_cached_and_a_401_still_refreshes() {
     assert_eq!(server.refresh_count(), 2);
 }
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn replacing_a_logged_in_provider_revokes_its_old_grant() {
     let server = Server::start().await;
     let tmp = tempfile::tempdir().unwrap();
@@ -621,6 +687,7 @@ async fn failed_model_list_revokes_and_removes_saved_credential() {
     assert!(!tmp.path().join("config/providers/wsmp.json").exists());
 }
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires Linux Secret Service")]
 async fn secret_service_separates_data_directories_when_enabled() {
     if std::env::var("COCKPIT_CODE_TEST_SECRET_SERVICE").as_deref() != Ok("1") {
         eprintln!("skipping Secret Service round trip: set COCKPIT_CODE_TEST_SECRET_SERVICE=1");
@@ -671,6 +738,7 @@ async fn secret_service_separates_data_directories_when_enabled() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn whole_login_loopback_writes_provider_and_logs_out() {
     let server = Arc::new(Server::start().await);
     let tmp = tempfile::tempdir().unwrap();
@@ -734,6 +802,7 @@ async fn device_request_denied_rate_limited_and_error_redaction() {
     }
 }
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn logout_revoke_failure_still_deletes_and_notifies() {
     let server = Server::start().await;
     let tmp = tempfile::tempdir().unwrap();

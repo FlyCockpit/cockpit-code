@@ -528,12 +528,8 @@ async fn read_command(provider: &Provider) -> Result<Document, EngineError> {
     if let Some(env) = provider.command_env() {
         command.envs(env);
     }
-    #[cfg(unix)]
-    command.process_group(0);
-    let mut child = command
-        .spawn()
+    let (mut child, _group) = crate::process_groups::ProcessGroup::spawn(&mut command, true)
         .map_err(|_| EngineError::bad("could not spawn usage command"))?;
-    let _group = crate::model::command::ProcessGroup::new(child.id().unwrap());
     let stdout = child.stdout.take().unwrap();
     let mut bytes = Vec::new();
     let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {

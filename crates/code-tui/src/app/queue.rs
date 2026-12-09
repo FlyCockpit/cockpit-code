@@ -492,7 +492,8 @@ impl App {
     }
 }
 
-#[cfg(test)]
+// These queue integration tests use POSIX shell providers and a FIFO fixture.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::engine::test_support::{self, TestDir};

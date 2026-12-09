@@ -34,6 +34,8 @@ mod transcript;
 mod ui;
 mod usage;
 mod vim;
+#[cfg(windows)]
+mod windows;
 mod wrap;
 
 use futures_util::StreamExt;
@@ -106,6 +108,8 @@ fn reclaim(mouse: bool) -> io::Result<()> {
     unsafe {
         libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
     }
+    #[cfg(windows)]
+    windows::flush_input();
     enable_raw_mode()?;
     let mut out = io::stdout();
     execute!(
@@ -167,6 +171,9 @@ async fn external_edit(mouse: bool, text: String, ext: &str) -> Result<Option<St
     restore();
     let p = path.clone();
     let status = tokio::task::spawn_blocking(move || {
+        #[cfg(windows)]
+        return windows::editor_command(&editor)?.arg(&p).status();
+        #[cfg(not(windows))]
         std::process::Command::new("sh")
             .arg("-c")
             .arg(format!("{editor} \"$1\""))
@@ -240,10 +247,13 @@ impl EarlyInput {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+use windows::EarlyInput;
+
+#[cfg(not(any(unix, windows)))]
 struct EarlyInput;
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl EarlyInput {
     fn begin() -> Self {
         EarlyInput
@@ -337,6 +347,10 @@ async fn event_loop(app: &mut app::App, typed: &[u8]) -> Result<(), String> {
     let mut title = String::new();
     let mut early = Some(typed);
     loop {
+        #[cfg(windows)]
+        if let Some(error) = app.console_decision_error.take() {
+            return Err(error);
+        }
         if app.wants_editor() {
             // The editor owns the terminal: stop reading input first.
             drop(input.take());

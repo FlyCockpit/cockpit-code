@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     ffi::OsStr,
-    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
 use tokio::process::Command;
@@ -32,10 +31,19 @@ fn starts_wsl(dir: &Path) -> bool {
 pub struct Shells(Vec<(String, PathBuf)>);
 
 /// A file this user may execute.
+#[cfg(unix)]
 fn executable(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
     path.is_file()
         && std::ffi::CString::new(path.as_os_str().as_bytes())
             .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::X_OK) } == 0)
+}
+
+#[cfg(windows)]
+fn executable(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        && path.is_file()
 }
 
 impl Shells {
@@ -100,6 +108,7 @@ impl Shells {
     pub(crate) fn command(&self, requested: Option<&str>, command: &str) -> Result<Command> {
         let (name, path) = self.select(requested)?;
         let mut cmd = Command::new(path);
+        #[cfg(unix)]
         cmd.arg0(name);
         match name {
             // -p also skips BASH_ENV and functions exported in the environment.
@@ -485,7 +494,7 @@ impl ShellLimits {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

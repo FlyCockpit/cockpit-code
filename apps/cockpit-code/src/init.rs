@@ -232,7 +232,7 @@ pub fn run(args: &InitArgs, json_output: bool, cwd: &Path) -> Result<(), Box<dyn
     } else {
         skipped.push(tools_path);
     }
-    let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?);
+    let home = crate::home_dir().ok_or("HOME is not set")?;
     created.extend(code_engine::bundled_skills::install(&home, &dirs.data)?);
     for target in &args.skill_target {
         let target = match target.as_str() {

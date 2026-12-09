@@ -103,7 +103,12 @@ async fn serve_bytes_once(payload: Vec<u8>) -> String {
 #[tokio::test]
 async fn verified_download_installs_and_caches_binary() {
     let data = tempfile::tempdir().unwrap();
-    let archive = build_tar_gz(&[("claude-agent-acp", b"#!/bin/sh\necho ok\n", 0o755)]);
+    let (binary_name, script) = if cfg!(windows) {
+        ("claude-agent-acp.cmd", "@echo off\r\necho ok\r\n")
+    } else {
+        ("claude-agent-acp", "#!/bin/sh\necho ok\n")
+    };
+    let archive = build_tar_gz(&[(binary_name, script.as_bytes(), 0o755)]);
     let hash = sha256_hex(&archive);
     let url = serve_bytes_once(archive).await;
 
@@ -113,7 +118,7 @@ async fn verified_download_installs_and_caches_binary() {
         url,
         hash,
         ArchiveFormat::TarGz,
-        "claude-agent-acp",
+        binary_name,
         "@agentclientprotocol/claude-agent-acp@0.115.0",
     );
     let mgr = AdapterManager::new(data.path().to_path_buf())
@@ -208,8 +213,13 @@ async fn confirmation_decline_falls_back_to_npx_and_override_wins() {
     });
 
     let cfg = HarnessesConfig::default().resolve(HarnessKind::Claude);
-    let fake_npx = data.path().join("fake-npx");
-    std::fs::write(&fake_npx, "#!/bin/sh\n").unwrap();
+    let (npx_name, script) = if cfg!(windows) {
+        ("fake-npx.cmd", "@echo off\r\n")
+    } else {
+        ("fake-npx", "#!/bin/sh\n")
+    };
+    let fake_npx = data.path().join(npx_name);
+    std::fs::write(&fake_npx, script).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

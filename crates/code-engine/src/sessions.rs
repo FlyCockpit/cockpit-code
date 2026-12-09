@@ -7,7 +7,6 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
-    os::fd::AsRawFd,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -41,12 +40,27 @@ fn boot_time() -> Option<Duration> {
             return Some(Duration::new(time.tv_sec as u64, time.tv_nsec as u32));
         }
     }
-    None
+    #[cfg(unix)]
+    {
+        None
+    }
+    #[cfg(windows)]
+    {
+        // SAFETY: GetTickCount64 takes no arguments.
+        Some(Duration::from_millis(unsafe {
+            windows_sys::Win32::System::SystemInformation::GetTickCount64()
+        }))
+    }
 }
 
+#[cfg(unix)]
 fn create_private_dir(path: &Path) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     fs::DirBuilder::new().mode(0o700).create(path).map_err(bad)
+}
+#[cfg(windows)]
+fn create_private_dir(path: &Path) -> Result<()> {
+    crate::windows_fs::create_private_dir(path).map_err(bad)
 }
 fn valid_id(id: &str) -> Result<()> {
     if id.is_empty()
@@ -161,29 +175,44 @@ pub struct SessionSnapshot {
     pub contexts: BTreeMap<String, BTreeMap<u32, Vec<EventEnvelope>>>,
 }
 /// Stable advisory inode closes token-check/append/claim races across processes.
-struct Guard(File);
+struct Guard {
+    _file: File,
+    #[cfg(windows)]
+    _directory: crate::windows_fs::PrivateDirectory,
+}
 impl Guard {
     fn acquire(dir: &Path) -> Result<Self> {
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(dir.join(".guard"))
-            .map_err(bad)?;
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        #[cfg(windows)]
+        let directory = crate::windows_fs::private_dir(dir).map_err(bad)?;
+        let mut options = OpenOptions::new();
+        options.create(true).truncate(false).read(true).write(true);
+        #[cfg(windows)]
+        crate::windows_fs::lock_options(&mut options);
+        let file = options.open(dir.join(".guard")).map_err(bad)?;
+        #[cfg(windows)]
+        crate::windows_fs::check_lock(&file).map_err(bad)?;
+        #[cfg(unix)]
+        if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&file), libc::LOCK_EX) } != 0 {
             return Err(bad(std::io::Error::last_os_error()));
         }
-        Ok(Self(file))
+        #[cfg(windows)]
+        file.lock().map_err(bad)?;
+        Ok(Self {
+            _file: file,
+            #[cfg(windows)]
+            _directory: directory,
+        })
     }
 }
+#[cfg(unix)]
 impl Drop for Guard {
     fn drop(&mut self) {
         unsafe {
-            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+            libc::flock(std::os::fd::AsRawFd::as_raw_fd(&self._file), libc::LOCK_UN);
         }
     }
 }
+#[cfg(unix)]
 fn host() -> String {
     let mut bytes = [0u8; 256];
     if unsafe { libc::gethostname(bytes.as_mut_ptr().cast(), bytes.len()) } == 0 {
@@ -193,16 +222,24 @@ fn host() -> String {
         "unknown-host".into()
     }
 }
+#[cfg(windows)]
+use crate::windows_process::{host, pid_alive};
+
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> Option<bool> {
+    let rc = unsafe { libc::kill(pid as i32, 0) };
+    Some(rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+}
 fn status(dir: &Path, token: Option<&str>, read_only: bool) -> Result<LockStatus> {
     let holder: Option<LockRecord> = match fs::read(dir.join("lock.json")) {
         Ok(bytes) => Some(serde_json::from_slice(&bytes).map_err(bad)?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(bad(e)),
     };
-    let alive = holder.as_ref().filter(|h| h.host == host()).map(|h| {
-        let rc = unsafe { libc::kill(h.pid as i32, 0) };
-        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-    });
+    let alive = holder
+        .as_ref()
+        .filter(|h| h.host == host())
+        .and_then(|h| pid_alive(h.pid));
     Ok(LockStatus {
         title: read_json::<SessionHeader>(&dir.join("session.json"))?.title,
         owned: holder
@@ -1062,7 +1099,7 @@ impl Journal {
     fn words(&self, message: &str) -> Option<&crate::user_words::UserWords> {
         self.user_words.iter().find(|w| w.message == message)
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn skill_request_body_parses(&self) -> usize {
         self.skill_request_body_parses
     }
@@ -2108,7 +2145,7 @@ impl Journal {
     /// Deterministically age recorded prompt-cache usage timestamps (in memory, in
     /// persisted journal context logs, and via context file `mtime`) so cache-expiry
     /// tests never depend on wall-clock sleeps.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn backdate_use_for_test(&mut self, elapsed: Duration) {
         let delta = chrono::Duration::from_std(elapsed).expect("valid backdate duration");
         let shift_ts = |raw: &str| -> String {
@@ -2474,6 +2511,7 @@ fn job_mail_user_action_id(text: &str) -> Option<String> {
 }
 
 impl Journal {
+    #[cfg(unix)]
     pub(crate) fn user_queue_pending_deliveries(&self) -> Vec<UserQueueItem> {
         let mut items: Vec<_> = self
             .user_queue
@@ -2486,6 +2524,7 @@ impl Journal {
         items.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
         items
     }
+    #[cfg(unix)]
     pub(crate) fn user_action_already_delivered(&self, item_id: &str) -> bool {
         if self.user_action_delivered.contains(item_id)
             || self
@@ -3591,6 +3630,7 @@ pub(crate) fn usage_records(data: &Path) -> Vec<(String, UsageRecord)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     fn fixture() -> (tempfile::TempDir, ConfigStore, Journal) {
@@ -3946,15 +3986,21 @@ mod tests {
     fn session_directories_are_private_including_forks() {
         let (_temp, store, mut journal) = fixture();
         journal.append("root", user("one")).unwrap();
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(&journal.dir).unwrap().permissions().mode() & 0o777,
             0o700
         );
         let fork = Journal::fork(&store, &journal.header.id, None).unwrap();
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(&fork.dir).unwrap().permissions().mode() & 0o777,
             0o700
         );
+        #[cfg(windows)]
+        for path in [&journal.dir, &fork.dir] {
+            assert!(crate::windows_fs::private_dir(path).is_ok());
+        }
     }
 
     #[test]

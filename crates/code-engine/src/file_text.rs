@@ -1,6 +1,7 @@
 //! Bounded UTF-8 reads of regular files, without waiting for a FIFO writer.
 use std::{fs::File, io::Read, path::Path};
 
+#[cfg(unix)]
 pub(crate) fn open(path: &Path) -> std::io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -11,6 +12,21 @@ pub(crate) fn open(path: &Path) -> std::io::Result<File> {
     }
     options.open(path)
 }
+
+#[cfg(windows)]
+pub(crate) use crate::windows_fs::open;
+
+#[cfg(unix)]
+pub(crate) fn open_nofollow(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)
+}
+
+#[cfg(windows)]
+pub(crate) use crate::windows_fs::open_nofollow;
 
 pub(crate) fn read(path: &Path, cap: usize) -> std::io::Result<String> {
     read_opened(open(path)?, cap)

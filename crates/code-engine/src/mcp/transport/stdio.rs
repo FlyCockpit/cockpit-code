@@ -14,7 +14,7 @@ pub struct StdioClient {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
-    process_group: Option<u32>,
+    process_group: Option<crate::process_groups::ProcessGroup>,
 }
 impl StdioClient {
     pub fn spawn(
@@ -31,15 +31,10 @@ impl StdioClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        #[cfg(unix)]
-        cmd.process_group(0);
-        let mut child = cmd.spawn().context("MCP command could not start")?;
-        let process_group = child.id();
-        if let Some(pgid) = process_group {
-            crate::process_groups::track(pgid as i32);
-        }
+        let (mut child, process_group) = crate::process_groups::ProcessGroup::spawn(&mut cmd, true)
+            .context("MCP command could not start")?;
         Ok(Self {
-            process_group,
+            process_group: Some(process_group),
             stdin: child.stdin.take().context("MCP stdin missing")?,
             stdout: BufReader::new(child.stdout.take().context("MCP stdout missing")?),
             child,
@@ -47,14 +42,7 @@ impl StdioClient {
         })
     }
     fn kill_group(&mut self) {
-        #[cfg(unix)]
-        if let Some(pid) = self.process_group.take() {
-            // This process group belongs to this live connection; no persisted PID is used.
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGKILL);
-            }
-            crate::process_groups::forget(pid as i32);
-        }
+        drop(self.process_group.take());
         let _ = self.child.start_kill();
     }
     /// Kills the server's process group and reaps the leader.
@@ -89,9 +77,13 @@ impl StdioClient {
             let _ = self.child.try_wait()?;
             Ok(true)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            Ok(self.child.try_wait()?.is_some())
+            let exited = self.child.try_wait()?.is_some();
+            if exited {
+                self.kill_group();
+            }
+            Ok(exited)
         }
     }
     async fn notification(&mut self, method: &str) -> Result<()> {

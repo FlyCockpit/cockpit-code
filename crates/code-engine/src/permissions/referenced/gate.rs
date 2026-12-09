@@ -4,6 +4,7 @@ use crate::permissions::{Decided, SessionGate, call_key, referenced};
 use crate::{schema::HistoryEvent, tools::PreparedOperation};
 use anyhow::{Result, bail};
 use code_config::PermissionMode;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
 
@@ -12,6 +13,7 @@ impl SessionGate {
     /// environment it runs in: a session shell's `TMPDIR` is its scratch
     /// directory, as `run_shell` sets it; a harness's shell gets `HOME` and
     /// `TMPDIR` from this process, and other variables are unknown.
+    #[cfg(unix)]
     pub(in crate::permissions) fn referenced(
         &self,
         op: &PreparedOperation,
@@ -55,7 +57,7 @@ impl SessionGate {
         let cwd = op.effective_cwd();
         let root = |dir: &Path| {
             dir.ancestors()
-                .find(|p| p.join(".git").exists())
+                .find(|p| crate::paths::metadata(&p.join(".git")).is_ok())
                 .map(Path::to_owned)
         };
         // The agent's own directory and its repository count too when the
@@ -67,7 +69,7 @@ impl SessionGate {
             .chain([spaces.scratch_base().to_owned()])
             .chain(crate::paths::temp_dirs())
             .chain(std::env::var_os("TMPDIR").map(PathBuf::from))
-            .flat_map(|dir| [std::fs::canonicalize(&dir).ok(), Some(dir)])
+            .flat_map(|dir| [crate::paths::existing(&dir).ok(), Some(dir)])
             .flatten()
             .collect();
         let found = referenced::files(&shell, command, cwd, &env, &untrusted);
@@ -76,6 +78,15 @@ impl SessionGate {
             return Default::default();
         }
         found
+    }
+    #[cfg(windows)]
+    pub(in crate::permissions) fn referenced(
+        &self,
+        _: &PreparedOperation,
+    ) -> referenced::Referenced {
+        // Windows and MSYS command expansion and path lookup have not been
+        // verified. No extra reviewer access may be derived from shell text.
+        referenced::Referenced::default()
     }
     /// A reviewed approval whose named files changed before the action ran:
     /// reviewed again once in auto mode, refused when unattended, else asked.

@@ -1,6 +1,8 @@
 //! One resolver for execution and policy, including HOME and symlinked ancestors.
 use anyhow::{Context, Result, bail};
-use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 #[derive(Clone)]
 pub struct Resolver {
     pub cwd: PathBuf,
@@ -13,7 +15,7 @@ impl Resolver {
         Self {
             cwd,
             scratch: None,
-            home: std::env::var_os("HOME").map(PathBuf::from),
+            home: code_config::user_home(),
         }
     }
     pub(crate) fn with_scratch(mut self, scratch: Option<&Path>) -> Self {
@@ -25,18 +27,30 @@ impl Resolver {
     }
     /// The absolute path `raw` names, before any symlink is followed.
     pub(crate) fn named(&self, raw: &str) -> Result<PathBuf> {
+        #[cfg(windows)]
+        let windows_raw = normalize(raw)?;
+        #[cfg(windows)]
+        code_config::windows_path::validate(Path::new(&windows_raw))?;
+        #[cfg(windows)]
+        let raw = windows_raw.as_str();
         let literal = if Path::new(raw).is_absolute() {
             PathBuf::from(raw)
         } else {
             self.cwd.join(raw)
         };
         let cleaned;
-        let raw = if literal.exists() {
+        #[cfg(unix)]
+        let literal_exists = literal.exists();
+        #[cfg(windows)]
+        let literal_exists = code_config::windows_path::resolve(&literal)?.1;
+        let raw = if literal_exists {
             raw
         } else {
             cleaned = normalize(raw)?;
             &cleaned
         };
+        #[cfg(windows)]
+        code_config::windows_path::validate(Path::new(raw))?;
         let expanded = if raw == "~" {
             self.home.clone().context("HOME is not set")?
         } else if let Some(tail) = raw.strip_prefix("~/") {
@@ -46,6 +60,9 @@ impl Resolver {
         } else {
             PathBuf::from(raw)
         };
+        #[cfg(windows)]
+        let absolute = self.cwd.join(expanded);
+        #[cfg(unix)]
         let absolute = if expanded.is_absolute() {
             // Salvage only a unique existing suffix inside cwd. Never redirect
             // a real absolute target or guess a destination for a new file.
@@ -83,11 +100,15 @@ impl Resolver {
         } else {
             self.cwd.join(expanded)
         };
+        #[cfg(windows)]
+        return Ok(code_config::windows_path::resolve(&absolute)?.0);
+        #[cfg(unix)]
         Ok(absolute)
     }
     /// Whether an absolute path is never a misspelling of one inside cwd: it
     /// lies, as spelled or with its symlinks resolved, among the scratch or
     /// temporary directories.
+    #[cfg(unix)]
     fn literal(&self, path: &Path) -> bool {
         let real = walk(path);
         let temp = temp_dirs().into_iter().flat_map(|dir| {
@@ -103,6 +124,8 @@ impl Resolver {
     /// [`Self::resolve`] it strips no quotes, expands no `~` and salvages no
     /// suffix, so permission checks see the file the program would open.
     pub fn resolve_literal(&self, word: &str) -> Result<PathBuf> {
+        #[cfg(windows)]
+        code_config::windows_path::validate(Path::new(word))?;
         walk(&self.cwd.join(word))
     }
     pub fn validate(&self, path: &Path) -> Result<()> {
@@ -113,11 +136,33 @@ impl Resolver {
     }
 }
 
+pub(crate) fn existing(path: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(unix)]
+    return std::fs::canonicalize(path);
+    #[cfg(windows)]
+    {
+        code_config::windows_path::validate(path)?;
+        let (path, present) = code_config::windows_path::resolve(&std::path::absolute(path)?)?;
+        if present {
+            Ok(path)
+        } else {
+            Err(std::io::ErrorKind::NotFound.into())
+        }
+    }
+}
+
+pub(crate) fn metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    #[cfg(unix)]
+    return std::fs::metadata(path);
+    #[cfg(windows)]
+    code_config::windows_path::metadata(path)
+}
+
 /// Where the open `file` really is, symlinks resolved: what was opened,
 /// whatever its name now leads to. None where the system cannot say.
 pub(crate) fn opened_path(file: &std::fs::File) -> Option<PathBuf> {
-    use std::os::fd::AsRawFd;
-    let fd = file.as_raw_fd();
+    #[cfg(unix)]
+    let fd = std::os::fd::AsRawFd::as_raw_fd(file);
     #[cfg(target_os = "linux")]
     {
         std::fs::read_link(format!("/proc/self/fd/{fd}")).ok()
@@ -133,7 +178,11 @@ pub(crate) fn opened_path(file: &std::fs::File) -> Option<PathBuf> {
         let len = buf.iter().position(|&b| b == 0)?;
         Some(PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..len])))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        code_config::windows_path::opened_path(file)
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     {
         let _ = fd;
         None
@@ -147,6 +196,7 @@ pub(crate) fn temp_dirs() -> Vec<PathBuf> {
 }
 
 /// Lexical walk that resolves each existing symlinked prefix before `..`.
+#[cfg(unix)]
 fn walk(absolute: &Path) -> Result<PathBuf> {
     let mut resolved = PathBuf::new();
     for part in absolute.components() {
@@ -165,6 +215,11 @@ fn walk(absolute: &Path) -> Result<PathBuf> {
         }
     }
     Ok(resolved)
+}
+
+#[cfg(windows)]
+fn walk(absolute: &Path) -> Result<PathBuf> {
+    Ok(code_config::windows_path::resolve(absolute)?.0)
 }
 
 fn normalize(raw: &str) -> Result<String> {
@@ -193,4 +248,21 @@ fn normalize(raw: &str) -> Result<String> {
             .map_err(|_| anyhow::anyhow!("path is not UTF-8"));
     }
     Ok(text.to_owned())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_tool_paths_reject_remote_names_before_resolution() {
+        let resolver = Resolver::new(std::env::temp_dir());
+        for word in [
+            r"\\server\share\file",
+            r"\\?\UNC\server\share\file",
+            "file://server/share/file",
+        ] {
+            assert!(resolver.resolve(word).is_err());
+        }
+    }
 }

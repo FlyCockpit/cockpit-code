@@ -13,6 +13,7 @@ pub async fn login(
     ui: &dyn LoginUi,
     cancel: &CancellationToken,
 ) -> Result<LoginOutcome, LoginError> {
+    store::require_supported()?;
     login_inner(client, request, ui, cancel, None).await
 }
 
@@ -173,6 +174,7 @@ pub async fn logout(
     request: LogoutRequest,
     ui: &dyn LoginUi,
 ) -> Result<LogoutOutcome, LoginError> {
+    store::require_supported()?;
     logout_transaction(client, request, ui, |reference, _| async move {
         // Include orphan keychain items only when an available service can own
         // them; a provider declaring keychain always retains actionable errors.
@@ -220,7 +222,7 @@ where
         )));
     }
     let revision = provider::revision(&request.config_dir, &id).await?;
-    let original = std::fs::File::open(provider::path(&request.config_dir, &id)?).ok();
+    let original = provider::open_snapshot(&provider::path(&request.config_dir, &id)?).ok();
     let known = provider::read_login(&request.config_dir, &request.data_dir, &id).await;
     let recover = known.is_err();
     let reference = known.unwrap_or_else(|_| {

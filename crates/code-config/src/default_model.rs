@@ -1,11 +1,18 @@
 //! Writes the default models into config.json, leaving every other byte as it is.
 use super::*;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, fchown};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     io::{Read, Write},
     ops::Range,
-    os::unix::fs::{MetadataExt, OpenOptionsExt, fchown},
-    sync::atomic::{AtomicU64, Ordering},
 };
+
+#[cfg(unix)]
+type Original = fs::Metadata;
+#[cfg(windows)]
+use crate::windows_acl::Destination;
 
 impl Directories {
     /// Set `defaultModel` in the config.json this configuration is read from,
@@ -18,8 +25,8 @@ impl Directories {
     pub fn set_default_safety_model(&self, id: &str) -> Result<()> {
         self.rewrite(|text| with_auto_model(text, id))
     }
-    /// Set `harnesses.enabled` atomically, preserving symlink/owner/mode and
-    /// validating the candidate config before writing.
+    /// Set `harnesses.enabled` atomically, preserving the file's access
+    /// policy and validating the candidate config before writing.
     pub fn set_harnesses_enabled(&self, enabled: bool) -> Result<()> {
         self.rewrite_json(|obj| {
             let harnesses = obj
@@ -32,8 +39,8 @@ impl Directories {
             Ok(())
         })
     }
-    /// Set `harnesses.<name>.enabled` atomically, preserving symlink/owner/mode
-    /// and validating the candidate config before writing.
+    /// Set `harnesses.<name>.enabled` atomically, preserving the file's access
+    /// policy and validating the candidate config before writing.
     pub fn set_harness_enabled(&self, name: &str, enabled: bool) -> Result<()> {
         let key = name.trim().to_ascii_lowercase();
         self.rewrite_json(|obj| {
@@ -51,8 +58,8 @@ impl Directories {
             Ok(())
         })
     }
-    /// Set or replace `harnesses.<name>` atomically, preserving symlink/owner/mode
-    /// and validating the complete candidate config before writing.
+    /// Set or replace `harnesses.<name>` atomically, preserving the file's access
+    /// policy and validating the complete candidate config before writing.
     pub fn set_harness_override(&self, name: &str, override_cfg: &HarnessOverride) -> Result<()> {
         let key = name.trim().to_ascii_lowercase();
         let serialized = serde_json::to_value(override_cfg)
@@ -96,46 +103,83 @@ impl Directories {
         &self,
         change: impl FnOnce(&str) -> std::result::Result<String, String>,
     ) -> Result<()> {
-        // The whole configuration has to load, with its prompt files.
-        load(&self.config)?;
         let path = self.config.join("config.json");
         let failed = |e: std::io::Error| file_error(&path, e);
-        // Write through a symlink instead of replacing it.
-        let target = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        let old = match fs::OpenOptions::new().read(true).write(true).open(&target) {
-            Ok(mut file) => {
-                let meta = file.metadata().map_err(failed)?;
-                if meta.permissions().readonly() {
+        #[cfg(unix)]
+        {
+            // The whole configuration has to load, with its prompt files.
+            load(&self.config)?;
+            // Write through a symlink instead of replacing it.
+            let target = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            let old = match fs::OpenOptions::new().read(true).write(true).open(&target) {
+                Ok(mut file) => {
+                    let meta = file.metadata().map_err(failed)?;
+                    if meta.permissions().readonly() {
+                        return Err(file_error(&path, "the file is read-only"));
+                    }
+                    let mut text = String::new();
+                    file.read_to_string(&mut text).map_err(failed)?;
+                    Some((text, meta))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => None,
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                     return Err(file_error(&path, "the file is read-only"));
                 }
-                let mut text = String::new();
-                file.read_to_string(&mut text).map_err(failed)?;
-                let invalid = |e: serde_json::Error| {
-                    file_error(&path, format!("invalid JSON/schema ({:?})", e.classify()))
-                };
-                // A derived struct also accepts an array.
-                serde_json::from_str::<serde_json::Map<_, _>>(&text).map_err(invalid)?;
-                let config: Config = serde_json::from_str(&text).map_err(invalid)?;
-                config.validate().map_err(|e| file_error(&path, e))?;
-                Some((text, meta))
+                Err(e) => return Err(failed(e)),
+            };
+            let text = checked_change(&path, old.as_ref().map(|(text, _)| text.as_str()), change)?;
+            replace(&target, &text, old.map(|(_, meta)| meta)).map_err(failed)
+        }
+        #[cfg(windows)]
+        {
+            let destination = Destination::new(&path, true).map_err(failed)?;
+            let original = destination.capture(true).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    file_error(&path, "the file is read-only")
+                } else {
+                    failed(e)
+                }
+            })?;
+            load(&self.config)?;
+            let mut old = String::new();
+            if let Some(original) = &original {
+                original.file().read_to_string(&mut old).map_err(failed)?;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => None,
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                return Err(file_error(&path, "the file is read-only"));
-            }
-            Err(e) => return Err(failed(e)),
-        };
-        let text = change(old.as_ref().map_or("{}\n", |(text, _)| text))
-            .map_err(|msg| file_error(&path, msg))?;
-        let candidate: Config = serde_json::from_str(&text)
-            .map_err(|e| file_error(&path, format!("invalid candidate config: {e}")))?;
-        candidate.validate().map_err(|e| file_error(&path, e))?;
-        replace(&target, &text, old.map(|(_, meta)| meta)).map_err(failed)
+            let text = checked_change(&path, original.as_ref().map(|_| old.as_str()), change)?;
+            let staged = destination.stage(original, None).map_err(failed)?;
+            staged
+                .as_file()
+                .write_all(text.as_bytes())
+                .map_err(failed)?;
+            staged.publish().map_err(failed)
+        }
     }
 }
 
+fn checked_change(
+    path: &Path,
+    old: Option<&str>,
+    change: impl FnOnce(&str) -> std::result::Result<String, String>,
+) -> Result<String> {
+    if let Some(text) = old {
+        let invalid = |e: serde_json::Error| {
+            file_error(path, format!("invalid JSON/schema ({:?})", e.classify()))
+        };
+        // A derived struct also accepts an array.
+        serde_json::from_str::<serde_json::Map<_, _>>(text).map_err(invalid)?;
+        let config: Config = serde_json::from_str(text).map_err(invalid)?;
+        config.validate().map_err(|e| file_error(path, e))?;
+    }
+    let text = change(old.unwrap_or("{}\n")).map_err(|msg| file_error(path, msg))?;
+    let candidate: Config = serde_json::from_str(&text)
+        .map_err(|e| file_error(path, format!("invalid candidate config: {e}")))?;
+    candidate.validate().map_err(|e| file_error(path, e))?;
+    Ok(text)
+}
+
 /// Replace `target` atomically, keeping the owner, group and mode of `old`.
-fn replace(target: &Path, text: &str, old: Option<fs::Metadata>) -> std::io::Result<()> {
+#[cfg(unix)]
+fn replace(target: &Path, text: &str, old: Option<Original>) -> std::io::Result<()> {
     if let Some(dir) = target.parent() {
         fs::create_dir_all(dir)?;
     }
@@ -244,6 +288,7 @@ fn top_level_value(text: &str, key: &str) -> Option<Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     struct Temp(Directories);
@@ -327,16 +372,21 @@ mod tests {
     fn the_file_is_created_replaced_and_read_back() {
         let temp = Temp::new("default-create");
         temp.0.set_default_model("p/m").unwrap();
+        #[cfg(unix)]
         fs::set_permissions(temp.file(), fs::Permissions::from_mode(0o600)).unwrap();
         temp.0.set_default_model("p/\"n").unwrap();
         assert_eq!(temp.read(), "{\n  \"defaultModel\": \"p/\\\"n\"\n}\n");
-        let mode = fs::metadata(temp.file()).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(temp.file()).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         assert_eq!(fs::read_dir(&temp.0.config).unwrap().count(), 1);
         let store = ConfigStore::load(temp.0.clone()).unwrap();
         assert_eq!(store.config().default_model.as_deref(), Some("p/\"n"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_symlinked_file_stays_a_symlink() {
         let temp = Temp::new("default-link").with("{}");
@@ -361,12 +411,25 @@ mod tests {
             assert_eq!(temp.read(), text);
         }
         let temp = Temp::new("default-readonly").with("{}");
+        #[cfg(unix)]
         fs::set_permissions(temp.file(), fs::Permissions::from_mode(0o444)).unwrap();
+        #[cfg(windows)]
+        let mut permissions = fs::metadata(temp.file()).unwrap().permissions();
+        #[cfg(windows)]
+        {
+            permissions.set_readonly(true);
+            fs::set_permissions(temp.file(), permissions.clone()).unwrap();
+        }
         let error = temp.0.set_default_model("p/m").unwrap_err().to_string();
         assert!(
             error.ends_with("config.json: the file is read-only"),
             "{error}"
         );
         assert_eq!(temp.read(), "{}");
+        #[cfg(windows)]
+        {
+            permissions.set_readonly(false);
+            fs::set_permissions(temp.file(), permissions).unwrap();
+        }
     }
 }

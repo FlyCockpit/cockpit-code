@@ -35,6 +35,7 @@ use brush_parser::ast::{
 use brush_parser::{Parser, ParserOptions};
 
 mod words;
+#[cfg(unix)]
 pub(crate) use words::{Env, expand_word};
 use words::{literal_prefix, normalize_literal_word};
 
@@ -269,12 +270,33 @@ pub fn classify(command: &str) -> Classification {
 /// commands must mean the same in the POSIX and the bash grammar, and
 /// commands for any other shell than sh and dash are never parsed.
 pub fn classify_in(shell: &str, command: &str) -> Classification {
+    if cfg!(windows) {
+        return Classification::Unparseable(format!(
+            "not analyzed as a {shell} command on Windows"
+        ));
+    }
     let posix = classify(command);
     match shell {
         "sh" | "dash" => posix,
         "bash" if analyze(command, false).classification == posix => posix,
         _ => Classification::Unparseable(format!("not analyzed as a {shell} command")),
     }
+}
+
+/// A word and the paths it can carry inside it: the value after the first
+/// `=` (`--output=/x`, `of=/x`) and, for a short-option cluster, every
+/// possible attached value (`-ro/x` may be `-r -o /x`).
+pub(super) fn path_candidates(word: &str) -> impl Iterator<Item = &str> {
+    let value = word.split_once('=').map(|(_, value)| value);
+    let cluster = word
+        .strip_prefix('-')
+        .filter(|rest| !rest.starts_with('-'))
+        .unwrap_or("");
+    let attached = cluster
+        .char_indices()
+        .skip(1)
+        .map(move |(index, _)| &cluster[index..]);
+    std::iter::once(word).chain(value).chain(attached)
 }
 
 /// [`path_words`] for the shell that runs `command`. Where the POSIX grammar
@@ -469,6 +491,9 @@ pub(crate) struct PlainList {
 /// assignments, other redirects, `&`, groups, loops, functions, `!`. Like
 /// [`classify_in`], None unless the shell that runs it is known to agree.
 pub(crate) fn plain_lists_in(shell: &str, command: &str) -> Option<Vec<PlainList>> {
+    if cfg!(windows) {
+        return None;
+    }
     let posix = plain_lists(command, true)?;
     match shell {
         "sh" | "dash" => Some(posix),
@@ -538,8 +563,11 @@ struct Analysis {
     path_words: Vec<String>,
     input_redirects: Vec<String>,
     output_redirects: Vec<String>,
+    #[cfg(unix)]
     pipelines: Vec<usize>,
+    #[cfg(unix)]
     input_pipelines: Vec<usize>,
+    #[cfg(unix)]
     state_change: bool,
 }
 
@@ -550,8 +578,11 @@ fn analyze(command: &str, sh_mode: bool) -> Analysis {
         path_words: vec![],
         input_redirects: vec![],
         output_redirects: vec![],
+        #[cfg(unix)]
         pipelines: vec![],
+        #[cfg(unix)]
         input_pipelines: vec![],
+        #[cfg(unix)]
         state_change: false,
     };
     if command.trim().is_empty() {
@@ -582,8 +613,11 @@ fn analyze(command: &str, sh_mode: bool) -> Analysis {
         path_words: acc.path_words.clone(),
         input_redirects: acc.input_redirects.clone(),
         output_redirects: acc.output_redirects.clone(),
+        #[cfg(unix)]
         pipelines: acc.pipelines.clone(),
+        #[cfg(unix)]
         input_pipelines: acc.input_pipelines.clone(),
+        #[cfg(unix)]
         state_change: acc.state_change,
     };
 
@@ -1468,6 +1502,7 @@ fn program_basename(program: &str) -> &str {
 /// What a command runs or feeds in, for the files it names: its simple
 /// commands and the verbatim targets of its `<` redirects. None when it is
 /// not parsed, or syntax can change what a later word expands or resolves to.
+#[cfg(unix)]
 pub(crate) struct Inputs {
     pub commands: Vec<SimpleCommandInfo>,
     pub redirects: Vec<String>,
@@ -1480,6 +1515,7 @@ pub(crate) struct Inputs {
 }
 
 /// [`Inputs`] of `command`, read like [`classify_in`] does.
+#[cfg(unix)]
 pub(crate) fn inputs_in(shell: &str, command: &str) -> Option<Inputs> {
     let posix = analyze(command, true);
     let agrees = |other: Analysis| {
@@ -1902,3 +1938,6 @@ fn dedup(values: &mut Vec<String>) {
     let mut seen = std::collections::HashSet::new();
     values.retain(|value| seen.insert(value.clone()));
 }
+
+#[cfg(all(test, windows))]
+mod windows_tests;

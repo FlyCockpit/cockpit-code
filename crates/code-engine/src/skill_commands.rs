@@ -11,8 +11,9 @@ use crate::{
     tools::CommitBarrier,
 };
 use serde_json::Value;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use serde_json::json;
+
 use std::{
     collections::BTreeSet,
     path::Path,
@@ -645,7 +646,7 @@ impl Control {
         let panic_index = self.skill_index_panic.load(Ordering::Relaxed);
         let skills_vec = skills.to_vec();
         let cwd_owned = cwd.to_owned();
-        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let home = code_config::user_home();
         let build =
             move |skills: Vec<Skill>,
                   cwd: std::path::PathBuf,

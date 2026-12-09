@@ -1,5 +1,6 @@
 //! Git diff blast-radius hints, adapted from FlyCockpit's Cockpit.
 use super::*;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::{
     io::Read,
@@ -374,9 +375,11 @@ fn git(root: &Path, args: &[String], cancel: &CancellationToken) -> Result<Vec<u
         .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(Stdio::null())
         .stdout(stdout.try_clone()?)
-        .stderr(stderr.try_clone()?)
-        .process_group(0);
-    let mut child = command.spawn()?;
+        .stderr(stderr.try_clone()?);
+    #[cfg(unix)]
+    let mut child = command.process_group(0).spawn()?;
+    #[cfg(windows)]
+    let (mut child, job) = crate::windows_process::Job::spawn_std(&mut command)?;
     let started = Instant::now();
     let status = loop {
         if cancel.is_cancelled()
@@ -384,9 +387,12 @@ fn git(root: &Path, args: &[String], cancel: &CancellationToken) -> Result<Vec<u
             || stdout.metadata()?.len() > 4 * 1024 * 1024
             || stderr.metadata()?.len() > 1024 * 1024
         {
+            #[cfg(unix)]
             unsafe {
-                libc::kill(-(child.id() as i32), libc::SIGKILL);
-            }
+                libc::kill(-(child.id() as i32), libc::SIGKILL)
+            };
+            #[cfg(windows)]
+            job.terminate();
             let _ = child.wait();
             bail!("git cancelled or output/time limit reached");
         }

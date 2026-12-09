@@ -752,6 +752,12 @@ async fn jobs(
             args["limit"].as_u64().unwrap_or(8192),
         ),
         "input" => {
+            // The asynchronous writer can wait for stdin indefinitely after authorization.
+            if cfg!(windows) {
+                return Err(EngineError::bad(
+                    "agent job input is unavailable on Windows; use jobs output to read job output",
+                ));
+            }
             let id = id.ok_or_else(|| EngineError::bad("jobId required"))?;
             let chars = field(args, "chars")?;
             if state.control.job_record(id)?.owner != state.agent_id {
@@ -919,6 +925,9 @@ pub(crate) use batch::Batch;
 
 #[cfg(test)]
 mod foreground_tests;
+
+#[cfg(all(test, windows))]
+mod windows_execution_tests;
 
 #[cfg(test)]
 mod continue_tests {

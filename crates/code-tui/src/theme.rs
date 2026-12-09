@@ -232,7 +232,12 @@ fn query_background_into(typed: &mut Vec<u8>) -> Option<f32> {
     Some(0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2])
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn query_background() -> (Option<f32>, Vec<u8>) {
+    (crate::windows::background_luma(), vec![])
+}
+
+#[cfg(not(any(unix, windows)))]
 fn query_background() -> (Option<f32>, Vec<u8>) {
     (None, vec![])
 }

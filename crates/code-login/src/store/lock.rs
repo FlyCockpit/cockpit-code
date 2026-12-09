@@ -65,6 +65,7 @@ pub(crate) struct FileLock {
     _file: File,
 }
 pub(crate) async fn lock_file(login: &LoginRef) -> Result<FileLock, TokenError> {
+    super::require_supported().map_err(|error| TokenError::Store(error.to_string()))?;
     validate_id(login.provider_id()).map_err(|_| {
         TokenError::Store("invalid provider id; fix the provider configuration".into())
     })?;

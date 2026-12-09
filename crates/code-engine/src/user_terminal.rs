@@ -2,15 +2,93 @@
 mod commands;
 mod mode;
 pub(crate) mod queue;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod queue_tests;
 pub(crate) mod script;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod script_tests;
 mod secrets;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
 mod vm;
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use code_config::{ConfigStore, PermissionMode};
+
+    #[tokio::test]
+    async fn private_terminal_opt_in_is_refused_and_user_actions_stay_unavailable() {
+        let (temp, store) = crate::test_support::store(json!({"defaultModel": "p/m"}));
+        let providers = store.directories().config.join("providers");
+        std::fs::create_dir_all(&providers).unwrap();
+        std::fs::write(
+            providers.join("p.json"),
+            json!({
+                "type": "command",
+                "command": {"argv": [std::env::current_exe().unwrap()], "output": "jsonl"},
+                "models": {"m": {"contextWindow": 1000000, "capabilities": {
+                    "input": ["text"], "output": ["text"], "tools": true
+                }}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let store = ConfigStore::load(store.directories()).unwrap();
+        let session = Session::create(store, temp.path().to_owned(), Default::default()).unwrap();
+        let err = session.enable_user_terminals().unwrap_err();
+        assert_eq!(err.message, "private terminals are unavailable on Windows");
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        for mode in [
+            PermissionMode::Manual,
+            PermissionMode::Auto,
+            PermissionMode::Yolo,
+            PermissionMode::Unattended,
+        ] {
+            session.set_mode(mode).unwrap();
+            let mut state = session.state.lock().await;
+            state.freeze_context().unwrap();
+            assert!(
+                !state
+                    .definitions()
+                    .iter()
+                    .any(ToolDefinition::is_user_action)
+            );
+            assert!(!state.offers_user_action());
+            for (name, arguments) in [
+                ("terminal", json!({"prompt": "x", "wait": "whenever"})),
+                ("user_queue", json!({"action": "list"})),
+                (
+                    "user_script",
+                    json!({"prompt": "x", "code": "1 + 1", "wait": "whenever"}),
+                ),
+            ] {
+                let call = ToolCall {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    name: name.into(),
+                    arguments,
+                    complete: true,
+                };
+                let result = crate::execute(
+                    &state,
+                    call,
+                    CancellationToken::new(),
+                    Default::default(),
+                    &tx,
+                )
+                .await;
+                assert!(
+                    result.is_error && result.output.contains("absent"),
+                    "{name}: {}",
+                    result.output
+                );
+            }
+        }
+        assert!(session.user_queue().is_empty());
+        session.shutdown().await.unwrap();
+    }
+}
 
 use crate::{Control, Session, State, schema::*, terminals::*, tools::ToolDefinition};
 use serde::Serialize;
@@ -546,12 +624,8 @@ fn spawn_pty_locked(
     command.current_dir(cwd).kill_on_drop(true);
     let pty = crate::pty::Pty::open(&mut command)
         .map_err(|_| EngineError::bad("could not allocate user PTY"))?;
-    let child = command
-        .spawn()
+    let (child, group) = crate::process_groups::ProcessGroup::spawn(&mut command, false)
         .map_err(|_| EngineError::bad("could not start user login shell"))?;
-    let pid = child
-        .id()
-        .ok_or_else(|| EngineError::bad("missing user shell pid"))? as i32;
     // Persist the queue item atomically BEFORE publishing into `terminals.user` or
     // emitting `TerminalChanged` so no close/reject/share-downgrade can race it.
     let committed = if let Some(item) = persist_item {
@@ -636,7 +710,7 @@ fn spawn_pty_locked(
     let (start_tx, start_rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
         let _ = start_rx.await;
-        run_shell(reader_control, reader_id, reader_terminal, child, pid).await;
+        run_shell(reader_control, reader_id, reader_terminal, child, group).await;
     });
     let (task_tx, task_rx) = tokio::sync::oneshot::channel();
     work.tasks.push(tokio::spawn(async move {
@@ -812,6 +886,7 @@ fn open_queue_item_atomic(
 
 impl Session {
     /// Frontend capability, opt in before the first request. CLI -p/ACP never call this.
+    #[cfg(unix)]
     pub fn enable_user_terminals(&self) -> Result<(), EngineError> {
         self.control.check_owner()?;
         if self.is_active() {
@@ -842,6 +917,14 @@ impl Session {
         // now that the interactive frontend has opted in.
         self.control.replay_pending_user_queue_deliveries();
         Ok(())
+    }
+    #[cfg(windows)]
+    pub fn enable_user_terminals(&self) -> Result<(), EngineError> {
+        // This platform has no verified process-wide equivalent to RLIMIT_CORE
+        // for preventing private terminal bytes from reaching crash dumps.
+        Err(EngineError::bad(
+            "private terminals are unavailable on Windows",
+        ))
     }
     pub fn terminal_snapshot(&self, id: &str) -> Result<TerminalSnapshot, EngineError> {
         self.control.check_owner()?;
@@ -1412,6 +1495,7 @@ async fn execute_inner(
     await_terminal_result(control, agent_id, &id, &terminal, wait_rx, cancel).await
 }
 
+#[cfg(unix)]
 fn account_shell() -> Result<std::ffi::OsString, EngineError> {
     use std::os::unix::ffi::OsStringExt;
     let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
@@ -1439,6 +1523,12 @@ fn account_shell() -> Result<std::ffi::OsString, EngineError> {
         unsafe { std::ffi::CStr::from_ptr(shell) }
             .to_bytes()
             .to_vec(),
+    ))
+}
+#[cfg(windows)]
+fn account_shell() -> Result<OsString, EngineError> {
+    Err(EngineError::bad(
+        "private terminals are unavailable on Windows",
     ))
 }
 /// Path and name of the account login shell, if user terminals support it.
@@ -1559,7 +1649,7 @@ async fn wait_shell_exit(
     control: &std::sync::Weak<Control>,
     terminal: &UserTerminal,
     mut child: tokio::process::Child,
-    guard: &crate::pty::ProcessGroup,
+    guard: &crate::process_groups::ProcessGroup,
 ) -> (Option<std::process::ExitStatus>, bool) {
     let mut owner_check = tokio::time::interval(Duration::from_millis(250));
     loop {
@@ -1570,13 +1660,13 @@ async fn wait_shell_exit(
                 if let Ok(Some(status)) = child.try_wait() {
                     break (Some(status), true);
                 }
-                terminal.pty.signal_foreground(libc::SIGHUP);
-                guard.signal(libc::SIGHUP);
+                terminal.pty.hangup_foreground();
+                guard.hangup();
                 let status = match tokio::time::timeout(Duration::from_millis(250), child.wait()).await {
                     Ok(status) => status.ok(),
                     Err(_) => {
-                        terminal.pty.signal_foreground(libc::SIGKILL);
-                        guard.signal(libc::SIGKILL);
+                        terminal.pty.kill_foreground();
+                        guard.kill();
                         child.wait().await.ok()
                     }
                 };
@@ -1596,17 +1686,16 @@ async fn run_shell(
     id: String,
     terminal: Arc<UserTerminal>,
     child: tokio::process::Child,
-    pid: i32,
+    group: crate::process_groups::ProcessGroup,
 ) {
-    let guard = crate::pty::ProcessGroup::new(pid);
     let mut reader = tokio::spawn(stream_pty_output(
         control.clone(),
         id.clone(),
         terminal.clone(),
     ));
-    let (status, shell_exited) = wait_shell_exit(&control, &terminal, child, &guard).await;
-    terminal.pty.signal_foreground(libc::SIGKILL);
-    drop(guard);
+    let (status, shell_exited) = wait_shell_exit(&control, &terminal, child, &group).await;
+    terminal.pty.kill_foreground();
+    drop(group);
     if tokio::time::timeout(Duration::from_secs(1), &mut reader)
         .await
         .is_err()

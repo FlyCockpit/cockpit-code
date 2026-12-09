@@ -15,6 +15,8 @@ mod terminals;
 mod tree_rows;
 mod usage_view;
 mod view;
+#[cfg(all(test, windows))]
+mod windows_policy_tests;
 
 use crate::agents::{Tree, job_age};
 use crate::clipboard::Clipboard;
@@ -430,6 +432,8 @@ pub struct App {
     mouse_changed: bool,
     tick: usize,
     pub quit: bool,
+    #[cfg(windows)]
+    pub console_decision_error: Option<String>,
     dirty: bool,
     transcript_area: Rect,
     tree: Tree,
@@ -619,6 +623,8 @@ impl App {
             mouse_changed: false,
             tick: 0,
             quit: false,
+            #[cfg(windows)]
+            console_decision_error: None,
             dirty: true,
             transcript_area: Rect::default(),
             tree: Tree::default(),
@@ -1329,10 +1335,10 @@ impl App {
             }
         }
         for r in self.engine.pending_ledger_requests() {
-            self.prompts.push_front(Prompt::Ledger(r, false));
+            self.on_engine_event(Some(UiEvent::LedgerRequest(r)));
         }
         for g in self.engine.pending_guidance() {
-            self.prompts.push_front(Prompt::Guidance(g, false));
+            self.on_engine_event(Some(UiEvent::GuidanceTrust(g)));
         }
         // Pending scope requests come back as rows and, for root's,
         // the owner dialog.
@@ -2004,6 +2010,17 @@ impl App {
 
     // ---- engine events -------------------------------------------------
 
+    #[cfg(windows)]
+    fn on_console_decision(&mut self, status: Option<Result<String, String>>) {
+        match status {
+            Some(Ok(text)) => self.transcript.notice(Level::Info, text),
+            Some(Err(error)) => {
+                self.console_decision_error.get_or_insert(error);
+            }
+            None => {}
+        }
+    }
+
     pub fn on_engine(&mut self, event: Option<UiEvent>) {
         self.dirty = true;
         let ids: Vec<String> = self.prompts.iter().map(prompt_key).collect();
@@ -2023,6 +2040,18 @@ impl App {
             }
             return;
         };
+        #[cfg(windows)]
+        match &event {
+            UiEvent::LedgerRequest(request) => {
+                self.on_console_decision(self.engine.decline_console_ledger(&request.id));
+                return;
+            }
+            UiEvent::GuidanceTrust(request) => {
+                self.on_console_decision(self.engine.decline_console_guidance(&request.id));
+                return;
+            }
+            _ => {}
+        }
         let busy = |app: &mut Self, phase| {
             if app.phase != Phase::Cancelling && !app.compacting {
                 app.phase = phase;
@@ -2209,6 +2238,8 @@ impl App {
                     self.prompts.push_back(Prompt::Approval(a));
                 }
             }
+            #[cfg(windows)]
+            UiEvent::ConsoleDecision(status) => self.on_console_decision(Some(status)),
             UiEvent::ApprovalResolved(id) => {
                 self.end_approval(&id);
                 self.drop_stale_dialog();
@@ -5092,6 +5123,11 @@ impl App {
     }
 
     fn dialog_chosen(&mut self, purpose: DialogPurpose, id: &str, text: Option<String>) {
+        #[cfg(windows)]
+        if let DialogPurpose::Ledger(id) | DialogPurpose::Guidance(id) = &purpose {
+            self.remove_prompt(id);
+            return;
+        }
         match purpose {
             DialogPurpose::Login(sender) => {
                 let _ = sender.send(id == "yes");
@@ -7374,6 +7410,16 @@ echo '{{"type":"done","stopReason":"end_turn"}}'"#,
         };
         app.on_engine(Some(UiEvent::LedgerRequest(request.clone())));
         app.next_prompt();
+        if cfg!(windows) {
+            assert!(!matches!(
+                app.overlay,
+                Overlay::Dialog(_, DialogPurpose::Ledger(_))
+            ));
+            assert!(app.prompts.is_empty());
+            #[cfg(windows)]
+            assert!(app.console_decision_error.is_none());
+            return;
+        }
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 35)).unwrap();
         term.draw(|frame| app.draw(frame)).unwrap();
         let dump = screen_rows(&term).join("\n");

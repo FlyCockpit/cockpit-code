@@ -14,6 +14,7 @@ pub async fn access_token(
     login: &LoginRef,
     rejected: Option<&Secret>,
 ) -> Result<Secret, TokenError> {
+    store::require_supported().map_err(store_error)?;
     let generation = store::generation(login).await;
     if let Some(token) = cached(login, rejected, &generation) {
         return Ok(token);
@@ -124,6 +125,7 @@ pub async fn reject(
     login: &LoginRef,
     token: &Secret,
 ) -> Result<(), TokenError> {
+    store::require_supported().map_err(store_error)?;
     mark_rejected(login, token);
     let login = login.clone();
     let token = token.clone();
@@ -237,6 +239,9 @@ fn store_error(error: crate::LoginError) -> TokenError {
 
 /// Describe credential presence without formatting its contents.
 pub async fn describe(login: &LoginRef) -> String {
+    if let Err(error) = store::require_supported() {
+        return error.to_string();
+    }
     if !crate::parse_instance(login.origin()).is_ok_and(|origin| origin.as_str() == login.origin())
     {
         return "invalid wsmp login origin; fix the provider configuration".into();

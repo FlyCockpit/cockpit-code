@@ -109,6 +109,11 @@ pub mod usage;
 mod user_terminal;
 mod user_words;
 mod variations;
+#[cfg(windows)]
+mod windows_fs;
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod windows_process;
 pub mod wire_schema;
 use code_config::{ConfigStore, PermissionMode};
 use futures_util::{StreamExt, stream::FuturesOrdered};
@@ -2181,7 +2186,7 @@ fn canonical_cwd(cwd: PathBuf) -> Result<PathBuf, EngineError> {
                 .ok_or_else(|| EngineError::bad("cwd is not UTF-8"))?,
         )
         .map_err(|e| EngineError::bad(e.to_string()))?;
-    if !cwd.is_dir() {
+    if !paths::metadata(&cwd).is_ok_and(|meta| meta.is_dir()) {
         return Err(EngineError::bad("cwd is not a directory"));
     }
     Ok(cwd)
@@ -2918,7 +2923,7 @@ impl State {
                 .settings
                 .mode
                 .unwrap_or(self.store.config().permissions.mode);
-            self.control.commit(&self.agent_id, HistoryEvent::SystemReminder { text:format!("Current date: {date}. cwd: {}. Scratch directory: {}. Permission mode: {:?}. Enabled MCP servers: {}.{}", self.cwd.display(), self.control.spaces.scratch().display(), mode, serde_json::json!(self.control.mcp.statuses().into_iter().filter(|s|s.enabled).map(|s|s.name).collect::<Vec<_>>()), if self.agent_id != "root" { " You are a noninteractive subagent. Finish with a concise report for your parent. Your cwd is your inside-cwd permission boundary." } else { "" }) })?;
+            self.control.commit(&self.agent_id, HistoryEvent::SystemReminder { text:format!("Current date: {date}. cwd: {}. {} Permission mode: {:?}. Enabled MCP servers: {}.{}", self.cwd.display(), self.control.spaces.scratch_notice(), mode, serde_json::json!(self.control.mcp.statuses().into_iter().filter(|s|s.enabled).map(|s|s.name).collect::<Vec<_>>()), if self.agent_id != "root" { " You are a noninteractive subagent. Finish with a concise report for your parent. Your cwd is your inside-cwd permission boundary." } else { "" }) })?;
             self.context_state.date = date;
         }
         let changed_files = self.tools.context_observations();
@@ -5007,9 +5012,9 @@ async fn compact(
             },
             HistoryEvent::SystemReminder {
                 text: format!(
-                    "cwd: {}. Scratch directory: {}. Continue from this compacted context; {prompt}.",
+                    "cwd: {}. {} Continue from this compacted context; {prompt}.",
                     state.cwd.display(),
-                    state.control.spaces.scratch().display()
+                    state.control.spaces.scratch_notice()
                 ),
             },
             HistoryEvent::Compaction {
@@ -5176,13 +5181,16 @@ mod test_support {
     }
 
     /// Refuses everything, and keeps the paths as requested.
+    #[cfg(unix)]
     #[derive(Default)]
     pub(crate) struct RefusingGate(std::sync::Mutex<Vec<String>>);
+    #[cfg(unix)]
     impl RefusingGate {
         pub(crate) fn requested(&self) -> Vec<String> {
             self.0.lock().unwrap().clone()
         }
     }
+    #[cfg(unix)]
     #[async_trait::async_trait]
     impl crate::tools::PermissionGate for RefusingGate {
         async fn authorize(

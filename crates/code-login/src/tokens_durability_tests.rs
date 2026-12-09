@@ -47,6 +47,7 @@ impl CredentialStore for PublishedFailure {
     }
 }
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn published_rotation_requires_successful_durable_retry_before_use() {
     let (server, _tmp, login) = setup().await;
     let backend = PublishedFailure {
@@ -92,6 +93,7 @@ impl CredentialStore for CleanupFailure {
     }
 }
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn rejected_token_is_tombstoned_despite_load_or_delete_failure_and_new_login_works() {
     for load_fails in [false, true] {
         let (server, _tmp, login) = setup().await;
@@ -167,6 +169,7 @@ async fn rejection_is_retained_when_lock_acquisition_fails() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn refresh_never_exposes_a_previously_rejected_access_token() {
     let (server, _tmp, login) = setup().await;
     let known_rejected = Secret::new("access-secret-1");
@@ -188,6 +191,7 @@ async fn refresh_never_exposes_a_previously_rejected_access_token() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn file_load_requires_directory_sync_and_recovers_without_replacement() {
     let (_server, tmp, login) = setup().await;
     let backend = store::backend(&login).unwrap();
@@ -204,6 +208,7 @@ async fn file_load_requires_directory_sync_and_recovers_without_replacement() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn published_rotation_in_another_process_requires_directory_sync_before_use() {
     let (server, tmp, login) = setup().await;
     let backend = store::backend(&login).unwrap();
@@ -250,6 +255,7 @@ async fn published_rotation_in_another_process_requires_directory_sync_before_us
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn subprocess_durable_read_helper() {
     let Some(data) = std::env::var_os("WSMP_TEST_DURABLE_DATA") else {
         return;
@@ -280,6 +286,7 @@ async fn subprocess_durable_read_helper() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn invalid_grant_survives_delete_failure_and_never_refreshes_again() {
     let (server, _tmp, login) = setup().await;
     let old = access_token(&server.client(), &login, None).await.unwrap();
@@ -315,6 +322,7 @@ async fn invalid_grant_survives_delete_failure_and_never_refreshes_again() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn logout_revokes_retained_rotation_even_when_deletion_fails() {
     let (server, _tmp, login) = setup().await;
     struct CannotSave(Box<dyn CredentialStore>);

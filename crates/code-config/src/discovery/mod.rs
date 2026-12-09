@@ -1,19 +1,14 @@
 //! Bounded, argv-only discovery. Cached data is public model metadata, never credentials.
 use super::*;
-use std::{
-    io::Read,
-    os::{fd::AsRawFd, unix::process::CommandExt},
-    process::{Command, Stdio},
-    time::{Duration, Instant, UNIX_EPOCH},
-};
+use std::time::{Duration, UNIX_EPOCH};
+
+use crate::discovery_process::{self as process, Captured};
 
 pub const PROTOCOL: &str = "cockpit-code.provider/1";
 pub const FAILURE_TTL_SECS: u64 = 300;
 /// How long a discover command may run. Nothing but a request for one of its
 /// models waits for it, so a cold first start gets generous time.
 pub const DEADLINE: Duration = Duration::from_secs(60);
-const STDOUT_LIMIT: usize = 4 * 1024 * 1024;
-const STDERR_TAIL: usize = 8 * 1024;
 const STDERR_SHOWN: usize = 2 * 1024;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -142,7 +137,7 @@ impl Cached {
         let provider = parse::<serde_json::Value>(cache)
             .ok()
             .filter(|value| value["protocol"] == PROTOCOL && value[COMMAND_KEY] == of.command_key())
-            .and_then(|value| Provider::with_models(source, &value).ok());
+            .and_then(|value| Provider::with_discovered_models(source, &value).ok());
         // A success removes the failure file, so a failure is the later outcome.
         let path = failure_path(cache);
         let failed = newer_than_file(&path)
@@ -248,20 +243,6 @@ impl Provider {
             let _ = atomic_write(&failure_path(cache), &bytes);
         }
     }
-    /// The provider file `source` with the models of the discovery document
-    /// `value`; the file's own models override them field by field.
-    fn with_models(source: &Path, value: &serde_json::Value) -> Result<Provider> {
-        let mut raw: serde_json::Value = parse(source)?;
-        let mut models = value["models"].clone();
-        if raw["models"].is_object() {
-            merge(&mut models, &raw["models"]);
-        }
-        raw["models"] = models;
-        let mut next: Provider = serde_json::from_value(raw)
-            .map_err(|_| ConfigError::Invalid("invalid discovered model schema".into()))?;
-        next.resolve()?;
-        Ok(next)
-    }
     /// Run the discover command and cache its outcome. A failure leaves the
     /// last good list in place.
     fn discover(
@@ -308,17 +289,6 @@ impl Provider {
             .cwd
             .as_ref()
             .map(|cwd| PathBuf::from(cwd.replace("{cwd}", &here.to_string_lossy())));
-        let mut command = Command::new(&argv[0]);
-        command
-            .args(&argv[1..])
-            .envs(&resolved.env)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if let Some(cwd) = &cwd {
-            command.current_dir(cwd);
-        }
-        command.process_group(0);
         let failed = |kind, status: Option<String>, stderr: Option<Captured>| DiscoveryError {
             diagnosis: Some(Box::new(self.diagnose(
                 &argv[0],
@@ -328,54 +298,41 @@ impl Provider {
             ))),
             ..DiscoveryError::new(kind)
         };
-        let mut child = command.spawn().map_err(|e| {
-            let status = match &cwd {
-                Some(cwd) if !cwd.is_dir() => "its working directory does not exist".into(),
-                _ => e.to_string(),
-            };
-            failed(Kind::Spawn, Some(status), None)
-        })?;
-        let mut stdout = Capture::new(child.stdout.take().unwrap(), STDOUT_LIMIT, false);
-        let mut stderr = Capture::new(child.stderr.take().unwrap(), STDERR_TAIL, true);
-        let deadline = Instant::now() + DEADLINE;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Ok(status),
-                Err(e) => break Err((Kind::Wait, e.to_string())),
-                _ => {}
-            }
-            if cancelled() {
-                break Err((Kind::Cancelled, String::new()));
-            }
-            if Instant::now() >= deadline {
-                break Err((
-                    Kind::Timeout,
-                    format!("stopped after {} seconds", DEADLINE.as_secs()),
-                ));
-            }
-            if !(stdout.read() | stderr.read()) {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        };
-        // Always reap the process group, including failures.
-        unsafe {
-            libc::kill(-(child.id() as i32), libc::SIGKILL);
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-        // Everything the command wrote is in the pipes now; a descendant that
-        // left the group may still hold them open, so there may be no end.
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while Instant::now() < deadline && (stdout.read() | stderr.read()) {}
-        let (stdout, stderr) = (stdout.data, stderr.data);
+        let process::Output {
+            status,
+            stdout,
+            stderr,
+            read_failed,
+        } = process::run(argv, &resolved.env, cwd.as_deref(), DEADLINE, cancelled).map_err(
+            |e| {
+                let status = match &cwd {
+                    Some(cwd) if !cwd.is_dir() => "its working directory does not exist".into(),
+                    _ => e.to_string(),
+                };
+                failed(Kind::Spawn, Some(status), None)
+            },
+        )?;
         let status = match status {
             Ok(status) => status,
-            Err((kind, why)) => return Err(failed(kind, Some(why), Some(stderr))),
+            Err(stop) => {
+                let (kind, why) = match stop {
+                    process::Stop::Wait(error) => (Kind::Wait, error.to_string()),
+                    process::Stop::Cancelled => (Kind::Cancelled, String::new()),
+                    process::Stop::Timeout => (
+                        Kind::Timeout,
+                        format!("stopped after {} seconds", DEADLINE.as_secs()),
+                    ),
+                };
+                return Err(failed(kind, Some(why), Some(stderr)));
+            }
         };
         if !status.success() {
             return Err(failed(Kind::Exit, Some(status.to_string()), Some(stderr)));
         }
         let failed = |kind| failed(kind, Some(status.to_string()), Some(stderr.clone()));
+        if read_failed {
+            return Err(failed(Kind::Output));
+        }
         if stdout.over_limit {
             return Err(failed(Kind::Output));
         }
@@ -384,7 +341,8 @@ impl Provider {
         if value["protocol"] != PROTOCOL || !value["models"].is_object() {
             return Err(failed(Kind::Protocol));
         }
-        let next = Self::with_models(source, &value).map_err(|_| failed(Kind::Schema))?;
+        let next =
+            Self::with_discovered_models(source, &value).map_err(|_| failed(Kind::Schema))?;
         Ok((value, next))
     }
     fn diagnose(
@@ -394,11 +352,7 @@ impl Provider {
         status: Option<String>,
         stderr: Option<Captured>,
     ) -> Diagnosis {
-        let path = self
-            .resolved_command
-            .as_ref()
-            .and_then(|c| c.env.get("PATH").map(Into::into))
-            .or_else(|| env::var_os("PATH"));
+        let overrides = self.resolved_command.as_ref().map(|c| &c.env);
         let hidden = self.hidden_values();
         let hide = |text: String| {
             hidden
@@ -407,9 +361,10 @@ impl Provider {
                     replace(&text, value, shown)
                 })
         };
+        let (on_path, found) = process::location(program, overrides, cwd);
         Diagnosis {
-            on_path: !program.contains('/'),
-            found: locate(program, path.as_deref(), cwd).map(|p| hide(p.display().to_string())),
+            on_path,
+            found: found.map(|p| hide(p.display().to_string())),
             program: hide(program.into()),
             status,
             stderr: stderr
@@ -517,30 +472,10 @@ fn replace(text: &str, value: &str, shown: &str) -> String {
     }
     out + &text[copied..]
 }
-/// Where the system would find `program`.
-fn locate(program: &str, path: Option<&std::ffi::OsStr>, cwd: &Path) -> Option<PathBuf> {
-    let executable = |candidate: &PathBuf| {
-        fs::metadata(candidate).is_ok_and(|m| {
-            use std::os::unix::fs::PermissionsExt;
-            m.is_file() && m.permissions().mode() & 0o111 != 0
-        })
-    };
-    if program.contains('/') {
-        return Some(cwd.join(program)).filter(executable);
-    }
-    env::split_paths(path?)
-        .map(|dir| cwd.join(dir).join(program))
-        .find(executable)
-}
 /// The last `max` bytes of `text`, whole characters only.
 fn tail(text: &str, max: usize) -> String {
     let start = text.ceil_char_boundary(text.len().saturating_sub(max));
     text[start..].trim().into()
-}
-#[derive(Clone, Default)]
-struct Captured {
-    bytes: Vec<u8>,
-    over_limit: bool,
 }
 impl Captured {
     /// Printable text. The first line of a cut tail is dropped: it may hold
@@ -554,67 +489,8 @@ impl Captured {
             .map_or(String::new(), |(_, rest)| rest.into())
     }
 }
-/// A child's output pipe, read without blocking: a descendant that left the
-/// process group may hold it open for as long as it lives.
-struct Capture<R> {
-    pipe: R,
-    limit: usize,
-    /// Keep the last `limit` bytes instead of the first.
-    last: bool,
-    data: Captured,
-}
-impl<R: Read + AsRawFd> Capture<R> {
-    fn new(pipe: R, limit: usize, last: bool) -> Self {
-        unsafe {
-            let fd = pipe.as_raw_fd();
-            libc::fcntl(
-                fd,
-                libc::F_SETFL,
-                libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK,
-            );
-        }
-        Self {
-            pipe,
-            limit,
-            last,
-            data: Captured::default(),
-        }
-    }
-    /// Take what is there, at most one chunk; false when there was nothing.
-    fn read(&mut self) -> bool {
-        let mut chunk = [0; 16384];
-        let Ok(read @ 1..) = self.pipe.read(&mut chunk) else {
-            return false;
-        };
-        let bytes = &mut self.data.bytes;
-        bytes.extend_from_slice(&chunk[..read]);
-        let excess = bytes.len().saturating_sub(self.limit);
-        if excess > 0 {
-            self.data.over_limit = true;
-            if self.last {
-                bytes.drain(..excess);
-            } else {
-                bytes.truncate(self.limit);
-            }
-        }
-        true
-    }
-}
 fn modified(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).ok().and_then(|m| m.modified().ok())
-}
-fn merge(base: &mut serde_json::Value, overrides: &serde_json::Value) {
-    if let (Some(base), Some(overrides)) = (base.as_object_mut(), overrides.as_object()) {
-        for (key, value) in overrides {
-            if let Some(old) = base.get_mut(key) {
-                merge(old, value);
-            } else {
-                base.insert(key.clone(), value.clone());
-            }
-        }
-    } else {
-        *base = overrides.clone();
-    }
 }
 
 impl ConfigStore {
@@ -635,7 +511,7 @@ impl ConfigStore {
     /// A failure the cache directory could not keep is still inside its
     /// retry delay, and the provider file was not edited since.
     pub fn discovery_waiting(&self, id: &str) -> bool {
-        self.discovery_error(id).is_some_and(|error| {
+        self.snapshot.discovery_errors.get(id).is_some_and(|error| {
             let edited = modified(&source_path(&self.directories, id));
             !error.cached && now() < error.retry_at && edited <= Some(error.failed_at())
         })
@@ -644,13 +520,16 @@ impl ConfigStore {
     /// keep, unless the command or the outcome changed since.
     pub fn adopt_failures(&mut self, other: &ConfigStore) {
         for (id, error) in &other.snapshot.discovery_errors {
-            let command = |store: &ConfigStore| store.provider(id).map(Provider::command_key);
+            let command =
+                |store: &ConfigStore| store.snapshot.providers.get(id).map(Provider::command_key);
             let succeeded = modified(&cache_path(&self.directories, id));
             if other.discovery_waiting(id)
                 && command(self) == command(other)
                 && succeeded <= Some(error.failed_at())
                 && self
-                    .discovery_error(id)
+                    .snapshot
+                    .discovery_errors
+                    .get(id)
                     .is_none_or(|old| old.retry_at < error.retry_at)
             {
                 Arc::make_mut(&mut self.snapshot)
@@ -754,5 +633,4 @@ impl Provider {
 }
 
 #[cfg(test)]
-#[path = "discovery_tests.rs"]
 mod tests;

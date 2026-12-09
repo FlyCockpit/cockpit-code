@@ -8,7 +8,8 @@ use crate::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -43,61 +44,82 @@ impl Libraries {
         }
     }
 }
-fn guidance(cwd: &Path) -> Vec<(PathBuf, String)> {
-    let mut paths = Vec::new();
-    if let Some(root) = cwd.ancestors().find(|p| p.join(".git").exists()) {
-        paths.push(root.join("AGENTS.md"));
-    }
+fn project_root(cwd: &Path) -> &Path {
+    cwd.ancestors()
+        .find(|p| crate::paths::metadata(&p.join(".git")).is_ok())
+        .unwrap_or(cwd)
+}
+
+fn guidance(cwd: &Path, root: &Path) -> Vec<(PathBuf, String)> {
+    const MAX_GUIDANCE_BYTES: usize = 128 * 1024;
+    let mut paths = vec![root.join("AGENTS.md")];
     let project = cwd.join("AGENTS.md");
     if !paths.contains(&project) {
         paths.push(project);
     }
+    #[cfg(unix)]
+    let roots = [cwd.to_owned(), root.to_owned()];
+    #[cfg(unix)]
+    let is_credential = |name: &Path| crate::permissions::credential_below(&roots, name);
+    // Use the path-only denylist on Windows to keep this check free of filesystem probes.
+    #[cfg(windows)]
+    let is_credential = crate::permissions::credential_path;
     paths
         .into_iter()
         .filter_map(|path| {
-            let meta = std::fs::metadata(&path).ok()?;
-            if !meta.is_file() || meta.len() > 128 * 1024 {
-                return None;
-            }
-            let resolver = crate::paths::Resolver::new(cwd.to_owned());
-            let resolved = resolver.resolve(path.to_str()?).ok()?;
-            let root = cwd
-                .ancestors()
-                .find(|p| p.join(".git").exists())
-                .unwrap_or(cwd);
+            #[cfg(unix)]
+            let resolved = {
+                let meta = crate::paths::metadata(&path).ok()?;
+                if !meta.is_file() || meta.len() > MAX_GUIDANCE_BYTES as u64 {
+                    return None;
+                }
+                crate::paths::Resolver::new(cwd.to_owned())
+                    .resolve(path.to_str()?)
+                    .ok()?
+            };
+            #[cfg(windows)]
+            let resolved = crate::paths::existing(&path).ok()?;
             if !resolved.starts_with(cwd) && !resolved.starts_with(root) {
                 return None;
             }
             // Never a credential store under that name, as `AGENTS.md -> .env`.
-            let roots = [cwd.to_owned(), root.to_owned()];
+            #[cfg(unix)]
             let mut names = crate::permissions::referenced::links(&path);
+            #[cfg(windows)]
+            let mut names = vec![path];
             names.push(resolved.clone());
-            if names
-                .iter()
-                .any(|name| crate::permissions::credential_below(&roots, name))
-            {
+            if names.iter().any(|name| is_credential(name)) {
                 return None;
             }
             // Read what was checked: not through a link, and by where the
             // opened file really is.
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-                .open(&resolved)
-                .ok()?;
+            let file = crate::file_text::open_nofollow(&resolved).ok()?;
             let opened = file.metadata().ok()?;
             let real = crate::paths::opened_path(&file)?;
+            #[cfg(unix)]
+            let links = opened.nlink();
+            #[cfg(windows)]
+            let links = crate::windows_fs::hard_links(&file).ok()?;
             if !opened.is_file()
-                || opened.len() > 128 * 1024
-                || opened.nlink() != 1
+                || opened.len() > MAX_GUIDANCE_BYTES as u64
+                || links != 1
                 || !(real.starts_with(cwd) || real.starts_with(root))
-                || crate::permissions::credential_below(&roots, &real)
+                || is_credential(&real)
             {
                 return None;
             }
-            let mut text = String::new();
-            std::io::Read::read_to_string(&mut std::io::Read::take(file, 128 * 1024), &mut text)
+            #[cfg(unix)]
+            let text = {
+                let mut text = String::new();
+                std::io::Read::read_to_string(
+                    &mut std::io::Read::take(file, MAX_GUIDANCE_BYTES as u64),
+                    &mut text,
+                )
                 .ok()?;
+                text
+            };
+            #[cfg(windows)]
+            let text = crate::file_text::read_opened(file, MAX_GUIDANCE_BYTES).ok()?;
             Some((resolved, text))
         })
         .collect()
@@ -132,13 +154,13 @@ pub(crate) async fn check(
 ) -> Result<(Value, Pins), EngineError> {
     let category = context["action"]["call"]["name"].as_str().unwrap_or("");
     let dir = cwd.to_owned();
-    let current_guidance = blocking(move || guidance(&dir)).await?;
+    let (root, current_guidance) = blocking(move || {
+        let root = project_root(&dir);
+        (root.to_owned(), guidance(&dir, root))
+    })
+    .await?;
     // Agents in different directories of one repository share a library, and
     // with it the prompt cache, when they see the same guidance.
-    let root = cwd
-        .ancestors()
-        .find(|p| p.join(".git").exists())
-        .unwrap_or(cwd);
     let key = format!(
         "{}/{}/{}/{}",
         model.provider_id,
@@ -197,7 +219,7 @@ pub(crate) async fn check(
             references
                 .into_iter()
                 .filter_map(|r| {
-                    let path = std::fs::canonicalize(&r.path).ok()?;
+                    let path = crate::paths::existing(&r.path).ok()?;
                     files.contains_key(&path).then_some(Receipt { path, ..r })
                 })
                 .collect::<Vec<_>>()
@@ -211,8 +233,25 @@ pub(crate) async fn check(
         references
             .into_iter()
             .filter(|r| {
-                let real = std::fs::canonicalize(&r.path).unwrap_or(r.path.clone());
-                let id = std::fs::metadata(&real).ok().map(|m| (m.dev(), m.ino()));
+                #[cfg(unix)]
+                let real = crate::paths::existing(&r.path).unwrap_or_else(|_| r.path.clone());
+                #[cfg(windows)]
+                let Ok(real) = crate::paths::existing(&r.path) else {
+                    return false;
+                };
+                #[cfg(unix)]
+                let id = crate::paths::metadata(&real)
+                    .ok()
+                    .map(|m| (m.dev(), m.ino()));
+                #[cfg(windows)]
+                let id = {
+                    let Ok(id) = crate::file_text::open_nofollow(&real)
+                        .and_then(|file| crate::windows_fs::identity(&file))
+                    else {
+                        return false;
+                    };
+                    Some(id)
+                };
                 !unreadable.contains_key(&real)
                     && id.is_none_or(|id| !unreadable.values().any(|u| *u == id))
             })
@@ -263,7 +302,11 @@ pub(crate) async fn check(
         description: "Read what the user typed in a message an approvalLedger entry links to: its source session and message. Only for an entry that is unclear for this action.".into(),
         schema: json!({"type":"object","properties":{"session":{"type":"string"},"message":{"type":"string"}},"required":["session","message"],"additionalProperties":false}),
     });
-    let reader = ReadOnly::new(cwd.to_owned())
+    #[cfg(unix)]
+    let reader = ReadOnly::new(cwd.to_owned());
+    #[cfg(windows)]
+    let reader = ReadOnly::new_scoped(cwd.to_owned()).with_outputs(root);
+    let reader = reader
         .with_outputs(control.outputs_dir())
         .with_files(referenced)
         .with_aliases(names.names.clone())
@@ -392,16 +435,43 @@ fn named_files(referenced: &Referenced) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn guidance_is_never_a_credential_store() {
         let temp = tempfile::tempdir().unwrap();
         let cwd = temp.path().canonicalize().unwrap();
         std::fs::write(cwd.join(".env"), "TOKEN=SECRET").unwrap();
         std::os::unix::fs::symlink(cwd.join(".env"), cwd.join("AGENTS.md")).unwrap();
-        assert!(guidance(&cwd).is_empty());
+        assert!(guidance(&cwd, project_root(&cwd)).is_empty());
         std::fs::remove_file(cwd.join("AGENTS.md")).unwrap();
         std::fs::write(cwd.join("AGENTS.md"), "notes").unwrap();
-        assert_eq!(guidance(&cwd).len(), 1);
+        assert_eq!(guidance(&cwd, project_root(&cwd)).len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reviewer_does_not_use_a_junction_as_a_repository_marker() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        let cwd = root.join("project");
+        let target = temp.path().join("elsewhere");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        std::fs::create_dir(temp.path().join(".git")).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "repository guidance").unwrap();
+        let marker = root.join(".git");
+        crate::guidance::windows_tests::local_junction(&marker, &target);
+        let cwd = crate::paths::existing(&cwd).unwrap();
+        let outer_root = crate::paths::existing(temp.path()).unwrap();
+        assert_eq!(project_root(&cwd), outer_root.as_path());
+        assert!(guidance(&cwd, project_root(&cwd)).is_empty());
+
+        std::fs::remove_dir(&marker).unwrap();
+        std::fs::create_dir(&marker).unwrap();
+        assert_eq!(
+            guidance(&cwd, project_root(&cwd))[0].1,
+            "repository guidance"
+        );
     }
 
     #[test]

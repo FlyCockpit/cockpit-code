@@ -69,8 +69,8 @@ pub(crate) struct FileStamp {
 }
 
 pub(crate) fn file_stamp(path: &Path) -> Option<FileStamp> {
-    let link = meta_stamp(&std::fs::symlink_metadata(path).ok()?);
-    let target = std::fs::metadata(path).ok().map(|m| meta_stamp(&m));
+    let link = meta_stamp(&link_metadata(path).ok()?);
+    let target = crate::paths::metadata(path).ok().map(|m| meta_stamp(&m));
     Some(FileStamp { link, target })
 }
 
@@ -115,7 +115,7 @@ impl WatchState {
             return true;
         }
         !self.private_paths.is_empty()
-            && std::fs::canonicalize(path).is_ok_and(|c| self.private_paths.contains(&c))
+            && crate::paths::existing(path).is_ok_and(|c| self.private_paths.contains(&c))
     }
 
     fn matches_approved_stamp(&self, path: &Path) -> bool {
@@ -128,7 +128,7 @@ impl WatchState {
         if self.approved_stamps.get(path) == Some(&stamp) {
             return true;
         }
-        std::fs::canonicalize(path)
+        crate::paths::existing(path)
             .ok()
             .and_then(|c| self.approved_stamps.get(&c))
             == Some(&stamp)
@@ -170,12 +170,12 @@ impl Drop for SecretSubscriptionGuard {
         let written_canon = self
             .written_path
             .as_deref()
-            .and_then(|p| std::fs::canonicalize(p).ok());
+            .and_then(|p| crate::paths::existing(p).ok());
         for path in dirty {
             let sig = signature(&path);
             state.memory.forget(&path);
             state.seen.insert(path.clone(), sig.clone());
-            let canon = std::fs::canonicalize(&path).ok();
+            let canon = crate::paths::existing(&path).ok();
             let is_target_of_this_write = self.written_path.as_deref().is_some_and(|w| {
                 w == path.as_path()
                     || (written_canon.is_some() && written_canon.as_ref() == canon.as_ref())
@@ -209,7 +209,7 @@ impl Drop for SecretSubscriptionGuard {
             state.approved_stamps.remove(path);
             state.last_non_secret_write.remove(path);
             state.private_paths.insert(path.to_path_buf());
-            if let Ok(canon) = std::fs::canonicalize(path) {
+            if let Ok(canon) = crate::paths::existing(path) {
                 state.memory.forget(&canon);
                 state.approved_stamps.remove(&canon);
                 state.last_non_secret_write.remove(&canon);
@@ -230,7 +230,7 @@ impl Drop for SecretSubscriptionGuard {
                 if state.seen.get(&path) != Some(&sig) {
                     state.memory.forget(&path);
                     state.seen.insert(path.clone(), sig);
-                    if let Ok(canon) = std::fs::canonicalize(&path) {
+                    if let Ok(canon) = crate::paths::existing(&path) {
                         state.memory.forget(&canon);
                         state.private_paths.insert(canon);
                     }
@@ -246,23 +246,49 @@ const PATHS: usize = 256;
 const BATCH: usize = 64;
 /// The walk of one subscribed directory.
 fn walk(root: &Path) -> anyhow::Result<ignore_files::Walk> {
-    let mut builder = ignore::WalkBuilder::new(root);
-    builder.hidden(false);
     let stall = Duration::from_secs(1);
-    ignore_files::walk(
-        builder,
-        root,
-        stall,
-        &tokio_util::sync::CancellationToken::new(),
-    )
+    let cancel = tokio_util::sync::CancellationToken::new();
+    #[cfg(unix)]
+    {
+        let mut builder = ignore::WalkBuilder::new(root);
+        builder.hidden(false);
+        ignore_files::walk(builder, root, stall, &cancel)
+    }
+    #[cfg(windows)]
+    ignore_files::walk_local(root, stall, &cancel, false, None)
 }
+fn link_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    #[cfg(unix)]
+    return std::fs::symlink_metadata(path);
+    #[cfg(windows)]
+    crate::paths::metadata(path)
+}
+
+fn read_watched(path: &Path) -> std::io::Result<Vec<u8>> {
+    #[cfg(unix)]
+    return std::fs::read(path);
+    #[cfg(windows)]
+    {
+        use std::io::{ErrorKind, Read};
+        const MAX: u64 = 256 * 1024;
+        code_config::windows_path::validate(path)?;
+        let file = crate::file_text::open_nofollow(&std::path::absolute(path)?)?;
+        let mut bytes = Vec::new();
+        file.take(MAX + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Ok(bytes)
+    }
+}
+
 fn signature(path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
+    let meta = crate::paths::metadata(path).ok()?;
     if !meta.is_file() {
         return None;
     }
     if meta.len() <= 256 * 1024 {
-        std::fs::read(path).ok().map(|b| crate::context::digest(&b))
+        read_watched(path).ok().map(|b| crate::context::digest(&b))
     } else {
         Some(format!("large:{}:{:?}", meta.len(), meta.modified().ok()))
     }
@@ -275,21 +301,24 @@ pub(crate) struct CommandStart {
 /// Whether a file (including symlink targets), or for a deleted one its nearest
 /// directory left, changed after `at`.
 fn changed_since(path: &Path, at: SystemTime) -> bool {
-    use std::os::unix::fs::MetadataExt;
+    #[cfg(unix)]
     let meta_after = |meta: &std::fs::Metadata| {
+        use std::os::unix::fs::MetadataExt;
         let changed = Duration::new(
             meta.ctime().max(0) as u64,
             meta.ctime_nsec().clamp(0, 999_999_999) as u32,
         );
         SystemTime::UNIX_EPOCH + changed >= at
     };
-    if std::fs::metadata(path).is_ok_and(|m| meta_after(&m)) {
+    #[cfg(windows)]
+    let meta_after = |meta: &std::fs::Metadata| {
+        // A metadata error cannot establish that this command made the edit.
+        meta.modified().is_ok_and(|changed| changed >= at)
+    };
+    if crate::paths::metadata(path).is_ok_and(|m| meta_after(&m)) {
         return true;
     }
-    let Some(meta) = path
-        .ancestors()
-        .find_map(|p| std::fs::symlink_metadata(p).ok())
-    else {
+    let Some(meta) = path.ancestors().find_map(|p| link_metadata(p).ok()) else {
         return false;
     };
     meta_after(&meta)
@@ -307,8 +336,8 @@ fn remember(state: &mut WatchState, path: &Path) {
         state.seen.clear();
     }
     state.seen.insert(path.into(), signature(path));
-    if std::fs::metadata(path).is_ok_and(|m| m.len() <= 256 * 1024)
-        && let Ok(bytes) = std::fs::read(path)
+    if crate::paths::metadata(path).is_ok_and(|m| m.len() <= 256 * 1024)
+        && let Ok(bytes) = read_watched(path)
     {
         state.memory.remember(path, &bytes);
     }
@@ -343,7 +372,7 @@ impl Control {
             let p = resolver
                 .resolve(&raw.to_string_lossy())
                 .map_err(|e| EngineError::bad(e.to_string()))?;
-            if p.exists() && !p.is_dir() {
+            if crate::paths::metadata(&p).is_ok_and(|meta| !meta.is_dir()) {
                 return Err(EngineError::bad("subscriptions require directories"));
             }
             paths.insert(p);
@@ -415,7 +444,7 @@ impl Control {
             state
                 .last_non_secret_write
                 .insert(path.to_path_buf(), digest.clone());
-            if let Ok(canon) = std::fs::canonicalize(path) {
+            if let Ok(canon) = crate::paths::existing(path) {
                 state.last_non_secret_write.insert(canon, digest);
             }
         }
@@ -520,7 +549,7 @@ impl Control {
         if shell_tainted {
             let matches_non_secret = digest.as_ref().is_some_and(|d| {
                 state.last_non_secret_write.get(path) == Some(d)
-                    || std::fs::canonicalize(path)
+                    || crate::paths::existing(path)
                         .ok()
                         .and_then(|c| state.last_non_secret_write.get(&c))
                         == Some(d)
@@ -532,7 +561,7 @@ impl Control {
         if let Some(stamp) = file_stamp(path) {
             state.approved_stamps.insert(path.to_path_buf(), stamp);
         }
-        if let Ok(canon) = std::fs::canonicalize(path)
+        if let Ok(canon) = crate::paths::existing(path)
             && let Some(canon_stamp) = file_stamp(&canon)
         {
             state.approved_stamps.insert(canon, canon_stamp);
@@ -684,7 +713,7 @@ impl Control {
             .take_while(|_| began.elapsed() < Duration::from_millis(150))
             .filter_map(Result::ok)
             .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
-            .map(ignore::DirEntry::into_path)
+            .map(ignore_files::WalkEntry::into_path)
             .collect::<Vec<_>>();
         let unseen = |state: &WatchState, path: &Path| {
             !state.path_is_private(path)
@@ -695,7 +724,9 @@ impl Control {
         {
             let state = self.subscription_watch.lock().unwrap();
             let gone = state.seen.iter().filter(|(path, seen)| {
-                seen.is_some() && roots.iter().any(|r| path.starts_with(r)) && !path.exists()
+                seen.is_some()
+                    && roots.iter().any(|r| path.starts_with(r))
+                    && crate::paths::metadata(path).is_err()
             });
             paths.extend(gone.map(|(path, _)| path.clone()));
             paths.retain(|path| unseen(&state, path));
@@ -768,7 +799,7 @@ impl Control {
             .iter()
             .filter_map(|p| {
                 let mut p = p.clone();
-                while !p.is_dir() {
+                while !crate::paths::metadata(&p).is_ok_and(|meta| meta.is_dir()) {
                     if !p.pop() {
                         return None;
                     }
@@ -867,7 +898,9 @@ impl Control {
                     }
                 }
                 for (path, during_secret) in paths {
-                    if !roots.iter().any(|p| path.starts_with(p)) || path.is_dir() {
+                    if !roots.iter().any(|p| path.starts_with(p))
+                        || crate::paths::metadata(&path).is_ok_and(|meta| meta.is_dir())
+                    {
                         continue;
                     }
                     let mut state = control.subscription_watch.lock().unwrap();
@@ -883,7 +916,7 @@ impl Control {
                         state.seen.insert(path.clone(), hash.clone());
                         let is_verified_non_secret = hash.as_ref().is_some_and(|h| {
                             state.last_non_secret_write.get(&path) == Some(h)
-                                || std::fs::canonicalize(&path)
+                                || crate::paths::existing(&path)
                                     .ok()
                                     .and_then(|c| state.last_non_secret_write.get(&c))
                                     == Some(h)
@@ -892,7 +925,7 @@ impl Control {
                             || state.secret_ops > 0
                             || state.is_explicit_private(&path)
                         {
-                            if let Ok(canon) = std::fs::canonicalize(&path) {
+                            if let Ok(canon) = crate::paths::existing(&path) {
                                 state.memory.forget(&canon);
                                 state.private_paths.insert(canon);
                             }
@@ -1005,7 +1038,7 @@ pub(crate) fn file_signature(path: &Path) -> Option<String> {
     signature(path)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use ignore_files::tests::{blocking_tree, in_time};

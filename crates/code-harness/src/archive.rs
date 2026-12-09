@@ -30,7 +30,15 @@ pub fn sanitize_archive_path(raw: &str) -> Result<PathBuf> {
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
-            Component::Normal(part) => out.push(part),
+            Component::Normal(part) => {
+                #[cfg(windows)]
+                if !code_config::windows_path::is_normal_name(part) {
+                    return Err(HarnessError::AdapterVerification(format!(
+                        "refusing unsafe archive path '{raw}'"
+                    )));
+                }
+                out.push(part);
+            }
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(HarnessError::AdapterVerification(format!(
                     "refusing unsafe archive path '{raw}'"
@@ -133,9 +141,8 @@ pub fn extract_tar_gz_safe(archive_bytes: &[u8], dest: &Path) -> Result<()> {
                         "truncated tar file entry".into(),
                     ));
                 }
-                let mode = parse_tar_octal(&header[100..108]).unwrap_or(0o644);
                 #[cfg(unix)]
-                if mode & 0o111 != 0 {
+                if parse_tar_octal(&header[100..108]).unwrap_or(0o644) & 0o111 != 0 {
                     set_executable(&target)?;
                 }
             }

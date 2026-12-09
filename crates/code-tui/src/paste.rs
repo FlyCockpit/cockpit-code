@@ -8,6 +8,7 @@
 //!
 //! Attachment chips ride the same mechanism:
 //! `<attachment id="R" kind="image">/abs/path</attachment id="R">`.
+#[cfg(not(windows))]
 use std::io::Read;
 
 /// A paste collapses at `pasteCollapseLines` lines (default 8) or more
@@ -79,6 +80,9 @@ pub fn fresh_id(full: &str) -> String {
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz234567";
     loop {
         let mut bytes = [0u8; 10];
+        #[cfg(windows)]
+        let ok = crate::windows::fill_random(&mut bytes);
+        #[cfg(not(windows))]
         let ok = std::fs::File::open("/dev/urandom")
             .and_then(|mut f| f.read_exact(&mut bytes))
             .is_ok();

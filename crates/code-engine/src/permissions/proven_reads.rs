@@ -27,8 +27,12 @@ pub(super) type Directory = (String, PathBuf);
 /// which hold credentials of their own.
 pub(super) fn directory(op: &PreparedOperation) -> Option<Directory> {
     let path = op.target.as_deref()?;
-    let dir = if path.is_dir() { path } else { path.parent()? };
-    let home = std::env::var_os("HOME").and_then(|home| std::fs::canonicalize(home).ok());
+    let dir = if crate::paths::metadata(path).is_ok_and(|meta| meta.is_dir()) {
+        path
+    } else {
+        path.parent()?
+    };
+    let home = code_config::user_home().and_then(|home| crate::paths::existing(&home).ok());
     let is_hidden = |path: &Path| {
         path.file_name()
             .is_some_and(|name| name.to_string_lossy().starts_with('.'))
@@ -175,7 +179,7 @@ impl Cwd {
         let exact = (self.exact || dir.is_absolute()) && named == path;
         if (up && !exact) || !readable(&path) {
             Cd::Refused
-        } else if path.is_dir() {
+        } else if crate::paths::metadata(&path).is_ok_and(|meta| meta.is_dir()) {
             Cd::Entered(Self { path, exact })
         } else {
             Cd::Missing
@@ -195,7 +199,8 @@ enum Cd {
 /// directory another way.
 fn started_exactly_in(cwd: &Path) -> bool {
     std::env::var_os("PWD").is_none_or(|pwd| {
-        Path::new(&pwd) == cwd || std::fs::canonicalize(&pwd).is_ok_and(|pwd| pwd != cwd)
+        Path::new(&pwd) == cwd
+            || crate::paths::existing(Path::new(&pwd)).is_ok_and(|pwd| pwd != cwd)
     })
 }
 
@@ -414,7 +419,10 @@ fn search_is_clean(c: &classify::SimpleCommandInfo, cwd: &Path, agent_cwd: &Path
                 .iter()
                 .filter_map(|arg| resolver.resolve_literal(arg).ok()),
         )
-        .filter(|path| !path.starts_with(agent_cwd) && path.is_dir())
+        .filter(|path| {
+            !path.starts_with(agent_cwd)
+                && crate::paths::metadata(path).is_ok_and(|meta| meta.is_dir())
+        })
         .all(|path| no_credentials_below(&path))
 }
 

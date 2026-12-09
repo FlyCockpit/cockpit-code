@@ -22,7 +22,7 @@ impl Directories {
                 cache: root.join("cache"),
             });
         }
-        let home = PathBuf::from(env::var_os("HOME").ok_or(ConfigError::NoHome)?);
+        let home = user_home().ok_or(ConfigError::NoHome)?;
         let xdg = home.join(".config").is_dir();
         let fallback = home.join(".cockpit-code");
         let resolve = |var: &str, default: &str, fallback: PathBuf| {
@@ -47,7 +47,7 @@ impl Directories {
     /// Default config directories that hold provider files but are not the
     /// one in use.
     pub fn unread_configs(&self) -> Vec<PathBuf> {
-        env::var_os("HOME").map_or_else(Vec::new, |home| self.unread_under(Path::new(&home)))
+        user_home().map_or_else(Vec::new, |home| self.unread_under(&home))
     }
     pub(crate) fn unread_under(&self, home: &Path) -> Vec<PathBuf> {
         let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
@@ -66,4 +66,12 @@ impl Directories {
         })
         .collect()
     }
+}
+
+/// The home directory used for configuration and user-owned guidance.
+pub fn user_home() -> Option<PathBuf> {
+    let home = env::var_os("HOME").map(PathBuf::from);
+    #[cfg(windows)]
+    let home = home.or_else(env::home_dir);
+    home
 }

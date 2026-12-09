@@ -8,14 +8,16 @@ pub(crate) use credential_stores::{advance_job_cwd, credential_below, credential
 mod ledger_requests;
 mod proven_reads;
 pub(crate) mod referenced;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod review_tests;
 mod searched;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod space_tests;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
 mod user_run;
+#[cfg(all(test, windows))]
+mod windows_tests;
 use crate::{
     Control,
     model::Model,
@@ -24,6 +26,7 @@ use crate::{
 };
 use anyhow::{Result, bail};
 use async_trait::async_trait;
+use classify::path_candidates;
 use code_config::{ConfigStore, PermissionMode, ThinkingMode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -60,7 +63,8 @@ impl PermissionGate for CustomGate {
         improve: bool,
         cancel: &CancellationToken,
     ) -> Result<Option<(ToolCall, String)>> {
-        if self.policy.output_policy(operation)?.is_some() {
+        if windows_shell_confirmation(operation) || self.policy.output_policy(operation)?.is_some()
+        {
             return Ok(None);
         }
         if improve {
@@ -74,6 +78,8 @@ impl PermissionGate for CustomGate {
         operation: &PreparedOperation,
         cancel: &CancellationToken,
     ) -> Result<()> {
+        #[cfg(windows)]
+        self.policy.confirm_mode(operation)?;
         if self.policy.output_policy(operation)?.is_some() {
             return Ok(());
         }
@@ -84,13 +90,23 @@ impl PermissionGate for CustomGate {
                 .await?
             {}
         }
+        #[cfg(windows)]
+        {
+            self.policy.confirm_mode(operation)?;
+            self.custom.authorize(operation, cancel).await?;
+            self.policy.confirm_mode(operation)
+        }
+        #[cfg(unix)]
         self.custom.authorize(operation, cancel).await
     }
     fn commit(&self, action: Box<dyn FnOnce() -> Result<()> + Send + '_>) -> Result<()> {
         self.custom.commit(action)
     }
     fn confirm(&self, operation: &PreparedOperation) -> Result<()> {
-        self.custom.confirm(operation)
+        self.custom.confirm(operation)?;
+        #[cfg(windows)]
+        self.policy.confirm_mode(operation)?;
+        Ok(())
     }
     fn commit_checked(
         &self,
@@ -127,7 +143,20 @@ pub(crate) struct SessionGate {
     /// What the approvals of allowed calls rest on, until they run.
     pinned: Mutex<BTreeMap<CallKey, referenced::Pins>>,
 }
+fn windows_shell_confirmation(op: &PreparedOperation) -> bool {
+    cfg!(windows)
+        && (op.call.name == "shell"
+            || (op.call.name == "jobs" && op.call.arguments["action"] == "input"))
+}
+
 impl SessionGate {
+    #[cfg(windows)]
+    fn confirm_mode(&self, op: &PreparedOperation) -> Result<()> {
+        if windows_shell_confirmation(op) {
+            self.control.with_attended_shell(|| Ok(()))?;
+        }
+        Ok(())
+    }
     fn credential_approval(&self, op: &PreparedOperation) -> bool {
         let context = (op.call.name == "jobs" && op.call.arguments["action"] == "input")
             .then(|| {
@@ -141,7 +170,7 @@ impl SessionGate {
     /// Some means a proven artifact read. An artifact write always fails before mode/grants.
     pub(crate) fn output_policy(&self, op: &PreparedOperation) -> Result<Option<()>> {
         let dir = self.control.outputs_dir();
-        let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+        let dir = crate::paths::existing(&dir).unwrap_or(dir);
         if op
             .target
             .as_ref()
@@ -345,7 +374,7 @@ fn command_in_scope(operation: &PreparedOperation, scope: &Path) -> bool {
                 || bases
                     .iter()
                     .any(|(p, by)| p == &path && (by.is_none() || *by == Some(index)));
-            if path.is_dir() && !known {
+            if crate::paths::metadata(&path).is_ok_and(|meta| meta.is_dir()) && !known {
                 if bases.len() >= MAX_BASES {
                     return false;
                 }
@@ -429,7 +458,7 @@ fn root_forms(cwd: &Path, scope: &Path) -> Vec<String> {
     let mut forms: Vec<String> = [Some(scope.to_owned()), Some(cwd.to_owned()), public]
         .into_iter()
         .flatten()
-        .filter(|form| std::fs::canonicalize(form).is_ok_and(|real| real == scope))
+        .filter(|form| crate::paths::existing(form).is_ok_and(|real| real == scope))
         .filter_map(|form| form.to_str().map(str::to_owned))
         .filter(|form| form.len() > 1)
         // Only `-` and `_`: other separators end a path for some programs
@@ -499,14 +528,14 @@ fn percent_decode(word: &str) -> Option<String> {
 /// agent's cwd, symlinks resolved. None when the operation itself reaches
 /// outside it, so the grant could never be reused for it.
 fn command_scope(operation: &PreparedOperation) -> Option<PathBuf> {
-    let scope = std::fs::canonicalize(&operation.cwd).ok()?;
+    let scope = crate::paths::existing(&operation.cwd).ok()?;
     command_in_scope(operation, &scope).then_some(scope)
 }
 /// A tool grant for the target's directory. Credential-shaped targets can
 /// only be allowed once.
 fn path_grant(operation: &PreparedOperation) -> Option<(String, PathBuf)> {
     let path = operation.target.as_ref().filter(|p| !credential_path(p))?;
-    let prefix = if path.is_dir() {
+    let prefix = if crate::paths::metadata(path).is_ok_and(|meta| meta.is_dir()) {
         path.clone()
     } else {
         path.parent()?.to_owned()
@@ -604,6 +633,7 @@ fn granted(grants: &BTreeSet<Grant>, operation: &PreparedOperation) -> bool {
 pub fn static_read_only(command: &str, cwd: &Path, shell: &str) -> bool {
     static_read_only_in(command, cwd, shell, None)
 }
+
 fn static_read_only_in(command: &str, cwd: &Path, shell: &str, outputs: Option<&Path>) -> bool {
     let classify::Classification::Parsed {
         simple_commands,
@@ -716,21 +746,6 @@ fn static_simple(
         }
     }
     true
-}
-/// A word and the paths it can carry inside it: the value after the first
-/// `=` (`--output=/x`, `of=/x`) and, for a short-option cluster, every
-/// possible attached value (`-ro/x` may be `-r -o /x`).
-fn path_candidates(word: &str) -> impl Iterator<Item = &str> {
-    let value = word.split_once('=').map(|(_, value)| value);
-    let cluster = word
-        .strip_prefix('-')
-        .filter(|rest| !rest.starts_with('-'))
-        .unwrap_or("");
-    let attached = cluster
-        .char_indices()
-        .skip(1)
-        .map(move |(index, _)| &cluster[index..]);
-    std::iter::once(word).chain(value).chain(attached)
 }
 pub const TOOL_CALL_PROMPT: &str = include_str!("../builtin/safety-tool-call.md");
 pub const WRITE_EDIT_PROMPT: &str = include_str!("../builtin/safety-write-edit.md");
@@ -896,10 +911,11 @@ fn needs_review(op: &PreparedOperation) -> bool {
         || web_tool(op)
 }
 impl SessionGate {
-    /// Why `op` needs the user's approval in every mode, if it does: it writes
-    /// reviewer guidance, or a file of the approval ledger, which only the user's
-    /// own words may change.
+    /// Why `op` needs explicit, one-shot approval.
     fn protected(&self, op: &PreparedOperation) -> Option<&'static str> {
+        if windows_shell_confirmation(op) {
+            return Some("Windows shell actions require explicit approval");
+        }
         if self.credential_approval(op) {
             return Some(
                 "Reading or searching wsmp login credentials requires explicit approval; these files and Secret Service items contain secret tokens.",
@@ -923,7 +939,7 @@ impl SessionGate {
             return false;
         }
         let root = self.control.journal.lock().unwrap().header.cwd.clone();
-        let root = std::fs::canonicalize(&root).unwrap_or(root);
+        let root = crate::paths::existing(&root).unwrap_or(root);
         proven_reads::file(op, &root)
             || proven_reads::shell(op, &root)
             || proven_reads::directory(op).is_some_and(|dir| self.safe_directory(&dir))
@@ -1055,7 +1071,7 @@ impl SessionGate {
         });
         let shared_paths = self.config.lock().unwrap().config().shared_paths.clone();
         let agent_scope = agent_scope_context(j, agent, op.target.as_deref(), &shared_paths);
-        let mut context = json!({"action":op,"contract":contract,"latestMessage":latest,"latestMessageFrom":from,"approvalLedger":j.approval_context(agent, !op.in_chat)?,"scratch":self.control.spaces.scratch(),"tempDirs":self.control.spaces.temp(),"ownDirs":self.control.spaces.own(),"countsAsInside":op.in_space(),"agentScope":agent_scope});
+        let mut context = json!({"action":op,"contract":contract,"latestMessage":latest,"latestMessageFrom":from,"approvalLedger":j.approval_context(agent, !op.in_chat)?,"scratch":self.control.spaces.scratch_location(),"tempDirs":self.control.spaces.temp(),"ownDirs":self.control.spaces.own(),"countsAsInside":op.in_space(),"agentScope":agent_scope});
         // A subagent's own history has only its parent's words.
         if op.agent_id != "root" {
             context["recentUserMessages"] = j.recent_words();
@@ -1292,7 +1308,7 @@ impl SessionGate {
             } else {
                 TOOL_CALL_PROMPT
             });
-        let data = std::fs::canonicalize(&self.control.data_dir)
+        let data = crate::paths::existing(&self.control.data_dir)
             .ok()
             .filter(|c| c != &self.control.data_dir)
             .map_or_else(
@@ -1445,11 +1461,14 @@ impl SessionGate {
         unavailable: Option<String>,
         cancel: &CancellationToken,
     ) -> Result<Decided> {
+        #[cfg(windows)]
+        self.confirm_mode(op)?;
         let _queue = tokio::select! {
             _ = cancel.cancelled() => bail!("cancelled while awaiting approval"),
             guard = self.approval_queue.lock() => guard,
         };
         let force_once = self.protected(op).is_some();
+        let every_mode = force_once && !windows_shell_confirmation(op);
         // Every approval surface shows the reason; name a shell the call chose.
         let reason = match op.call.arguments["shell"].as_str() {
             Some(shell) if op.call.name == "shell" => format!("runs in {shell}: {reason}"),
@@ -1461,19 +1480,21 @@ impl SessionGate {
         let offered = grant(op).filter(|_| !force_once);
         let id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
-        self.control.approvals.lock().unwrap().insert(
-            id.clone(),
-            crate::PendingApproval {
-                decision: tx,
-                every_mode: force_once,
-                safety: unavailable.clone(),
-                agent: op.agent_id.clone(),
-            },
-        );
-        // A later switch finds it in `approvals`; an earlier one shows here.
-        if !force_once && self.control.unattended() {
-            self.control.approvals.lock().unwrap().remove(&id);
-            bail!("permission denied: {}", crate::UNATTENDED_DENIED);
+        {
+            // Mode transitions hold this lock while changing mode and retiring tickets.
+            let mut approvals = self.control.approvals.lock().unwrap();
+            if !every_mode && self.control.unattended() {
+                bail!("permission denied: {}", crate::UNATTENDED_DENIED);
+            }
+            approvals.insert(
+                id.clone(),
+                crate::PendingApproval {
+                    decision: tx,
+                    every_mode,
+                    safety: unavailable.clone(),
+                    agent: op.agent_id.clone(),
+                },
+            );
         }
         // So does a later change that lets the safety model decide, or the
         // user choose how.
@@ -1597,7 +1618,7 @@ impl SessionGate {
         cancel: &CancellationToken,
     ) -> Result<Option<(ToolCall, String)>> {
         self.control.check_owner()?;
-        if self.output_policy(op)?.is_some() {
+        if windows_shell_confirmation(op) || self.output_policy(op)?.is_some() {
             return Ok(None);
         }
         let snapshot = self.config.lock().unwrap().clone();
@@ -1715,6 +1736,8 @@ impl SessionGate {
         cancel: &CancellationToken,
     ) -> Result<()> {
         self.control.check_owner()?;
+        #[cfg(windows)]
+        self.confirm_mode(op)?;
         if self.output_policy(op)?.is_some() {
             return Ok(());
         }
@@ -1725,6 +1748,11 @@ impl SessionGate {
             },
         )?;
         while let Decided::Again = self.decide(op, cancel).await? {}
+        #[cfg(windows)]
+        {
+            self.confirm_mode(op)
+        }
+        #[cfg(unix)]
         Ok(())
     }
     /// Allows `op`, whose review approved it, after it used the one-time permissions
@@ -1896,6 +1924,8 @@ impl PermissionGate for SessionGate {
         self.authorize_operation(op, cancel).await
     }
     fn confirm(&self, op: &PreparedOperation) -> Result<()> {
+        #[cfg(windows)]
+        self.confirm_mode(op)?;
         self.confirm_pins(op)
     }
     async fn review_user_action(

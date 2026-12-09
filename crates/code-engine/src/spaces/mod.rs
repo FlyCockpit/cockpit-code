@@ -1,5 +1,13 @@
 //! Directories outside an agent's cwd that it may write in as if inside.
+#[cfg(unix)]
 mod owned;
+#[cfg(windows)]
+#[path = "windows/owned.rs"]
+mod owned;
+#[cfg(unix)]
+mod scratch;
+#[cfg(windows)]
+#[path = "windows/scratch.rs"]
 mod scratch;
 mod temp;
 use scratch::Scratch;
@@ -41,7 +49,7 @@ impl Spaces {
     }
     /// The scratch directory, unless its writes are reviewed.
     pub(crate) fn unreviewed(&self) -> Option<&Path> {
-        (!self.scratch_in_project).then(|| self.scratch())
+        (cfg!(unix) && !self.scratch_in_project).then(|| self.scratch())
     }
     /// Never part of a temporary directory.
     pub(crate) fn own(&self) -> &[PathBuf] {
@@ -54,6 +62,16 @@ impl Spaces {
     /// The session's scratch directory, which may not exist yet.
     pub(crate) fn scratch(&self) -> &Path {
         self.scratch.path()
+    }
+    /// Scratch is available for use only on platforms with ownership checks.
+    pub(crate) fn scratch_location(&self) -> Option<&Path> {
+        cfg!(unix).then(|| self.scratch())
+    }
+    pub(crate) fn scratch_notice(&self) -> String {
+        self.scratch_location().map_or_else(
+            || "Scratch directory unavailable.".into(),
+            |path| format!("Scratch directory: {}.", path.display()),
+        )
     }
     /// The scratch directories of all sessions.
     pub(crate) fn scratch_base(&self) -> &Path {
@@ -71,7 +89,7 @@ impl Spaces {
     /// symlinks lead the `named` path out of a temporary directory.
     pub(crate) fn of(
         &self,
-        named: &Path,
+        #[cfg_attr(windows, allow(unused_variables))] named: &Path,
         target: &Path,
         cwd: &Path,
     ) -> anyhow::Result<Option<Space>> {
@@ -79,6 +97,7 @@ impl Spaces {
         if !inside && self.scratch.belongs_to_another(target) {
             anyhow::bail!("this is another session's scratch directory; writes there are refused");
         }
+        #[cfg(unix)]
         if self.temp.escapes(named) {
             anyhow::bail!(
                 "{} leaves the temporary directory through a symlink; writes there are refused (it leads to {})",
@@ -115,7 +134,7 @@ fn resolve(path: &Path) -> PathBuf {
 /// The default one may be below a private directory (macOS's per-user one is),
 /// where nothing could be replaced whatever the modes below it. `/tmp` must
 /// be root's and sticky (or this user's), as on Linux and macOS.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn shared_temp() -> tempfile::TempDir {
     tempfile::tempdir_in("/tmp").expect("these tests need a writable /tmp")
 }
@@ -134,6 +153,7 @@ impl Space {
         owned::can_write(&self.root, path)
     }
     /// Creates the missing directories `path` needs, following no symlink.
+    #[cfg(unix)]
     pub(crate) fn create_parents(&self, path: &Path) -> io::Result<()> {
         owned::create_parents(&self.root, path)
     }

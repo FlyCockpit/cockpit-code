@@ -8,15 +8,24 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Mutex,
 };
+
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
 /// Where the digest of what the engine last wrote to each file is kept.
 const PINS: &str = "pins.json";
 /// The largest file read.
 const LARGEST: u64 = 64 * 1024 * 1024;
+
+struct Anchor {
+    #[cfg(windows)]
+    _top: crate::windows_fs::PrivateDirectory,
+    #[cfg(windows)]
+    _projects: Option<crate::windows_fs::PrivateDirectory>,
+}
 
 /// The rules of one level as loaded.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -74,10 +83,10 @@ pub(crate) struct Store {
 }
 impl Store {
     pub fn new(data: &Path, cwd: &Path) -> Self {
-        let cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.into());
+        let cwd = crate::paths::existing(cwd).unwrap_or_else(|_| cwd.into());
         let root = cwd
             .ancestors()
-            .find(|p| p.join(".git").exists())
+            .find(|p| crate::paths::metadata(&p.join(".git")).is_ok())
             .unwrap_or(&cwd)
             .to_path_buf();
         let dir = existing(data).join("approval-ledger");
@@ -148,14 +157,17 @@ impl Store {
         }
         *seen = known.then_some(stamps);
         // Read as one engine write left both the file and its pin.
-        let shared = self
-            .anchored()
-            .and_then(|()| Lock::shared(&self.dir.join(".lock")));
+        let shared = self.shared();
         let stored = |level: Level, path: &Path| match shared
             .as_ref()
             .map_err(Clone::clone)
-            .and_then(|_| self.read(level, path))
-        {
+            .and_then(|guard| {
+                if guard.is_some() {
+                    self.read(level, path)
+                } else {
+                    Ok(vec![])
+                }
+            }) {
             // From inside the project, anything there may have been put there:
             // only restrictions, which can only forbid, are used.
             Ok(entries) => Stored {
@@ -189,11 +201,7 @@ impl Store {
                 path.display()
             )
         };
-        let file = match std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-            .open(path)
-        {
+        let file = match crate::file_text::open_nofollow(path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 // Gone though Cockpit Code wrote it: its restrictions must not go with it.
@@ -246,10 +254,7 @@ impl Store {
     }
     fn pins(&self) -> Result<BTreeMap<String, String>, String> {
         let path = self.dir.join(PINS);
-        let opened = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-            .open(&path);
+        let opened = crate::file_text::open_nofollow(&path);
         let read = opened.and_then(|file| {
             if !file.metadata()?.is_file() {
                 return Err(std::io::Error::other("not a regular file"));
@@ -274,7 +279,8 @@ impl Store {
     }
     /// Whether the ledger's directories are where they seem: no link takes them
     /// elsewhere, such as into a project.
-    fn anchored(&self) -> Result<(), String> {
+    #[cfg(unix)]
+    fn anchored(&self) -> Result<Option<Anchor>, String> {
         for dir in [self.dir.clone(), self.dir.join("projects")] {
             match std::fs::symlink_metadata(&dir) {
                 Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
@@ -287,7 +293,32 @@ impl Store {
                 }
             }
         }
-        Ok(())
+        Ok(Some(Anchor {}))
+    }
+    #[cfg(windows)]
+    fn anchored(&self) -> Result<Option<Anchor>, String> {
+        let checked = |path: &Path| match crate::windows_fs::private_dir(path) {
+            Ok(dir) => Ok(Some(dir)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(format!(
+                "cannot verify approval ledger directory {}: {error}",
+                path.display()
+            )),
+        };
+        let Some(top) = checked(&self.dir)? else {
+            return Ok(None);
+        };
+        let projects = checked(&self.dir.join("projects"))?;
+        Ok(Some(Anchor {
+            _top: top,
+            _projects: projects,
+        }))
+    }
+
+    fn shared(&self) -> Result<Option<(Anchor, Option<Lock>)>, String> {
+        self.anchored()?
+            .map(|anchor| Lock::shared(&self.dir.join(".lock")).map(|lock| (anchor, lock)))
+            .transpose()
     }
     /// Marks the words of each `(session, message)` withdrawn in every stored
     /// rule from it, at both levels: no review may read them any more.
@@ -318,9 +349,10 @@ impl Store {
         project.and(global)
     }
     fn read_level(&self, level: Level) -> Result<Vec<LedgerEntry>, String> {
-        let _shared = self
-            .anchored()
-            .and_then(|()| Lock::shared(&self.dir.join(".lock")))?;
+        let _shared = self.shared()?;
+        if _shared.is_none() {
+            return Ok(vec![]);
+        }
         self.read(level, &self.path(level))
     }
     /// Changes the rules of `level` with `change`, under the lock, and writes them
@@ -335,16 +367,31 @@ impl Store {
         }
         let path = self.path(level);
         let dir = path.parent().ok_or("no directory")?;
+        #[cfg(unix)]
         let private = |dir: &Path| {
             std::fs::create_dir_all(dir)?;
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        };
+        #[cfg(windows)]
+        let private = |dir: &Path| {
+            if let Some(parent) = dir.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            match crate::windows_fs::create_private_dir(dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+            crate::windows_fs::private_dir(dir).map(drop)
         };
         let top = &self.dir;
         self.anchored()?;
         private(top)
             .and_then(|_| private(dir))
             .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-        self.anchored()?;
+        let _anchor = self
+            .anchored()?
+            .ok_or("the approval ledger directory disappeared")?;
         let _lock = Lock::take(&top.join(".lock"))?;
         let mut entries = self.read(level, &path)?;
         let result = change(&mut entries)?;
@@ -401,7 +448,7 @@ fn existing(path: &Path) -> PathBuf {
     let mut rest = Vec::new();
     let mut at = path;
     loop {
-        if let Ok(found) = std::fs::canonicalize(at) {
+        if let Ok(found) = crate::paths::existing(at) {
             return rest.iter().rev().fold(found, |p, part| p.join(part));
         }
         match (at.parent(), at.file_name()) {
@@ -413,6 +460,7 @@ fn existing(path: &Path) -> PathBuf {
         }
     }
 }
+#[cfg(unix)]
 fn stamp(path: &Path) -> Stamp {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => Ok(Some([
@@ -428,6 +476,12 @@ fn stamp(path: &Path) -> Stamp {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(()),
     }
+}
+#[cfg(windows)]
+fn stamp(_: &Path) -> Stamp {
+    // Reload both levels across process boundaries. Portable Metadata lacks
+    // the file-change time needed to cache a decision after an ACL change.
+    Err(())
 }
 /// Keeps the newest ended entries.
 fn prune(entries: &mut Vec<LedgerEntry>) {
@@ -456,32 +510,45 @@ struct Lock {
 }
 impl Lock {
     fn take(path: &Path) -> Result<Self, String> {
-        use std::os::fd::AsRawFd;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        options
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        #[cfg(windows)]
+        crate::windows_fs::lock_options(&mut options);
+        let file = options
             .open(path)
             .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+        #[cfg(windows)]
+        crate::windows_fs::check_lock(&file).map_err(|e| e.to_string())?;
         if !file.metadata().is_ok_and(|m| m.is_file()) {
             return Err(format!("{} is not a regular file", path.display()));
         }
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        #[cfg(unix)]
+        if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&file), libc::LOCK_EX) } != 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
+        #[cfg(windows)]
+        file.lock().map_err(|e| e.to_string())?;
         Ok(Self { _file: file })
     }
     /// Held while one reads; writers wait. `None` where nothing was ever written.
     fn shared(path: &Path) -> Result<Option<Self>, String> {
-        use std::os::fd::AsRawFd;
-        let file = match std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-        {
+        #[cfg(unix)]
+        let opened = crate::file_text::open_nofollow(path);
+        #[cfg(windows)]
+        let opened = {
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true);
+            crate::windows_fs::lock_options(&mut options);
+            options.open(path).and_then(|file| {
+                crate::windows_fs::check_lock(&file)?;
+                Ok(file)
+            })
+        };
+        let file = match opened {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("cannot open {}: {e}", path.display())),
@@ -489,12 +556,15 @@ impl Lock {
         if !file.metadata().is_ok_and(|m| m.is_file()) {
             return Err(format!("{} is not a regular file", path.display()));
         }
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) } != 0 {
+        #[cfg(unix)]
+        if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&file), libc::LOCK_SH) } != 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
+        #[cfg(windows)]
+        file.lock_shared().map_err(|e| e.to_string())?;
         Ok(Some(Self { _file: file }))
     }
 }
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "tests/store.rs"]
 mod tests;

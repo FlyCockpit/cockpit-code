@@ -4,6 +4,8 @@ use crate::{
     schema::{EngineError, EngineEvent},
     tools::PreparedOperation,
 };
+#[cfg(windows)]
+use code_config::windows_acl::{Destination, Security};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -37,6 +39,8 @@ struct Pin {
     content: Option<Vec<u8>>,
     sha256: Option<String>,
     parent: PathBuf,
+    #[cfg(windows)]
+    security: Option<std::sync::Arc<Security>>,
     restored_stamp: Option<Option<crate::subscriptions::FileStamp>>,
 }
 struct ApprovedWrite {
@@ -84,9 +88,7 @@ impl Session {
                     .lock()
                     .unwrap()
                     .with_owner(Box::new(|| {
-                        validate_parent(&request.path, &pin.parent)?;
-                        replace_content(&request.path, bytes.as_deref())
-                            .map_err(anyhow::Error::from)
+                        replace_project_content(&request.path, bytes.as_deref(), pin)
                     }))
                     .map_err(|e| EngineError::bad(e.to_string()))?;
             } else if read_content(&request.path)?
@@ -104,6 +106,8 @@ impl Session {
                 state.watched.insert(
                     request.path.clone(),
                     Pin {
+                        #[cfg(windows)]
+                        security: guidance_security(&request.path, bytes.as_deref()),
                         sha256: bytes.as_deref().map(crate::context::digest),
                         content: bytes,
                         parent: resolved_parent(&request.path)?,
@@ -131,7 +135,8 @@ fn resolved_parent(path: &Path) -> Result<PathBuf, EngineError> {
         .map_err(|e| EngineError::bad(e.to_string()))
 }
 fn validate_parent(path: &Path, expected: &Path) -> anyhow::Result<()> {
-    if resolved_parent(path).map_err(|e| anyhow::anyhow!(e.message))? != expected {
+    let parent = resolved_parent(path).map_err(|e| anyhow::anyhow!(e.message))?;
+    if !same_guidance_name(&parent, expected) {
         anyhow::bail!(
             "guidance directory was redirected; refusing to restore through a changed symlink"
         );
@@ -139,12 +144,9 @@ fn validate_parent(path: &Path, expected: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 fn read_content(path: &Path) -> Result<Option<Vec<u8>>, EngineError> {
-    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    use std::io::Read;
     // Nonblocking, so a FIFO left at the path cannot hang a review.
-    let opened = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path);
+    let opened = crate::file_text::open(path);
     match opened {
         Ok(file) => {
             if !file.metadata().is_ok_and(|meta| meta.is_file()) {
@@ -174,6 +176,7 @@ fn read_content(path: &Path) -> Result<Option<Vec<u8>>, EngineError> {
         ))),
     }
 }
+#[cfg(unix)]
 fn replace_content(path: &Path, bytes: Option<&[u8]>) -> Result<(), EngineError> {
     let bad = |e: std::io::Error| EngineError::bad(e.to_string());
     if let Some(bytes) = bytes {
@@ -196,10 +199,69 @@ fn replace_content(path: &Path, bytes: Option<&[u8]>) -> Result<(), EngineError>
     }
     Ok(())
 }
+#[cfg(windows)]
+fn guidance_security(path: &Path, content: Option<&[u8]>) -> Option<std::sync::Arc<Security>> {
+    use std::io::Read;
+    let content = content?;
+    let original = Destination::new(path, false).ok()?.capture(false).ok()??;
+    let mut current = Vec::new();
+    original
+        .file()
+        .take(content.len() as u64 + 1)
+        .read_to_end(&mut current)
+        .ok()?;
+    (current == content).then(|| std::sync::Arc::new(original.into_security()))
+}
+
+fn replace_project_content(path: &Path, bytes: Option<&[u8]>, pin: &Pin) -> anyhow::Result<()> {
+    validate_parent(path, &pin.parent)?;
+    #[cfg(unix)]
+    replace_content(path, bytes)?;
+    #[cfg(windows)]
+    {
+        let security = match (pin.content.as_ref(), bytes) {
+            (Some(_), Some(_)) => Some(pin.security.as_deref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "cannot restore guidance without the baseline Windows access policy"
+                )
+            })?),
+            _ => None,
+        };
+        replace_windows_content(path, bytes, security)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn replace_content(path: &Path, bytes: Option<&[u8]>) -> Result<(), EngineError> {
+    replace_windows_content(path, bytes, None).map_err(|e| EngineError::bad(e.to_string()))
+}
+
+#[cfg(windows)]
+fn replace_windows_content(
+    path: &Path,
+    bytes: Option<&[u8]>,
+    security: Option<&Security>,
+) -> std::io::Result<()> {
+    use std::io::{ErrorKind, Write};
+    let destination = match Destination::new(path, bytes.is_some()) {
+        Ok(destination) => destination,
+        Err(e) if bytes.is_none() && e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if let Some(bytes) = bytes {
+        let original = destination.capture(false)?;
+        let staged = destination.stage(original, security)?;
+        staged.as_file().write_all(bytes)?;
+        staged.publish()
+    } else {
+        destination.remove()
+    }
+}
+
 fn pin_content(data: &Path, path: &Path, bytes: Option<&[u8]>) -> Result<(), EngineError> {
     std::fs::create_dir_all(data).map_err(|e| EngineError::bad(e.to_string()))?;
     // Sessions share DATA; serialize the read/modify/replace across processes.
-    use std::os::fd::AsRawFd;
     let guard = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -207,11 +269,14 @@ fn pin_content(data: &Path, path: &Path, bytes: Option<&[u8]>) -> Result<(), Eng
         .write(true)
         .open(data.join(".reviewer-guidance.guard"))
         .map_err(|e| EngineError::bad(e.to_string()))?;
-    if unsafe { libc::flock(guard.as_raw_fd(), libc::LOCK_EX) } != 0 {
+    #[cfg(unix)]
+    if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&guard), libc::LOCK_EX) } != 0 {
         return Err(EngineError::bad(
             std::io::Error::last_os_error().to_string(),
         ));
     }
+    #[cfg(windows)]
+    guard.lock().map_err(|e| EngineError::bad(e.to_string()))?;
     let pins_path = data.join("reviewer-guidance-trust.json");
     let mut pins = read_pins(&pins_path);
     if let Some(bytes) = bytes {
@@ -232,10 +297,20 @@ fn pinned_content(data: &Path, hash: &str) -> Result<Vec<u8>, EngineError> {
         .ok_or_else(|| EngineError::bad("trusted reviewer guidance content missing or mismatched"))
 }
 fn read_pins(path: &Path) -> BTreeMap<PathBuf, String> {
-    std::fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+    #[cfg(unix)]
+    {
+        std::fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+    #[cfg(windows)]
+    {
+        code_config::windows_path::open_file(path)
+            .ok()
+            .and_then(|file| serde_json::from_reader(std::io::BufReader::new(file)).ok())
+            .unwrap_or_default()
+    }
 }
 impl Control {
     fn save_guidance_pending(
@@ -258,10 +333,23 @@ impl Control {
             .unwrap()
             .dir
             .join("reviewer-guidance-pending.json");
-        if !path.exists() {
-            return Ok(());
-        }
-        let pending: BTreeMap<String, ReviewerGuidanceRequest> = crate::sessions::read_json(&path)?;
+        #[cfg(unix)]
+        let pending: BTreeMap<String, ReviewerGuidanceRequest> = {
+            if !path.exists() {
+                return Ok(());
+            }
+            crate::sessions::read_json(&path)?
+        };
+        #[cfg(windows)]
+        let pending: BTreeMap<String, ReviewerGuidanceRequest> = {
+            let file = match code_config::windows_path::open_file(&path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(EngineError::bad(e.to_string())),
+            };
+            serde_json::from_reader(std::io::BufReader::new(file))
+                .map_err(|e| EngineError::bad(e.to_string()))?
+        };
         for request in pending.values() {
             if request.library {
                 continue;
@@ -280,8 +368,20 @@ impl Control {
         if state.watched.contains_key(&path) {
             return Ok(());
         }
+        #[cfg(unix)]
+        let canonical = crate::paths::existing(&path).unwrap_or_else(|_| path.clone());
+        #[cfg(windows)]
+        let canonical = match crate::paths::existing(&path) {
+            Ok(canonical) => canonical,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.clone(),
+            Err(e) => {
+                return Err(EngineError::bad(format!(
+                    "cannot resolve reviewer guidance {}: {e}",
+                    path.display()
+                )));
+            }
+        };
         let pins = read_pins(&self.data_dir.join("reviewer-guidance-trust.json"));
-        let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         let content = if let Some(content) = pins
             .get(&path)
             .or_else(|| pins.get(&canonical))
@@ -296,9 +396,15 @@ impl Control {
                 None => None,
             }
         };
+        #[cfg(windows)]
+        let security = self
+            .with_non_private_path(&path, || guidance_security(&path, content.as_deref()))
+            .flatten();
         state.watched.insert(
             path,
             Pin {
+                #[cfg(windows)]
+                security,
                 sha256: content.as_deref().map(crate::context::digest),
                 content,
                 parent: resolved_parent(&cwd.join(".cockpit-code/reviewer-guidance.md"))?,
@@ -310,7 +416,7 @@ impl Control {
     pub(crate) fn approve_guidance_write(&self, op: &PreparedOperation) -> Result<(), EngineError> {
         self.watch_reviewer_guidance(&op.cwd)?;
         if let Some(target) = &op.target
-            && target.ends_with(".cockpit-code/reviewer-guidance.md")
+            && project_guidance_name(target)
             && let Some(cwd) = target.parent().and_then(Path::parent)
         {
             self.watch_reviewer_guidance(cwd)?;
@@ -321,7 +427,9 @@ impl Control {
             .keys()
             .filter(|path| {
                 op.target.as_ref().is_some_and(|target| {
-                    *path == target || std::fs::canonicalize(path).is_ok_and(|p| p == *target)
+                    same_guidance_name(path, target)
+                        || crate::paths::existing(path)
+                            .is_ok_and(|p| same_guidance_name(&p, target))
                 })
             })
             .cloned()
@@ -368,13 +476,19 @@ impl Control {
             Unreadable(EngineError),
             StatError(std::io::Error),
         }
-        let read_guidance = |path: &Path| match std::fs::symlink_metadata(path) {
-            Ok(_) => match read_content(path) {
-                Ok(bytes) => GuidanceRead::Content(bytes),
-                Err(e) => GuidanceRead::Unreadable(e),
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => GuidanceRead::Content(None),
-            Err(e) => GuidanceRead::StatError(e),
+        let read_guidance = |path: &Path| {
+            #[cfg(unix)]
+            let metadata = std::fs::symlink_metadata(path);
+            #[cfg(windows)]
+            let metadata = crate::paths::metadata(path);
+            match metadata {
+                Ok(_) => match read_content(path) {
+                    Ok(bytes) => GuidanceRead::Content(bytes),
+                    Err(e) => GuidanceRead::Unreadable(e),
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => GuidanceRead::Content(None),
+                Err(e) => GuidanceRead::StatError(e),
+            }
         };
         for (path, mut pin) in state.watched.clone() {
             let is_approved = approved.contains(&path);
@@ -414,9 +528,7 @@ impl Control {
                                     .lock()
                                     .unwrap()
                                     .with_owner(Box::new(|| {
-                                        validate_parent(&path, &pin.parent)?;
-                                        replace_content(&path, pin.content.as_deref())
-                                            .map_err(anyhow::Error::from)
+                                        replace_project_content(&path, pin.content.as_deref(), &pin)
                                     }))
                                     .is_ok()
                             } else {
@@ -443,9 +555,7 @@ impl Control {
                 GuidanceRead::Unreadable(e) => {
                     let restored = self.with_no_active_secret_op(|| {
                         self.journal.lock().unwrap().with_owner(Box::new(|| {
-                            validate_parent(&path, &pin.parent)?;
-                            replace_content(&path, pin.content.as_deref())
-                                .map_err(anyhow::Error::from)
+                            replace_project_content(&path, pin.content.as_deref(), &pin)
                         }))
                     });
                     let restoration = match restored {
@@ -483,6 +593,14 @@ impl Control {
                 } else {
                     None
                 };
+                #[cfg(windows)]
+                {
+                    pin.security = self
+                        .with_non_private_path(&path, || {
+                            guidance_security(&path, content.as_deref())
+                        })
+                        .flatten();
+                }
                 pin.sha256 = content.as_deref().map(crate::context::digest);
                 pin.content = content;
                 pin.restored_stamp = None;
@@ -498,9 +616,15 @@ impl Control {
                         e.message
                     ));
                 } else {
+                    #[cfg(windows)]
+                    let security = self
+                        .with_non_private_path(&path, || guidance_security(&path, bytes.as_deref()))
+                        .flatten();
                     state.watched.insert(
                         path,
                         Pin {
+                            #[cfg(windows)]
+                            security,
                             sha256: hash,
                             content: bytes,
                             parent: pin.parent,
@@ -512,8 +636,7 @@ impl Control {
             }
             let restored = self.with_no_active_secret_op(|| {
                 self.journal.lock().unwrap().with_owner(Box::new(|| {
-                    validate_parent(&path, &pin.parent)?;
-                    replace_content(&path, pin.content.as_deref()).map_err(anyhow::Error::from)
+                    replace_project_content(&path, pin.content.as_deref(), &pin)
                 }))
             });
             let restoration = match restored {
@@ -630,6 +753,7 @@ impl Control {
             if !library && let Some(cwd) = path.parent().and_then(Path::parent) {
                 self.watch_reviewer_guidance(cwd)?;
             }
+            #[cfg(unix)]
             if !path.exists() {
                 return Ok(None);
             }
@@ -706,15 +830,42 @@ impl Control {
         }
     }
 }
+fn same_guidance_name(left: &Path, right: &Path) -> bool {
+    #[cfg(unix)]
+    return left == right;
+    #[cfg(windows)]
+    code_config::windows_path::eq_ignore_case(left.as_os_str(), right.as_os_str())
+}
+
+fn project_guidance_name(path: &Path) -> bool {
+    #[cfg(unix)]
+    return path.ends_with(".cockpit-code/reviewer-guidance.md");
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        let matches = |part: Option<&OsStr>, expected: &str| {
+            part.is_some_and(|part| {
+                code_config::windows_path::eq_ignore_case(part, OsStr::new(expected))
+            })
+        };
+        matches(path.file_name(), "reviewer-guidance.md")
+            && matches(path.parent().and_then(Path::file_name), ".cockpit-code")
+    }
+}
+
 /// Explicit file mutations need approval. Shells/scripts use the post-call hash check.
 pub(crate) fn protected_write(op: &PreparedOperation) -> bool {
     let project = op.cwd.join(".cockpit-code/reviewer-guidance.md");
     matches!(op.call.name.as_str(), "write" | "edit" | "generate")
         && op.target.as_ref().is_some_and(|p| {
-            p.ends_with(".cockpit-code/reviewer-guidance.md")
-                || std::fs::canonicalize(&project).is_ok_and(|t| t == *p)
+            project_guidance_name(p)
+                || crate::paths::existing(&project)
+                    .is_ok_and(|target| same_guidance_name(&target, p))
         })
 }
+
+#[cfg(all(test, windows))]
+pub(crate) mod windows_tests;
 
 #[cfg(test)]
 mod tests {
@@ -761,6 +912,24 @@ mod tests {
             assert_eq!(session.pending_reviewer_guidance().len(), 1);
             session.shutdown().await.unwrap();
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cannot_restore_guidance_when_the_original_access_policy_is_unknown() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("reviewer-guidance.md");
+        let pin = Pin {
+            content: Some(b"approved".to_vec()),
+            sha256: Some(crate::context::digest(b"approved")),
+            parent: resolved_parent(&path).unwrap(),
+            security: None,
+            restored_stamp: None,
+        };
+
+        let error = replace_project_content(&path, pin.content.as_deref(), &pin).unwrap_err();
+        assert!(error.to_string().contains("baseline Windows access policy"));
+        assert!(!path.exists());
     }
 
     #[test]

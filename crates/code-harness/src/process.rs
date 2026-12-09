@@ -1,10 +1,11 @@
 //! Harness child process launch and lifecycle management.
 //!
 //! Guarantees:
-//! - Every harness runs in its own process group (`setpgid(0, 0)`).
-//! - On parent process crash/exit, the entire process group dies via a
-//!   cross-platform Unix death-pipe watcher on fd 3 (created atomically with
-//!   `O_CLOEXEC` on Linux or serialized under a spawn lock on other Unix OSes).
+//! - On Unix each harness has its own process group and a death-pipe watcher
+//!   on fd 3 (created atomically with `O_CLOEXEC` on Linux or serialized under
+//!   a spawn lock on other Unix OSes).
+//! - On Windows each harness starts in a kill-on-close job that owns its
+//!   descendant processes.
 //! - Sensitive parent environment variables and inherited relay tokens are
 //!   scrubbed before exec.
 //! - Stderr is drained continuously into a bounded UTF-8 ring buffer with
@@ -12,9 +13,11 @@
 //!   never leak across the truncation boundary.
 
 use crate::{
-    spec::LaunchPlan,
+    spec::{LaunchPlan, env_key_starts_with},
     types::{HarnessError, MAX_STDERR_TAIL_BYTES, RelayToken, Result},
 };
+#[cfg(windows)]
+use code_engine::windows_process::Job;
 use std::{
     env,
     io::{self, Read},
@@ -26,6 +29,7 @@ use std::{
 };
 
 const GRACEFUL_EXIT_WAIT: Duration = Duration::from_secs(2);
+#[cfg(not(windows))]
 const SIGTERM_EXIT_WAIT: Duration = Duration::from_secs(2);
 
 /// Serializes `pipe` + `FD_CLOEXEC` + `spawn` on Unix targets lacking `pipe2`.
@@ -123,6 +127,8 @@ pub struct HarnessProcess {
     pgid: i32,
     #[cfg(unix)]
     death_pipe_tx: Option<std::fs::File>,
+    #[cfg(windows)]
+    job: Job,
     stderr_buf: Arc<Mutex<StderrBuffer>>,
     stderr_thread: Option<JoinHandle<()>>,
     stderr_done: Option<std::sync::mpsc::Receiver<()>>,
@@ -158,17 +164,19 @@ impl HarnessProcess {
         #[cfg(not(unix))]
         let mut cmd = build_plain_command(plan, cwd, extra_env);
 
-        let mut child = cmd
-            .stdin(Stdio::piped())
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|err| {
-                HarnessError::Startup(format!(
-                    "failed to spawn {}: {err}",
-                    plan.program().display()
-                ))
-            })?;
+            .stderr(Stdio::piped());
+        let spawn_error = |err| {
+            HarnessError::Startup(format!(
+                "failed to spawn {}: {err}",
+                plan.program().display()
+            ))
+        };
+        #[cfg(windows)]
+        let (mut child, job) = Job::spawn_std(&mut cmd).map_err(spawn_error)?;
+        #[cfg(not(windows))]
+        let mut child = cmd.spawn().map_err(spawn_error)?;
         // Parent closes read-end of the death pipe immediately after fork/exec.
         #[cfg(unix)]
         drop(death_pipe_rx);
@@ -203,6 +211,8 @@ impl HarnessProcess {
             pgid,
             #[cfg(unix)]
             death_pipe_tx: Some(death_pipe_tx),
+            #[cfg(windows)]
+            job,
             stderr_buf,
             stderr_thread,
             stderr_done: Some(done_rx),
@@ -252,14 +262,17 @@ impl HarnessProcess {
             self.join_stderr();
             return Some(status);
         }
-        signal_process_group(self.pgid, SignalKind::Term);
-        if let Some(status) = wait_until(&mut self.child, SIGTERM_EXIT_WAIT) {
-            self.reaped = true;
-            self.cleanup_group_after_exit();
-            self.join_stderr();
-            return Some(status);
+        #[cfg(not(windows))]
+        {
+            signal_process_group(self.pgid, SignalKind::Term);
+            if let Some(status) = wait_until(&mut self.child, SIGTERM_EXIT_WAIT) {
+                self.reaped = true;
+                self.cleanup_group_after_exit();
+                self.join_stderr();
+                return Some(status);
+            }
         }
-        signal_process_group(self.pgid, SignalKind::Kill);
+        self.kill_group();
         let _ = self.child.kill();
         let status = self.child.wait().ok();
         self.reaped = true;
@@ -277,7 +290,7 @@ impl HarnessProcess {
             self.death_pipe_tx.take();
         }
         if !self.group_cleaned {
-            signal_process_group(self.pgid, SignalKind::Kill);
+            self.kill_group();
             self.group_cleaned = true;
         }
         let _ = self.child.kill();
@@ -300,9 +313,16 @@ impl HarnessProcess {
         }
         if !self.group_cleaned {
             // Ensure no lingering grandchildren or death-pipe watcher survive.
-            signal_process_group(self.pgid, SignalKind::Kill);
+            self.kill_group();
             self.group_cleaned = true;
         }
+    }
+
+    fn kill_group(&self) {
+        #[cfg(not(windows))]
+        signal_process_group(self.pgid, SignalKind::Kill);
+        #[cfg(windows)]
+        self.job.terminate();
     }
 
     fn join_stderr(&mut self) {
@@ -365,12 +385,14 @@ fn wait_until(child: &mut Child, limit: Duration) -> Option<ExitStatus> {
     }
 }
 
+#[cfg(not(windows))]
 #[derive(Clone, Copy)]
 enum SignalKind {
     Term,
     Kill,
 }
 
+#[cfg(not(windows))]
 fn signal_process_group(pgid: i32, kind: SignalKind) {
     #[cfg(unix)]
     if pgid > 0 {
@@ -391,11 +413,21 @@ fn apply_env(cmd: &mut Command, plan: &LaunchPlan, extra_env: &[(&str, &str)]) {
     for key in plan.env_remove() {
         cmd.env_remove(key);
     }
-    for (existing_key, _) in env::vars() {
+    #[cfg(windows)]
+    let existing = env::vars_os().map(|(key, _)| key);
+    #[cfg(not(windows))]
+    let existing = env::vars().map(|(key, _)| key);
+    for existing_key in existing {
+        #[cfg(windows)]
+        let key = existing_key.to_string_lossy();
+        #[cfg(windows)]
+        let key = key.as_ref();
+        #[cfg(not(windows))]
+        let key = &existing_key;
         if plan
             .env_remove_prefixes()
             .iter()
-            .any(|prefix| existing_key.starts_with(prefix))
+            .any(|prefix| env_key_starts_with(key, prefix))
         {
             cmd.env_remove(existing_key);
         }
@@ -497,16 +529,20 @@ fn build_unix_command(
     Ok((cmd, death_pipe_tx, death_pipe_rx))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::spec::{HarnessTransport, SCRUBBED_CLAUDE_ENV_VARS};
+    #[cfg(unix)]
     use code_config::HarnessKind;
+    #[cfg(unix)]
     use std::{
         io::{BufRead, BufReader},
         path::PathBuf,
     };
 
+    #[cfg(unix)]
     #[test]
     fn shutdown_kills_grandchild_in_process_group() {
         let dir = tempfile::tempdir().unwrap();
@@ -534,6 +570,7 @@ mod tests {
         panic!("grandchild process {grandchild_pid} survived process-group kill");
     }
 
+    #[cfg(unix)]
     #[test]
     fn child_survives_spawning_thread_exit() {
         let dir = tempfile::tempdir().unwrap();
@@ -578,6 +615,7 @@ mod tests {
         assert!(!text.contains('\u{FFFD}'));
     }
 
+    #[cfg(unix)]
     #[test]
     fn stderr_process_redacts_token() {
         let dir = tempfile::tempdir().unwrap();
@@ -597,5 +635,29 @@ mod tests {
         let tail = proc.stderr_tail();
         assert!(tail.contains("[redacted]"), "tail was: {tail}");
         assert!(!tail.contains("tok_super_secret_value_12345"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn spawned_harness_runs_and_can_be_killed_on_windows() {
+        use std::io::{BufRead, BufReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let plan = LaunchPlan::new_custom(
+            "test",
+            "cmd.exe".into(),
+            ["/D", "/Q", "/C", "echo ready & set /P unused="]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        );
+        let (mut process, pipes) = HarnessProcess::spawn(&plan, dir.path(), &[], None).unwrap();
+        let (_stdin, stdout) = pipes.into_parts();
+        let mut line = String::new();
+        BufReader::new(stdout).read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "ready");
+        assert!(process.try_wait().unwrap().is_none());
+        process.kill_now();
+        assert!(process.try_wait().unwrap().is_some());
     }
 }

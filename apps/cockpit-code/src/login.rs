@@ -1,10 +1,9 @@
 use clap::Subcommand;
 use code_config::{CredentialStoreKind, Directories};
 use code_login::{LoginUi, Notice, Question};
-use std::{
-    io::{self, IsTerminal, Write},
-    process::{Command, Stdio},
-};
+use std::io::{self, IsTerminal, Write};
+#[cfg(not(windows))]
+use std::process::{Command, Stdio};
 use tokio_util::sync::CancellationToken;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -107,6 +106,12 @@ impl LoginUi for Ui {
         }
     }
 
+    #[cfg(windows)]
+    fn open_browser(&self, url: &str) -> bool {
+        crate::windows::open_browser(url)
+    }
+
+    #[cfg(not(windows))]
     fn open_browser(&self, url: &str) -> bool {
         let mut command = Command::new(if cfg!(target_os = "macos") {
             "open"

@@ -90,7 +90,7 @@ fn escape(s: &str) -> String {
 }
 
 fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
+    code_config::user_home()
 }
 
 /// Directory mode: the typed directory part (as typed), where it is on
