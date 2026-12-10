@@ -68,10 +68,14 @@ impl Directories {
     }
 }
 
-/// The home directory used for configuration and user-owned guidance.
+/// The home directory used for configuration and user-owned guidance. Only an
+/// absolute `HOME` counts: an empty or relative one would name files in
+/// whatever directory the process runs in.
 pub fn user_home() -> Option<PathBuf> {
     let home = env::var_os("HOME").map(PathBuf::from);
     #[cfg(windows)]
-    let home = home.or_else(env::home_dir);
-    home
+    let home = home
+        .filter(|home| home.is_absolute())
+        .or_else(env::home_dir);
+    home.filter(|home| home.is_absolute())
 }

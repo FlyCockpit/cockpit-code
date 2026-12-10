@@ -159,10 +159,11 @@ impl FrozenContext {
                     Some(text) => text.to_owned(),
                     None => read_source(&system_path, &mut hashes)?.unwrap_or_else(|| BASE.into()),
                 };
-                let home =
-                    code_config::user_home().ok_or_else(|| EngineError::bad("HOME is not set"))?;
-                let primary = read_source(&home.join("AGENTS.md"), &mut hashes)?;
-                let fallback = read_source(&home.join(".agents/AGENTS.md"), &mut hashes)?;
+                let home = code_config::user_home()
+                    .ok_or_else(|| EngineError::bad("HOME is not set to an absolute path"))?;
+                let [primary, fallback] = global_agents_candidates(&home);
+                let primary = read_source(&primary, &mut hashes)?;
+                let fallback = read_source(&fallback, &mut hashes)?;
                 let mut global_skills = BTreeMap::new();
                 scan_skills(
                     &home.join(".agents/skills"),
@@ -305,12 +306,12 @@ impl FrozenContext {
         if !self.base_overridden {
             paths.push(store.system_prompt_path());
         }
-        for dir in [
-            code_config::user_home()
-                .unwrap_or_default()
-                .join(".agents/skills"),
-            self.cwd.join(".agents/skills"),
-        ] {
+        // Without a home there is no global skills directory to watch.
+        let global_skills = code_config::user_home().map(|home| home.join(".agents/skills"));
+        for dir in global_skills
+            .into_iter()
+            .chain([self.cwd.join(".agents/skills")])
+        {
             paths.push(dir.clone());
             #[cfg(unix)]
             if let Ok(entries) = std::fs::read_dir(&dir) {
@@ -618,6 +619,26 @@ impl FrozenContext {
         }
         self.source_hashes.clone()
     }
+}
+/// The prompt context every agent of the session takes its base instructions
+/// and global sources from (and the safety reviewer the user's global
+/// AGENTS.md): the root agent's first one.
+pub(crate) fn session_context(
+    histories: &BTreeMap<String, Vec<crate::schema::HistoryEvent>>,
+) -> Option<&FrozenContext> {
+    histories.get("root")?.iter().find_map(|event| match event {
+        crate::schema::HistoryEvent::PromptContext { context } => Some(&**context),
+        _ => None,
+    })
+}
+/// Where the user's global AGENTS.md may be, first present first:
+/// `~/AGENTS.md`, then `~/.agents/AGENTS.md`. Joined by component, so a verbatim Windows home
+/// (`\\?\C:\...`) never gets a `/` it would take literally.
+pub(crate) fn global_agents_candidates(home: &Path) -> [PathBuf; 2] {
+    [
+        home.join("AGENTS.md"),
+        home.join(".agents").join("AGENTS.md"),
+    ]
 }
 pub(crate) fn digest(bytes: &[u8]) -> String {
     Sha256::digest(bytes)

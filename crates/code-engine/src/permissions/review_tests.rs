@@ -12,6 +12,7 @@ use std::time::Duration;
 mod ledger;
 mod named;
 mod once;
+mod user_guidance;
 
 pub(super) struct Setup<'a> {
     pub(super) mode: &'a str,

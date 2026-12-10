@@ -12,7 +12,7 @@ mod programs;
 mod scan;
 use crate::read_only::Receipt;
 #[cfg(unix)]
-use programs::kernel;
+pub(crate) use programs::kernel;
 #[cfg(unix)]
 use scan::Scanned;
 #[cfg(unix)]

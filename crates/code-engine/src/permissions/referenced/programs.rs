@@ -199,7 +199,7 @@ pub(super) fn first_line(path: &Path) -> Option<Vec<u8>> {
 /// Whether `path`, or a directory on its way, is one of the kernel's views
 /// (`/proc`, `/dev`, `/sys`) as spelled or resolved: `/proc/self` there is
 /// this process, not the command's.
-pub(super) fn kernel(path: &Path) -> bool {
+pub(crate) fn kernel(path: &Path) -> bool {
     let under = |path: &Path| {
         ["/proc", "/dev", "/sys"]
             .iter()

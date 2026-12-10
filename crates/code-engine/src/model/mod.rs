@@ -5,6 +5,7 @@ pub mod command;
 pub mod history;
 pub(crate) mod provider_error;
 mod retry;
+mod review_cache;
 #[cfg(test)]
 mod tool_offer_tests;
 pub(crate) use retry::connect_timeout;
@@ -197,40 +198,6 @@ impl PreparedRequest {
         }
         let mut tools = self.offered_tools.iter().chain(self.catalog());
         tools.any(|tool| self.canonical_tool_name(&tool.name) == name)
-    }
-    /// Reserve two Anthropic checkpoints for stable reviewer reference blocks.
-    /// The system and automatic tail use the other two available checkpoints.
-    pub(crate) fn cache_references(mut self) -> Result<Self> {
-        if self.wire != ProviderType::Anthropic || self.cache.is_none() {
-            return Ok(self);
-        }
-        let body: Value = serde_json::from_slice(&self.body)
-            .map_err(|_| EngineError::bad("invalid reviewer request"))?;
-        let mut messages = body["messages"].clone();
-        let mut remaining = 2;
-        for message in messages.as_array_mut().into_iter().flatten() {
-            if message["role"] != "user" {
-                continue;
-            }
-            for block in message["content"].as_array_mut().into_iter().flatten() {
-                let stable = block["text"]
-                    .as_str()
-                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                    .is_some_and(|v| v.get("reference").is_some() || v.get("guidance").is_some());
-                if stable && remaining > 0 {
-                    block["cache_control"] = self.cache.clone().unwrap();
-                    remaining -= 1;
-                }
-            }
-        }
-        self.body = self.prefix.clone();
-        self.body.extend(
-            serde_json::to_vec(&messages)
-                .map_err(|_| EngineError::bad("reviewer serialization failed"))?,
-        );
-        self.body.push(b'}');
-        self.input_estimate = tokens::count_request_tokens(self.wire, &self.body);
-        Ok(self)
     }
     /// Hidden forks must preserve both the complete author history and request options.
     pub fn verify_fork_prefix(&self, branch: &Self) -> Result<()> {

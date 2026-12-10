@@ -2733,12 +2733,7 @@ impl State {
                     }
                     _ => None,
                 });
-            let global = journal.histories.get("root").and_then(|h| {
-                h.iter().find_map(|e| match e {
-                    HistoryEvent::PromptContext { context } => Some(*context.clone()),
-                    _ => None,
-                })
-            });
+            let global = context::session_context(&journal.histories).cloned();
             let client = journal.settings.system_prompt.clone();
             (existing, shared, global, role, client)
         };

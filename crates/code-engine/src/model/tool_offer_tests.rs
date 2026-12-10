@@ -29,7 +29,7 @@ fn configured(provider: Value, config: Value) -> (tempfile::TempDir, code_config
     (dir, store)
 }
 
-fn model(wire: &str, base: &str) -> Model {
+pub(super) fn model(wire: &str, base: &str) -> Model {
     model_of(provider(wire, base))
 }
 
