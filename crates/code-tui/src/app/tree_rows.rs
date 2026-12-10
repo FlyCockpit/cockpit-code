@@ -254,11 +254,12 @@ impl App {
         }
         let head = format!("children reported · {}", uniq.join(" · "));
         let body = format!(
-            "Root was idle, so this mail started a turn by itself:\n\n{}\n\nEsc cancels it; after a cancel, mail waits until you send a message.",
+            "Root was idle, so this mail started a turn by itself:\n\n{}\n\nPress {} to cancel it; after a cancel, mail waits until you send a message.",
             uniq.iter()
                 .map(|r| format!("- {r}"))
                 .collect::<Vec<_>>()
-                .join("\n")
+                .join("\n"),
+            self.stop_key()
         );
         self.transcript.card(Card {
             key: String::new(),

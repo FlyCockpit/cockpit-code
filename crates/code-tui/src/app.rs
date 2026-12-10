@@ -145,9 +145,9 @@ const COMMANDS: &[(&str, &str)] = &[
 /// "retry 3 in 1.6s · connection refused": one row per failing call,
 /// updated in place by each attempt.
 /// The reconnect row (updated in place while the network is down).
-fn reconnect_text(attempt: usize, delay_ms: u64) -> String {
+fn reconnect_text(attempt: usize, delay_ms: u64, stop_key: &str) -> String {
     format!(
-        "reconnecting · attempt {attempt} · next try in {:.0}s · the network dropped; this continues by itself (esc cancels)",
+        "reconnecting · attempt {attempt} · next try in {:.0}s · the network dropped; this continues by itself ({stop_key} cancels)",
         (delay_ms as f64 / 1000.0).max(1.0)
     )
 }
@@ -2135,7 +2135,8 @@ impl App {
                 self.transcript.notice(
                     Level::Info,
                     format!(
-                        "compaction queued{focus}{model} · runs when the turn ends · esc or /compact cancel drops it"
+                        "compaction queued{focus}{model} · runs when the turn ends · {} or /compact cancel drops it",
+                        self.stop_key()
                     ),
                 );
             }
@@ -2160,7 +2161,7 @@ impl App {
             UiEvent::Reconnecting { attempt, delay_ms } => {
                 busy(self, Phase::Reconnecting);
                 self.transcript
-                    .retry_notice(&reconnect_text(attempt, delay_ms));
+                    .retry_notice(&reconnect_text(attempt, delay_ms, self.stop_key()));
             }
             UiEvent::ModelSwitched { from, to, reason } => {
                 let (f, t) = (self.model_label(Some(&from)), self.model_label(Some(&to)));
@@ -2598,6 +2599,7 @@ impl App {
         let Some(i) = self.tree.index(id) else {
             return;
         };
+        let stop_key = self.stop_key();
         let a = &mut self.tree.agents[i];
         let tr = &mut a.transcript;
         let mut linked = false;
@@ -2667,7 +2669,7 @@ impl App {
             } => tr.retry_notice(&retry_text(attempt, delay_ms, reason.as_deref())),
             UiEvent::StreamReset => tr.stream_reset(),
             UiEvent::Reconnecting { attempt, delay_ms } => {
-                tr.retry_notice(&reconnect_text(attempt, delay_ms))
+                tr.retry_notice(&reconnect_text(attempt, delay_ms, stop_key))
             }
             UiEvent::ModelSwitched { from, to, reason } => {
                 tr.notice(Level::Warn, switch_text(&from, &to, &reason))
@@ -2882,6 +2884,18 @@ impl App {
         self.phase = Phase::Compacting;
     }
 
+    /// The key that stops a turn or drops a queued compaction: ctrl+c in
+    /// vim mode (where Esc only does vim things), else esc. Hints naming
+    /// that key ask here (text already in the transcript keeps the key of
+    /// when it was written).
+    fn stop_key(&self) -> &'static str {
+        if self.composer.vim_on() {
+            "ctrl+c"
+        } else {
+            "esc"
+        }
+    }
+
     fn cancel(&mut self) {
         if self.running && !self.user_cancelled {
             self.user_cancelled = true;
@@ -2924,7 +2938,10 @@ impl App {
             };
         }
         if self.running {
-            return self.hint("wait for the turn to end, or esc to cancel it");
+            return self.hint(format!(
+                "wait for the turn to end, or {} to cancel it",
+                self.stop_key()
+            ));
         }
         self.catalog = self.engine.catalog();
         if !arg.is_empty() {
@@ -3284,9 +3301,10 @@ impl App {
                 self.engine.kill_job(job);
                 self.hint(format!("killing {label}…"));
             }
-            None if id == "root" => self.hint("esc cancels root's turn"),
+            None if id == "root" => self.hint(format!("{} cancels root's turn", self.stop_key())),
             None => self.hint(format!(
-                "{label} is not a running background task · esc cancels root's turn and its foreground children"
+                "{label} is not a running background task · {} cancels root's turn and its foreground children",
+                self.stop_key()
             )),
         }
     }
@@ -3981,6 +3999,18 @@ impl App {
                 self.scroll = None;
                 return;
             }
+            // Vim mode: Esc never clears input, drops a compaction or stops
+            // a turn (ctrl+c does, see `ctrl_c`); on an empty box it leaves
+            // a child (with text, leaving would requeue a queued message
+            // being edited, or carry a child's draft to root).
+            KeyCode::Esc if self.composer.vim_on() => {
+                if self.view.is_some() && self.composer.is_empty() {
+                    self.open_view("root");
+                } else if self.running {
+                    self.hint("vim mode: ctrl+c cancels the turn");
+                }
+                return;
+            }
             KeyCode::Esc => {
                 if !self.composer.is_empty() {
                     self.composer.clear();
@@ -4200,6 +4230,12 @@ impl App {
     }
 
     fn ctrl_c(&mut self) {
+        let vim = self.composer.vim_on();
+        // Vim mode gives Esc's stop chain to ctrl+c: a queued compaction
+        // goes first (its notice follows), then the turn.
+        if vim && self.engine.drop_compaction() {
+            return;
+        }
         if self.running {
             self.cancel();
             return;
@@ -4208,7 +4244,13 @@ impl App {
             return self.restore_queue_edit(false);
         }
         if !self.composer.is_empty() {
-            self.composer.discard();
+            // Vim mode has no Esc clear, so a ctrl+c pressed once too
+            // often after a turn keeps the draft for Up.
+            if vim {
+                self.composer.clear();
+            } else {
+                self.composer.discard();
+            }
             return;
         }
         if self
@@ -4652,7 +4694,7 @@ impl App {
                 if !self.composer.toggle_vim() {
                     self.hint("vim keys off for this session");
                 } else {
-                    self.hint("vim keys on for this session · esc: normal mode · config.json \"vim\": true makes it the default");
+                    self.hint("vim keys on for this session · esc: normal mode · ctrl+c stops a turn · config.json \"vim\": true makes it the default");
                 }
             }
             "rename" => {
@@ -4671,7 +4713,7 @@ impl App {
                 }
             }
             "help" => {
-                let mut help = HELP.to_string();
+                let mut help = help_keys(self.composer.vim_on());
                 if !self.skills.is_empty() {
                     help.push_str(
                         "\n\n**Skills** (`/<name> [args]` sends the skill as a message)\n",
@@ -5671,6 +5713,43 @@ fn job_what(tree: &Tree, job: &crate::engine::JobView) -> String {
     }
 }
 
+/// `/help` in vim mode: these passages of [`HELP`] (each present exactly
+/// once) are replaced, since Esc only does vim things there and ctrl+c
+/// takes its clear and stop chain.
+const VIM_HELP_ROWS: [(&str, &str); 5] = [
+    (
+        "Up first restores Esc-cleared text,",
+        "Up first restores text ctrl+c cleared,",
+    ),
+    (
+        "| esc | dismiss popups/selections first; clear and save input; on an empty box drop a queued `/compact`, else stop the running turn (Up restores cleared text) |",
+        "| esc | dismiss popups/selections first; then insert → normal, or leave visual mode and pending keys; then on an empty box leave a child for root; never clears input, drops a `/compact` or stops a turn (ctrl+c does) |",
+    ),
+    (
+        "| ctrl+c | cancel the turn; when idle clear the composer, then twice to quit |",
+        "| ctrl+c | drop a queued `/compact`, else cancel the turn; when idle clear the composer (Up restores it), then twice to quit |",
+    ),
+    (
+        "| esc (in a child, empty composer and no root turn running) | back to root's transcript |",
+        "| esc (in a child, normal mode, empty composer) | back to root's transcript |",
+    ),
+    (
+        "after esc, results wait (status bar)",
+        "after ctrl+c, results wait (status bar)",
+    ),
+];
+
+/// `/help`'s keys for the composer's current mode.
+fn help_keys(vim: bool) -> String {
+    let mut help = HELP.to_string();
+    if vim {
+        for (row, vim_row) in VIM_HELP_ROWS {
+            help = help.replacen(row, vim_row, 1);
+        }
+    }
+    help
+}
+
 const HELP: &str = "**Keys**
 
 | key | action |
@@ -5698,7 +5777,7 @@ const HELP: &str = "**Keys**
 | ctrl+d (in /model) | make the selected model the default of new sessions (`defaultModel` in config.json; in `/model safety` the safety model, `permissions.autoModel`) |
 | ctrl+r (in /model) | re-run model discovery for command providers |
 | ctrl+o, ctrl+p, ctrl+s, ctrl+b (in /model) | toggle the model or its provider for subagents; make it the safety model; sort by benchmark |
-| /vim | vim keys in the composer: esc switches insert to normal; normal-mode esc clears input, then on an empty box stops the turn, i/a/o insert, v/V visual, d/c/y + motion or text object, p/P put |
+| /vim | vim keys in the composer: esc switches insert to normal and never clears input or stops a turn (ctrl+c does), i/a/o insert, v/V visual, d/c/y + motion or text object, p/P put |
 | pgup / pgdn, wheel | scroll (the wheel scrolls a thinking/result box under the pointer first); home / end jump (composer empty) |
 | F12 | toggle mouse capture: off gives the terminal's native selection |
 | ctrl+] | type in the terminal sidebar; again for its panel keys (i type · s select rows and share · p make private · r revoke · c close with a note · k kill / x remove a job tab · ←→ or 1–8 tabs · < > width · pgup/pgdn scroll); again or esc back to the composer |
@@ -6615,10 +6694,10 @@ mod tests {
         for code in [KeyCode::Esc, KeyCode::Char('v'), KeyCode::Char('h')] {
             app.on_key(key(code));
         }
-        assert_eq!(app.composer.vim_label().as_deref(), Some("-- VISUAL --"));
+        assert_eq!(app.composer.vim_label(), Some("-- VISUAL --"));
         app.on_term_event(Event::Paste("é".into()));
         assert_eq!(app.composer.text(), "éab");
-        assert_eq!(app.composer.vim_label().as_deref(), Some("NORMAL"));
+        assert_eq!(app.composer.vim_label(), Some("NORMAL"));
         app.on_key(key(KeyCode::Char('y')));
         assert_eq!(app.composer.wire(), "éab");
         assert_eq!(app.composer.selection(), None);
@@ -7045,6 +7124,280 @@ echo '{"type":"done","stopReason":"tool_use"}'"#,
         assert_eq!(app.hint.as_ref().unwrap().0, "no compaction is queued");
         app.on_key(KeyEvent::from(KeyCode::Esc));
         assert!(app.user_cancelled);
+    }
+
+    fn ctrl_c_key() -> KeyEvent {
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)
+    }
+
+    /// Handles engine events until root's turn has ended.
+    async fn turn_ends(app: &mut App) {
+        for _ in 0..4000 {
+            while app.next_engine_event() {}
+            if !app.running {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the turn did not end");
+    }
+
+    #[tokio::test]
+    async fn vim_esc_never_stops_a_turn_and_ctrl_c_does() {
+        let (_dir, mut app) = live_app("cat > /dev/null; exec sleep 60");
+        app.composer.enable_vim();
+        app.send("ROOT-START".into());
+        shows(
+            &mut app,
+            "type to queue a message · ctrl+c cancels the turn",
+        )
+        .await;
+        shows(&mut app, "ctrl+c cancel").await;
+        // Esc, Esc from insert mode: normal mode, then nothing destructive,
+        // with modifiers too.
+        for _ in 0..4 {
+            app.on_key(key(KeyCode::Esc));
+        }
+        for m in [KeyModifiers::ALT, KeyModifiers::SHIFT] {
+            app.on_key(KeyEvent::new(KeyCode::Esc, m));
+        }
+        assert!(app.running && !app.user_cancelled);
+        assert_eq!(app.composer.vim_label(), Some("NORMAL"));
+        assert_eq!(
+            app.hint.as_ref().unwrap().0,
+            "vim mode: ctrl+c cancels the turn"
+        );
+        // Typed input survives Esc too.
+        for code in [
+            KeyCode::Char('i'),
+            KeyCode::Char('x'),
+            KeyCode::Esc,
+            KeyCode::Esc,
+        ] {
+            app.on_key(key(code));
+        }
+        assert_eq!(app.composer.text(), "x");
+        assert!(app.running && !app.user_cancelled);
+        app.on_key(ctrl_c_key());
+        assert!(app.user_cancelled);
+        assert_eq!(
+            app.composer.text(),
+            "x",
+            "ctrl+c cancels, it does not clear"
+        );
+        turn_ends(&mut app).await;
+    }
+
+    #[tokio::test]
+    async fn vim_idle_ctrl_c_clears_from_every_mode_and_up_restores() {
+        let (_dir, mut app) = app();
+        app.composer.enable_vim();
+        // From each mode (keys after "abc" in insert mode): the label
+        // after ctrl+c settles, and one Up brings the text back.
+        let cases: [(&[KeyCode], &str); 8] = [
+            (&[], "-- INSERT --"),
+            (&[KeyCode::Esc], "NORMAL"),
+            (&[KeyCode::Esc, KeyCode::Char('g')], "NORMAL"),
+            (&[KeyCode::Esc, KeyCode::Char('d')], "NORMAL"),
+            (&[KeyCode::Esc, KeyCode::Char('c')], "NORMAL"),
+            (&[KeyCode::Esc, KeyCode::Char('y')], "NORMAL"),
+            (&[KeyCode::Esc, KeyCode::Char('v')], "NORMAL"),
+            (&[KeyCode::Esc, KeyCode::Char('V')], "NORMAL"),
+        ];
+        for (keys, settled) in cases {
+            app.composer.discard();
+            app.composer.toggle_vim();
+            app.composer.enable_vim();
+            for c in "abc".chars() {
+                app.on_key(key(KeyCode::Char(c)));
+            }
+            for &code in keys {
+                app.on_key(key(code));
+            }
+            app.on_key(ctrl_c_key());
+            assert!(app.composer.is_empty(), "{keys:?}");
+            assert_eq!(app.composer.vim_label(), Some(settled), "{keys:?}");
+            assert_eq!(app.composer.selection(), None, "{keys:?}");
+            assert!(
+                app.ctrl_c_at.is_none(),
+                "clearing is not the first quit press"
+            );
+            app.on_key(key(KeyCode::Up));
+            assert_eq!(app.composer.wire(), "abc", "{keys:?}");
+        }
+        // A stale visual anchor never outlives the text it marked.
+        app.composer.discard();
+        app.composer.toggle_vim();
+        app.composer.enable_vim();
+        for code in [
+            KeyCode::Char('a'),
+            KeyCode::Char('b'),
+            KeyCode::Char('c'),
+            KeyCode::Esc,
+            KeyCode::Char('v'),
+        ] {
+            app.on_key(key(code));
+        }
+        app.on_key(ctrl_c_key());
+        // Normal mode: `o` opens a line on the empty text, `h` is typed.
+        for code in [KeyCode::Char('o'), KeyCode::Char('h')] {
+            app.on_key(key(code));
+        }
+        assert_eq!(app.composer.text(), "\nh");
+        app.composer.discard();
+        // A text object on the cleared box selects nothing; Up still
+        // restores what ctrl+c cleared.
+        for code in [KeyCode::Char('x'), KeyCode::Esc] {
+            app.on_key(key(code));
+        }
+        app.on_key(ctrl_c_key());
+        for c in ['c', 'i', '(', 'v', 'a', '['] {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+        app.on_key(key(KeyCode::Esc));
+        assert!(app.composer.is_empty());
+        app.on_key(key(KeyCode::Up));
+        assert_eq!(app.composer.wire(), "x");
+        app.composer.discard();
+        // On an empty box the first ctrl+c arms quitting.
+        app.on_key(ctrl_c_key());
+        assert_eq!(app.hint.as_ref().unwrap().0, "press ctrl-c again to quit");
+    }
+
+    #[tokio::test]
+    async fn vim_ctrl_c_drops_a_queued_compaction_then_cancels() {
+        let (_dir, mut app) = live_app("cat > /dev/null; exec sleep 60");
+        app.composer.enable_vim();
+        app.send("ROOT-START".into());
+        app.command("compact", "keep the tests");
+        shows(
+            &mut app,
+            "compaction queued · focus: keep the tests · runs when the turn ends · ctrl+c or /compact cancel drops it",
+        )
+        .await;
+        for _ in 0..3 {
+            app.on_key(key(KeyCode::Esc));
+        }
+        while app.next_engine_event() {}
+        assert!(app.running && !app.user_cancelled);
+        assert!(app.engine.drop_compaction(), "esc dropped the compaction");
+        app.command("compact", "keep the tests");
+        shows(&mut app, "compaction queued").await;
+        app.on_key(ctrl_c_key());
+        shows(&mut app, "queued compaction dropped").await;
+        assert!(app.running && !app.user_cancelled);
+        app.on_key(ctrl_c_key());
+        assert!(app.user_cancelled);
+        turn_ends(&mut app).await;
+    }
+
+    #[tokio::test]
+    async fn without_vim_ctrl_c_still_cancels_at_once() {
+        let (_dir, mut app) = live_app("cat > /dev/null; exec sleep 60");
+        app.send("ROOT-START".into());
+        app.command("compact", "keep the tests");
+        shows(&mut app, "esc or /compact cancel drops it").await;
+        shows(&mut app, "esc cancel").await;
+        app.on_key(ctrl_c_key());
+        assert!(app.user_cancelled);
+        turn_ends(&mut app).await;
+    }
+
+    #[tokio::test]
+    async fn vim_esc_returns_from_a_child_to_root() {
+        let (_dir, mut app) = app();
+        app.composer.enable_vim();
+        app.composer.set_text("draft");
+        app.view = Some("child".into());
+        // With text (a draft, or a queued message being edited) Esc stays.
+        for _ in 0..3 {
+            app.on_key(key(KeyCode::Esc));
+        }
+        assert_eq!(app.view.as_deref(), Some("child"));
+        assert_eq!(app.composer.text(), "draft");
+        assert_eq!(app.composer.vim_label(), Some("NORMAL"));
+        app.composer.discard();
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(app.view.as_deref(), Some("child"), "insert → normal first");
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(app.view, None);
+    }
+
+    #[test]
+    fn vim_help_names_ctrl_c_for_stopping() {
+        for (row, vim_row) in VIM_HELP_ROWS {
+            assert_eq!(HELP.matches(row).count(), 1, "{row}");
+            assert!(help_keys(true).contains(vim_row));
+            assert!(!help_keys(true).contains(row));
+        }
+        assert_eq!(help_keys(false), HELP);
+        // No vim-mode help names esc for clearing, dropping or stopping.
+        let vim = help_keys(true);
+        for stale in [
+            "Esc-cleared",
+            "after esc",
+            "clear and save input",
+            "stop the running turn",
+        ] {
+            assert!(!vim.contains(stale), "{stale}");
+        }
+    }
+
+    #[tokio::test]
+    async fn vim_modes_never_move_the_status_line() {
+        let (_dir, mut app) = app();
+        app.composer.enable_vim();
+        app.composer.set_text("ab");
+        // Keys from insert mode through every label, in order.
+        let steps: [(&[KeyCode], &str); 8] = [
+            (&[], "-- INSERT --"),
+            (&[KeyCode::Esc], "NORMAL"),
+            (&[KeyCode::Char('g')], "NORMAL …"),
+            (&[KeyCode::Esc, KeyCode::Char('d')], "NORMAL d"),
+            (&[KeyCode::Esc, KeyCode::Char('c')], "NORMAL c"),
+            (&[KeyCode::Esc, KeyCode::Char('y')], "NORMAL y"),
+            (&[KeyCode::Esc, KeyCode::Char('v')], "-- VISUAL --"),
+            (&[KeyCode::Esc, KeyCode::Char('V')], "-- VISUAL LINE --"),
+        ];
+        for width in 1u16..=140 {
+            let mut app_rows: Vec<String> = vec![];
+            // Back to insert mode.
+            app.composer.toggle_vim();
+            app.composer.enable_vim();
+            for (keys, label) in steps {
+                for &code in keys {
+                    app.on_key(key(code));
+                }
+                assert_eq!(app.composer.vim_label(), Some(label));
+                let mut term =
+                    ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 20)).unwrap();
+                term.draw(|frame| app.draw(frame)).unwrap();
+                let status = screen_rows(&term).pop().unwrap();
+                // The slot is the widest label's width, capped by the
+                // terminal (the test rows drop the scrollbar column).
+                let slot = crate::vim::LABEL_WIDTH.min(width as usize - 1);
+                let want: String = format!(" {:<17}", crate::wrap::truncate(label, slot))
+                    .chars()
+                    .take(1 + slot)
+                    .take(width as usize - 1)
+                    .collect();
+                assert!(status.starts_with(&want), "width {width}: {status:?}");
+                // The rest of the row and its click targets.
+                let rest: String = status.chars().skip(1 + slot).collect();
+                let targets: Vec<Rect> = app
+                    .hits
+                    .rects
+                    .iter()
+                    .filter(|(_, t)| matches!(t, Target::Status(_)))
+                    .map(|(r, _)| *r)
+                    .collect();
+                app_rows.push(format!("{rest}{targets:?}"));
+            }
+            assert!(
+                app_rows.windows(2).all(|w| w[0] == w[1]),
+                "width {width}: {app_rows:#?}"
+            );
+        }
     }
 
     #[tokio::test]

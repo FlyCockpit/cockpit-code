@@ -23,6 +23,10 @@ pub struct TextBuf {
     last_n: u32,
     /// Last attachment number handed out.
     last_a: u32,
+    /// Bumped by every change to the text (`set`, `splice`,
+    /// `rebuild_from_editor`, which all edits go through), so vim can
+    /// tell its positions went stale.
+    edits: u64,
 }
 
 /// A laid-out buffer: rows, the cursor (column, row) and the chips' cells
@@ -61,7 +65,12 @@ impl TextBuf {
         self.clear();
         text
     }
+    /// The change count (see the `edits` field).
+    pub fn edits(&self) -> u64 {
+        self.edits
+    }
     pub fn set(&mut self, text: impl Into<String>) {
+        self.edits += 1;
         self.text = text.into();
         self.cursor = self.text.len();
         self.blocks.clear();
@@ -115,8 +124,16 @@ impl TextBuf {
         }
         self.blocks
             .retain(|b| !(start < end && b.start < end && b.end > start));
+        self.edits += 1;
         self.text.replace_range(start..end, ins);
         let delta = ins.len() as isize - (end - start) as isize;
+        // The cursor follows the text: kept before the range, after the new
+        // text from inside it (never left on a stale offset), shifted after.
+        if self.cursor >= end {
+            self.cursor = (self.cursor as isize + delta) as usize;
+        } else if self.cursor > start {
+            self.cursor = start + ins.len();
+        }
         for b in &mut self.blocks {
             if b.start >= end {
                 b.start = (b.start as isize + delta) as usize;
@@ -289,7 +306,6 @@ impl TextBuf {
             return;
         };
         let label = paste::label(b.n, &full);
-        let cursor_after = self.cursor >= b.end;
         self.blocks.remove(i);
         let (a, e) = self.splice(b.start, b.end, &label);
         let id = if full == b.full {
@@ -309,10 +325,6 @@ impl TextBuf {
                 warn: false,
             },
         );
-        if cursor_after {
-            self.cursor = (self.cursor as isize + (e - a) as isize - (b.end - b.start) as isize)
-                .max(0) as usize;
-        }
     }
     /// Replace chip `i` with its text inline.
     pub fn expand_block(&mut self, i: usize) {
@@ -368,6 +380,7 @@ impl TextBuf {
     pub fn rebuild_from_editor(&mut self, text: &str) {
         let mut old = std::mem::take(&mut self.blocks);
         old.retain(|b| b.attach.is_none());
+        self.edits += 1;
         self.text.clear();
         self.cursor = 0;
         let find = |rest: &str, n: u32| -> Option<(usize, usize, usize, usize)> {
@@ -715,5 +728,42 @@ mod tests {
             crate::paste::attachments(&recalled.to_wire()),
             vec![("image".into(), "/tmp/image.png".into())]
         );
+    }
+
+    /// A chip edit keeps the cursor on the text it was on: before the chip
+    /// unchanged, from inside it to the chip's end, after it shifted, for
+    /// shorter and longer labels with multibyte text around.
+    #[test]
+    fn a_chip_edit_rebases_the_cursor() {
+        for full in ["x\n".to_string(), "y\n".repeat(200_000)] {
+            for at in ["before", "inside", "end", "after"] {
+                let mut buf = TextBuf::default();
+                buf.insert("é ");
+                buf.insert_block(&"x\n".repeat(10_000));
+                buf.insert(" ü");
+                let (start, end) = (buf.blocks[0].start, buf.blocks[0].end);
+                let tail = buf.text.len() - end;
+                buf.cursor = match at {
+                    "before" => 'é'.len_utf8(),
+                    "inside" => start + 3,
+                    "end" => end,
+                    _ => buf.text.len(),
+                };
+                let edits = buf.edits();
+                buf.set_block_text(0, full.clone());
+                assert!(buf.edits() > edits);
+                let (start, end) = (buf.blocks[0].start, buf.blocks[0].end);
+                let want = match at {
+                    "before" => 'é'.len_utf8(),
+                    "inside" | "end" => end,
+                    _ => end + tail,
+                };
+                assert_eq!(buf.cursor, want, "{at}");
+                assert!(buf.text.is_char_boundary(buf.cursor) && start < end);
+                // Motions from there stay in bounds.
+                buf.line_start_of(buf.cursor);
+                buf.line_end_of(buf.cursor);
+            }
+        }
     }
 }

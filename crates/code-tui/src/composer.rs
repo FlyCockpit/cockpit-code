@@ -16,7 +16,8 @@ pub struct Composer {
     history: Vec<String>,
     recall: Option<usize>,
     draft: String,
-    /// Esc-cleared wire text, restored before walking sent messages.
+    /// Cleared wire text (Esc, or ctrl+c in vim mode), restored before
+    /// walking sent messages.
     cleared: Option<String>,
     /// Vim state when vim mode is on.
     vim: Option<Vim>,
@@ -267,9 +268,15 @@ impl Composer {
     pub fn vim_on(&self) -> bool {
         self.vim.is_some()
     }
-    /// The vim status-line label when vim mode is on.
-    pub fn vim_label(&self) -> Option<String> {
-        self.vim.as_ref().map(Vim::label)
+    /// The vim label when vim mode is on (the status line shows
+    /// [`Self::vim_label_slot`]).
+    #[cfg(test)]
+    pub fn vim_label(&self) -> Option<&'static str> {
+        self.vim.as_ref().map(|v| v.label(&self.buf))
+    }
+    /// The vim label in its fixed-width slot ([`Vim::label_slot`]).
+    pub fn vim_label_slot(&self, room: usize) -> Option<String> {
+        self.vim.as_ref().map(|v| v.label_slot(&self.buf, room))
     }
     /// Whether vim is in insert mode (None: vim is off).
     pub fn vim_insert(&self) -> Option<bool> {

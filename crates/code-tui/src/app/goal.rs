@@ -211,7 +211,10 @@ impl App {
             ));
         }
         if self.running {
-            return self.hint("wait for the turn to end (or esc), then /goal");
+            return self.hint(format!(
+                "wait for the turn to end (or {}), then /goal",
+                self.stop_key()
+            ));
         }
         match self.engine.goal_start(text) {
             Ok(()) => {

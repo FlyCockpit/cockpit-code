@@ -7,12 +7,14 @@
 //! an operator range touching a chip widens over the whole chip, and the
 //! register keeps wire text so a yanked chip is put back as a chip.
 //!
-//! Esc (Cockpit's rule): in insert mode Esc only switches to normal
-//! mode; in normal mode Esc clears a pending `g`/`f`/operator/text object
-//! and is otherwise passed on, keeping its app meaning (clear the
-//! selection, clear and save input, then cancel a turn on an empty box).
+//! Esc: in insert mode Esc only switches to normal mode; in normal mode
+//! Esc clears a pending `g`/`f`/operator/text object and is otherwise
+//! passed on. The app then gives it no destructive meaning: in vim mode
+//! Esc never clears input, drops a compaction or stops a turn (ctrl+c
+//! does), it only leaves a child transcript for root.
 use crate::textbuf::TextBuf;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -60,6 +62,9 @@ pub struct Vim {
     /// The unnamed register: wire text and whether it is linewise.
     register: (String, bool),
     anchor: usize,
+    /// [`TextBuf::edits`] after vim's last key: any other count means the
+    /// text changed outside vim since.
+    seen: u64,
 }
 
 impl Default for Vim {
@@ -73,7 +78,22 @@ impl Default for Vim {
             last_find: None,
             register: (String::new(), false),
             anchor: 0,
+            seen: 0,
         }
+    }
+}
+
+/// The widest [`Vim::label`]'s display width (`-- VISUAL LINE --`): the
+/// status line's vim slot. `label_width_is_the_widest_label` checks it
+/// against every mode.
+pub const LABEL_WIDTH: usize = 17;
+
+/// Where [`Vim::settle`] leaves a mode.
+fn settled(mode: Mode) -> Mode {
+    if mode == Mode::Insert {
+        Mode::Insert
+    } else {
+        Mode::Normal
     }
 }
 
@@ -88,25 +108,49 @@ fn class(c: char, big: bool) -> u8 {
 }
 
 impl Vim {
-    /// The status-line label (`-- INSERT --`, `NORMAL`, …).
-    pub fn label(&self) -> String {
-        match self.mode {
-            Mode::Insert => "-- INSERT --".into(),
-            Mode::Normal if self.pending() => "NORMAL …".into(),
-            Mode::Normal => "NORMAL".into(),
-            Mode::Operator(op) => format!(
-                "NORMAL {}",
-                match op {
-                    Op::Delete => "d",
-                    Op::Change => "c",
-                    Op::Yank => "y",
-                }
-            ),
-            Mode::Visual => "-- VISUAL --".into(),
-            Mode::VisualLine => "-- VISUAL LINE --".into(),
+    /// Whether the text changed outside vim (ctrl chords, chips, paste,
+    /// mentions, a clear or a refill) since vim last saw it: positions and
+    /// half-typed commands from before no longer apply.
+    fn stale(&self, buf: &TextBuf) -> bool {
+        buf.edits() != self.seen
+    }
+    /// The mode and whether keys are pending, as the next key finds them
+    /// (settled when the text changed outside vim, see [`Self::settle`]).
+    fn shown(&self, buf: &TextBuf) -> (Mode, bool) {
+        if self.stale(buf) {
+            (settled(self.mode), false)
+        } else {
+            (self.mode, self.pending())
         }
     }
+    /// The status-line label (`-- INSERT --`, `NORMAL`, …).
+    pub fn label(&self, buf: &TextBuf) -> &'static str {
+        match self.shown(buf) {
+            (Mode::Insert, _) => "-- INSERT --",
+            (Mode::Normal, true) => "NORMAL …",
+            (Mode::Normal, false) => "NORMAL",
+            (Mode::Operator(Op::Delete), _) => "NORMAL d",
+            (Mode::Operator(Op::Change), _) => "NORMAL c",
+            (Mode::Operator(Op::Yank), _) => "NORMAL y",
+            (Mode::Visual, _) => "-- VISUAL --",
+            (Mode::VisualLine, _) => "-- VISUAL LINE --",
+        }
+    }
+    /// The label in a slot `min(LABEL_WIDTH, room)` columns wide, left
+    /// aligned: its width depends on `room` alone, never on the mode, so
+    /// switching modes never moves what follows it. A label wider than the
+    /// slot is cut (display width, `…` counts one column).
+    pub fn label_slot(&self, buf: &TextBuf, room: usize) -> String {
+        let w = LABEL_WIDTH.min(room);
+        if w == 0 {
+            return String::new();
+        }
+        let text = crate::wrap::truncate(self.label(buf), w);
+        let pad = w.saturating_sub(text.width());
+        format!("{text}{}", " ".repeat(pad))
+    }
     pub fn inserting(&self) -> bool {
+        // Settling never leaves or enters insert mode.
         self.mode == Mode::Insert
     }
     fn pending(&self) -> bool {
@@ -120,6 +164,13 @@ impl Vim {
         self.pending_find = None;
         self.pending_obj = None;
         self.pending_r = false;
+    }
+    /// The text changed outside vim: visual and operator modes fall back
+    /// to normal and pending keys go; insert or normal mode and the
+    /// register stay.
+    fn settle(&mut self) {
+        self.clear_pending();
+        self.mode = settled(self.mode);
     }
     /// Back to insert mode with nothing pending (after a send).
     pub fn reset_insert(&mut self) {
@@ -137,6 +188,9 @@ impl Vim {
 
     /// The highlighted range in visual modes.
     pub fn visual_range(&self, buf: &TextBuf) -> Option<(usize, usize)> {
+        if self.stale(buf) {
+            return None;
+        }
         let (lo, hi) = (
             buf.text()
                 .floor_char_boundary(self.anchor.min(buf.cursor()).min(buf.text().len())),
@@ -156,7 +210,19 @@ impl Vim {
         }
     }
 
+    /// Handle `key`. The one place vim state meets the text: state from
+    /// before an outside change settles first, so no command ever acts on
+    /// positions or half-typed keys from text that is gone.
     pub fn key(&mut self, buf: &mut TextBuf, key: KeyEvent) -> Outcome {
+        if self.stale(buf) {
+            self.settle();
+        }
+        let out = self.dispatch(buf, key);
+        self.seen = buf.edits();
+        out
+    }
+
+    fn dispatch(&mut self, buf: &mut TextBuf, key: KeyEvent) -> Outcome {
         let ctrl = key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
@@ -840,6 +906,10 @@ fn match_bracket(buf: &TextBuf, pos: usize) -> Option<usize> {
 
 /// `iw` `aw` `iW` `aW` `i"` `a"` `i'` `a'` `` i` `` `i(` `a(` `ib` `i[` `i{` `iB` `i<`.
 fn text_object(buf: &TextBuf, obj: char, around: bool) -> Option<(usize, usize)> {
+    // Nothing to select in empty text (the bracket scan below indexes it).
+    if buf.text().is_empty() {
+        return None;
+    }
     let pos = buf.cursor();
     match obj {
         'w' | 'W' => {
@@ -953,6 +1023,7 @@ mod tests {
         let mut vim = Vim {
             mode: Mode::Visual,
             anchor: 1,
+            seen: buf.edits(),
             ..Vim::default()
         };
         assert_eq!(vim.visual_range(&buf), Some((0, 2)));
@@ -961,5 +1032,173 @@ mod tests {
         vim.before_paste();
         assert_eq!(vim.mode, Mode::Normal);
         assert_eq!(vim.visual_range(&buf), None);
+    }
+
+    /// One `Vim` per label it can show.
+    fn every_mode() -> Vec<Vim> {
+        let mut out: Vec<Vim> = [
+            Mode::Insert,
+            Mode::Normal,
+            Mode::Operator(Op::Delete),
+            Mode::Operator(Op::Change),
+            Mode::Operator(Op::Yank),
+            Mode::Visual,
+            Mode::VisualLine,
+        ]
+        .into_iter()
+        .map(|mode| Vim {
+            mode,
+            ..Vim::default()
+        })
+        .collect();
+        out.push(Vim {
+            mode: Mode::Normal,
+            pending_g: true,
+            ..Vim::default()
+        });
+        out
+    }
+
+    #[test]
+    fn label_width_is_the_widest_label() {
+        let buf = TextBuf::default();
+        let widths: Vec<usize> = every_mode().iter().map(|v| v.label(&buf).width()).collect();
+        assert_eq!(widths.iter().max(), Some(&LABEL_WIDTH));
+        let labels: Vec<&str> = every_mode().iter().map(|v| v.label(&buf)).collect();
+        assert_eq!(
+            labels,
+            [
+                "-- INSERT --",
+                "NORMAL",
+                "NORMAL d",
+                "NORMAL c",
+                "NORMAL y",
+                "-- VISUAL --",
+                "-- VISUAL LINE --",
+                "NORMAL …",
+            ]
+        );
+        assert_eq!("NORMAL …".width(), 8, "… is one column");
+    }
+
+    #[test]
+    fn label_slot_has_one_width_for_every_mode() {
+        let buf = TextBuf::default();
+        for room in 0..=LABEL_WIDTH + 3 {
+            for vim in every_mode() {
+                let slot = vim.label_slot(&buf, room);
+                assert_eq!(slot.width(), LABEL_WIDTH.min(room), "{slot:?} at {room}");
+                // Left aligned: the label (or its cut) starts the slot.
+                let label = vim.label(&buf);
+                let shown = slot.trim_end();
+                if room >= label.width() {
+                    assert_eq!(shown, label);
+                } else if room > 0 {
+                    assert!(shown.ends_with('…'), "{shown:?} at {room}");
+                }
+            }
+        }
+        // Snapshots per mode: full, and cut to 8 and 5 columns.
+        let at = |room| -> Vec<String> {
+            every_mode()
+                .iter()
+                .map(|v| v.label_slot(&buf, room))
+                .collect()
+        };
+        assert_eq!(
+            at(40),
+            [
+                "-- INSERT --     ",
+                "NORMAL           ",
+                "NORMAL d         ",
+                "NORMAL c         ",
+                "NORMAL y         ",
+                "-- VISUAL --     ",
+                "-- VISUAL LINE --",
+                "NORMAL …         ",
+            ]
+        );
+        assert_eq!(
+            at(8),
+            [
+                "-- INSE…",
+                "NORMAL  ",
+                "NORMAL d",
+                "NORMAL c",
+                "NORMAL y",
+                "-- VISU…",
+                "-- VISU…",
+                "NORMAL …",
+            ]
+        );
+        assert_eq!(
+            at(5),
+            [
+                "-- I…", "NORM…", "NORM…", "NORM…", "NORM…", "-- V…", "-- V…", "NORM…"
+            ]
+        );
+    }
+
+    /// An outside edit (here ctrl+u's `kill_line`) settles vim before its
+    /// next key, from every mode: a visual anchor past the shortened text
+    /// is never used, and the label and highlight settle at once.
+    #[test]
+    fn an_outside_edit_settles_every_mode() {
+        let key = |c: char| KeyEvent::from(KeyCode::Char(c));
+        for (keys, settled) in [
+            ("", "-- INSERT --"),
+            ("\x1b", "NORMAL"),
+            ("\x1bg", "NORMAL"),
+            ("\x1bf", "NORMAL"),
+            ("\x1bd", "NORMAL"),
+            ("\x1bci", "NORMAL"),
+            ("\x1bv", "NORMAL"),
+            ("\x1bV", "NORMAL"),
+        ] {
+            let mut buf = TextBuf::default();
+            let mut vim = Vim::default();
+            for c in "aéc".chars() {
+                buf.insert(c.encode_utf8(&mut [0; 4]));
+            }
+            for c in keys.chars() {
+                let k = if c == '\x1b' {
+                    KeyEvent::from(KeyCode::Esc)
+                } else {
+                    key(c)
+                };
+                vim.key(&mut buf, k);
+            }
+            vim.register = ("kept".into(), false);
+            buf.end();
+            buf.kill_line();
+            assert_eq!(buf.text(), "");
+            assert_eq!(vim.label(&buf), settled, "{keys:?}");
+            assert_eq!(vim.visual_range(&buf), None, "{keys:?}");
+            // `o`/`h` after the edit: never a stale position.
+            for c in ['o', 'h', 'l'] {
+                vim.key(&mut buf, key(c));
+            }
+            assert_eq!(vim.register.0, "kept", "{keys:?}");
+        }
+    }
+
+    /// Every text object, inner and around, from operator and visual mode
+    /// on empty text selects nothing and keeps the text empty.
+    #[test]
+    fn text_objects_on_empty_text_select_nothing() {
+        let key = |c: char| KeyEvent::from(KeyCode::Char(c));
+        for obj in "wW\"'`()b[]{}B<>".chars() {
+            for around in ['i', 'a'] {
+                for lead in ["d", "c", "y", "v", "V"] {
+                    let mut buf = TextBuf::default();
+                    let mut vim = Vim::default();
+                    vim.key(&mut buf, KeyEvent::from(KeyCode::Esc));
+                    for c in lead.chars().chain([around, obj]) {
+                        vim.key(&mut buf, key(c));
+                    }
+                    assert_eq!(buf.text(), "", "{lead}{around}{obj}");
+                }
+            }
+        }
     }
 }

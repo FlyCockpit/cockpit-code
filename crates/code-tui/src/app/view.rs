@@ -139,7 +139,7 @@ impl App {
         } else if let Some(waiting) = &waiting {
             waiting.as_str()
         } else if self.running && self.composer.vim_on() {
-            "type to queue a message · esc normal mode, esc again cancels the turn"
+            "type to queue a message · ctrl+c cancels the turn"
         } else if self.running {
             "type to queue a message · esc cancels the turn"
         } else {
@@ -1023,10 +1023,15 @@ impl App {
                 }
                 spans.push(span);
             };
-        push(&mut spans, Span::styled(" ", t.bold()), None);
-        if let Some(label) = self.composer.vim_label() {
-            push(
-                &mut spans,
+        // Vim mode: the label leads in a slot as wide as the widest label
+        // (capped by the terminal), laid out apart from the groups below,
+        // so it is never shed and changing modes never moves anything.
+        let vim_prefix: Vec<Span<'static>> = match self
+            .composer
+            .vim_label_slot((area.width as usize).saturating_sub(1))
+        {
+            Some(label) => vec![
+                Span::styled(" ", t.bold()),
                 Span::styled(
                     label,
                     Style::default()
@@ -1037,10 +1042,14 @@ impl App {
                         })
                         .add_modifier(Modifier::BOLD),
                 ),
-                None,
-            );
-            push(&mut spans, sep.clone(), None);
-        }
+                sep.clone(),
+            ],
+            None => {
+                push(&mut spans, Span::styled(" ", t.bold()), None);
+                vec![]
+            }
+        };
+        let prefix_w: usize = vim_prefix.iter().map(|s| s.content.width()).sum();
         if let Some(title) = &self.title {
             push(
                 &mut spans,
@@ -1457,7 +1466,10 @@ impl App {
                 9
             };
         }
-        let right = if self.running && !self.composer.is_empty() {
+        // Vim mode: Esc never clears or cancels, ctrl+c cancels.
+        let right = if self.running && self.composer.vim_on() {
+            "ctrl+c cancel "
+        } else if self.running && !self.composer.is_empty() {
             "esc clear "
         } else if self.running {
             "esc cancel "
@@ -1473,7 +1485,7 @@ impl App {
                 .sum();
             body + groups.len().saturating_sub(1) * 3
         };
-        let avail = area.width as usize;
+        let avail = (area.width as usize).saturating_sub(prefix_w);
         // The model group sheds its effort before whole groups go.
         while width_of(&groups) > avail {
             let Some((i, _)) = groups
@@ -1497,8 +1509,8 @@ impl App {
             }
             groups.remove(i);
         }
-        let mut out: Vec<Span<'static>> = vec![];
-        let mut x = area.x;
+        let mut out: Vec<Span<'static>> = vim_prefix;
+        let mut x = area.x.saturating_add(prefix_w as u16);
         let mut segs: Vec<(u16, u16, StatusSeg)> = vec![];
         for (gi, (_, items)) in groups.into_iter().enumerate() {
             if gi > 0 {

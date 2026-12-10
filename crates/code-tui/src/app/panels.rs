@@ -375,7 +375,7 @@ impl App {
 
     pub(super) fn stop_dialog(&mut self, id: &str) {
         if id == "root" {
-            return self.hint("esc cancels root's turn");
+            return self.hint(format!("{} cancels root's turn", self.stop_key()));
         }
         let label = self.tree.label(id);
         let below = self
