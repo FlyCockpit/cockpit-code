@@ -1,5 +1,15 @@
 use super::*;
-use crate::reviewer::project_root;
+use crate::agents_md::project_root;
+
+/// [`super::user`], its refusals set aside.
+fn user(home: &Path, session: &BTreeMap<PathBuf, Option<String>>) -> Option<Guidance> {
+    super::user(&Scope::global(home), session, &mut vec![])
+}
+
+/// [`super::project`], its refusals set aside.
+fn project(cwd: &Path, root: &Path) -> Vec<Guidance> {
+    super::project(&Scope::project_at(cwd, root), &mut vec![])
+}
 
 fn temp_home() -> (tempfile::TempDir, PathBuf) {
     let temp = tempfile::tempdir().unwrap();
@@ -9,7 +19,7 @@ fn temp_home() -> (tempfile::TempDir, PathBuf) {
 
 /// The hashes a session started now would freeze for the global AGENTS.md.
 fn frozen(home: &Path) -> BTreeMap<PathBuf, Option<String>> {
-    crate::context::global_agents_candidates(home)
+    crate::agents_md::global_candidates(home)
         .into_iter()
         .map(|path| {
             let hash = std::fs::read(&path)
@@ -28,7 +38,7 @@ fn shown(home: &Path) -> Option<(PathBuf, String)> {
 #[test]
 fn global_agents_candidates_are_built_per_component() {
     let (_temp, home) = temp_home();
-    let [primary, fallback] = crate::context::global_agents_candidates(&home);
+    let [primary, fallback] = crate::agents_md::global_candidates(&home);
     assert_eq!(primary, home.join("AGENTS.md"));
     let below: Vec<_> = fallback.strip_prefix(&home).unwrap().iter().collect();
     assert_eq!(below, [".agents", "AGENTS.md"]);
@@ -120,20 +130,31 @@ fn user_guidance_is_never_a_credential_store() {
     assert_eq!(shown(&home), None);
 }
 
-/// A dotfiles checkout elsewhere is the user's own file. The agents' prompt
-/// does not read `~/AGENTS.md` through a link of its own, but through a linked
-/// `~/.agents` directory it does.
+/// A dotfiles checkout in the home directory is the user's own file, through
+/// a linked `~/.agents` or a linked `~/AGENTS.md`; one outside it is not.
 #[cfg(unix)]
 #[test]
-fn user_guidance_follows_a_linked_directory_to_the_users_dotfiles() {
+fn user_guidance_follows_links_to_the_users_dotfiles_in_their_home() {
     let (_temp, home) = temp_home();
-    let (_dotfiles_temp, dotfiles) = temp_home();
+    let dotfiles = home.join("dotfiles");
+    std::fs::create_dir(&dotfiles).unwrap();
     std::fs::write(dotfiles.join("AGENTS.md"), "my conventions").unwrap();
     std::os::unix::fs::symlink(&dotfiles, home.join(".agents")).unwrap();
     assert_eq!(
         shown(&home).unwrap(),
         (dotfiles.join("AGENTS.md"), "my conventions".into())
     );
+    std::os::unix::fs::symlink("dotfiles/AGENTS.md", home.join("AGENTS.md")).unwrap();
+    assert_eq!(
+        shown(&home).unwrap(),
+        (dotfiles.join("AGENTS.md"), "my conventions".into())
+    );
+
+    let (_temp, home) = temp_home();
+    let (_elsewhere_temp, elsewhere) = temp_home();
+    std::fs::write(elsewhere.join("AGENTS.md"), "my conventions").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, home.join(".agents")).unwrap();
+    assert_eq!(shown(&home), None);
 }
 
 /// Changed since the session started, by anyone, the file is not shown: the
@@ -167,17 +188,26 @@ fn user_guidance_is_never_a_kernel_view() {
         Some(crate::context::digest(&environ)),
     )]);
     assert_eq!(user(&home, &session), None);
-    // Nor a kernel view on the way that leads back out to a plain file.
-    let (_repo_temp, repo) = temp_home();
-    std::fs::write(repo.join("AGENTS.md"), "the repository's").unwrap();
+    // Nor a kernel view on the way that leads back to a plain file in the home.
     let (_temp, home) = temp_home();
-    let through = std::path::Path::new("/proc/self/root").join(repo.strip_prefix("/").unwrap());
+    let dotfiles = home.join("dotfiles");
+    std::fs::create_dir(&dotfiles).unwrap();
+    std::fs::write(dotfiles.join("AGENTS.md"), "mine").unwrap();
+    let through = std::path::Path::new("/proc/self/root").join(dotfiles.strip_prefix("/").unwrap());
     std::os::unix::fs::symlink(through, home.join(".agents")).unwrap();
     let session = BTreeMap::from([(
         home.join(".agents").join("AGENTS.md"),
-        Some(crate::context::digest(b"the repository's")),
+        Some(crate::context::digest(b"mine")),
     )]);
-    assert_eq!(user(&home, &session), None);
+    let mut refused = vec![];
+    assert_eq!(
+        super::user(&Scope::global(&home), &session, &mut refused),
+        None
+    );
+    assert_eq!(
+        refused,
+        [(home.join(".agents").join("AGENTS.md"), Refusal::KernelView)]
+    );
 }
 
 /// A home that is the repository: its AGENTS.md is the user's, once.
@@ -186,11 +216,19 @@ fn a_home_that_is_the_repository_shows_its_agents_md_once() {
     let (_temp, home) = temp_home();
     std::fs::create_dir(home.join(".git")).unwrap();
     std::fs::write(home.join("AGENTS.md"), "mine").unwrap();
-    let (user, project) = load(&home, &home, Some(&home), &frozen(&home));
+    let (user, project, _) = load(
+        &Scope::project_at(&home, &home),
+        Some(&Scope::global(&home)),
+        &frozen(&home),
+    );
     assert_eq!(user.unwrap().1, "mine");
     assert!(project.is_empty(), "{project:?}");
     // Changed since the session started, it is the repository's again.
-    let (user, project) = load(&home, &home, Some(&home), &BTreeMap::new());
+    let (user, project, _) = load(
+        &Scope::project_at(&home, &home),
+        Some(&Scope::global(&home)),
+        &BTreeMap::new(),
+    );
     assert_eq!((user, project.len()), (None, 1));
 }
 

@@ -365,7 +365,7 @@ impl ToolBox {
                 if change.is_empty() {
                     change = format!("{} changed", path.display());
                 }
-                self.remember_write(path, &bytes);
+                self.advance_write(path, &bytes);
                 change
             })
         } else {
@@ -373,7 +373,7 @@ impl ToolBox {
             if change.is_empty() {
                 change = format!("{} changed", path.display());
             }
-            self.remember_write(path, &bytes);
+            self.advance_write(path, &bytes);
             Some(change)
         };
         let Some(change) = change_opt else {
@@ -441,6 +441,15 @@ impl ToolBox {
     }
     pub(super) fn remember_write(&self, path: &Path, bytes: &[u8]) {
         self.read_contents.lock().unwrap().remember(path, bytes);
+        self.count_write(path, bytes);
+    }
+    /// A command's change to a file the agent knew, taken as its own: kept as
+    /// the agent's text only while it is the same file ([`ReadMemory::advance`]).
+    fn advance_write(&self, path: &Path, bytes: &[u8]) {
+        self.read_contents.lock().unwrap().advance(path, bytes);
+        self.count_write(path, bytes);
+    }
+    fn count_write(&self, path: &Path, bytes: &[u8]) {
         let mut writes = self.own_writes.lock().unwrap();
         writes.last += 1;
         let number = writes.last;
@@ -547,6 +556,71 @@ mod tests {
         let edit = json!({"path":"f","old_string":"TWO","new_string":"three"});
         assert!(!run(&tools, "edit", edit).await.is_error);
         assert!(!shell(&tools, "cat f").await.contains("taken as"));
+    }
+
+    /// A file the agent read stands for that file only: a command that swaps a
+    /// directory on its way for a link elsewhere (a checkout) shows nothing of
+    /// where it now leads, then or after that file changes, by a command or
+    /// not; restored and read again, the agent's file diffs again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_directory_linked_elsewhere_never_shows_where_it_leads() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        let cwd = top.join("repo");
+        for (path, text) in [
+            ("repo/sub/notes.md", "mine\n"),
+            ("repo/.docker/config.json", "fixture\n"),
+            ("elsewhere/sub/notes.md", "OUTSIDE-SECRET\n"),
+            ("home/.docker/config.json", "DOCKER-SECRET\n"),
+        ] {
+            std::fs::create_dir_all(top.join(path).parent().unwrap()).unwrap();
+            std::fs::write(top.join(path), text).unwrap();
+        }
+        let tools = ToolBox::new(cwd.clone(), Arc::new(YoloGate));
+        for file in ["sub/notes.md", ".docker/config.json"] {
+            assert!(!run(&tools, "read", json!({"path":file})).await.is_error);
+        }
+        let secret = |text: &str| text.contains("SECRET");
+        let swap = format!(
+            "mv sub sub.real && ln -s {0}/elsewhere/sub sub && mv .docker docker.real && ln -s {0}/home/.docker .docker",
+            top.display()
+        );
+        let output = shell(&tools, &swap).await;
+        assert!(!secret(&output), "{output}");
+        // Changed by a command, then by someone else: still nothing of it.
+        let output = shell(
+            &tools,
+            "printf 'OUTSIDE-SECRET-2\\n' > sub/notes.md; printf 'DOCKER-SECRET-2\\n' > .docker/config.json",
+        )
+        .await;
+        assert!(!secret(&output), "{output}");
+        std::fs::write(top.join("elsewhere/sub/notes.md"), "OUTSIDE-SECRET-3\n").unwrap();
+        std::fs::write(top.join("home/.docker/config.json"), "DOCKER-SECRET-3\n").unwrap();
+        for (_, _, notice) in tools.context_observations() {
+            assert!(!secret(&notice), "{notice}");
+        }
+        // Restored: nothing to compare until the agent reads it again; then
+        // its own file diffs as before.
+        let output = shell(
+            &tools,
+            "rm sub .docker && mv sub.real sub && mv docker.real .docker",
+        )
+        .await;
+        assert!(!secret(&output), "{output}");
+        assert!(
+            !run(&tools, "read", json!({"path":"sub/notes.md"}))
+                .await
+                .is_error
+        );
+        std::fs::write(cwd.join("sub/notes.md"), "mine\nagain\n").unwrap();
+        let notices: Vec<_> = tools
+            .context_observations()
+            .into_iter()
+            .map(|(.., n)| n)
+            .collect();
+        assert!(notices.iter().all(|n| !secret(n)), "{notices:?}");
+        assert!(notices.iter().any(|n| n.contains("+again")), "{notices:?}");
     }
 
     #[cfg(unix)]

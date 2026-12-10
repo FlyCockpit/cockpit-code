@@ -1,5 +1,6 @@
 //! Which program runs a named script: a shell of the system, found as the
 //! command's shell finds it, never one the agent could have put in its way.
+use crate::sensitive_paths::kernel;
 use std::path::{Path, PathBuf};
 
 /// The shells whose scripts are named: they run what the script holds and
@@ -194,17 +195,4 @@ pub(super) fn first_line(path: &Path) -> Option<Vec<u8>> {
         None => {}
     }
     Some(head)
-}
-
-/// Whether `path`, or a directory on its way, is one of the kernel's views
-/// (`/proc`, `/dev`, `/sys`) as spelled or resolved: `/proc/self` there is
-/// this process, not the command's.
-pub(crate) fn kernel(path: &Path) -> bool {
-    let under = |path: &Path| {
-        ["/proc", "/dev", "/sys"]
-            .iter()
-            .any(|dir| path.starts_with(dir))
-    };
-    path.ancestors()
-        .any(|dir| under(dir) || std::fs::canonicalize(dir).is_ok_and(|real| under(&real)))
 }

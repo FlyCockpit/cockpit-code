@@ -1,4 +1,5 @@
 //! Durable, ordered prompt sources. Source observations never rewrite a frozen prompt.
+use crate::agents_md::{self, Loaded, Refusal, Scope};
 use crate::{schema::EngineError, tool_prompt::AgentTools, tools};
 use code_config::ConfigStore;
 use serde::{Deserialize, Serialize};
@@ -127,6 +128,13 @@ pub struct FrozenContext {
     /// not a prompt source of this session.
     #[serde(default)]
     base_overridden: bool,
+    /// The scope each AGENTS.md source was read under, read again under it.
+    #[serde(default)]
+    agents_md_scopes: BTreeMap<PathBuf, Scope>,
+    /// The AGENTS.md files this capture did not show, for the user's record
+    /// ([`agents_md::log_refusal`]); never part of a prompt.
+    #[serde(skip)]
+    refused: Vec<(PathBuf, Refusal)>,
 }
 fn can_delegate() -> bool {
     true
@@ -139,7 +147,28 @@ impl FrozenContext {
         global: Option<&Self>,
         client: Option<&ClientPrompt>,
     ) -> Result<Self, EngineError> {
+        Self::capture_in(store, cwd, role, global, client, None)
+    }
+    /// [`Self::capture`], reading the project AGENTS.md under `project`, the
+    /// scope the session already froze for this working directory
+    /// ([`frozen_project_scope`]), when it did.
+    pub(crate) fn capture_in(
+        store: &ConfigStore,
+        cwd: &Path,
+        role: String,
+        global: Option<&Self>,
+        client: Option<&ClientPrompt>,
+        project: Option<Scope>,
+    ) -> Result<Self, EngineError> {
         let inherited = global.filter(|g| !g.base_and_global.is_empty());
+        let mut refused = vec![];
+        // The global ones keep the scope the session's root read them under.
+        let mut agents_md_scopes: BTreeMap<PathBuf, Scope> = inherited
+            .iter()
+            .flat_map(|g| &g.agents_md_scopes)
+            .filter(|(_, scope)| matches!(scope, Scope::Global { .. }))
+            .map(|(path, scope)| (path.clone(), scope.clone()))
+            .collect();
         let base_overridden = match inherited {
             Some(global) => global.base_overridden,
             None => client.and_then(ClientPrompt::overridden).is_some(),
@@ -161,9 +190,17 @@ impl FrozenContext {
                 };
                 let home = code_config::user_home()
                     .ok_or_else(|| EngineError::bad("HOME is not set to an absolute path"))?;
-                let [primary, fallback] = global_agents_candidates(&home);
-                let primary = read_source(&primary, &mut hashes)?;
-                let fallback = read_source(&fallback, &mut hashes)?;
+                // The first one present is the global file, even when it is not
+                // shown, as the reviewer has it.
+                let scope = Scope::global(&home);
+                let global = agents_md::global_candidates(&home)
+                    .iter()
+                    .find_map(|path| {
+                        let read = read_agents_md(path, &scope, &mut hashes, &mut refused);
+                        agents_md_scopes.insert(path.clone(), scope.clone());
+                        read
+                    })
+                    .flatten();
                 let mut global_skills = BTreeMap::new();
                 scan_skills(
                     &home.join(".agents/skills"),
@@ -173,7 +210,7 @@ impl FrozenContext {
                 )?;
                 let mut prompt = format!("{system}\n\n{PROVENANCE}\n");
                 let role_insert_at = Some(prompt.len());
-                if let Some(guidance) = primary.or(fallback) {
+                if let Some(guidance) = global {
                     prompt.push_str(&format!("\nGlobal AGENTS.md:\n{guidance}\n"));
                 }
                 (
@@ -197,7 +234,31 @@ impl FrozenContext {
         )?;
         let mut skills = skills.into_values().collect::<Vec<_>>();
         skills.sort_by(|a, b| a.scope.cmp(&b.scope).then(a.name.cmp(&b.name)));
-        let project = read_source(&cwd.join("AGENTS.md"), &mut hashes)?;
+        let path = cwd.join("AGENTS.md");
+        // A home that is the cwd has its AGENTS.md as the user's, once,
+        // however the two are spelled.
+        let real_cwd = crate::paths::existing(cwd).ok();
+        // The global ones the session froze, also before scopes were.
+        let global_file = global_hashes
+            .keys()
+            .filter(|global| global.file_name() == path.file_name())
+            .any(|global| {
+                *global == path
+                    || global.file_name() == path.file_name()
+                        && real_cwd.is_some()
+                        && global
+                            .parent()
+                            .and_then(|dir| crate::paths::existing(dir).ok())
+                            == real_cwd
+            });
+        let project = if global_file {
+            None
+        } else {
+            let scope = project.unwrap_or_else(|| Scope::project(cwd));
+            let read = read_agents_md(&path, &scope, &mut hashes, &mut refused);
+            agents_md_scopes.insert(path, scope);
+            read.flatten()
+        };
         let mut prompt = base_and_global.clone();
         prompt.push_str(SKILL_NOTE);
         if let Some(project) = project {
@@ -248,6 +309,8 @@ impl FrozenContext {
             global_hashes,
             client_prompt: client.and_then(ClientPrompt::appended).map(str::to_owned),
             base_overridden,
+            agents_md_scopes,
+            refused,
         })
     }
     /// `offers_tools`: requests to `model` carry tools at all.
@@ -330,10 +393,13 @@ impl FrozenContext {
         let mut hashes = BTreeMap::new();
         for path in paths {
             #[cfg(unix)]
-            let is_dir = path.is_dir();
+            let is_dir = |path: &Path| path.is_dir();
             #[cfg(windows)]
-            let is_dir = crate::paths::metadata(&path).is_ok_and(|meta| meta.is_dir());
-            let value = if is_dir {
+            let is_dir = |path: &Path| crate::paths::metadata(path).is_ok_and(|meta| meta.is_dir());
+            // An AGENTS.md is looked at by the loader alone.
+            let value = if let Some(loaded) = self.agents_md(&path) {
+                agents_md_hash(&loaded)
+            } else if is_dir(&path) {
                 #[cfg(unix)]
                 let entries = std::fs::read_dir(&path).map(|entries| {
                     entries
@@ -594,14 +660,103 @@ impl FrozenContext {
         }
         changed
     }
-    /// Calls `remember` with each source file whose bytes still match the frozen hash;
-    /// returns the frozen hashes as the first observation.
+    /// Where `path` may lead, when it is one of this context's AGENTS.md
+    /// sources: the scope it was first read under. A session frozen before
+    /// scopes were gets the narrowest one: the home as the path spells it, or
+    /// the cwd alone.
+    fn agents_md_scope(&self, path: &Path) -> Option<Scope> {
+        if let Some(scope) = self.agents_md_scopes.get(path) {
+            return Some(scope.clone());
+        }
+        if path.file_name()? != "AGENTS.md" {
+            return None;
+        }
+        if !self.source_hashes.contains_key(path) && !self.global_hashes.contains_key(path) {
+            return None;
+        }
+        Some(
+            if path == self.cwd.join("AGENTS.md") && !self.global_hashes.contains_key(path) {
+                Scope::only(&self.cwd)
+            } else {
+                // A global one, also from before global hashes were frozen.
+                Scope::Global {
+                    home: path.parent()?.to_owned(),
+                    resolved: vec![],
+                }
+            },
+        )
+    }
+    /// Reads this context's project AGENTS.md again (notices, change
+    /// detection) only under `scope`, whatever scope it was frozen with: the
+    /// ceiling for a directory a resumed session was moved to. The prompt
+    /// frozen with it stays as it was.
+    pub(crate) fn confine_project_guidance(&mut self, scope: Scope) {
+        self.agents_md_scopes
+            .insert(self.cwd.join("AGENTS.md"), scope);
+    }
+    /// The scope this context's project AGENTS.md was read under, for a review
+    /// in its cwd: the frozen one; the cwd alone, as it is spelled, for a
+    /// session frozen before scopes were (or in the home, where there is none).
+    pub(crate) fn project_scope(&self) -> Scope {
+        match self.agents_md_scopes.get(&self.cwd.join("AGENTS.md")) {
+            Some(scope @ Scope::Project { .. }) => scope.clone(),
+            _ => Scope::only(&self.cwd),
+        }
+    }
+    /// The scope the session's global AGENTS.md was looked for under, when it
+    /// froze one; a review looks there, wherever the home is now.
+    pub(crate) fn global_scope(&self) -> Option<Scope> {
+        self.agents_md_scopes
+            .values()
+            .find(|scope| matches!(scope, Scope::Global { .. }))
+            .cloned()
+    }
+    /// What the one loader shows now of `path`, when it is one of this
+    /// context's AGENTS.md sources.
+    fn agents_md(&self, path: &Path) -> Option<Loaded> {
+        let scope = self.agents_md_scope(path)?;
+        Some(agents_md::read(path, &scope, SOURCE_MAX_BYTES as usize))
+    }
+    /// The notice that `path`, one of this context's AGENTS.md sources,
+    /// changed: a diff from `memory`'s text of it to what the loader shows now,
+    /// never anything of a file it refuses (returned for the record). `None`
+    /// when `path` is no AGENTS.md source.
+    pub(crate) fn agents_md_notice(
+        &self,
+        path: &Path,
+        memory: &crate::file_notices::ReadMemory,
+    ) -> Option<(String, Option<Refusal>)> {
+        Some(match self.agents_md(path)? {
+            Loaded::Shown { text, .. } => (memory.notice_against(path, Some(&text)), None),
+            Loaded::Absent => (memory.notice_against(path, None), None),
+            Loaded::Refused(refusal) => (memory.notice_against(path, None), Some(refusal)),
+        })
+    }
+    /// Records in `session_dir` the AGENTS.md files this capture did not show.
+    pub(crate) fn log_refusals(&self, session_dir: &Path) {
+        for (path, refusal) in &self.refused {
+            agents_md::log_refusal(session_dir, path, *refusal);
+        }
+    }
+    /// Calls `remember` with each source file whose bytes still match the
+    /// frozen hash, and whether the tools may watch it too (an AGENTS.md only
+    /// ever changes into a notice through the loader); returns the frozen
+    /// hashes as the first observation.
     pub(crate) fn observe_sources(
         &self,
-        mut remember: impl FnMut(&Path, &[u8]),
+        mut remember: impl FnMut(&Path, &[u8], bool),
     ) -> BTreeMap<PathBuf, Option<String>> {
         for (path, hash) in &self.source_hashes {
             let Some(hash) = hash else { continue };
+            // An AGENTS.md is remembered only as the loader shows it.
+            if let Some(loaded) = self.agents_md(path) {
+                if let Loaded::Shown { text, .. } = loaded
+                    && digest(text.as_bytes()) == *hash
+                {
+                    remember(path, text.as_bytes(), false);
+                }
+                continue;
+            }
             #[cfg(unix)]
             let bytes = {
                 if !path.is_file() {
@@ -614,7 +769,7 @@ impl FrozenContext {
             if let Ok(bytes) = bytes
                 && digest(&bytes) == *hash
             {
-                remember(path, &bytes);
+                remember(path, &bytes, true);
             }
         }
         self.source_hashes.clone()
@@ -631,14 +786,20 @@ pub(crate) fn session_context(
         _ => None,
     })
 }
-/// Where the user's global AGENTS.md may be, first present first:
-/// `~/AGENTS.md`, then `~/.agents/AGENTS.md`. Joined by component, so a verbatim Windows home
-/// (`\\?\C:\...`) never gets a `/` it would take literally.
-pub(crate) fn global_agents_candidates(home: &Path) -> [PathBuf; 2] {
-    [
-        home.join("AGENTS.md"),
-        home.join(".agents").join("AGENTS.md"),
-    ]
+/// The project guidance scope the session froze for the working directory
+/// `cwd`, by a context frozen there. A directory a resumed session was moved
+/// to is not found by where its name leads now: see
+/// [`crate::Control::moved_guidance_scope`].
+pub(crate) fn frozen_project_scope(
+    histories: &BTreeMap<String, Vec<crate::schema::HistoryEvent>>,
+    cwd: &Path,
+) -> Option<Scope> {
+    histories.values().flatten().find_map(|event| match event {
+        crate::schema::HistoryEvent::PromptContext { context } if context.cwd == cwd => {
+            Some(context.project_scope())
+        }
+        _ => None,
+    })
 }
 pub(crate) fn digest(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
@@ -646,6 +807,37 @@ pub(crate) fn digest(bytes: &[u8]) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
+/// The AGENTS.md at `path` for the agents' prompt, through the one loader
+/// ([`agents_md::read`]), its hash ([`agents_md_hash`]) frozen.
+/// `None`: absent; `Some(None)`: present but not shown, noted in `refused`.
+fn read_agents_md(
+    path: &Path,
+    scope: &Scope,
+    hashes: &mut BTreeMap<PathBuf, Option<String>>,
+    refused: &mut Vec<(PathBuf, Refusal)>,
+) -> Option<Option<String>> {
+    let loaded = agents_md::read(path, scope, SOURCE_MAX_BYTES as usize);
+    hashes.insert(path.into(), agents_md_hash(&loaded));
+    match loaded {
+        Loaded::Absent => None,
+        Loaded::Shown { text, .. } => Some(Some(text)),
+        Loaded::Refused(refusal) => {
+            refused.push((path.to_owned(), refusal));
+            Some(None)
+        }
+    }
+}
+/// The hash of an AGENTS.md as the loader has it: of the text it shows, or
+/// [`REFUSED`] for one present but not shown.
+fn agents_md_hash(loaded: &Loaded) -> Option<String> {
+    match loaded {
+        Loaded::Absent => None,
+        Loaded::Shown { text, .. } => Some(digest(text.as_bytes())),
+        Loaded::Refused(_) => Some(REFUSED.into()),
+    }
+}
+/// The hash frozen for an AGENTS.md that is present but not shown.
+const REFUSED: &str = "refused";
 fn read_source(
     path: &Path,
     hashes: &mut BTreeMap<PathBuf, Option<String>>,
@@ -1013,12 +1205,12 @@ mod tests {
                 // Unchanged sources: no "prompt source files changed" notice.
                 assert_eq!(
                     context.changes(&store).unwrap(),
-                    context.observe_sources(|_, _| {}),
+                    context.observe_sources(|_, _, _| {}),
                     "{mode:?}"
                 );
             }
             std::fs::write(config.join("system.md"), "NEW").unwrap();
-            let changed = root.changes(&store).unwrap() != root.observe_sources(|_, _| {});
+            let changed = root.changes(&store).unwrap() != root.observe_sources(|_, _, _| {});
             assert_eq!(
                 changed,
                 mode == ClientPromptMode::Append,

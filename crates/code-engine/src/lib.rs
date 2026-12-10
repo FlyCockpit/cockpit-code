@@ -37,6 +37,7 @@ pub use approval_ledger::{
 pub use guidance::ReviewerGuidanceRequest;
 pub use user_words::embedded;
 mod agents;
+mod agents_md;
 mod approval_ledger;
 mod decisions;
 mod descriptions;
@@ -87,6 +88,7 @@ mod scheduler;
 pub mod schema;
 pub mod scopes;
 pub mod script;
+mod sensitive_paths;
 mod session_tools;
 pub mod sessions;
 mod setting_notices;
@@ -219,6 +221,11 @@ impl ChildEpochHandle {
 }
 
 pub(crate) struct Control {
+    /// The session's saved working directory and the one it was resumed in,
+    /// when the saved name no longer leads exactly there (replaced by a link,
+    /// or gone and found elsewhere): that directory gets no new guidance
+    /// authority ([`Control::moved_guidance_scope`]).
+    moved: Option<(PathBuf, PathBuf)>,
     skill_pending: Mutex<std::collections::BTreeMap<String, Vec<skill_commands::PendingSkills>>>,
     skill_results: Mutex<std::collections::BTreeMap<String, Vec<schema::SkillSuggestion>>>,
     skill_runs: Mutex<std::collections::BTreeMap<String, Vec<skill_commands::SelectionRun>>>,
@@ -329,6 +336,19 @@ struct TitleWork {
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 impl Control {
+    /// The guidance scope of `cwd` when it is (or lies below) the directory a
+    /// resumed session was moved from or to, by either spelling: only the
+    /// saved name itself, as it is spelled, so nothing it now leads to is
+    /// shown as the project's AGENTS.md. Recomputed whenever a session starts,
+    /// so compaction, claims and forks keep it.
+    pub(crate) fn moved_guidance_scope(&self, cwd: &std::path::Path) -> Option<agents_md::Scope> {
+        let (saved, now) = self.moved.as_ref()?;
+        let name = match cwd.strip_prefix(now) {
+            Ok(below) => saved.join(below),
+            Err(_) => cwd.starts_with(saved).then(|| cwd.to_owned())?,
+        };
+        Some(agents_md::Scope::only(&name))
+    }
     async fn auxiliary(
         &self,
         model: &model::Model,
@@ -1124,7 +1144,11 @@ impl Session {
         mut journal: Journal,
         custom_gate: Option<Arc<dyn PermissionGate>>,
     ) -> Result<Self, EngineError> {
-        let cwd = canonical_cwd(journal.header.cwd.clone())?;
+        let saved = journal.header.cwd.clone();
+        let cwd = canonical_cwd(saved.clone())?;
+        // Saved as resolved when the session was made: resolving it again
+        // anywhere else means the name now leads elsewhere, or is gone.
+        let moved = (saved != cwd).then(|| (saved, cwd.clone()));
         freeze_strict_tools(&mut journal, &store)?;
         if journal.settings.lsp_servers.is_none() {
             let resolved = lsp_defaults::resolve(&store.config().lsp, &cwd).servers;
@@ -1172,6 +1196,7 @@ impl Session {
         let usage = usage::Cache::start(&store);
         let spaces = spaces::Spaces::new(&store.directories(), &journal.header.id, &cwd);
         let control = Arc::new_cyclic(|weak: &std::sync::Weak<Control>| Control {
+            moved,
             spaces: Arc::new(spaces),
             data_dir: store.directories().data,
             directories: store.directories(),
@@ -2713,7 +2738,7 @@ impl State {
         if self.context_state.frozen.is_some() {
             return self.freeze_tool_model(&self.model()?);
         }
-        let (existing, shared, global, role, client) = {
+        let (existing, shared, global, role, client, project) = {
             let journal = self.control.journal.lock().unwrap();
             let role = journal.agents[&self.agent_id].stable_prompt.clone();
             let existing = journal.histories.get(&self.agent_id).and_then(|h| {
@@ -2736,7 +2761,13 @@ impl State {
                 });
             let global = context::session_context(&journal.histories).cloned();
             let client = journal.settings.system_prompt.clone();
-            (existing, shared, global, role, client)
+            // A directory the session was moved to adopts no other agent's
+            // prompt, and reads its guidance only under the saved name.
+            let moved = self.control.moved_guidance_scope(&self.cwd);
+            let shared = shared.filter(|_| moved.is_none());
+            let project =
+                moved.or_else(|| context::frozen_project_scope(&journal.histories, &self.cwd));
+            (existing, shared, global, role, client, project)
         };
         let mut context = if let Some(existing) = existing {
             existing.refuse_shadowed()?;
@@ -2748,13 +2779,17 @@ impl State {
                 if global.is_none() {
                     tool_names::refuse_historic(&tool_names::snapshots(&self.store))?;
                 }
-                context::FrozenContext::capture(
+                let context = context::FrozenContext::capture_in(
                     &self.store,
                     &self.cwd,
                     role,
                     global.as_ref(),
                     client.as_ref(),
-                )?
+                    project,
+                )?;
+                let dir = self.control.journal.lock().unwrap().dir.clone();
+                context.log_refusals(&dir);
+                context
             };
             let id = self.model().ok().map(|m| m.id());
             let delegates = self.current_remaining_depth() != Some(0);
@@ -2797,13 +2832,20 @@ impl State {
                 },
             )?;
         }
-        let observed = context.observe_sources(|path, bytes| {
-            self.context_state
-                .source_contents
-                .lock()
-                .unwrap()
-                .remember(path, bytes);
-            self.tools.watch_source(path, bytes);
+        // Whichever context was taken (restored, shared or fresh), a directory
+        // a resumed session was moved to gets no new guidance authority.
+        if let Some(scope) = self.control.moved_guidance_scope(&self.cwd) {
+            context.confine_project_guidance(scope);
+        }
+        let observed = context.observe_sources(|path, bytes, watch| {
+            let mut contents = self.context_state.source_contents.lock().unwrap();
+            if watch {
+                contents.remember(path, bytes);
+                self.tools.watch_source(path, bytes);
+            } else if let Ok(text) = std::str::from_utf8(bytes) {
+                // What the guidance loader showed, linked or not.
+                contents.remember_shown(path, text);
+            }
         });
         self.context_state.observed_hashes = Some(observed);
         self.context_state.frozen = Some(context);
@@ -2878,6 +2920,22 @@ impl State {
             let diffs = changed
                 .iter()
                 .map(|p| {
+                    // An AGENTS.md shows only what the one loader shows of it,
+                    // read and compared under the privacy check. A private one
+                    // gets the notice without a diff below, where its loader
+                    // text, standing for no file, is never diffed.
+                    let memory = &self.context_state.source_contents;
+                    if let Some(Some((notice, refused))) =
+                        self.control.with_non_private_path(p, || {
+                            context.agents_md_notice(p, &memory.lock().unwrap())
+                        })
+                    {
+                        if let Some(refusal) = refused {
+                            let dir = self.control.journal.lock().unwrap().dir.clone();
+                            agents_md::log_refusal(&dir, p, refusal);
+                        }
+                        return notice;
+                    }
                     self.tools.read_notice(p).unwrap_or_else(|| {
                         if let Some(notice) = self.control.with_non_private_path(p, || {
                             self.context_state.source_contents.lock().unwrap().notice(p)

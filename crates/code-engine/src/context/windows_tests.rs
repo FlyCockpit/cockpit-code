@@ -22,13 +22,13 @@ fn resumed_context_does_not_read_unchanged_bytes_through_a_junction() {
     std::fs::write(&source, b"frozen guidance").unwrap();
     let context = persisted_context(&cwd, &source, b"frozen guidance");
     let mut remembered = Vec::new();
-    context.observe_sources(|_, bytes| remembered.extend_from_slice(bytes));
+    context.observe_sources(|_, bytes, _| remembered.extend_from_slice(bytes));
     assert_eq!(remembered.as_slice(), b"frozen guidance");
 
     std::fs::rename(&cwd, &target).unwrap();
     local_junction(&cwd, &target);
     assert_eq!(
-        context.observe_sources(|_, _| panic!("resumed through a junction")),
+        context.observe_sources(|_, _, _| panic!("resumed through a junction")),
         context.source_hashes,
     );
 }
@@ -42,11 +42,11 @@ fn resumed_context_does_not_read_an_oversized_source_with_a_matching_hash() {
     let context = persisted_context(temp.path(), &source, &bytes);
 
     assert_eq!(
-        context.observe_sources(|_, _| panic!("remembered an oversized source")),
+        context.observe_sources(|_, _, _| panic!("remembered an oversized source")),
         context.source_hashes,
     );
     assert_eq!(
         context.changes(&store).unwrap()[&source].as_deref(),
-        Some("unreadable")
+        Some("refused")
     );
 }

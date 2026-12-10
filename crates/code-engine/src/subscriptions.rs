@@ -331,6 +331,11 @@ fn changed_text(state: &WatchState, path: &Path) -> String {
         text
     }
 }
+/// Records what `path` is now. The watcher reads on its own, never because
+/// the agent saw a file, so the baseline of a watched directory (also one
+/// restored on resume) and every later re-read only advance
+/// ([`crate::file_notices::ReadMemory::advance`]): kept while it is the same
+/// file, or a plain file the name leads straight to with no link on the way.
 fn remember(state: &mut WatchState, path: &Path) {
     if state.seen.len() >= 4096 && !state.seen.contains_key(path) {
         state.seen.clear();
@@ -339,7 +344,7 @@ fn remember(state: &mut WatchState, path: &Path) {
     if crate::paths::metadata(path).is_ok_and(|m| m.len() <= 256 * 1024)
         && let Ok(bytes) = read_watched(path)
     {
-        state.memory.remember(path, &bytes);
+        state.memory.advance(path, &bytes);
     }
 }
 fn directories(j: &sessions::Journal) -> BTreeSet<PathBuf> {

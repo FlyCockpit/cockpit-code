@@ -1,5 +1,5 @@
 //! A reviewer has its own immutable prompt/tools and append-only file library.
-mod guidance;
+pub(crate) mod guidance;
 use crate::{
     Control,
     model::Model,
@@ -56,17 +56,33 @@ impl Library {
 }
 /// The global prompt sources the session's agents carry, by hash: frozen in
 /// the prompt context they all inherit ([`crate::context::session_context`]),
-/// so a review is shown only the global AGENTS.md their prompt holds.
-fn session_sources(control: &Control) -> BTreeMap<PathBuf, Option<String>> {
-    let journal = control.journal.lock().unwrap();
-    crate::context::session_context(&journal.histories)
-        .map(|context| context.global_hashes.clone())
-        .unwrap_or_default()
+/// so a review is shown only the global AGENTS.md their prompt holds, looked
+/// for in the home they froze; and the repository root an agent in `cwd`
+/// froze its project AGENTS.md under, if one did, so a review reads the
+/// repository's under the same scope.
+struct SessionSources {
+    /// The global sources' hashes the session froze.
+    hashes: BTreeMap<PathBuf, Option<String>>,
+    /// The scope its global AGENTS.md was looked for under, if it froze one.
+    global: Option<crate::agents_md::Scope>,
+    /// The scope an agent in the cwd froze its project AGENTS.md under.
+    project: Option<crate::agents_md::Scope>,
 }
-fn project_root(cwd: &Path) -> &Path {
-    cwd.ancestors()
-        .find(|p| crate::paths::metadata(&p.join(".git")).is_ok())
-        .unwrap_or(cwd)
+fn session_sources(control: &Control, cwd: &Path) -> SessionSources {
+    let journal = control.journal.lock().unwrap();
+    let session = crate::context::session_context(&journal.histories);
+    let hashes = session
+        .map(|context| context.global_hashes.clone())
+        .unwrap_or_default();
+    let global = session.and_then(crate::context::FrozenContext::global_scope);
+    let project = control
+        .moved_guidance_scope(cwd)
+        .or_else(|| crate::context::frozen_project_scope(&journal.histories, cwd));
+    SessionSources {
+        hashes,
+        global,
+        project,
+    }
 }
 
 /// File reads off the async threads, so a deadline or interrupt still ends the
@@ -99,12 +115,23 @@ pub(crate) async fn check(
 ) -> Result<(Value, Pins), EngineError> {
     let category = context["action"]["call"]["name"].as_str().unwrap_or("");
     let dir = cwd.to_owned();
-    let session = session_sources(control);
+    let frozen = session_sources(control, cwd);
+    let session_dir = control.journal.lock().unwrap().dir.clone();
     let (root, user_guidance, current_guidance) = blocking(move || {
-        let root = project_root(&dir);
-        let home = code_config::user_home();
-        let (user, project) = guidance::load(&dir, root, home.as_deref(), &session);
-        (root.to_owned(), user, project)
+        // Before any agent froze one here, and for the global file of sessions
+        // frozen before scopes were: the scope as things are now.
+        let project = frozen
+            .project
+            .unwrap_or_else(|| crate::agents_md::Scope::project(&dir));
+        let global = frozen.global.or_else(|| {
+            code_config::user_home().map(|home| crate::agents_md::Scope::global(&home))
+        });
+        let root = project.root().to_owned();
+        let (user, project, refused) = guidance::load(&project, global.as_ref(), &frozen.hashes);
+        for (path, refusal) in refused {
+            crate::agents_md::log_refusal(&session_dir, &path, refusal);
+        }
+        (root, user, project)
     })
     .await?;
     // Agents in different directories of one repository share a library, and

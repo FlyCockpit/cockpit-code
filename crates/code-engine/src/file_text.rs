@@ -1,5 +1,7 @@
 //! Bounded UTF-8 reads of regular files, without waiting for a FIFO writer.
-use std::{fs::File, io::Read, path::Path};
+#[cfg(unix)]
+use std::path::Path;
+use std::{fs::File, io::Read};
 
 #[cfg(unix)]
 pub(crate) fn open(path: &Path) -> std::io::Result<File> {
@@ -28,10 +30,6 @@ pub(crate) fn open_nofollow(path: &Path) -> std::io::Result<File> {
 #[cfg(windows)]
 pub(crate) use crate::windows_fs::open_nofollow;
 
-pub(crate) fn read(path: &Path, cap: usize) -> std::io::Result<String> {
-    read_opened(open(path)?, cap)
-}
-
 pub(crate) fn read_opened(file: File, cap: usize) -> std::io::Result<String> {
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::other("expected a regular file"));
@@ -58,19 +56,24 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(super::read(&fifo, 4));
+            let _ = tx.send(super::open(&fifo).and_then(|f| super::read_opened(f, 4)));
         });
         assert!(
             rx.recv_timeout(std::time::Duration::from_secs(1))
-                .expect("file_text::read blocked on FIFO")
+                .expect("file_text::read_opened blocked on FIFO")
                 .is_err()
         );
         let path = dir.path().join("regular");
         std::fs::write(&path, "1234").unwrap();
-        assert_eq!(super::read(&path, 4).unwrap(), "1234");
+        assert_eq!(
+            super::read_opened(super::open(&path).unwrap(), 4).unwrap(),
+            "1234"
+        );
         std::fs::write(&path, "12345").unwrap();
         assert_eq!(
-            super::read(&path, 4).unwrap_err().kind(),
+            super::read_opened(super::open(&path).unwrap(), 4)
+                .unwrap_err()
+                .kind(),
             std::io::ErrorKind::FileTooLarge
         );
     }

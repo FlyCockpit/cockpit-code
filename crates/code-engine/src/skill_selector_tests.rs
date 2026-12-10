@@ -1010,7 +1010,7 @@ async fn skill_selection_queue_does_not_capture_sources_and_run_guard_clears_it(
     let (temp, store) = crate::test_support::store(json!({"skills":{"suggest":true}}));
     let session = Session::create(store.clone(), temp.path().into(), Default::default()).unwrap();
     // Capturing sources would fail here. Queuing only records the trigger for the run.
-    std::fs::write(temp.path().join("AGENTS.md"), [0xff]).unwrap();
+    std::fs::write(store.system_prompt_path(), [0xff]).unwrap();
     assert!(FrozenContext::capture(&store, temp.path(), String::new(), None, None).is_err());
     let guard = RunGuard::new(session.control.clone(), "root".into());
     session

@@ -12,14 +12,17 @@ mod programs;
 mod scan;
 use crate::read_only::Receipt;
 #[cfg(unix)]
-pub(crate) use programs::kernel;
+pub(crate) use crate::sensitive_paths::kernel;
+pub(crate) use crate::sensitive_paths::links;
 #[cfg(unix)]
 use scan::Scanned;
 #[cfg(unix)]
 pub(crate) use scan::plain_for_any_shell;
+#[cfg(unix)]
+use std::path::Path;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
 /// The largest named file outside its scope the reviewer may read.
@@ -265,39 +268,6 @@ pub(crate) fn files(
 fn opened(path: &Path) -> Option<std::fs::Metadata> {
     let file = crate::file_text::open_nofollow(path).ok()?;
     (crate::paths::opened_path(&file)? == path).then_some(file.metadata().ok()?)
-}
-
-/// `path` and each path the symlinks on its way lead to, as they spell it.
-#[cfg(unix)]
-pub(crate) fn links(path: &Path) -> Vec<PathBuf> {
-    use std::path::Component;
-
-    let mut found = vec![path.to_owned()];
-    let mut current = path.to_owned();
-    'hops: for _ in 0..40 {
-        let mut prefix = PathBuf::new();
-        let parts: Vec<Component> = current.components().collect();
-        for (index, part) in parts.iter().enumerate() {
-            prefix.push(part);
-            let Ok(target) = std::fs::read_link(&prefix) else {
-                continue;
-            };
-            let mut next = prefix.parent().unwrap_or(Path::new("/")).join(target);
-            next.extend(&parts[index + 1..]);
-            found.push(next.clone());
-            current = next;
-            continue 'hops;
-        }
-        break;
-    }
-    found
-}
-
-/// Guarded Windows opens refuse reparse traversal. Do not probe the unchecked
-/// link targets when collecting additional names for the policy.
-#[cfg(windows)]
-pub(crate) fn links(path: &Path) -> Vec<PathBuf> {
-    vec![path.to_owned()]
 }
 
 /// What an approval rests on: what each word the action named resolved to
