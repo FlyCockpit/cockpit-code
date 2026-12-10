@@ -2499,6 +2499,7 @@ impl State {
             .unwrap_or_else(|| "manual".into()),
             latest: model.command_latest(),
             output_file: None,
+            ephemeral: false,
         }
     }
     fn metadata_operation(

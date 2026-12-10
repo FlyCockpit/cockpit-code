@@ -304,6 +304,46 @@ async fn a_side_chat_in_a_session_fork_is_its_own() {
     forked.shutdown().await;
 }
 
+/// A side chat of a run's final turn, whose saved request turned tools off,
+/// is saved and answered with callable tools: its record's request differs
+/// from its checkpoint only in the re-enabled choice, which is allowed.
+#[tokio::test]
+async fn a_side_chat_of_a_final_turn_offers_callable_tools() {
+    let server = Provider::start("openai-chat", answer).await;
+    let (_dir, session) = configured("openai-chat", &server.base, 1_000_000, "m", json!({}));
+    assert_eq!(errors(session.send("start")).await, Vec::<String>::new());
+    let mut checkpoint = session
+        .control
+        .journal
+        .lock()
+        .unwrap()
+        .checkpoint("root")
+        .unwrap()
+        .clone();
+    // As the final turn of a run saves it.
+    checkpoint.request.disable_tools().unwrap();
+    let checkpoint = Box::new(checkpoint);
+    let event = HistoryEvent::AgentRequest { checkpoint };
+    session.control.commit("root", event).unwrap();
+    let id = session.open_side_chat("root").unwrap();
+    let mut events = session.subscribe();
+    session.fork_chat_send(&id, "by the way").unwrap();
+    let seen = until_idle(&mut events, &id).await;
+    for event in &seen {
+        if let EngineEvent::Error { error } = event {
+            assert!(
+                !error.message.contains("changed the author request prefix"),
+                "{}",
+                error.message
+            );
+        }
+    }
+    let sent: Value = serde_json::from_slice(&server.sent().last().unwrap().body).unwrap();
+    assert!(sent["messages"].to_string().contains("by the way"));
+    assert_eq!(sent["tool_choice"], "auto");
+    session.shutdown().await.unwrap();
+}
+
 /// A side chat saved before checkpoints were bound (its record holds the
 /// ancestor's identity) is the session's own once read again.
 #[tokio::test]

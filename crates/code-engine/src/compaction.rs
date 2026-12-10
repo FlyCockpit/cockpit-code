@@ -4,6 +4,8 @@ use crate::{State, model, schema::*};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(all(test, unix))]
+mod command_fork_tests;
 mod fork;
 #[cfg(test)]
 pub(crate) mod fork_tests;
@@ -441,6 +443,10 @@ async fn sample(
             ));
         }
         let c = state.stream_model(model, &r, tx, cancel).await?;
+        // A command answers a cancellation with a cancelled completion.
+        if cancel.is_cancelled() {
+            return Err(EngineError::cancelled());
+        }
         if c.status.executable() && c.tool_calls.is_empty() && valid(&c.text) {
             return Ok(c.text.trim().to_owned());
         }

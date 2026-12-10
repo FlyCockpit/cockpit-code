@@ -3,10 +3,12 @@ mod assets;
 mod default_model;
 mod directories;
 pub use directories::{Directories, user_home};
+mod command_templates;
 pub mod discovery;
 #[path = "discovery/process.rs"]
 mod discovery_process;
 mod variables;
+pub use command_templates::{FORK_FEATURES, conditional_argument};
 pub use variables::{expand, is_credential_name};
 use variables::{expand_command_with, expand_map, expand_with};
 
@@ -894,6 +896,11 @@ pub struct CommandConfig {
     pub history: Option<String>,
     pub timeout_secs: Option<u64>,
     pub discover: Option<Discovery>,
+    /// Protocol features the helper implements; absent = the discovery document's.
+    pub features: Option<Vec<String>>,
+    /// The discovery document's `features` (never read from the provider file).
+    #[serde(skip)]
+    pub discovered_features: Vec<String>,
 }
 
 /// Expanded credentials have no Serialize or Debug implementation.
@@ -909,6 +916,7 @@ pub struct ResolvedCommand {
     pub discover_argv: Option<Vec<String>>,
     /// Credential values substituted from environment references, for diagnostic redaction.
     pub redaction_values: Vec<String>,
+    pub features: Vec<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1103,6 +1111,12 @@ impl Provider {
         raw["models"] = models;
         let mut next: Provider = serde_json::from_value(raw)
             .map_err(|_| ConfigError::Invalid("invalid discovered model schema".into()))?;
+        // The helper names its features (unknown or malformed ones count as
+        // none); a provider file's `command.features` overrides them.
+        if let Some(command) = next.command.as_mut() {
+            command.discovered_features =
+                serde_json::from_value(value["features"].clone()).unwrap_or_default();
+        }
         next.resolve()?;
         Ok(next)
     }
@@ -1237,6 +1251,7 @@ impl Provider {
                         .map(|d| d.argv.iter().map(|s| expand(s)).collect::<Result<Vec<_>>>())
                         .transpose()?,
                     redaction_values,
+                    features: (c.features.clone()).unwrap_or_else(|| c.discovered_features.clone()),
                 })
             })
             .transpose()?;

@@ -135,7 +135,10 @@ Compaction drafts its handoff as a fork of the agent's last request (usage kind 
 the same bytes plus what happened since and one handoff instruction, so the prompt cache
 serves the conversation. Tools stay offered but cannot be called (`tool_choice` `none`, kept
 `auto` on Anthropic, where a change would drop the cached messages; a draft that calls a tool
-is rejected). The fork is never kept. It drafts from the transcript instead for command
+is rejected). The fork is never kept. Command providers fork only when the helper declares
+the `toolChoice` and `ephemeral` features and the command passes `{toolChoice}` and
+`{ephemeral}` (see `command-providers.md`); a `history: latest` helper also needs its
+conversation to resume. It drafts from the transcript instead for other command
 providers, after a request was too large, when the fork would not fit `contextWindow` or the
 request size limit, once the cache has expired (`cacheTtlSecs`), or when the fork fails.
 

@@ -3,6 +3,9 @@
 
 OPENAI_BASE_URL defaults to OpenRouter; OPENAI_API_KEY or OPENROUTER_API_KEY
 supplies the key. This helper never executes tools: cockpit-code executes them.
+It declares the "toolChoice" and "ephemeral" features: pass
+"--tool-choice", "{toolChoice}" and "{ephemeral?--ephemeral}" in argv and
+compaction forks the live conversation instead of re-sending a transcript.
 """
 import argparse
 import base64
@@ -19,10 +22,13 @@ import urllib.request
 import uuid
 
 PROTOCOL = "cockpit-code.provider/1"
+# Protocol features this helper implements (see "Compaction forks").
+FEATURES = ["toolChoice", "ephemeral"]
 
 
-def emit(kind, **fields):
-    print(json.dumps({"type": kind, **fields}, ensure_ascii=False), flush=True)
+def emit(event, **fields):
+    # Not `kind`: error events carry a `kind` field of their own.
+    print(json.dumps({"type": event, **fields}, ensure_ascii=False), flush=True)
 
 
 def contents(value):
@@ -134,6 +140,8 @@ def main():
     parser.add_argument("--attachments-dir", type=Path)
     parser.add_argument("--conversation-id", default="")
     parser.add_argument("--provider-conversation-id", default="")
+    parser.add_argument("--tool-choice", choices=["auto", "none"], help="{toolChoice}: none keeps tools offered but uncallable")
+    parser.add_argument("--ephemeral", action="store_true", help="{ephemeral}: resume the conversation, keep nothing of this request")
     parser.add_argument("--state-dir", type=Path)
     parser.add_argument("--effort", default="")
     parser.add_argument("--max-tokens", type=int, default=4096)
@@ -144,23 +152,36 @@ def main():
     parser.add_argument("--pace", type=float, default=0, help="Delay each streamed chunk for lifecycle demonstrations")
     args = parser.parse_args()
     if args.discover:
-        print(json.dumps({"protocol": PROTOCOL, "models": {args.model: {
+        print(json.dumps({"protocol": PROTOCOL, "features": FEATURES, "models": {args.model: {
             "label": "DeepSeek via command helper", "description": "OpenAI-compatible streaming reference helper",
             "contextWindow": 128000, "maxOutputTokens": 4096,
             "reasoning": {"efforts": ["low", "medium", "high"], "default": "low", "normalized": {"low": "low", "medium": "medium", "high": "high", "max": "high"}},
             "capabilities": {"input": ["text"], "output": ["text"], "tools": True}
         }}}))
         return
-    provider_id = args.provider_conversation_id or str(uuid.uuid4())
+    # An ephemeral fork reads the conversation's state but never creates,
+    # advances or saves it.
+    provider_id = args.provider_conversation_id or ("" if args.ephemeral else str(uuid.uuid4()))
     state_file = None
     events = []
     if args.delta:
         if not args.state_dir:
             parser.error("--delta requires --state-dir")
-        args.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         state_file = args.state_dir / (hashlib.sha256(provider_id.encode()).hexdigest() + ".json")
-        if state_file.exists():
-            events = json.loads(state_file.read_text())
+        if args.ephemeral:
+            # A fork without the conversation would summarize nothing: fail,
+            # and cockpit-code drafts from its transcript instead.
+            try:
+                events = json.loads(state_file.read_text()) if provider_id else None
+            except (OSError, ValueError):
+                events = None
+            if not isinstance(events, list):
+                emit("error", message="No saved conversation to resume for an ephemeral request", retryable=False, kind="bad_request")
+                return 1
+        else:
+            args.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if provider_id and state_file.exists():
+                events = json.loads(state_file.read_text())
         events.extend(json.loads(Path(args.delta).read_text()))
     elif args.messages:
         events = json.loads(contents(args.messages) if args.messages.startswith("@") or args.messages.startswith("[") else Path(args.messages).read_text())
@@ -173,6 +194,7 @@ def main():
         with open(os.environ["COMMAND_PROVIDER_AUDIT"], "a") as audit:
             audit.write(json.dumps({"pid": os.getpid(), "pgid": os.getpgrp(), "conversationId": args.conversation_id,
                 "providerConversationId": provider_id, "previousProviderConversationId": args.provider_conversation_id,
+                "toolChoice": args.tool_choice, "ephemeral": args.ephemeral,
                 "eventCount": len(events), "deltaCount": len(json.loads(Path(args.delta).read_text())) if args.delta else None,
                 "deltaKinds": [e["kind"] for e in json.loads(Path(args.delta).read_text())] if args.delta else None,
                 "toolCount": len(tools), "toolsHash": hashlib.sha256(json.dumps(tools, sort_keys=True, separators=(",", ":")).encode()).hexdigest(), "strictHints": sorted(set(t.get("strict", False) for t in tools)), "attachmentCount": sum(len(e.get("attachments", [])) for e in events), "effort": args.effort,
@@ -180,20 +202,26 @@ def main():
                 "spilledMessages": bool(args.messages and args.messages.startswith("@")),
                 "role": os.environ.get("CC_ROLE"), "permissionMode": os.environ.get("CC_PERMISSION"),
                 "parent": os.environ.get("CC_PARENT"), "depth": os.environ.get("CC_DEPTH"), "requestDir": str(Path(args.tools).parent) if args.tools else None}) + "\n")
-    body = {"model": args.model, "messages": [{"role": "system", "content": system}] + chat_messages(events, args.attachments_dir),
-            "stream": True, "stream_options": {"include_usage": True}, "max_tokens": args.max_tokens}
+    # Fields that stay the same come first and the growing history last, so a
+    # later request (a compaction fork too) repeats the earlier one's bytes.
+    body = {"model": args.model, "stream": True, "stream_options": {"include_usage": True}, "max_tokens": args.max_tokens}
     if args.effort:
         body["reasoning"] = {"effort": args.effort}
     if tools:
         body["tools"] = [{"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["schema"], "strict": t.get("strict", False)}} for t in tools]
+        # Upstream gets the choice: "none" keeps the tools (and the cached
+        # prompt) unchanged while no call can be made.
+        if args.tool_choice:
+            body["tool_choice"] = args.tool_choice
+    body["messages"] = [{"role": "system", "content": system}] + chat_messages(events, args.attachments_dir)
     key = os.environ.get("OPENAI_API_KEY") or os.environ.get("OPENROUTER_API_KEY")
     if not key:
         emit("error", message="Set OPENAI_API_KEY or OPENROUTER_API_KEY", retryable=False, kind="auth")
         return 1
     request = urllib.request.Request(os.environ.get("OPENAI_BASE_URL", "https://openrouter.ai/api/v1").rstrip("/") + "/chat/completions",
-        data=json.dumps(body).encode(), headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+        data=json.dumps(body, separators=(",", ":")).encode(), headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
     if not args.text:
-        emit("start", model=args.model, providerConversationId=provider_id)
+        emit("start", model=args.model, **({"providerConversationId": provider_id} if provider_id else {}))
     calls, usage, text, reasoning, finish = {}, {}, "", "", ""
     reasoning_details = []
     try:
@@ -269,7 +297,7 @@ def main():
         else:
             emit("usage", **account)
     stop = "max_tokens" if finish == "length" else "tool_use" if calls else "end_turn"
-    if state_file:
+    if state_file and not args.ephemeral:
         events.append({"kind": "assistant", "text": text, "reasoning": [{"text": reasoning, "details": reasoning_details}] if reasoning or reasoning_details else [], "tool_calls": normalized_calls})
         tmp = state_file.with_suffix(".tmp")
         tmp.write_text(json.dumps(events))

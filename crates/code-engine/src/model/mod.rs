@@ -199,15 +199,20 @@ impl PreparedRequest {
         let mut tools = self.offered_tools.iter().chain(self.catalog());
         tools.any(|tool| self.canonical_tool_name(&tool.name) == name)
     }
-    /// Hidden forks must preserve both the complete author history and request options.
+    /// Hidden forks keep the author's history and options; a final turn's may re-enable tools.
     pub fn verify_fork_prefix(&self, branch: &Self) -> Result<()> {
-        if self.body.len() < 2
+        let mut enabled = (self.prefix != branch.prefix).then(|| self.clone());
+        if let Some(author) = &mut enabled {
+            author.enable_tools()?;
+        }
+        let author = enabled.as_ref().unwrap_or(self);
+        if author.body.len() < 2
             || branch.body.len() < 2
-            || self.prefix != branch.prefix
-            || self.cache_identity() != branch.cache_identity()
-            || self.conversation_identity() != branch.conversation_identity()
-            || self.capability_catalog != branch.capability_catalog
-            || !self.shares_author_prefix(branch)
+            || author.prefix != branch.prefix
+            || author.cache_identity() != branch.cache_identity()
+            || author.conversation_identity() != branch.conversation_identity()
+            || author.capability_catalog != branch.capability_catalog
+            || !author.shares_author_prefix(branch)
         {
             return Err(EngineError::bad(
                 "hidden fork changed the author request prefix",
@@ -216,7 +221,7 @@ impl PreparedRequest {
         Ok(())
     }
     /// Disable tool choice for a final report while retaining tools[] byte-for-byte.
-    /// Command providers are additionally enforced by the engine dispatcher.
+    /// A command gets the choice as `{toolChoice}`; the dispatcher enforces it too.
     pub fn disable_tools(&mut self) -> Result<()> {
         if self.switch_tool_choice("auto", "none")? {
             return Ok(());
@@ -235,7 +240,7 @@ impl PreparedRequest {
     }
     /// Whether the request now has the choice `to` (or no choice to make).
     fn switch_tool_choice(&mut self, from: &str, to: &str) -> Result<bool> {
-        if self.wire == ProviderType::Command || self.offered_tools.is_empty() {
+        if self.offered_tools.is_empty() {
             return Ok(true);
         }
         let choice = |choice: &str| match self.wire {
@@ -863,12 +868,7 @@ impl Model {
         state: &mut State,
     ) -> Result<()> {
         if self.provider.kind == ProviderType::Command {
-            let target = command::Target::new(
-                &self.provider_id,
-                &self.model_id,
-                &self.provider,
-                &self.config,
-            );
+            let target = self.command_target();
             return Box::pin(command::attempt(&target, request, tx, cancel, state)).await;
         }
         let base = self

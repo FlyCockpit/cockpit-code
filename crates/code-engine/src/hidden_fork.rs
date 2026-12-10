@@ -131,6 +131,9 @@ impl HiddenFork {
             )
         );
         let mut request = branch(&self.author, &[], &tail)?;
+        // Every hidden fork works through tools, even one of a final turn,
+        // whose request turned them off.
+        request.enable_tools()?;
         request.agent_id = self.agent_id.clone();
         request.kind = self.purpose.clone();
         request.retry_limit = 0;

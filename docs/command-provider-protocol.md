@@ -1,4 +1,9 @@
-# Command providers: cockpit-code.provider/1
+# Command providers: cockpit-code.provider/1 (revision 2)
+
+Revision 2 (2026-12-10) adds `{toolChoice}`, `{ephemeral}` and the discovery
+document's `features`, for [compaction forks](#compaction-forks-revision-2). It is
+backward compatible: the protocol ID stays `cockpit-code.provider/1`, and a helper
+that declares no features is invoked exactly as before.
 
 A command provider starts one executable per model request, including tool-result
 continuations. The executable can wrap an HTTP endpoint or a subscription CLI.
@@ -8,7 +13,7 @@ It never needs to implement cockpit-code's tools or approval UI.
 {
   "type": "command",
   "command": {
-    "argv": ["python3", "/absolute/path/openai_compatible.py", "--model", "{model}", "--system", "@{systemPromptFile}", "--messages", "{messagesFile}", "--tools", "{toolsFile}", "{reasoningEffort?--effort={reasoningEffort}}"],
+    "argv": ["python3", "/absolute/path/openai_compatible.py", "--model", "{model}", "--system", "@{systemPromptFile}", "--messages", "{messagesFile}", "--tools", "{toolsFile}", "--tool-choice", "{toolChoice}", "{ephemeral?--ephemeral}", "{reasoningEffort?--effort={reasoningEffort}}"],
     "stdin": null,
     "cwd": "{cwd}",
     "env": {"OPENROUTER_API_KEY": "${OPENROUTER_API_KEY}"},
@@ -65,6 +70,8 @@ and closed afterward. With no stdin template, the executable sees EOF.
 | `{messages_json}`, `{messagesFile}` | Full canonical conversation JSON, inline/file |
 | `{transcript}`, `{transcriptFile}` | Flattened user/assistant/tool transcript, inline/file |
 | `{toolsFile}` | JSON array of `{name,description,schema}` tool definitions; `[]` in text mode and for requests that offer no tools (compaction, approval-ledger and summary calls). HTTP wires omit `tools` and `tool_choice` entirely for such requests. |
+| `{toolChoice}` | Revision 2. `auto`: the model may call the offered tools. `none`: `{toolsFile}` is unchanged, but no call may be made (a run's final turn, a compaction fork), and always when `{toolsFile}` is `[]` |
+| `{ephemeral}` | Revision 2. `true` for an ephemeral fork, empty otherwise, so `{ephemeral?--ephemeral}` adds a flag only then |
 | `{attachmentsDir}` | Private input directory containing every referenced session asset, using each attachment path as its filename |
 | `{maxTokens}`, `{temperature}`, `{reasoningEffort}` | Request values, empty when unset; current engine has no temperature setting |
 | `{cwd}`, `{permissionMode}` | Actual agent cwd and permission mode |
@@ -189,7 +196,9 @@ changed history prefix (restore/compaction) resets the cursor and remote ID.
 The wrapper must save its own successful assistant reply before exiting. Use
 `turnId` for upstream deduplication if available; a retry has a new ID.
 Hidden forks, titles and `selfEvaluateWrites` are disabled with latest history,
-and the model description carries a warning. Context uses both reported
+and the model description carries a warning; only an ephemeral compaction fork
+(revision 2) runs on such a helper. Only the conversation's own turns move the
+saved cursor and the context meter. Context uses both reported
 `contextUsed` and `contextWindow`; otherwise its source is `unknown`, with no
 local context-limit guess; the TUI then shows `ctx ?`.
 
@@ -229,8 +238,10 @@ program (`discover.argv[0]`), where it was found on PATH, its exit status and th
 of its stderr. Environment values, configured headers and credentials are replaced
 there, and only the failure kind is cached.
 
-Discovery prints one object with `protocol`, a `models` object and optional
-`account` metadata. Model entries use normal model config fields, including
+Discovery prints one object with `protocol`, a `models` object, optional
+`account` metadata and (revision 2) an optional `features` array naming the
+protocol features the helper implements. Unknown names are ignored. A provider
+file's `command.features` replaces the discovered list (`[]` turns it off). Model entries use normal model config fields, including
 `reasoning: {efforts, default, normalized}`. Efforts are vendor names;
 `normalized` maps `low|medium|high|max` to those names. Explicit subagent common
 names are mapped; configured defaults remain vendor names.
@@ -242,12 +253,59 @@ cancellation. Verify those lifecycle cases with a real session.
 
 The dependency-free [Python helper](../examples/command-provider/openai_compatible.py)
 wraps an OpenAI-compatible streaming endpoint. It supports full or persisted
-latest history, text or JSONL output, usage, tools and effort mapping. Set
+latest history, text or JSONL output, usage, tools, effort mapping and
+compaction forks (`--tool-choice {toolChoice}`, `{ephemeral?--ephemeral}`; it
+declares both features). Set
 `OPENAI_BASE_URL` and `OPENAI_API_KEY`, or use its OpenRouter defaults with
 `OPENROUTER_API_KEY`. The optional `--pace` flag delays chunks for cancellation
 and timeout demonstrations. `COMMAND_PROVIDER_AUDIT` logs only invocation metadata.
 Its upstream framing follows the official [streaming](https://openrouter.ai/docs/api/reference/streaming)
 and [tool-calling](https://openrouter.ai/docs/guides/features/tool-calling) documentation.
+
+## Compaction forks (revision 2)
+
+Compaction drafts its handoff as a fork of the live conversation, so the
+helper's upstream prompt cache serves nearly all of it, instead of sending the
+transcript as one new message. cockpit-code forks a command provider only when
+both hold:
+
+- the helper declares the features `toolChoice` and `ephemeral` (discovery
+  `"features": ["toolChoice", "ephemeral"]`, or `command.features` in the
+  provider file);
+- the command passes both values: `{toolChoice}` and `{ephemeral}` in an argv
+  element, stdin or an env value, or a whole-argument conditional on itself in
+  argv (`{ephemeral?--ephemeral}`, `{toolChoice?--tool-choice={toolChoice}}`).
+  Conditionals expand in argv only.
+
+Otherwise compaction drafts from the transcript, unchanged; a provider file that
+declares the features without passing the values gets a configuration warning.
+
+The fork is the agent's last request again, with every value it had (messages,
+system prompt, tools, `{conversationId}`, `{cacheKey}`, model, effort, maxTokens),
+grown by what happened since and one handoff instruction as a user message. Only
+two values differ: `{toolChoice}` is `none` and `{ephemeral}` is `true`. A helper
+that declares the features MUST:
+
+- pass `{toolChoice}` upstream whenever it sends tools (OpenAI `tool_choice`), and
+  send no tool choice without tools: OpenAI-compatible servers reject that. An
+  upstream that renders the tool choice into its cached prompt (Anthropic Messages)
+  may keep its usual choice for an ephemeral request: cockpit-code discards a
+  fork reply that calls a tool and drafts from the transcript instead.
+- for `{ephemeral}` `true`, resume the conversation's cached state, `{conversationId}`
+  and (latest history) `{providerConversationId}` with `{deltaFile}`, but never
+  persist this request or its reply into the provider-side conversation: save no
+  reply, create no remote conversation, advance no remote ID. If `start` names a
+  `providerConversationId`, it is the one it was given. cockpit-code never saves its
+  cursor for an ephemeral request either.
+- fail an ephemeral request whose conversation state it cannot load (missing,
+  unreadable or unknown remote ID): an `error` event and a non-zero exit, before any
+  upstream call. Run on the handoff alone, the fork would summarize nothing and
+  look like a valid handoff; a failed fork drafts from the transcript instead.
+
+With latest history, a fork runs only when the saved cursor holds the conversation
+under a remote ID; its `{deltaFile}` is what the helper does not have yet plus the
+handoff. Report `cacheReadTokens` in `usage`: the session records it with the
+compaction's usage (kind `compaction`).
 
 ## Strict tools and generated files
 

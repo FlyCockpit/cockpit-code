@@ -22,6 +22,9 @@ pub struct RequestContext {
     pub permission_mode: String,
     pub latest: bool,
     pub output_file: Option<PathBuf>,
+    /// A compaction fork: the helper resumes the conversation but keeps
+    /// nothing of this request or its reply, and neither does the engine.
+    pub ephemeral: bool,
 }
 
 /// What one command invocation needs from the selected model, resolved up front.
@@ -53,6 +56,32 @@ impl<'a> Target<'a> {
     }
     fn id(&self) -> String {
         format!("{}/{}", self.provider_id, self.model_id)
+    }
+}
+impl Model {
+    pub(super) fn command_target(&self) -> Target<'_> {
+        Target::new(
+            &self.provider_id,
+            &self.model_id,
+            &self.provider,
+            &self.config,
+        )
+    }
+    /// Whether this model's helper declares, and is passed, every value an
+    /// ephemeral fork needs (`{toolChoice}`, `{ephemeral}`).
+    pub(crate) fn command_takes_forks(&self) -> bool {
+        self.wire() == ProviderType::Command
+            && (self.provider.connection_command())
+                .is_some_and(code_config::ResolvedCommand::takes_ephemeral_forks)
+    }
+    /// Whether `request` can run as an ephemeral fork on this helper: a
+    /// `history: latest` helper needs a conversation to resume, as a fork
+    /// cannot start one it would then have to keep.
+    pub(crate) fn command_resumes(&self, request: &PreparedRequest) -> bool {
+        let target = self.command_target();
+        let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
+        let all = body["messages"].as_array().map_or(&[][..], Vec::as_slice);
+        !target.latest || cursor(&target, request, all).resumes
     }
 }
 
@@ -119,13 +148,8 @@ fn interpolate(template: &str, vars: &BTreeMap<String, String>) -> Result<String
     Ok(out)
 }
 fn argument(template: &str, vars: &BTreeMap<String, String>) -> Result<Option<String>> {
-    if template.starts_with('{')
-        && template.ends_with('}')
-        && let Some((name, body)) = template[1..template.len() - 1].split_once('?')
-    {
-        if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-            return interpolate(template, vars).map(Some);
-        }
+    // The grammar the configuration checks templates by (`takes_ephemeral_forks`).
+    if let Some((name, body)) = code_config::conditional_argument(template) {
         let value = vars
             .get(name)
             .ok_or_else(|| EngineError::bad("unknown conditional command variable"))?;
@@ -222,7 +246,60 @@ struct Invocation {
     output: PathBuf,
     messages: Value,
     conversation: Conversation,
+    /// Where `attempt` saves the cursor: only for the conversation's own turn.
     state_file: Option<PathBuf>,
+    /// Whether this is the conversation's own turn (not a fork or utility call).
+    persists: bool,
+}
+/// The engine's cursor into a `history: latest` helper's own conversation.
+struct Cursor {
+    path: Option<PathBuf>,
+    conversation: Conversation,
+    /// The first message the helper does not have yet.
+    since: usize,
+    /// Whether the helper's conversation holds `all[..since]`, under a remote ID.
+    resumes: bool,
+}
+fn cursor(model: &Target<'_>, request: &PreparedRequest, all: &[Value]) -> Cursor {
+    // An agent's turn and its ephemeral fork read the conversation's cursor.
+    let path = if request.kind == "agent" || request.command_context.ephemeral {
+        request.command_context.state_dir.as_ref().map(|root| {
+            root.join(format!(
+                "{}.json",
+                crate::hex::hex(&Sha256::digest(
+                    format!("{}:{}", request.conversation_identity(), model.id()).as_bytes()
+                ))
+            ))
+        })
+    } else {
+        None
+    };
+    let mut conversation: Conversation = path
+        .as_ref()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let mut since = 0;
+    if model.latest
+        && conversation.sent <= all.len()
+        && conversation.prefix_hash == hash(&json!(&all[..conversation.sent]))
+    {
+        since = conversation.sent;
+        // The provider already owns the assistant it just produced; only results/new input are a delta.
+        if all.get(since).is_some_and(|m| m["kind"] == "assistant") {
+            since += 1;
+        }
+    } else if model.latest {
+        // A fork/restore/compaction changed the prefix. Start a new provider conversation.
+        conversation = Conversation::default();
+    }
+    let resumes = since > 0 && !conversation.provider_id.is_empty();
+    Cursor {
+        path,
+        conversation,
+        since,
+        resumes,
+    }
 }
 fn prepare(model: &Target<'_>, request: &PreparedRequest) -> Result<Invocation> {
     if request.conversation_id.trim().is_empty() {
@@ -284,6 +361,24 @@ fn prepare(model: &Target<'_>, request: &PreparedRequest) -> Result<Invocation> 
             "reasoningEffort",
             body["reasoningEffort"].as_str().unwrap_or("").into(),
         ),
+        // The request's own choice; one that offers no tools (even a saved
+        // `"tools":[]` with a choice) allows no call.
+        (
+            "toolChoice",
+            (body["tools"].as_array().filter(|t| !t.is_empty()))
+                .and(body["tool_choice"].as_str())
+                .unwrap_or("none")
+                .into(),
+        ),
+        (
+            "ephemeral",
+            if request.command_context.ephemeral {
+                "true"
+            } else {
+                ""
+            }
+            .into(),
+        ),
     ] {
         vars.insert(name.into(), value);
     }
@@ -311,37 +406,20 @@ fn prepare(model: &Target<'_>, request: &PreparedRequest) -> Result<Invocation> 
         .collect::<Vec<_>>()
         .join("\n\n");
     vars.insert("transcript".into(), transcript);
-    let state_file = if request.kind == "agent" {
-        request.command_context.state_dir.as_ref().map(|root| {
-            root.join(format!(
-                "{}.json",
-                crate::hex::hex(&Sha256::digest(
-                    format!("{}:{}", request.conversation_identity(), model.id()).as_bytes()
-                ))
-            ))
-        })
-    } else {
-        None
-    };
-    let mut conversation: Conversation = state_file
-        .as_ref()
-        .and_then(|p| std::fs::read(p).ok())
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
-    let mut since = 0;
-    if model.latest
-        && conversation.sent <= all.len()
-        && conversation.prefix_hash == hash(&json!(&all[..conversation.sent]))
-    {
-        since = conversation.sent;
-        // The provider already owns the assistant it just produced; only results/new input are a delta.
-        if all.get(since).is_some_and(|m| m["kind"] == "assistant") {
-            since += 1;
-        }
-    } else if model.latest {
-        // A fork/restore/compaction changed the prefix. Start a new provider conversation.
-        conversation = Conversation::default();
+    let Cursor {
+        path,
+        conversation,
+        since,
+        resumes,
+    } = cursor(model, request, all);
+    let ephemeral = request.command_context.ephemeral;
+    if ephemeral && model.latest && !resumes {
+        return Err(EngineError::bad(
+            "an ephemeral fork has no provider conversation to resume",
+        ));
     }
+    // Only the conversation's own turn moves its cursor and its meter.
+    let persists = request.kind == "agent" && !ephemeral;
     vars.insert(
         "providerConversationId".into(),
         conversation.provider_id.clone(),
@@ -440,7 +518,8 @@ fn prepare(model: &Target<'_>, request: &PreparedRequest) -> Result<Invocation> 
         output,
         messages,
         conversation,
-        state_file,
+        state_file: path.filter(|_| persists),
+        persists,
         _dir: dir,
     })
 }
@@ -752,7 +831,11 @@ pub(super) async fn attempt(
     cancel: &CancellationToken,
     state: &mut State,
 ) -> Result<()> {
-    if model.latest && request.command_context.latest && request.kind != "agent" {
+    if model.latest
+        && request.command_context.latest
+        && request.kind != "agent"
+        && !request.command_context.ephemeral
+    {
         return Err(EngineError::bad(
             "history: latest disables hidden forks and utility calls",
         ));
@@ -904,6 +987,7 @@ pub(super) async fn attempt(
     if let Err(error) = &mut result {
         error.message = redact_diagnostic(std::mem::take(&mut error.message), &secrets);
     }
+    // The only writer of the engine's cursor (see `persists`).
     if result.is_ok()
         && let Some(path) = invocation.state_file
     {
@@ -918,7 +1002,7 @@ pub(super) async fn attempt(
             .map_err(io_error)?;
         tmp.persist(&path).map_err(io_error)?;
     }
-    if model.latest && result.is_ok() {
+    if model.latest && result.is_ok() && invocation.persists {
         let used = state.usage["contextUsed"].as_u64();
         let window = state.usage["contextWindow"].as_u64();
         let _ = tx.send(EngineEvent::Context {
@@ -1222,6 +1306,91 @@ mod tests {
         assert_eq!(
             redact_diagnostic("abcdefgh-more abcdefgh".into(), &secrets),
             "[redacted] [redacted]"
+        );
+    }
+
+    /// `{toolChoice}` is the request's own choice, and `none` whenever the
+    /// request offers no tools, even a saved `"tools":[]` with a choice.
+    #[test]
+    fn tool_choice_follows_the_offered_tools() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("providers")).unwrap();
+        let provider = json!({"type":"command", "command":{
+            "argv":["helper", "{toolChoice}", "{ephemeral?--ephemeral}"], "output":"jsonl"
+        }, "models":{"m":{}}});
+        std::fs::write(root.path().join("providers/p.json"), provider.to_string()).unwrap();
+        let store = code_config::ConfigStore::load(code_config::Directories {
+            config: root.path().into(),
+            data: root.path().into(),
+            cache: root.path().join("cache"),
+        })
+        .unwrap();
+        let (provider, config) = store.model("p/m").unwrap();
+        let model = Target::new("p", "m", provider, config);
+        let tool = json!({"name":"read","description":"","schema":{}});
+        for (body, ephemeral, argv) in [
+            (
+                json!({"messages":[],"tools":[tool],"tool_choice":"auto"}),
+                false,
+                vec!["helper", "auto"],
+            ),
+            (
+                json!({"messages":[],"tools":[tool],"tool_choice":"none"}),
+                true,
+                vec!["helper", "none", "--ephemeral"],
+            ),
+            (
+                json!({"messages":[],"tools":[]}),
+                false,
+                vec!["helper", "none"],
+            ),
+            (
+                json!({"messages":[],"tools":[],"tool_choice":"auto"}),
+                false,
+                vec!["helper", "none"],
+            ),
+        ] {
+            let mut request: PreparedRequest =
+                serde_json::from_value(super::super::tests::request_value()).unwrap();
+            request.body = serde_json::to_vec(&body).unwrap();
+            request.command_context.cwd = root.path().into();
+            request.command_context.ephemeral = ephemeral;
+            assert_eq!(prepare(&model, &request).ok().unwrap().argv, argv, "{body}");
+        }
+    }
+
+    /// An ephemeral request to a `history: latest` helper resumes the saved
+    /// conversation or is refused before the helper runs.
+    #[test]
+    fn an_ephemeral_request_without_a_conversation_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("providers")).unwrap();
+        let provider = json!({"type":"command", "command":{
+            "argv":["helper", "{toolChoice}", "{ephemeral}"], "output":"jsonl", "history":"latest"
+        }, "models":{"m":{}}});
+        std::fs::write(root.path().join("providers/p.json"), provider.to_string()).unwrap();
+        let store = code_config::ConfigStore::load(code_config::Directories {
+            config: root.path().into(),
+            data: root.path().into(),
+            cache: root.path().join("cache"),
+        })
+        .unwrap();
+        let (provider, config) = store.model("p/m").unwrap();
+        let model = Target::new("p", "m", provider, config);
+        let mut request: PreparedRequest =
+            serde_json::from_value(super::super::tests::request_value()).unwrap();
+        request.body =
+            serde_json::to_vec(&json!({"messages":[{"kind":"user","text":"hi"}]})).unwrap();
+        request.command_context.cwd = root.path().into();
+        request.command_context.state_dir = Some(root.path().join("cursors"));
+        request.command_context.latest = true;
+        request.kind = "compaction".into();
+        assert!(prepare(&model, &request).is_ok());
+        request.command_context.ephemeral = true;
+        let error = prepare(&model, &request).err().unwrap();
+        assert_eq!(
+            error.message,
+            "an ephemeral fork has no provider conversation to resume"
         );
     }
 

@@ -9,7 +9,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 const HTTP_WIRES: [&str; 3] = ["openai-chat", "openai-responses", "anthropic"];
-const MARKER: &str = "Compaction handoff.";
+pub(crate) const MARKER: &str = "Compaction handoff.";
 const HANDOFF: &str = "Objective: keep working\nDecisions and constraints: none\nCompleted work and evidence: turns ran\nFiles and important facts: none\nUnfinished work and next steps: none";
 
 /// What the server answers a request with.
@@ -35,8 +35,8 @@ pub(crate) struct Provider {
 #[derive(Clone)]
 pub(crate) struct Sent {
     pub(crate) body: Vec<u8>,
-    input: u64,
-    cached: u64,
+    pub(crate) input: u64,
+    pub(crate) cached: u64,
     /// Modeled prefill time.
     micros: u64,
 }
@@ -250,20 +250,20 @@ fn history(session: &Session) -> Vec<HistoryEvent> {
     session.control.journal.lock().unwrap().histories["root"].clone()
 }
 
-fn compacted(session: &Session) -> bool {
+pub(crate) fn compacted(session: &Session) -> bool {
     history(session)
         .iter()
         .any(|e| matches!(e, HistoryEvent::Compaction { summary } if summary.contains(HANDOFF)))
 }
 
-fn contains(haystack: &[u8], needle: &str) -> bool {
+pub(crate) fn contains(haystack: &[u8], needle: &str) -> bool {
     haystack
         .windows(needle.len())
         .any(|w| w == needle.as_bytes())
 }
 
 /// Every file below `dir`, as bytes.
-fn files(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+pub(crate) fn files(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
     let mut out = vec![];
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();

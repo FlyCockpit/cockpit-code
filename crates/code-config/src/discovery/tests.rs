@@ -595,3 +595,103 @@ fn only_other_configs_with_provider_files_are_reported_unread() {
     };
     assert!(used.unread_under(&home).is_empty());
 }
+
+/// A helper names its protocol features in its discovery document; the
+/// provider file can override them, and a feature whose value no template
+/// passes never counts, since the helper would miss it.
+#[test]
+fn compaction_forks_need_declared_and_passed_features() {
+    let temp = Temp::new("features");
+    let document = temp.0.join("document.json");
+    fs::write(
+        &document,
+        json!({"protocol":PROTOCOL,"models":{"one":{}},"features":["toolChoice","ephemeral"]})
+            .to_string(),
+    )
+    .unwrap();
+    let both = json!([
+        "helper",
+        "--tool-choice",
+        "{toolChoice}",
+        "{ephemeral?--ephemeral}"
+    ]);
+    let takes = |store: &ConfigStore| {
+        let command = store.provider("p").unwrap().connection_command().unwrap();
+        command.takes_ephemeral_forks()
+    };
+    let warned = |store: &ConfigStore| {
+        (store.errors().iter()).any(|e| e.contains("declares compaction forks"))
+    };
+    for (extra, forks, warning) in [
+        // Declared by discovery, passed by the templates, read back from the cache.
+        (json!({"command":{"argv":both}}), true, false),
+        (
+            json!({"command":{"argv":["helper"],"env":{"CHOICE":"{toolChoice}","FORK":"{ephemeral}"}}}),
+            true,
+            false,
+        ),
+        // The provider file overrides the document.
+        (json!({"command":{"argv":both,"features":[]}}), false, false),
+        (
+            json!({"command":{"argv":both,"features":["toolChoice"]}}),
+            false,
+            false,
+        ),
+        // Declared, but the helper would never be told it runs a fork: only
+        // a provider file's declaration warns, so a helper that starts
+        // declaring features never warns about configs that predate them.
+        (
+            json!({"command":{"argv":["helper", "{toolChoice}"]}}),
+            false,
+            false,
+        ),
+        (
+            json!({"command":{"argv":["helper", "{toolChoice}"],"features":["toolChoice","ephemeral"]}}),
+            false,
+            true,
+        ),
+        // Declaring one feature declares no forks, so it never warns.
+        (
+            json!({"command":{"argv":["helper", "{toolChoice}"],"features":["toolChoice"]}}),
+            false,
+            false,
+        ),
+        (
+            json!({"command":{"argv":["helper"],"features":["ephemeral"]}}),
+            false,
+            false,
+        ),
+        // A conditional passes a value in argv only.
+        (
+            json!({"command":{"argv":both,"stdin":"{ephemeral?--ephemeral}","env":{"FORK":"{ephemeral?1}"}}}),
+            true,
+            false,
+        ),
+        (
+            json!({"command":{"argv":["helper", "{toolChoice}"],"env":{"FORK":"{ephemeral?1}"}}}),
+            false,
+            false,
+        ),
+    ] {
+        temp.provider(&answer_file(&document), extra.clone());
+        assert_eq!(takes(&temp.refresh(true)), forks, "{extra}");
+        let store = temp.store();
+        assert_eq!(takes(&store), forks, "{extra}");
+        assert_eq!(warned(&store), warning, "{extra}: {:?}", store.errors());
+    }
+    // Unknown names are ignored; a malformed list declares nothing and
+    // costs no models.
+    for (features, forks) in [
+        (json!(["toolChoice", "ephemeral", "future"]), true),
+        (json!(123), false),
+        (json!(["toolChoice", 1]), false),
+    ] {
+        let doc = json!({"protocol":PROTOCOL,"models":{"one":{}},"features":features});
+        fs::write(&document, doc.to_string()).unwrap();
+        temp.provider(&answer_file(&document), json!({"command":{"argv":both}}));
+        let store = temp.refresh(true);
+        assert_eq!(takes(&store), forks, "{features}");
+        assert_eq!(models(&store), ["one"], "{features}");
+        assert!(store.discovery_error("p").is_none(), "{features}");
+    }
+}

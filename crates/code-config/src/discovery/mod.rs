@@ -608,10 +608,32 @@ pub(super) fn enrich_selected(
                 .errors
                 .push(format!("{id}/{mid}: {LATEST_HISTORY_WARNING}"));
         }
+        if let Some(warning) = provider.undelivered_forks() {
+            snapshot.errors.push(format!("{id}: {warning}"));
+        }
     }
 }
 const LATEST_HISTORY_WARNING: &str = "Warning: history: latest disables hidden forks and selfEvaluateWrites; context usage requires provider reporting.";
 impl Provider {
+    /// A fork the provider file declares but its templates never tell the
+    /// helper about would be kept as a real turn: no fork, and a warning.
+    /// (A helper's own declaration only counts once a file passes both, so
+    /// it never warns about configs that predate it.)
+    fn undelivered_forks(&self) -> Option<String> {
+        let declared = self.command.as_ref()?.features.as_ref()?;
+        let forks = |f: &&str| declared.iter().any(|d| d == f);
+        if !crate::FORK_FEATURES.iter().all(forks) {
+            return None;
+        }
+        let missing = self.connection_command()?.missing_fork_values();
+        let missing: Vec<_> = missing.iter().map(|f| format!("{{{f}}}")).collect();
+        (!missing.is_empty()).then(|| {
+            format!(
+                "command.features declares compaction forks, but no template passes {}; compaction uses the transcript",
+                missing.join(" or ")
+            )
+        })
+    }
     /// Note the `history: latest` limits in each affected model's description;
     /// returns the IDs of those models.
     fn warn_latest_history(&mut self) -> Vec<String> {

@@ -5,6 +5,9 @@
 //! Invariants (proved in `fork_tests`):
 //! - The fork starts with the exact bytes the last real request sent; only
 //!   the `tool_choice` value may differ, and never on the Anthropic wire.
+//! - A command helper gets forks only if it declares and is passed both
+//!   `{toolChoice}` and `{ephemeral}`; it sees the fork as ephemeral, so
+//!   neither it nor the engine keeps it in the provider-side conversation.
 //! - Nothing of the fork is kept: no request checkpoint, no reply, no handoff
 //!   instruction enters history. Rejected drafts are recorded as before.
 //! - Tools stay offered but are never callable: a draft with a tool call is
@@ -46,6 +49,8 @@ pub(crate) async fn fork(
         // The session's own failures (cancellation, a journal that cannot
         // record the fork's usage) propagate; only the model call's fall back.
         let c = match stream(state, model, &request, tx, cancel).await? {
+            // A command answers a cancellation with a cancelled completion.
+            Ok(_) if cancel.is_cancelled() => return Err(EngineError::cancelled()),
             Ok(c) => c,
             Err(e) if cancel.is_cancelled() => return Err(e),
             // Overflow, a rejected parameter, an outage: the transcript draft
@@ -145,12 +150,13 @@ fn request(
     model: &model::Model,
     handoff: &str,
 ) -> Option<(PreparedRequest, u64, u64)> {
-    // A command keeps no tool choice to turn off, and its native session could
-    // keep the fork. Without a warm cache (expired, or Anthropic's turned off)
-    // the fork costs more than the transcript.
+    // Any other command helper could not turn tools off, or would keep the
+    // fork in its native conversation. Without a warm cache (expired, or
+    // Anthropic's turned off) the fork costs more than the transcript.
+    let command = model.wire() == ProviderType::Command;
     let uncached = model.wire() == ProviderType::Anthropic
         && model.caching() == code_config::PromptCaching::Off;
-    if model.wire() == ProviderType::Command || uncached || state.cache_expired(model) {
+    if command && !model.command_takes_forks() || uncached || state.cache_expired(model) {
         return None;
     }
     // The journal holds checkpoints bound to this session (`Journal::bind`),
@@ -162,7 +168,14 @@ fn request(
             journal.contexts.get(&state.agent_id).copied(),
         )
     };
-    let author = &checkpoint.request;
+    let mut author = checkpoint.request.clone();
+    if command {
+        // This agent's context now, as an ephemeral request: the helper and
+        // the engine resume the conversation's state and keep nothing.
+        author.command_context = state.command_context(model);
+        author.command_context.ephemeral = true;
+    }
+    let author = &author;
     let model_field = format!("{{\"model\":{},", serde_json::json!(model.model_id));
     let history = state.history();
     // Only the very conversation the provider has cached: same model, wire
@@ -196,6 +209,10 @@ fn request(
         }
     }
     let mut fork = crate::hidden_fork::branch(author, &since, handoff).ok()?;
+    // A `history: latest` helper resumes its own conversation or not at all.
+    if command && !model.command_resumes(&fork) {
+        return None;
+    }
     // What the provider caches is what was sent: compare the bytes after every
     // send-time transformation (an inserted user message, legacy tool fields,
     // a saved Gemini body rewritten whole).

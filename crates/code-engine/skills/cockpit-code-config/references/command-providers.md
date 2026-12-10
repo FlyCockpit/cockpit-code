@@ -35,18 +35,26 @@ A command provider runs a CLI once per model turn (no shell; argv only). Use it 
 | `history` | `full` \| `latest` | `latest` for CLIs that keep their own conversation (use `{deltaFile}`, `{conversationId}`). |
 | `timeoutSecs` | int | |
 | `discover` | `{argv, ttlSecs}` | Optional. Prints one JSON document describing the models; values in the provider file override discovered ones field by field. Success TTL defaults to 86400s; failures are cached for 300s. Refresh or a provider-file edit bypasses either cache. See Discovery below. |
+| `features` | string[] | Optional. Protocol features the helper implements; overrides the discovery document's top-level `features` (`[]` turns them off). `toolChoice` + `ephemeral` enable compaction forks; see below. |
 
 Any number of processes may run at once unless the provider or a model sets `maxConcurrentContexts` (see `providers.md`).
 
 ## Placeholders
 
-`{message}`, `{conversationId}`, `{cacheKey}`, `{deltaFile}`, `{providerConversationId}`, `{turnId}`, `{parentConversationId}`, `{depth}`, `{isSubagent}`, `{agent}`, `{model}`, `{provider}`, `{systemPrompt}` / `{systemPromptFile}`, `{messagesFile}` / `{messages_json}`, `{transcriptFile}` / `{transcript}`, `{toolsFile}`, `{attachmentsDir}`, `{maxTokens}`, `{temperature}`, `{reasoningEffort}`, `{cwd}`, `{permissionMode}`, `{outputFile}`.
+`{message}`, `{conversationId}`, `{cacheKey}`, `{deltaFile}`, `{providerConversationId}`, `{toolChoice}`, `{ephemeral}`, `{turnId}`, `{parentConversationId}`, `{depth}`, `{isSubagent}`, `{agent}`, `{model}`, `{provider}`, `{systemPrompt}` / `{systemPromptFile}`, `{messagesFile}` / `{messages_json}`, `{transcriptFile}` / `{transcript}`, `{toolsFile}`, `{attachmentsDir}`, `{maxTokens}`, `{temperature}`, `{reasoningEffort}`, `{cwd}`, `{permissionMode}`, `{outputFile}`.
 
 - `{conversationId}` is the per-agent conversation/replay identity (`session:agent`); `{parentConversationId}` is the parent's identity. `{cacheKey}` routes the prompt cache by frozen role/model/profile and system/tools hash (`session:family`). Compatible siblings share cache routing while their conversations remain separate. Hidden forks keep the author's identities; compaction/title have separate suffixes. Conversation identity is required and nonempty.
 - codex-command providers should include `"--conversation-id", "{conversationId}", "--cache-key", "{cacheKey}"` in argv; this requires a codex-command build supporting `--cache-key`. Keep Copilot `X-Interaction-Id` unchanged.
 - `{x?text}` drops the whole argument when `x` is empty, e.g. `{reasoningEffort?--effort={reasoningEffort}}`. It is the only templating feature.
 - `@{systemPromptFile}`-style prefixes are literal text kept in the argument.
 - `{outputFile}`: the CLI may write its final answer there instead of stdout. Media models use it: `generate` asks the CLI to write the image/audio/video to `{outputFile}`.
+
+## Compaction forks (`toolChoice`, `ephemeral`)
+
+Compaction drafts its handoff as a fork of the live conversation, so the helper's upstream prompt cache serves it, only for helpers that declare both features (discovery document `"features": ["toolChoice","ephemeral"]`, or `command.features`) and whose argv, stdin or env pass both values (argv: `"--tool-choice", "{toolChoice}", "{ephemeral?--ephemeral}"`; conditionals work in argv only). The fork repeats the last request (same messages, system prompt, tools, `{conversationId}`, `{cacheKey}`) plus one handoff user message, with `{toolChoice}` `none` and `{ephemeral}` `true`. The helper must:
+- pass `{toolChoice}` upstream when it sends tools (never a `tool_choice` without tools: OpenAI-compatible servers reject it). `none` also comes on a run's final turn;
+- for `{ephemeral}` `true`, resume the conversation's state (latest history: `{providerConversationId}` + `{deltaFile}`) but save nothing of the request or reply and create or advance no remote conversation; if that state cannot be loaded, fail (error event, non-zero exit) instead of answering from the handoff alone.
+A declaration whose values the templates do not pass is ignored (a provider-file declaration warns). Older helpers keep the transcript draft. A fork reply that calls a tool is discarded. Report `cacheReadTokens` in `usage` to see the saving.
 
 ## Messages
 

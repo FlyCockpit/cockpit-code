@@ -55,7 +55,8 @@ pub(super) fn separate_replies(
 
 /// Append a user message without rewriting the frozen author's bytes.
 pub(crate) fn append_user(request: &PreparedRequest, text: &str) -> Result<PreparedRequest> {
-    if request.wire == ProviderType::Command && request.command_context.latest {
+    let context = &request.command_context;
+    if request.wire == ProviderType::Command && context.latest && !context.ephemeral {
         return Err(EngineError::bad("history: latest disables hidden forks"));
     }
     append(

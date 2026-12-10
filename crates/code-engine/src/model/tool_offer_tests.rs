@@ -85,7 +85,8 @@ fn requests_carry_tools_only_when_they_offer_some() {
             }
             let before = request.body.clone();
             request.disable_tools().unwrap();
-            if !offers || wire == "command" {
+            // A command's choice is its `{toolChoice}`: it switches like the others'.
+            if !offers {
                 assert_eq!(request.body, before, "{case}");
                 request.enable_tools().unwrap();
                 assert_eq!(request.body, before, "{case}");
@@ -105,6 +106,77 @@ fn requests_carry_tools_only_when_they_offer_some() {
     }
 }
 
+/// A final turn turns tools off in the request it saves; a hidden fork of it
+/// (a goal review, a question, guidance) runs with callable tools all the
+/// same, on every wire, and the re-enabled choice is the only difference its
+/// prefix check allows.
+#[tokio::test]
+async fn hidden_forks_of_a_final_turn_offer_callable_tools() {
+    for wire in WIRES {
+        let server = (wire != "command").then(|| {
+            crate::compaction::fork_tests::Provider::start(
+                wire,
+                crate::compaction::fork_tests::answer,
+            )
+        });
+        let server = match server {
+            Some(server) => Some(server.await),
+            None => None,
+        };
+        let base = server
+            .as_ref()
+            .map_or("http://127.0.0.1:9".into(), |s| s.base.clone());
+        // A command records the `{toolChoice}` it is given.
+        let choice = tempfile::NamedTempFile::new().unwrap();
+        let model = if wire == "command" {
+            let models =
+                json!({"m":{"capabilities":{"input":["text"],"output":["text"],"tools":true}}});
+            let argv = json!([
+                "sh",
+                "-c",
+                "printf %s \"$1\" > \"$0\"",
+                choice.path(),
+                "{toolChoice}"
+            ]);
+            model_of(
+                json!({"type":"command","command":{"argv":argv,"output":"jsonl"},"models":models}),
+            )
+        } else {
+            model(wire, &base)
+        };
+        let mut author = model
+            .prepare("system", &[script()], &user_turn(), "s")
+            .unwrap();
+        author.disable_tools().unwrap();
+        let fork = crate::hidden_fork::HiddenFork {
+            model: model.clone(),
+            author: author.clone(),
+            tail: "question".into(),
+            copies: 1,
+            max_steps: Some(1),
+            functions: vec![],
+            agent_id: "root".into(),
+            purpose: "agent_ask".into(),
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = fork.run(&tx, &CancellationToken::new()).await.unwrap();
+        // The copy passed its prefix check and reached the provider.
+        assert_eq!(outcome[0].steps, 1, "{wire}: {:?}", outcome[0].reason);
+        if let Some(server) = &server {
+            let sent: Value = serde_json::from_slice(&server.sent()[0].body).unwrap();
+            assert!(sent["tool_choice"].to_string().contains("auto"), "{wire}");
+        } else {
+            assert_eq!(std::fs::read_to_string(choice.path()).unwrap(), "auto");
+        }
+        // Anything else a branch changes is still refused.
+        let other = model
+            .prepare("other system", &[script()], &user_turn(), "s")
+            .unwrap();
+        let other = crate::model::history::append_user(&other, "question").unwrap();
+        assert!(author.verify_fork_prefix(&other).is_err(), "{wire}");
+    }
+}
+
 /// A tool schema can hold the bytes of a tool choice; only the request's own
 /// choice, the last field before the history, ever changes.
 #[test]
@@ -113,7 +185,7 @@ fn tool_choice_switches_only_the_requests_own_field() {
     tool.schema["properties"]["options"] = json!({"type":"object","default":
         {"a":{"tool_choice":"auto"},"b":{"tool_choice":{"type":"auto"}},
          "c":{"tool_choice":"none"},"d":{"tool_choice":{"type":"none"}}}});
-    for wire in ["openai-chat", "openai-responses", "anthropic"] {
+    for wire in ["openai-chat", "openai-responses", "anthropic", "command"] {
         let model = model(wire, "http://127.0.0.1:9");
         let mut request = model
             .prepare("system", &[tool.clone()], &user_turn(), "s")
