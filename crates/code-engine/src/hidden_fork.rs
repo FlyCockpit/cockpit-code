@@ -32,6 +32,38 @@ pub(crate) fn skill_failure(message: &str) -> &'static str {
     }
 }
 
+/// The first request of every fork of `author`, hidden or compaction's:
+/// `author` grown by `since`, then `tail` as one user message, refused unless
+/// it starts with the author's very bytes. An author read from the journal
+/// is already this session's (`Journal::bind`).
+pub(crate) fn branch(
+    author: &PreparedRequest,
+    since: &[HistoryEvent],
+    tail: &str,
+) -> Result<PreparedRequest, EngineError> {
+    if !author.body.ends_with(b"]}") || !author.body.starts_with(&author.prefix) {
+        return Err(EngineError::bad("hidden fork author request is malformed"));
+    }
+    let grown;
+    let base = if since.is_empty() {
+        author
+    } else {
+        grown = crate::model::history::append(author, since)?;
+        &grown
+    };
+    let request = crate::model::history::append_user(base, tail)?;
+    author.verify_fork_prefix(&request)?;
+    Ok(request)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Every hidden fork's first request prepared on this thread, so a test
+    /// can see exactly what its site forked.
+    pub(crate) static PREPARED: std::cell::RefCell<Vec<PreparedRequest>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// A function available only in the private script VM. The index identifies its copy.
 #[derive(Clone)]
 pub struct ForkFunction {
@@ -86,10 +118,6 @@ impl HiddenFork {
         if self.model.command_latest() {
             return Err(EngineError::bad("history: latest disables hidden forks"));
         }
-        if !self.author.body.ends_with(b"]}") || !self.author.body.starts_with(&self.author.prefix)
-        {
-            return Err(EngineError::bad("hidden fork author request is malformed"));
-        }
         let percent = self.model.context_window().map_or(0, |w| {
             self.author.input_estimate.saturating_mul(100) / w.max(1)
         });
@@ -102,11 +130,12 @@ impl HiddenFork {
                 self.model.config.compact_at.unwrap_or(0.8)
             )
         );
-        let mut request = crate::model::history::append_user(&self.author, &tail)?;
+        let mut request = branch(&self.author, &[], &tail)?;
         request.agent_id = self.agent_id.clone();
         request.kind = self.purpose.clone();
         request.retry_limit = 0;
-        self.author.verify_fork_prefix(&request)?;
+        #[cfg(test)]
+        PREPARED.with_borrow_mut(|prepared| prepared.push(request.clone()));
         Ok(request)
     }
     /// A cold endpoint completes its first copy before the remaining copies fan out.

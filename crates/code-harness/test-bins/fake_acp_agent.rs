@@ -1838,10 +1838,10 @@ fn main() {
                     }
                     if text.contains("INC6_USAGE_THINKING") {
                         for upd in [
-                            json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Plan step one"}}),
-                            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Intro prose"}}),
+                            json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Plan step one."}}),
+                            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Intro prose."}}),
                             json!({"sessionUpdate":"tool_call","toolCallId":"tc-inc6-read","title":"Read README.md","kind":"read","status":"completed","rawInput":{"path":"README.md"},"rawOutput":{"text":"ok"}}),
-                            json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Summarize findings"}}),
+                            json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Summarize findings."}}),
                             json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"INC6_ACP_OK"}}),
                             json!({"sessionUpdate":"usage_update","inputTokens":1200,"outputTokens":340}),
                         ] {

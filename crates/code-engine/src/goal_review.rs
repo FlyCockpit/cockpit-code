@@ -25,8 +25,7 @@ pub(crate) async fn panel(
         .journal
         .lock()
         .unwrap()
-        .requests
-        .get(&state.agent_id)
+        .checkpoint(&state.agent_id)
         .map(|p| p.request.clone())
         .ok_or_else(|| EngineError::bad("goal review requires an author checkpoint"))?;
     let mut gaps = contract

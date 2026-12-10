@@ -1,6 +1,7 @@
 //! Session-scoped lazy MCP connections. Remote tools never enter the model's tools array.
 pub mod protocol;
 mod transport;
+use crate::model::provider_error::Credentials;
 use anyhow::{Result, bail};
 use code_config::{ConfigStore, Mcp, Transport};
 use protocol::{McpClient, ToolDescriptor};
@@ -33,6 +34,9 @@ struct Connection {
     client: Option<Box<dyn McpClient>>,
     tools: Vec<ToolDescriptor>,
     revision: u64,
+    /// The configuration the client was (being) connected with: what its
+    /// failures must not repeat, whatever the configuration is now.
+    resolved: Option<code_config::ResolvedMcp>,
 }
 struct Entry {
     config: Mutex<Mcp>,
@@ -84,6 +88,7 @@ impl Manager {
                         client: None,
                         tools: vec![],
                         revision: 0,
+                        resolved: None,
                     }),
                     epoch: Mutex::new(CancellationToken::new()),
                 })
@@ -226,6 +231,7 @@ impl Manager {
         let resolved = config
             .connection()
             .ok_or_else(|| anyhow::anyhow!("MCP connection not resolved"))?;
+        connection.resolved = Some(resolved.clone());
         let timeouts = transport::timeout::McpTimeouts::from_secs(
             resolved.timeouts.startup_secs,
             resolved.timeouts.call_secs,
@@ -341,31 +347,20 @@ impl Manager {
         };
         let result = tokio::select! { biased; _=cancel.cancelled()=>Err(anyhow::anyhow!("MCP call cancelled")), _=epoch.cancelled()=>Err(anyhow::anyhow!("MCP enable state changed")), r=operation=>r };
         if let Err(error) = &result {
+            // Before cleanup awaits, during which the configuration can change:
+            // what the client sent, as it built it, and both configurations.
+            let sent = connection.client.as_ref().map(|c| c.credentials());
+            let current = entry.config.lock().unwrap().connection().cloned();
+            let message = failure(
+                error,
+                sent.unwrap_or_default(),
+                connection.resolved.iter().chain(current.as_ref()),
+                redactor,
+            );
             if let Some(mut client) = connection.client.take() {
                 client.shutdown().await;
             }
             connection.tools.clear();
-            // reqwest errors may contain credential-bearing URLs; keep only their category.
-            let message = if error.chain().any(|e| e.is::<reqwest::Error>()) {
-                "MCP network request failed".into()
-            } else {
-                error.to_string()
-            };
-            let config = entry.config.lock().unwrap();
-            let mut message = message;
-            if let Some(resolved) = config.connection() {
-                if let Some(url) = &resolved.url {
-                    message = message.replace(url, "<configured endpoint>");
-                }
-                for value in resolved.env.values().chain(resolved.headers.values()) {
-                    if !value.is_empty() {
-                        message = message.replace(value, "<configured value>");
-                    }
-                }
-            }
-            if let Some(redact) = redactor {
-                message = redact.redact(&message);
-            }
             let mut status = entry.status.lock().unwrap();
             status.connection_state = "error".into();
             status.tool_count = 0;
@@ -533,5 +528,194 @@ pub(super) fn zeroize_value_strings(value: &mut Value) {
             }
         }
         _ => {}
+    }
+}
+
+/// What an MCP failure may say: a transport error only by category (its
+/// URL can carry credentials); anything else, such as a server's JSON-RPC
+/// error or a redirect target, as one bounded line without the credentials
+/// the server's configuration sends (`provider_error::quote`).
+fn failure<'a>(
+    error: &anyhow::Error,
+    sent: Credentials,
+    resolved: impl IntoIterator<Item = &'a code_config::ResolvedMcp>,
+    redactor: Option<&crate::tools::SecretRedactor>,
+) -> String {
+    if error.chain().any(|e| e.is::<reqwest::Error>()) {
+        return "MCP network request failed".into();
+    }
+    let credentials = resolved
+        .into_iter()
+        .map(configured)
+        .fold(sent, Credentials::and);
+    crate::model::provider_error::quote_with(&error.to_string(), &credentials, redactor)
+        .unwrap_or_else(|| "MCP call failed".into())
+}
+
+/// What an MCP server's configuration holds that its error must not repeat:
+/// its URL (also as parsed, and its user info and query values), env and
+/// header values, the headers read as a
+/// request's are (schemes split off, Basic decoded). What its requests send,
+/// URL user info included, is the client's to say (`McpClient::credentials`).
+fn configured(resolved: &code_config::ResolvedMcp) -> Credentials {
+    let mut headers = reqwest::Request::new(
+        reqwest::Method::POST,
+        reqwest::Url::parse("http://localhost/").unwrap(),
+    );
+    for (name, value) in &resolved.headers {
+        if let (Ok(name), Ok(value)) = (
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+            reqwest::header::HeaderValue::from_bytes(value.as_bytes()),
+        ) {
+            headers.headers_mut().append(name, value);
+        }
+    }
+    let url = resolved
+        .url
+        .as_deref()
+        .and_then(|u| reqwest::Url::parse(u).ok());
+    // The URL as parsed, and the secrets it holds: user info and query values.
+    let parsed = url.iter().flat_map(|url| {
+        let secrets = [url.username(), url.password().unwrap_or("")].map(str::to_owned);
+        let query = url.query_pairs().map(|(_, value)| value.into_owned());
+        [url.as_str().to_owned()]
+            .into_iter()
+            .chain(secrets)
+            .chain(query)
+    });
+    let values: Vec<String> = resolved
+        .url
+        .iter()
+        .cloned()
+        .chain(parsed)
+        .chain(resolved.env.values().cloned())
+        .chain(resolved.headers.values().cloned())
+        .collect();
+    Credentials::sent(&headers, None).with(&values)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_server_error_is_one_bounded_line_without_configured_credentials() {
+        let resolved = code_config::ResolvedMcp {
+            transport: Transport::Http,
+            command: None,
+            args: vec![],
+            env: [("TOKEN".into(), "env-secret-0042".into())].into(),
+            url: Some("http://user:url-pass-0042@127.0.0.1:9/v1?key=query-secret-77".into()),
+            headers: [("authorization".into(), "Bearer hdr-secret-0042".into())].into(),
+            timeouts: Default::default(),
+        };
+        let reply: protocol::JsonRpcResponse = serde_json::from_value(serde_json::json!({
+            "jsonrpc":"2.0", "id":1,
+            "error":{"code":-32000, "data":{"echo":"SECRET PROMPT"}, "message":format!(
+                "denied\u{202e} hdr-secret-0042 env-secret-0042 url-pass-0042 query%2Dsecret-77\r\n{}",
+                "x".repeat(600)
+            )},
+        }))
+        .unwrap();
+        let error = reply.into_result().unwrap_err();
+        let message = failure(&error, Credentials::default(), [&resolved], None);
+        assert!(
+            message.starts_with("MCP error -32000: denied [redacted] [redacted] "),
+            "{message}"
+        );
+        assert_eq!(message.chars().count(), 200);
+        assert!(
+            !message.contains("SECRET") && !message.contains("secret"),
+            "{message}"
+        );
+        // A redirect target the client refused is bounded the same way.
+        let refused = anyhow::anyhow!("refusing MCP redirect to {}", "y".repeat(600));
+        let message = failure(&refused, Credentials::default(), [&resolved], None);
+        assert_eq!(message.chars().count(), 200);
+        let message = failure(&anyhow::anyhow!(" \n "), Credentials::default(), [], None);
+        assert_eq!(message, "MCP call failed");
+    }
+
+    /// What each remote transport authenticates with is read from the
+    /// requests it builds, so the URL user info reqwest turns into a Basic
+    /// header is redacted as sent, even a password reqwest drops.
+    #[test]
+    fn a_transports_credentials_are_those_of_the_requests_it_builds() {
+        let headers: BTreeMap<String, String> =
+            [("x-api-key".into(), "hdr-secret-0042".into())].into();
+        for url in [
+            "http://user-0042:url-pass-0042@127.0.0.1:9/mcp?key=query-secret-77",
+            "http://user-0042:pa%FFss-0042@127.0.0.1:9/mcp",
+        ] {
+            let timeouts = transport::timeout::McpTimeouts::from_secs(5, 5);
+            let clients: [Box<dyn McpClient>; 2] = [
+                Box::new(
+                    transport::http::HttpClient::new(url.into(), headers.clone(), timeouts)
+                        .unwrap(),
+                ),
+                Box::new(
+                    transport::sse::SseClient::new(url.into(), headers.clone(), timeouts).unwrap(),
+                ),
+            ];
+            // The Basic header reqwest itself makes of this URL.
+            let request = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
+                .post(url)
+                .build()
+                .unwrap();
+            let basic = request.headers()["authorization"]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            for client in clients {
+                let error = anyhow::anyhow!("denied {basic} hdr-secret-0042");
+                let message = failure(&error, client.credentials(), [], None);
+                assert_eq!(message, "denied [redacted] [redacted]", "{url}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_failure_redacts_the_connected_and_current_configuration_and_script_secrets() {
+        let config = |token: &str| code_config::ResolvedMcp {
+            transport: Transport::Http,
+            command: None,
+            args: vec![],
+            env: Default::default(),
+            url: Some("https://mcp.invalid/v1".into()),
+            headers: [("authorization".into(), format!("Bearer {token}"))].into(),
+            timeouts: Default::default(),
+        };
+        let (connected, current) = (config("old-token-0042"), config("new-token-0042"));
+        let vault = |text: &str| text.replace("vault-secret-0042", "[secret]");
+        let redactor = crate::tools::SecretRedactor::new(
+            std::sync::Arc::new(vault),
+            std::sync::Arc::new(|text: &str, _, _| (text.to_owned(), 0, 0)),
+            std::sync::Arc::new(|| 0),
+        )
+        .with_spans(
+            "[secret]",
+            std::sync::Arc::new(|text: &str| {
+                let needle = "vault-secret-0042";
+                text.match_indices(needle)
+                    .map(|(at, _)| (at, at + needle.len()))
+                    .collect()
+            }),
+        );
+        let pad = "x".repeat(170);
+        let error = anyhow::anyhow!("{pad} old-token-0042 new-token-0042 vault%2Dsecret-0042 tail");
+        let message = failure(
+            &error,
+            Credentials::default(),
+            [&connected, &current],
+            Some(&redactor),
+        );
+        assert!(
+            !message.contains("token") && !message.contains("vault"),
+            "{message}"
+        );
+        assert!(message.contains("[redacted] [redacted] [secr"), "{message}");
     }
 }

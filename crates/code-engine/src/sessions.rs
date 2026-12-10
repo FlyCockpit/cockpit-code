@@ -630,7 +630,9 @@ pub(crate) struct Journal {
     closed: bool,
     persisted: bool,
     pub release_on_drop: bool,
-    pub requests: BTreeMap<String, crate::model::ChildRequest>,
+    /// Each agent's last request checkpoint, bound to this session as it
+    /// enters (`bind`); read through `checkpoint`.
+    requests: BTreeMap<String, crate::model::ChildRequest>,
     pub agent_updated: BTreeMap<String, String>,
     pub agent_activity: BTreeMap<String, String>,
     pub last_actions: BTreeMap<String, String>,
@@ -2887,6 +2889,42 @@ impl Journal {
         }
     }
 
+    /// `agent`'s last request checkpoint, this session's (`bind`).
+    pub(crate) fn checkpoint(&self, agent: &str) -> Option<&crate::model::ChildRequest> {
+        self.requests.get(agent)
+    }
+    #[cfg(test)]
+    pub(crate) fn checkpoints(&self) -> &BTreeMap<String, crate::model::ChildRequest> {
+        &self.requests
+    }
+    #[cfg(test)]
+    pub(crate) fn checkpoint_mut(
+        &mut self,
+        agent: &str,
+    ) -> Option<&mut crate::model::ChildRequest> {
+        self.requests.get_mut(agent)
+    }
+    /// Makes `request`, made by `agent` in this session or an ancestor it was
+    /// forked from (whose events a fork replays verbatim), this session's:
+    /// its usage, exclusive policy, attachments and command conversations.
+    /// None of it is in the bytes sent, so a provider's cache still serves it.
+    /// Every checkpoint is bound as it enters `requests`, so each fork of
+    /// one, whatever reads it, is this session's.
+    pub(crate) fn bind(&self, request: &mut crate::model::PreparedRequest, agent: &str) {
+        request.session_id = self.header.id.clone();
+        request.agent_id = agent.into();
+        request.conversation_id = format!("{}:{agent}", self.header.id);
+        request.assets_dir = Some(self.dir.join("assets"));
+        // A command provider's request names its parent's conversation too.
+        if !request.command_context.parent_conversation_id.is_empty() {
+            request.command_context.parent_conversation_id = self
+                .agents
+                .get(agent)
+                .and_then(|a| a.parent_id.as_ref())
+                .map(|parent| format!("{}:{parent}", self.header.id))
+                .unwrap_or_default();
+        }
+    }
     fn metadata(&mut self, agent: &str, event: &HistoryEvent) {
         self.note_loaded_skills(agent, event);
         self.note_user_action_delivery(agent, event);
@@ -3057,7 +3095,9 @@ impl Journal {
             }
             HistoryEvent::AgentRequest { checkpoint } => {
                 self.skill_request_names.remove(agent);
-                self.requests.insert(agent.into(), *checkpoint.clone());
+                let mut checkpoint = *checkpoint.clone();
+                self.bind(&mut checkpoint.request, agent);
+                self.requests.insert(agent.into(), checkpoint);
             }
             HistoryEvent::Usage { usage }
                 if self.usage_calls_seen.insert(usage.call_id.clone()) =>

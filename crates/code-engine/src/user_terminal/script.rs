@@ -1652,6 +1652,7 @@ impl Session {
         let rv = vault.clone();
         let pv = vault.clone();
         let mv = vault.clone();
+        let sv = vault.clone();
         let redactor = SecretRedactor::new(
             Arc::new(move |text: &str| {
                 let guard = rv.lock().unwrap();
@@ -1675,6 +1676,16 @@ impl Session {
                 } else {
                     0
                 }
+            }),
+        )
+        .with_spans(
+            super::secrets::REDACTED,
+            Arc::new(move |text: &str| {
+                let guard = sv.lock().unwrap();
+                if !guard.was_dispatched() {
+                    return vec![];
+                }
+                guard.spans(text)
             }),
         );
         let state = self.user_script_state(&item, cwd, model, redactor.clone());

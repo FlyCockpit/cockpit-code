@@ -1093,7 +1093,13 @@ printf '%s\n' '{"type":"text","delta":"done"}' '{"type":"done","stopReason":"end
         let bounds: Vec<_> = sent.iter().filter_map(bound).collect();
         assert_eq!(bounds.len(), 1, "{bounds:?}");
         let limit = current.control.request_limits.get("mb/m");
-        let last = current.control.journal.lock().unwrap().requests["root"]
+        let last = current
+            .control
+            .journal
+            .lock()
+            .unwrap()
+            .checkpoint("root")
+            .unwrap()
             .request
             .body
             .len();

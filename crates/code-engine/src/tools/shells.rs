@@ -159,12 +159,14 @@ pub(crate) type RedactFn = std::sync::Arc<dyn Fn(&str) -> String + Send + Sync>;
 pub(crate) type RedactPrefixFn =
     std::sync::Arc<dyn Fn(&str, usize, usize) -> (String, usize, usize) + Send + Sync>;
 pub(crate) type MaxNeedleFn = std::sync::Arc<dyn Fn() -> usize + Send + Sync>;
+pub(crate) type SpansFn = std::sync::Arc<dyn Fn(&str) -> Vec<(usize, usize)> + Send + Sync>;
 
 #[derive(Clone)]
 pub(crate) struct SecretRedactor {
     redact_fn: RedactFn,
     redact_prefix_fn: RedactPrefixFn,
     max_needle_fn: MaxNeedleFn,
+    spans_fn: Option<(&'static str, SpansFn)>,
 }
 
 impl SecretRedactor {
@@ -177,7 +179,33 @@ impl SecretRedactor {
             redact_fn,
             redact_prefix_fn,
             max_needle_fn,
+            spans_fn: None,
         }
+    }
+
+    /// With where in a text its secrets are, so a quote can redact them in
+    /// one pass with other matches (`provider_error::quote_with`), shown
+    /// as `marker`, as `redact` shows them.
+    pub(crate) fn with_spans(mut self, marker: &'static str, spans_fn: SpansFn) -> Self {
+        self.spans_fn = Some((marker, spans_fn));
+        self
+    }
+
+    /// Byte spans of its secrets in `text`, if it was given them
+    /// (`with_spans`); `None` leaves `redact` to apply.
+    pub(crate) fn spans(&self, text: &str) -> Option<Vec<(usize, usize)>> {
+        self.spans_fn.as_ref().map(|(_, f)| f(text))
+    }
+
+    /// What `redact` replaces a secret with.
+    pub(crate) fn marker(&self) -> &'static str {
+        self.spans_fn
+            .as_ref()
+            .map_or("[redacted]", |(marker, _)| marker)
+    }
+
+    pub(crate) fn has_spans(&self) -> bool {
+        self.spans_fn.is_some()
     }
 
     pub(crate) fn redact(&self, text: &str) -> String {

@@ -325,7 +325,9 @@ async fn skill_selection_frame_works_with_a_renamed_skill_tool() {
     {
         let journal = f.session.control.journal.lock().unwrap();
         assert!(
-            journal.requests["root"]
+            journal
+                .checkpoint("root")
+                .unwrap()
                 .request
                 .offered_tools
                 .iter()
@@ -365,7 +367,7 @@ async fn skill_selection_aliases_parse_each_request_only_once_for_possible_loads
             );
         }
         assert!(journal.loaded_skills("root").is_empty());
-        let mut checkpoint = journal.requests["root"].clone();
+        let mut checkpoint = journal.checkpoint("root").unwrap().clone();
         let mut body: Value = serde_json::from_slice(&checkpoint.request.body).unwrap();
         body["model"] = json!("safe");
         checkpoint.request.body = serde_json::to_vec(&body).unwrap();

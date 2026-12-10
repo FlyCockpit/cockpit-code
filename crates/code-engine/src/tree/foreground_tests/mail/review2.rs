@@ -232,6 +232,9 @@ async fn scope_refused_mail_retries_when_the_conflicting_sibling_finishes() {
     let blocker = scene.call("KID-B", 1).await;
     scene.call("ROOT-START", 4).await.text("root done");
     end_turn(&mut turn).await;
+    // The blocker's job notice would wake idle root into a turn that holds the
+    // session state lock the retry needs and whose model call nothing answers.
+    scene.session.cancel();
     let mut events = scene.session.subscribe();
     scene.session.steer(&id, "retry scope mail").unwrap();
     let refusal = error(&mut events).await;

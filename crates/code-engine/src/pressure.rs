@@ -34,8 +34,7 @@ impl Control {
         let j = self.journal.lock().unwrap();
         let history = j.histories.get(agent).map(Vec::as_slice).unwrap_or(&[]);
         let checkpoint = j
-            .requests
-            .get(agent)
+            .checkpoint(agent)
             .filter(|p| j.contexts.get(agent) == Some(&p.context));
         let id = if agent == "root" {
             j.settings

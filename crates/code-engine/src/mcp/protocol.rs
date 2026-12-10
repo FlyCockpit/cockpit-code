@@ -61,14 +61,12 @@ pub struct JsonRpcError {
 }
 
 impl JsonRpcResponse {
-    /// Unwrap the `result`, turning a JSON-RPC error into an `anyhow`. Any
-    /// `error.data` payload is appended for diagnosability.
+    /// Unwrap the `result`, turning a JSON-RPC error into an `anyhow` that
+    /// quotes its one message field, never `error.data` (servers echo
+    /// requests there); the manager bounds and redacts it.
     pub fn into_result(self) -> Result<Value> {
         if let Some(err) = self.error {
-            match err.data {
-                Some(data) => bail!("MCP error {}: {} ({data})", err.code, err.message),
-                None => bail!("MCP error {}: {}", err.code, err.message),
-            }
+            bail!("MCP error {}: {}", err.code, err.message);
         }
         Ok(self.result.unwrap_or(Value::Null))
     }
@@ -153,7 +151,7 @@ pub fn initialize_params() -> Value {
 
 /// Transport-agnostic MCP client. Each transport implements this.
 #[async_trait]
-pub trait McpClient: Send + Sync {
+pub(crate) trait McpClient: Send + Sync {
     /// Perform the `initialize` handshake.
     async fn initialize(&mut self) -> Result<()>;
 
@@ -169,6 +167,24 @@ pub trait McpClient: Send + Sync {
 
     /// `tools/call` with the given args; returns the raw result value.
     async fn call_tool(&mut self, name: &str, args: Value) -> Result<Value>;
+
+    /// What authenticates this client's requests, as it builds them: what a
+    /// server's error must not repeat.
+    fn credentials(&self) -> crate::model::provider_error::Credentials {
+        Default::default()
+    }
+}
+
+/// `requests`' credentials, read from the requests as built.
+pub(crate) fn sent(
+    requests: impl IntoIterator<Item = reqwest::RequestBuilder>,
+) -> crate::model::provider_error::Credentials {
+    use crate::model::provider_error::Credentials;
+    requests
+        .into_iter()
+        .filter_map(|builder| builder.build().ok())
+        .map(|request| Credentials::sent(&request, None))
+        .fold(Credentials::default(), Credentials::and)
 }
 
 /// Parse a `tools/list` result body into descriptors.

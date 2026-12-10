@@ -33,7 +33,7 @@ impl SseClient {
             pump: None,
         })
     }
-    async fn connect(&mut self) -> Result<()> {
+    fn stream_request(&self) -> reqwest::RequestBuilder {
         let mut builder = self
             .http
             .get(&self.endpoint)
@@ -41,7 +41,21 @@ impl SseClient {
         for (k, v) in &self.headers {
             builder = builder.header(k, v);
         }
-        let response = builder
+        builder
+    }
+    fn post_request(&self, url: &str) -> reqwest::RequestBuilder {
+        let mut builder = self
+            .http
+            .post(url)
+            .header("content-type", "application/json");
+        for (k, v) in &self.headers {
+            builder = builder.header(k, v);
+        }
+        builder
+    }
+    async fn connect(&mut self) -> Result<()> {
+        let response = self
+            .stream_request()
             .send()
             .await
             .map_err(|e| timeout_error("MCP SSE connect", e))?;
@@ -93,15 +107,9 @@ impl SseClient {
         Ok(())
     }
     async fn post_bytes(&self, payload: crate::mcp::ZeroizeBuf) -> Result<()> {
-        let mut builder = self
-            .http
-            .post(self.post_url.as_ref().context("MCP SSE not connected")?)
-            .header("content-type", "application/json")
-            .body(payload.as_bytes().to_vec());
-        for (k, v) in &self.headers {
-            builder = builder.header(k, v);
-        }
-        let response = builder
+        let response = self
+            .post_request(self.post_url.as_ref().context("MCP SSE not connected")?)
+            .body(payload.as_bytes().to_vec())
             .send()
             .await
             .map_err(|e| timeout_error("MCP SSE POST", e))?;
@@ -156,6 +164,10 @@ impl Drop for SseClient {
 }
 #[async_trait]
 impl McpClient for SseClient {
+    fn credentials(&self) -> crate::model::provider_error::Credentials {
+        let post = self.post_url.as_deref().map(|url| self.post_request(url));
+        sent([self.stream_request()].into_iter().chain(post))
+    }
     async fn shutdown(&mut self) {
         self.disconnect().await;
     }

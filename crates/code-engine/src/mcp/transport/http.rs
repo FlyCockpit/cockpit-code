@@ -119,6 +119,9 @@ impl HttpClient {
 }
 #[async_trait]
 impl McpClient for HttpClient {
+    fn credentials(&self) -> crate::model::provider_error::Credentials {
+        sent([self.builder()])
+    }
     async fn initialize(&mut self) -> Result<()> {
         self.handshake().await
     }

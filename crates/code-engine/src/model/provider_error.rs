@@ -6,8 +6,10 @@ pub(super) fn is_provider_error(value: &Value) -> bool {
     value.get("error").is_some_and(|error| !error.is_null()) || value["type"] == "error"
 }
 
-/// Longest provider reason a rejected request's message quotes.
+/// Longest remote text a message quotes.
 const REASON_CHARS: usize = 200;
+/// Longest remote text quoted at all (`quote_with`).
+pub(crate) const QUOTE_BYTES: usize = 64 * 1024;
 
 /// Headers that cannot carry a credential; any other a request sends can.
 const PLAIN_HEADERS: [&str; 7] = [
@@ -78,32 +80,139 @@ impl Credentials {
     pub(crate) fn with(self, configured: &[String]) -> Self {
         Self::sorted(self.0.into_iter().chain(Self::forms(configured)).collect())
     }
+    /// These and `other`'s.
+    pub(crate) fn and(self, other: Self) -> Self {
+        Self::sorted(self.0.into_iter().chain(other.0).collect())
+    }
     fn of(values: Vec<String>) -> Self {
         Self::sorted(Self::forms(&values).collect())
     }
-    /// A value as the canonical message can show it: decoded from the one
-    /// URL encoding the message is decoded from (`canonical`), and as it was
-    /// when that encoding escaped its own `%` (`visible`).
+    /// Each value of at least 8 bytes (shorter ones stay, so ordinary words
+    /// stay readable) in every form a quote can show it in (`forms`).
     fn forms(values: &[String]) -> impl Iterator<Item = String> + '_ {
-        values.iter().flat_map(|v| [visible(v), canonical(v)])
+        let values = values.iter().filter(|v| v.len() >= 8);
+        values.flat_map(|v| forms(v, &drop))
     }
-    /// `values` in the forms a canonical message can show them in.
     fn sorted(mut values: Vec<String>) -> Self {
-        values.retain(|v| v.len() >= 8);
+        values.retain(|v| !v.is_empty());
         values.sort_unstable();
         values.dedup();
-        // Longer first, so a shorter value cannot leave part of a longer one.
-        values.sort_by_key(|v| std::cmp::Reverse(v.len()));
         Self(values)
     }
-    /// `text` in canonical form, with every credential replaced.
-    fn redact(&self, text: &str) -> String {
-        let mut text = text.to_owned();
-        for credential in &self.0 {
-            text = text.replace(credential.as_str(), "[redacted]");
-        }
-        text
+    /// Where in `text` a credential is (`occurrences`).
+    fn spans(&self, text: &str) -> Vec<(usize, usize)> {
+        self.0.iter().flat_map(|c| occurrences(text, c)).collect()
     }
+}
+
+/// Every occurrence of `needle` in `text`, overlapping ones too, as byte
+/// spans; overlapping occurrences come back merged, so a periodic needle in
+/// a long text costs one span per run.
+pub(crate) fn occurrences(text: &str, needle: &str) -> Vec<(usize, usize)> {
+    let mut spans: Vec<(usize, usize)> = vec![];
+    if needle.is_empty() {
+        return spans;
+    }
+    let mut from = 0;
+    while let Some(at) = text[from..].find(needle) {
+        let (start, end) = (from + at, from + at + needle.len());
+        match spans.last_mut() {
+            Some(last) if start <= last.1 => last.1 = end,
+            _ => spans.push((start, end)),
+        }
+        from = start + text[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    spans
+}
+
+/// The forms a quote can show `value` in: as sent, and with the quote's one
+/// URL decode applied, each with invisible formatting removed, controls
+/// made spaces and on one line (`normalize`). A service that re-encodes it
+/// any other way (hex, base64, some of its escapes but not others) is not
+/// matched: it holds the value already. Every intermediate buffer is
+/// allocated at its final size and handed to `scrub` (a script secret's
+/// are zeroized), so none is released holding the value.
+pub(crate) fn forms(value: &str, scrub: &dyn Fn(Vec<u8>)) -> [String; 2] {
+    let seen = visible(value);
+    let as_sent = one_line(&seen);
+    scrub(seen.into_bytes());
+    // Decoding never lengthens the text; invalid UTF-8 is replaced as
+    // `String::from_utf8_lossy` would, into a buffer of its own.
+    let mut bytes = Vec::with_capacity(value.len());
+    bytes.extend(percent_encoding::percent_decode_str(value));
+    let decoded = match String::from_utf8(bytes) {
+        Ok(decoded) => decoded,
+        Err(invalid) => {
+            let bytes = invalid.into_bytes();
+            let mut decoded = String::with_capacity(bytes.len() * 3);
+            for chunk in bytes.utf8_chunks() {
+                decoded.push_str(chunk.valid());
+                if !chunk.invalid().is_empty() {
+                    decoded.push(char::REPLACEMENT_CHARACTER);
+                }
+            }
+            scrub(bytes);
+            decoded
+        }
+    };
+    let seen = visible(&decoded);
+    scrub(decoded.into_bytes());
+    let decoded = one_line(&seen);
+    scrub(seen.into_bytes());
+    [as_sent, decoded]
+}
+
+/// `text` with every byte of every span (from any matcher, on this very
+/// text) replaced: overlapping and adjacent spans merge into one marker, a
+/// script secret's (`secret`) if any of them is one, so no replacement can
+/// leave part of another match.
+fn redact(
+    text: &str,
+    credentials: Vec<(usize, usize)>,
+    secrets: Vec<(usize, usize)>,
+    secret: &str,
+) -> String {
+    let mut spans: Vec<_> = (credentials.into_iter().map(|(s, e)| (s, e, false)))
+        .chain(secrets.into_iter().map(|(s, e)| (s, e, true)))
+        .collect();
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize, bool)> = vec![];
+    for (start, end, is_secret) in spans {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => {
+                last.1 = last.1.max(end);
+                last.2 |= is_secret;
+            }
+            _ => merged.push((start, end, is_secret)),
+        }
+    }
+    let (mut out, mut cursor) = (String::with_capacity(text.len()), 0);
+    for (start, end, is_secret) in merged {
+        out.push_str(&text[cursor..start]);
+        out.push_str(if is_secret { secret } else { "[redacted]" });
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// The one form remote text is matched and quoted in: `canonical`, on one
+/// line. Secrets are matched in this form too (`Credentials::forms`, the
+/// script vault's needles), so a match never depends on how it was encoded.
+pub(crate) fn normalize(text: &str) -> String {
+    one_line(&canonical(text))
+}
+
+/// Built in place, never longer than `text`: no growth leaves a copy behind.
+fn one_line(text: &str) -> String {
+    let mut line = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    line
 }
 
 /// The form messages are compared with credentials in: URL escapes decoded
@@ -117,36 +226,76 @@ fn canonical(text: &str) -> String {
 /// `text` with invisible formatting characters (Unicode Cf), which reorder
 /// or hide text or split a credential, removed, and control characters (Cc),
 /// which break lines, made spaces.
+/// Built in place, never longer than `text` (a control is at least one
+/// byte): no growth leaves a copy behind.
 fn visible(text: &str) -> String {
     use unicode_general_category::{GeneralCategory, get_general_category};
-    text.chars()
-        .filter_map(|c| match get_general_category(c) {
-            GeneralCategory::Control => Some(' '),
-            GeneralCategory::Format => None,
-            _ => Some(c),
-        })
-        .collect()
+    let mut seen = String::with_capacity(text.len());
+    for c in text.chars() {
+        match get_general_category(c) {
+            GeneralCategory::Control => seen.push(' '),
+            GeneralCategory::Format => {}
+            _ => seen.push(c),
+        }
+    }
+    seen
 }
 
-/// The provider's own reason for rejecting a request, as one bounded line.
-/// Only an error message field is read, never the raw body: servers echo the
-/// request in bodies, and can quote parts of it in the message, hence the cap.
-/// Credentials are redacted before the cap can split one. A provider that
-/// re-encodes a credential some other way (hex, base64) is not matched: it
-/// holds the credential already, and quotes at most one bounded field.
-fn provider_reason(body: &str, credentials: &Credentials) -> Option<String> {
-    let value: Value = serde_json::from_str(body).ok()?;
+/// The provider's own reason for rejecting a request, as one bounded line
+/// (`quote`) of its error message field.
+pub(crate) fn reason(value: &Value, credentials: &Credentials) -> Option<String> {
+    quote(error_message(value)?, credentials)
+}
+
+/// The one field of an error body a message may quote. Never the raw body:
+/// servers echo the request in bodies, and can quote parts of it in the
+/// message too, hence `quote`'s cap.
+pub(crate) fn error_message(value: &Value) -> Option<&str> {
     let error = &value["error"];
-    let message = [
+    [
         &error["message"],
         error,
         &value["message"],
         &value["detail"],
     ]
     .into_iter()
-    .find_map(Value::as_str)?;
-    let line = credentials.redact(&canonical(message));
-    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    .find_map(Value::as_str)
+}
+
+/// The one form in which text a remote service sent may reach the model or
+/// the user: canonical, every credential the request sent redacted, one line
+/// of at most `REASON_CHARS` characters, `None` when nothing is left.
+/// Credentials are redacted before the cap can split one. A service that
+/// re-encodes a credential some other way (hex, base64) is not matched: it
+/// holds the credential already, and is quoted at most one bounded field.
+pub(crate) fn quote(text: &str, credentials: &Credentials) -> Option<String> {
+    quote_with(text, credentials, None)
+}
+
+/// `quote`, with a script's `secrets` also redacted before the cap, in the
+/// same single pass over the normalized text as the credentials (the vault
+/// matches its secrets' normalized forms too), so no replacement can leave
+/// part of another match. A redactor that cannot say where its secrets are
+/// redacts the text as sent and once more after the credentials.
+pub(crate) fn quote_with(
+    text: &str,
+    credentials: &Credentials,
+    secrets: Option<&crate::tools::SecretRedactor>,
+) -> Option<String> {
+    // Longer text is not quoted at all: matching stays cheap, and nothing
+    // is cut before it is redacted.
+    if text.len() > QUOTE_BYTES {
+        return None;
+    }
+    let opaque = secrets.filter(|s| !s.has_spans());
+    let sent = opaque.map(|s| s.redact(text));
+    let line = normalize(sent.as_deref().unwrap_or(text));
+    let found = secrets.and_then(|s| s.spans(&line)).unwrap_or_default();
+    let marker = secrets.map_or("[redacted]", |s| s.marker());
+    let mut line = redact(&line, credentials.spans(&line), found, marker);
+    if let Some(secrets) = opaque {
+        line = secrets.redact(&line);
+    }
     if line.is_empty() {
         return None;
     }
@@ -209,7 +358,10 @@ pub(super) fn classify(status: u16, body: &str, credentials: &Credentials) -> En
                 ErrorKind::ContextOverflow if status == 413 => "request too large".into(),
                 ErrorKind::ContextOverflow =>
                     "context limit reached; compact or start a new session".into(),
-                ErrorKind::BadRequest => match provider_reason(body, credentials) {
+                ErrorKind::BadRequest => match serde_json::from_str(body)
+                    .ok()
+                    .and_then(|value| reason(&value, credentials))
+                {
                     Some(reason) => format!("request rejected: {reason}"),
                     None => "request rejected (check provider/model configuration)".into(),
                 },
@@ -402,6 +554,46 @@ mod tests {
             (413, "provider HTTP 413: request too large"),
         ] {
             assert_eq!(message(status, body.clone()), expected);
+        }
+    }
+
+    #[test]
+    fn a_value_has_its_forms_as_sent_and_decoded_once_with_every_buffer_scrubbed() {
+        let scrubbed = std::cell::RefCell::new(vec![]);
+        let scrub = |bytes: Vec<u8>| scrubbed.borrow_mut().push(bytes.capacity());
+        assert_eq!(
+            forms("ab%FF\u{200b}cd  %2541-0042", &scrub),
+            [
+                "ab%FFcd %2541-0042".to_owned(),
+                "ab\u{FFFD}cd %41-0042".into()
+            ]
+        );
+        // Both visible copies, the decoded bytes, and the decoded text.
+        assert_eq!(scrubbed.borrow().len(), 4);
+    }
+
+    #[test]
+    fn overlapping_credentials_are_redacted_whole() {
+        let credentials = Credentials::default().with(&[
+            "AAAAAAAA-BBBB".into(),
+            "BBBB-CCCCCCCC".into(),
+            "abababab".into(),
+            "inner-12".into(),
+            "outer-inner-12-x".into(),
+        ]);
+        for (text, expected) in [
+            // Intersecting, either order of matching.
+            ("x AAAAAAAA-BBBB-CCCCCCCC y", "x [redacted] y"),
+            // Overlapping occurrences of one value.
+            ("x ababababab y", "x [redacted] y"),
+            // Contained, and adjacent.
+            ("outer-inner-12-x inner-12inner-12", "[redacted] [redacted]"),
+        ] {
+            assert_eq!(
+                quote(text, &credentials).as_deref(),
+                Some(expected),
+                "{text}"
+            );
         }
     }
 }

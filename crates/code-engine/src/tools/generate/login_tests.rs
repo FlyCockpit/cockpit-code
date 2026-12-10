@@ -40,9 +40,7 @@ async fn generation_bearer_retries_with_rejected_token_and_second_401_logs_out()
             Limits::new(4096),
             &CancellationToken::new(),
             async |_, request| {
-                bearer::send_with(&direct, request, provider.login().is_some(), token, reject)
-                    .await
-                    .map(|(response, _)| response)
+                bearer::send_with(&direct, request, provider.login().is_some(), token, reject).await
             },
         )
         .await;

@@ -88,8 +88,17 @@ impl Control {
             .join("fork-chats")
             .join(format!("{id}.json")))
     }
+    /// A record saved before checkpoints were bound to their session can hold
+    /// an ancestor session's; it is bound here as the journal binds them.
     fn load_chat(&self, id: &str) -> Result<Record, EngineError> {
-        sessions::read_json(&self.fork_path(id)?)
+        self.read_chat(&self.fork_path(id)?)
+    }
+    fn read_chat(&self, path: &std::path::Path) -> Result<Record, EngineError> {
+        let mut record: Record = sessions::read_json(path)?;
+        let journal = self.journal.lock().unwrap();
+        journal.bind(&mut record.checkpoint.request, &record.chat.asker);
+        journal.bind(&mut record.request, &record.chat.asker);
+        Ok(record)
     }
     fn save_chat(&self, record: &Record) -> Result<(), EngineError> {
         let path = self.fork_path(&record.chat.id)?;
@@ -146,7 +155,7 @@ impl Control {
             .into_iter()
             .flatten()
             .flatten()
-            .filter_map(|e| sessions::read_json::<Record>(&e.path()).ok())
+            .filter_map(|e| self.read_chat(&e.path()).ok())
             .filter(|r| r.chat.question_id.is_empty() && r.chat.asker == agent)
             .collect();
         out.sort_by(|a, b| {
@@ -289,7 +298,7 @@ impl Session {
         let io = self.control.chat_io.lock().unwrap();
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {
-                if let Ok(mut record) = sessions::read_json::<Record>(&entry.path())
+                if let Ok(mut record) = self.control.read_chat(&entry.path())
                     && record.chat.question_id == q.id
                 {
                     if q.answer.is_some() && !record.chat.closed {
@@ -310,8 +319,7 @@ impl Session {
         let (checkpoint, cwd) = {
             let j = self.control.journal.lock().unwrap();
             (
-                j.requests
-                    .get(&q.asker)
+                j.checkpoint(&q.asker)
                     .cloned()
                     .ok_or_else(|| EngineError::bad("asker has no prepared checkpoint yet"))?,
                 j.executions
@@ -370,8 +378,7 @@ impl Session {
             .journal
             .lock()
             .unwrap()
-            .requests
-            .get(agent)
+            .checkpoint(agent)
             .map(|r| r.context);
         {
             let _io = self.control.chat_io.lock().unwrap();
@@ -385,7 +392,7 @@ impl Session {
         let (checkpoint, cwd) = {
             let j = self.control.journal.lock().unwrap();
             (
-                j.requests.get(agent).cloned().ok_or_else(|| {
+                j.checkpoint(agent).cloned().ok_or_else(|| {
                     EngineError::bad(
                         "this agent has not made a model request yet; send it a message first",
                     )

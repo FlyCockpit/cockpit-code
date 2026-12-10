@@ -1631,8 +1631,7 @@ impl SessionGate {
                 .journal
                 .lock()
                 .unwrap()
-                .requests
-                .get(&op.agent_id)
+                .checkpoint(&op.agent_id)
                 .map(|r| r.config.self_evaluate_writes)
                 .unwrap_or(1);
             let clock = Clock::new(self.review_timeout(), std::time::Duration::ZERO);

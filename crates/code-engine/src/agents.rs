@@ -110,8 +110,7 @@ pub(crate) fn row(j: &Journal, caller: &str, id: &str) -> Value {
     {
         j.settings.model.clone()
     } else {
-        j.requests
-            .get(id)
+        j.checkpoint(id)
             .and_then(|c| {
                 serde_json::from_slice::<Value>(&c.request.body)
                     .ok()
@@ -363,7 +362,7 @@ pub(crate) async fn ask(
                 "agents ask is limited to your descendants",
             ));
         }
-        let checkpoint = j.requests.get(&target).cloned().ok_or_else(|| {
+        let checkpoint = j.checkpoint(&target).cloned().ok_or_else(|| {
             EngineError::bad(
                 "target has not prepared a model request yet; retry at a later boundary",
             )

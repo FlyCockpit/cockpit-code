@@ -248,6 +248,10 @@ async fn refused_mail_survives_and_retries_on_reclassify_or_another_finish() {
         let other = scene.call("KID-B", 1).await;
         scene.call("ROOT-START", 3).await.text("root done");
         end_turn(&mut turn).await;
+        // B's finish posts a job notice that wakes idle root after a short batching
+        // window. That turn holds the session state lock A's continuation needs, and
+        // nothing here answers its model call: suspend automatic root turns.
+        scene.session.cancel();
         let mut events = scene.session.subscribe();
         let racing =
             (retry == "racing").then(|| scene.session.control.pause_mail(&id, "attempted"));

@@ -200,8 +200,7 @@ impl Control {
         }
         .unwrap_or("");
         let actual = j
-            .requests
-            .get(agent)
+            .checkpoint(agent)
             .filter(|_| j.activities.contains_key(agent))
             .and_then(|p| {
                 let body: serde_json::Value = serde_json::from_slice(&p.request.body).ok()?;

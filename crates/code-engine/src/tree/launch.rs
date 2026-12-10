@@ -798,7 +798,7 @@ pub(super) async fn continue_child(
         (
             agent,
             execution,
-            j.requests.get(id).cloned(),
+            j.checkpoint(id).cloned(),
             idle,
             previous_status,
         )

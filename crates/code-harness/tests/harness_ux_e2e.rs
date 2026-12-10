@@ -1478,16 +1478,19 @@ async fn harness_usage_and_resumed_thinking_parity_inc6() {
         .flat_map(|m| m.values())
         .flat_map(|v| v.iter().map(|e| &e.event))
         .collect();
-    // Exact interleaved causal order: Thought A -> Prose B -> Tool -> Thought C -> Prose D
+    // Exact interleaved causal order: Thought A -> Prose B -> Tool -> Thought C -> Prose D.
+    // Every segment that ends before a boundary ends in '.', a byte outside the relay
+    // token's URL-safe base64 alphabet: the redactor holds back any tail that could
+    // begin the random token, and that tail only reaches the next segment of its stream.
     let t1_idx = root_events
         .iter()
         .position(
-            |e| matches!(e, HistoryEvent::HarnessThinking { text } if text == "Plan step one"),
+            |e| matches!(e, HistoryEvent::HarnessThinking { text } if text == "Plan step one."),
         )
         .expect("first HarnessThinking persisted");
     let p1_idx = root_events
         .iter()
-        .position(|e| matches!(e, HistoryEvent::HarnessText { text } if text == "Intro prose"))
+        .position(|e| matches!(e, HistoryEvent::HarnessText { text } if text == "Intro prose."))
         .expect("first HarnessText persisted");
     let tool_idx = root_events
         .iter()
@@ -1496,7 +1499,7 @@ async fn harness_usage_and_resumed_thinking_parity_inc6() {
     let t2_idx = root_events
         .iter()
         .position(
-            |e| matches!(e, HistoryEvent::HarnessThinking { text } if text == "Summarize findings"),
+            |e| matches!(e, HistoryEvent::HarnessThinking { text } if text == "Summarize findings."),
         )
         .expect("second HarnessThinking persisted");
     let p2_idx = root_events
@@ -1610,7 +1613,7 @@ async fn harness_usage_and_resumed_thinking_parity_inc6() {
         .collect();
     let ct1 = cevents
         .iter()
-        .position(|e| matches!(e, HistoryEvent::HarnessThinking { text } if text == "Codex step 1 reasoning"))
+        .position(|e| matches!(e, HistoryEvent::HarnessThinking { text } if text == "Codex step 1 reasoning."))
         .expect("Codex first thinking persisted");
     let ctool = cevents
         .iter()
@@ -1618,7 +1621,7 @@ async fn harness_usage_and_resumed_thinking_parity_inc6() {
         .expect("Codex command tool persisted");
     let ct2 = cevents
         .iter()
-        .position(|e| matches!(e, HistoryEvent::HarnessThinking { text } if text == "Codex step 2 reasoning"))
+        .position(|e| matches!(e, HistoryEvent::HarnessThinking { text } if text == "Codex step 2 reasoning."))
         .expect("Codex second thinking persisted");
     let casst = cevents
         .iter()

@@ -85,7 +85,11 @@ __cockpit_user__ = None
 "#;
 
 pub(super) fn zeroize_string_full(s: &mut String) {
-    let mut bytes = std::mem::take(s).into_bytes();
+    zeroize_bytes_full(std::mem::take(s).into_bytes());
+}
+
+/// Zeroizes `bytes`' whole allocation, then frees it.
+pub(super) fn zeroize_bytes_full(mut bytes: Vec<u8>) {
     let cap = bytes.capacity();
     let ptr = bytes.as_mut_ptr();
     // SAFETY: `ptr` points to a valid allocation of `cap` bytes owned by `bytes`.
@@ -161,6 +165,8 @@ pub(super) struct SecretVault {
     /// Needles from RAW user secrets ONLY (raw + JSON-escaped forms). Derived
     /// `format_secret` strings are never added to `needles` to prevent needle poisoning.
     needles: Vec<SecretString>,
+    /// Raw secrets' forms in quoted remote text (`spans`) only.
+    quote_needles: Vec<SecretString>,
     total_bytes: usize,
     format_calls: usize,
     secret_dispatched: bool,
@@ -202,6 +208,18 @@ impl SecretVault {
         if let Some(enc) = &encoded_opt {
             extra += enc.len();
         }
+        // The forms a quote of remote text can show it in (raw and
+        // JSON-escaped, each as `provider_error::forms` sees a credential),
+        // matched only there (`spans`), never in other output.
+        let scrub = |copy: Vec<u8>| zeroize_bytes_full(copy);
+        let quoted: Vec<SecretString> = [Some(value.expose()), encoded_opt.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter(|v| !v.is_empty())
+            .flat_map(|v| crate::model::provider_error::forms(v, &scrub))
+            .map(SecretString::new)
+            .collect();
+        extra += quoted.iter().map(|q| q.expose().len()).sum::<usize>();
         if self.total_bytes.saturating_add(extra) > MAX_VAULT_BYTES {
             if let Some(mut enc) = encoded_opt {
                 zeroize_string_full(&mut enc);
@@ -213,6 +231,9 @@ impl SecretVault {
             self.add_needle(SecretString::new(value.expose().to_owned()));
             if let Some(enc) = encoded_opt {
                 self.add_needle(SecretString::new(enc));
+            }
+            for form in quoted {
+                self.add_quote_needle(form);
             }
         }
         self.total_bytes = self.total_bytes.saturating_add(len);
@@ -250,6 +271,19 @@ impl SecretVault {
             },
         );
         Ok(id)
+    }
+
+    fn add_quote_needle(&mut self, needle: SecretString) {
+        if needle.expose().is_empty()
+            || self
+                .quote_needles
+                .iter()
+                .any(|n| n.expose() == needle.expose())
+        {
+            return;
+        }
+        self.total_bytes = self.total_bytes.saturating_add(needle.expose().len());
+        self.quote_needles.push(needle);
     }
 
     fn add_needle(&mut self, needle: SecretString) {
@@ -305,6 +339,15 @@ impl SecretVault {
                 .any(|(k, v)| self.contains_any_needle(k) || self.value_contains_needle(v)),
             _ => false,
         }
+    }
+
+    /// Byte spans of every secret in `input`, text a quote normalized
+    /// (`provider_error::quote_with`): matched in the forms it can show.
+    pub(crate) fn spans(&self, input: &str) -> Vec<(usize, usize)> {
+        let needles = self.quote_needles.iter();
+        needles
+            .flat_map(|n| crate::model::provider_error::occurrences(input, n.expose()))
+            .collect()
     }
 
     fn merged_spans(&self, input: &str, pre_covered: usize) -> Vec<(usize, usize)> {
@@ -1087,4 +1130,76 @@ pub(super) fn reject_if_secret(
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod quote_tests {
+    use super::*;
+    use crate::model::provider_error::{Credentials, quote_with};
+    use std::sync::{Arc, Mutex};
+
+    /// The redactor a user script gives MCP, as `user_terminal::script` makes it.
+    fn redactor(vault: &Arc<Mutex<SecretVault>>) -> crate::tools::SecretRedactor {
+        let (rv, sv) = (vault.clone(), vault.clone());
+        crate::tools::SecretRedactor::new(
+            Arc::new(move |text: &str| rv.lock().unwrap().redact_str(text)),
+            Arc::new(|text: &str, _, _| (text.to_owned(), 0, 0)),
+            Arc::new(|| 0),
+        )
+        .with_spans(
+            REDACTED,
+            Arc::new(move |text: &str| sv.lock().unwrap().spans(text)),
+        )
+    }
+
+    /// A script secret is redacted from a quoted remote error in every form
+    /// a quote can show it (as sent, JSON-escaped, URL-encoded once), even
+    /// holding controls, invisible characters, runs of spaces, backslashes
+    /// or a literal escape, with a credential overlapping it, and before the
+    /// cap can cut it; ordinary script output is not matched in those forms.
+    #[test]
+    fn a_script_secret_is_redacted_in_every_form_a_quote_can_show() {
+        use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+        for secret in [
+            "vault\u{0}secret\u{200b}-0042  end",
+            "va\\ult%41\"q-0042 end",
+        ] {
+            let vault = Arc::new(Mutex::new(SecretVault::default()));
+            vault
+                .lock()
+                .unwrap()
+                .insert_raw(SecretString::new(secret.into()))
+                .unwrap();
+            vault.lock().unwrap().mark_dispatched();
+            let redactor = redactor(&vault);
+            let credentials = Credentials::default().with(&["0042 end-cred-77".into()]);
+            let json = serde_json::to_string(secret).unwrap();
+            let json = json.trim_matches('"');
+            let pad = "x".repeat(190);
+            for echoed in [
+                secret.to_owned(),
+                json.to_owned(),
+                utf8_percent_encode(secret, NON_ALPHANUMERIC).to_string(),
+            ] {
+                for text in [
+                    format!("bad {echoed}-cred-77 tail"),
+                    format!("{pad} {echoed} tail"),
+                ] {
+                    let line = quote_with(&text, &credentials, Some(&redactor)).unwrap();
+                    assert!(
+                        !line.contains("ult") && !line.contains("0042") && !line.contains("cred"),
+                        "{secret:?} as {echoed:?}: {line}"
+                    );
+                }
+                // The vault's own marker, as its redaction elsewhere shows it.
+                let line = quote_with(&format!("bad {echoed} tail"), &credentials, Some(&redactor));
+                assert_eq!(line.as_deref(), Some("bad [secret] tail"), "{echoed:?}");
+            }
+            // Only quotes match the decoded forms.
+            let decoded = crate::model::provider_error::normalize(secret);
+            if decoded != secret {
+                assert_eq!(vault.lock().unwrap().redact_str(&decoded), decoded);
+            }
+        }
+    }
 }

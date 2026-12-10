@@ -286,7 +286,9 @@ async fn download(url: &str) -> Result<Vec<u8>> {
     })?
     .get(url)
     .send()
-    .await?;
+    .await
+    // Without its URL, which can carry credentials.
+    .map_err(|e| anyhow::anyhow!("image download failed: {}", e.without_url()))?;
     if !response.status().is_success() {
         bail!(
             "image URL returned HTTP {}; use its direct URL",
@@ -302,7 +304,8 @@ async fn download(url: &str) -> Result<Vec<u8>> {
     let mut stream = response.bytes_stream();
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
+        let chunk =
+            chunk.map_err(|e| anyhow::anyhow!("image download failed: {}", e.without_url()))?;
         if bytes.len() + chunk.len() > attachments::MAX_BYTES as usize {
             bail!("image exceeds 20 MiB");
         }

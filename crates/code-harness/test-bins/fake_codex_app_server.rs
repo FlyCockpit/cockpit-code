@@ -645,7 +645,7 @@ fn main() {
                             ),
                             (
                                 "item/reasoning/summaryTextDelta",
-                                json!({"threadId":"thr-1","turnId":turn_id,"delta":"Codex step 1 reasoning"}),
+                                json!({"threadId":"thr-1","turnId":turn_id,"delta":"Codex step 1 reasoning."}),
                             ),
                             (
                                 "thread/tokenUsage/updated",
@@ -662,7 +662,7 @@ fn main() {
                             ),
                             (
                                 "item/reasoning/summaryTextDelta",
-                                json!({"threadId":"thr-1","turnId":turn_id,"delta":"Codex step 2 reasoning"}),
+                                json!({"threadId":"thr-1","turnId":turn_id,"delta":"Codex step 2 reasoning."}),
                             ),
                             (
                                 "thread/tokenUsage/updated",

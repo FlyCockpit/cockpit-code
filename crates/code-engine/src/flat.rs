@@ -68,7 +68,7 @@ impl Session {
             return true;
         }
         let j = self.control.journal.lock().unwrap();
-        j.requests.contains_key("root")
+        j.checkpoint("root").is_some()
             || j.header.goal.is_some()
             || j.histories.get("root").is_some_and(|history| {
                 history.iter().any(|event| {
@@ -91,7 +91,7 @@ impl Session {
             return Ok(());
         }
         if lifecycle.active.is_some()
-            || j.requests.contains_key("root")
+            || j.checkpoint("root").is_some()
             || j.header.goal.is_some()
             || j.histories.get("root").is_some_and(|h| {
                 h.iter().any(|e| {

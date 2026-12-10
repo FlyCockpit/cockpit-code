@@ -14,7 +14,7 @@ const HANDOFF: &str = "Objective: keep working\nDecisions and constraints: none\
 
 /// What the server answers a request with.
 #[derive(Clone, Copy, PartialEq)]
-enum Reply {
+pub(crate) enum Reply {
     Text(&'static str),
     Tool,
     Reject,
@@ -28,13 +28,13 @@ enum Reply {
 /// OpenAI does not render `tool_choice` into the prompt; Anthropic does
 /// (ahead of the messages), so there it is part of the compared bytes.
 /// Prefill takes a modeled 10µs per uncached and 1µs per cached token.
-struct Provider {
-    base: String,
+pub(crate) struct Provider {
+    pub(crate) base: String,
     log: Arc<Mutex<Vec<Sent>>>,
 }
 #[derive(Clone)]
-struct Sent {
-    body: Vec<u8>,
+pub(crate) struct Sent {
+    pub(crate) body: Vec<u8>,
     input: u64,
     cached: u64,
     /// Modeled prefill time.
@@ -42,7 +42,7 @@ struct Sent {
 }
 
 impl Provider {
-    async fn start(wire: &'static str, answer: fn(&str) -> Reply) -> Self {
+    pub(crate) async fn start(wire: &'static str, answer: fn(&str) -> Reply) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let log: Arc<Mutex<Vec<Sent>>> = Arc::default();
@@ -86,7 +86,7 @@ impl Provider {
         });
         Self { base, log }
     }
-    fn sent(&self) -> Vec<Sent> {
+    pub(crate) fn sent(&self) -> Vec<Sent> {
         self.log.lock().unwrap().clone()
     }
 }
@@ -182,7 +182,7 @@ fn stream(wire: &str, reply: Reply, input: u64, cached: u64) -> String {
 }
 
 /// Forks and transcript drafts get the handoff; every turn ends with "done".
-fn answer(request: &str) -> Reply {
+pub(crate) fn answer(request: &str) -> Reply {
     if request.contains(MARKER) || request.contains("TRANSCRIPT DATA") {
         Reply::Text(HANDOFF)
     } else {
@@ -199,7 +199,7 @@ fn session_with(wire: &str, base: &str, window: u64) -> (tempfile::TempDir, Sess
 }
 
 /// A session on `p/<name>`, with `extra` merged into the provider.
-fn configured(
+pub(crate) fn configured(
     wire: &str,
     base: &str,
     window: u64,
@@ -232,7 +232,9 @@ fn configured(
     (dir, session)
 }
 
-async fn errors(mut events: tokio::sync::mpsc::UnboundedReceiver<EngineEvent>) -> Vec<String> {
+pub(crate) async fn errors(
+    mut events: tokio::sync::mpsc::UnboundedReceiver<EngineEvent>,
+) -> Vec<String> {
     let mut errors = vec![];
     while let Some(event) = events.recv().await {
         match event {
@@ -286,7 +288,14 @@ async fn fork_keeps_the_last_turns_bytes_on_every_http_wire() {
                 "{wire}"
             );
         }
-        let checkpoint = session.control.journal.lock().unwrap().requests["root"].clone();
+        let checkpoint = session
+            .control
+            .journal
+            .lock()
+            .unwrap()
+            .checkpoint("root")
+            .unwrap()
+            .clone();
         let focus = "FOCUS-XYZ".to_owned();
         assert_eq!(
             errors(session.compact(Some(focus))).await,
@@ -360,7 +369,14 @@ async fn fork_never_persists_its_request_or_reply() {
     let (dir, session) = session("openai-chat", &server.base);
     assert_eq!(errors(session.send("start")).await, Vec::<String>::new());
     let author = || {
-        let checkpoint = session.control.journal.lock().unwrap().requests["root"].clone();
+        let checkpoint = session
+            .control
+            .journal
+            .lock()
+            .unwrap()
+            .checkpoint("root")
+            .unwrap()
+            .clone();
         let last = session.control.last_root_request.lock().unwrap().clone();
         (checkpoint.request.body, last.map(|(_, r)| r.body))
     };
@@ -376,7 +392,10 @@ async fn fork_never_persists_its_request_or_reply() {
     assert!(!contains(&sent.last().unwrap().body, MARKER));
     {
         let journal = session.control.journal.lock().unwrap();
-        assert!(!contains(&journal.requests["root"].request.body, MARKER));
+        assert!(!contains(
+            &journal.checkpoint("root").unwrap().request.body,
+            MARKER
+        ));
         for events in journal.histories.values() {
             let text = serde_json::to_string(events).unwrap();
             assert!(!text.contains(MARKER), "{text}");
@@ -509,7 +528,7 @@ async fn a_saved_request_rewritten_when_sent_never_forks_on_other_bytes() {
     // lowered for Gemini, which the sender then rewrites the whole body for.
     let legacy = {
         let mut journal = session.control.journal.lock().unwrap();
-        let checkpoint = journal.requests.get_mut("root").unwrap();
+        let checkpoint = journal.checkpoint_mut("root").unwrap();
         let prefix = String::from_utf8(checkpoint.request.prefix.clone()).unwrap();
         let prefix: Value = serde_json::from_str(&prefix.replace(",\"messages\":", "}")).unwrap();
         let criteria = prefix["tools"].as_array().unwrap().iter();
@@ -667,7 +686,14 @@ async fn a_journal_failure_during_the_fork_is_not_a_provider_failure() {
     let server = Provider::start("openai-chat", answer).await;
     let (_dir, session) = session("openai-chat", &server.base);
     assert_eq!(errors(session.send("start")).await, Vec::<String>::new());
-    let checkpoint = session.control.journal.lock().unwrap().requests["root"].clone();
+    let checkpoint = session
+        .control
+        .journal
+        .lock()
+        .unwrap()
+        .checkpoint("root")
+        .unwrap()
+        .clone();
     session
         .control
         .journal
@@ -685,7 +711,14 @@ async fn a_journal_failure_during_the_fork_is_not_a_provider_failure() {
     let sent = server.sent();
     assert_eq!(sent.iter().filter(|s| contains(&s.body, MARKER)).count(), 1);
     assert!(!sent.iter().any(|s| contains(&s.body, "TRANSCRIPT DATA")));
-    let kept = session.control.journal.lock().unwrap().requests["root"].clone();
+    let kept = session
+        .control
+        .journal
+        .lock()
+        .unwrap()
+        .checkpoint("root")
+        .unwrap()
+        .clone();
     assert_eq!(kept.request.body, checkpoint.request.body);
     session.shutdown().await.unwrap();
 }

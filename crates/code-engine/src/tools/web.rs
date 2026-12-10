@@ -13,6 +13,7 @@
 //! it gets a "configure web.provider" error. Both calls pass through the permission gate with the URL or query as the operation's command,
 //! so manual mode shows it and the auto sidecar judges it.
 use super::{PermissionGate, PreparedOperation, ToolDefinition};
+use crate::model::provider_error::{self, Credentials};
 use anyhow::{Context, Result, bail};
 use code_config::{WebConfig, WebProvider};
 use futures_util::StreamExt;
@@ -196,7 +197,9 @@ async fn body(response: reqwest::Response) -> Result<Vec<u8>> {
     let mut stream = response.bytes_stream();
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.context("reading response body")?;
+        // Without its URL, which can carry credentials.
+        let chunk =
+            chunk.map_err(|e| anyhow::anyhow!("reading response body: {}", e.without_url()))?;
         if bytes.len() + chunk.len() > MAX_BODY {
             bail!("response is larger than {} MiB", MAX_BODY / 1024 / 1024);
         }
@@ -205,30 +208,34 @@ async fn body(response: reqwest::Response) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Sends a provider request and returns its JSON, mapping HTTP failures to
-/// short messages (auth, credits, rate limit) without echoing request data.
-async fn provider_json(provider: &str, request: reqwest::RequestBuilder) -> Result<Value> {
-    let response = request
-        .send()
+/// Sends a provider request and returns its JSON and what authenticated it,
+/// mapping HTTP failures to short messages (auth, credits, rate limit) that
+/// quote the provider only through `provider_error::reason`.
+async fn provider_json(
+    provider: &str,
+    request: reqwest::RequestBuilder,
+    key: Option<&str>,
+) -> Result<(Value, Credentials)> {
+    let (client, request) = request.build_split();
+    let request =
+        request.map_err(|e| anyhow::anyhow!("{provider} request failed: {}", e.without_url()))?;
+    // What a provider's error must not repeat.
+    let credentials = Credentials::sent(&request, None)
+        .with(&key.map(str::to_owned).into_iter().collect::<Vec<_>>());
+    let response = client
+        .execute(request)
         .await
         .map_err(|e| anyhow::anyhow!("{provider} request failed: {}", e.without_url()))?;
     let status = response.status();
+    // Only a number of seconds is shown; an HTTP date or anything else is not.
     let retry_after = response
         .headers()
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
+        .and_then(|v| v.trim().parse::<u64>().ok());
     let bytes = body(response).await?;
     let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     if !status.is_success() {
-        let detail = value["error"]
-            .as_str()
-            .or_else(|| value["message"].as_str())
-            .or_else(|| value["error"]["message"].as_str())
-            .unwrap_or("")
-            .chars()
-            .take(300)
-            .collect::<String>();
         let kind = match status.as_u16() {
             401 | 403 => "authentication failed; check web.apiKey",
             402 => "payment required or credits exhausted",
@@ -238,15 +245,23 @@ async fn provider_json(provider: &str, request: reqwest::RequestBuilder) -> Resu
         let retry = retry_after
             .map(|s| format!(" (retry after {s}s)"))
             .unwrap_or_default();
+        let detail = provider_error::reason(&value, &credentials)
+            .map(|reason| format!(": {reason}"))
+            .unwrap_or_default();
         bail!(
-            "{provider}: {kind} (HTTP {}){retry}: {detail}",
+            "{provider}: {kind} (HTTP {}){retry}{detail}",
             status.as_u16()
         );
     }
     if value.is_null() {
         bail!("{provider}: response was not JSON");
     }
-    Ok(value)
+    Ok((value, credentials))
+}
+
+/// The reason of a provider's in-band failure, or `fallback` without one.
+fn reason(error: &Value, credentials: &Credentials, fallback: &str) -> String {
+    provider_error::reason(error, credentials).unwrap_or_else(|| fallback.into())
 }
 
 struct SearchResult {
@@ -301,11 +316,11 @@ async fn firecrawl_search(
         key,
     )
     .json(&json!({"query": query, "limit": limit, "sources": ["web"]}));
-    let value = provider_json("Firecrawl", request).await?;
+    let (value, credentials) = provider_json("Firecrawl", request, key).await?;
     if value["success"] == false {
         bail!(
             "Firecrawl: {}",
-            value["error"].as_str().unwrap_or("search failed")
+            reason(&value, &credentials, "search failed")
         );
     }
     // v2 groups results by source (`data.web`); accept a bare array too.
@@ -344,15 +359,16 @@ async fn firecrawl_fetch(web: &WebConfig, key: Option<&str>, url: &str) -> Resul
         key,
     )
     .json(&json!({"url": url, "formats": ["markdown"], "onlyMainContent": true, "timeout": 30000}));
-    let value = provider_json("Firecrawl", request).await?;
+    let (value, credentials) = provider_json("Firecrawl", request, key).await?;
     if value["success"] == false {
         bail!(
             "Firecrawl: {}",
-            value["error"].as_str().unwrap_or("scrape failed")
+            reason(&value, &credentials, "scrape failed")
         );
     }
     let data = &value["data"];
-    if let Some(error) = data["metadata"]["error"].as_str() {
+    if data["metadata"]["error"].is_string() {
+        let error = reason(&data["metadata"], &credentials, "scrape failed");
         bail!("Firecrawl: {url}: {error}");
     }
     let markdown = data["markdown"].as_str().unwrap_or("");
@@ -390,7 +406,7 @@ async fn tinyfish_search(
         .get(tinyfish_urls(web).0)
         .query(&[("query", query)])
         .header("X-API-Key", key);
-    let value = provider_json("TinyFish", request).await?;
+    let (value, _) = provider_json("TinyFish", request, Some(key)).await?;
     // The API has no result-count parameter; it is trimmed here.
     Ok(value["results"]
         .as_array()
@@ -415,15 +431,12 @@ async fn tinyfish_fetch(web: &WebConfig, key: Option<&str>, url: &str) -> Result
         .post(tinyfish_urls(web).1)
         .header("X-API-Key", key)
         .json(&json!({"urls": [url], "format": "markdown"}));
-    let value = provider_json("TinyFish", request).await?;
+    let (value, credentials) = provider_json("TinyFish", request, Some(key)).await?;
     // Per-URL failures arrive with HTTP 200 in `errors[]`.
     if let Some(error) = value["errors"].as_array().and_then(|errors| errors.first()) {
         bail!(
             "TinyFish: {url}: {}",
-            error["error"]
-                .as_str()
-                .or_else(|| error["message"].as_str())
-                .unwrap_or("fetch failed")
+            reason(error, &credentials, "fetch failed")
         );
     }
     let result = value["results"]
@@ -443,22 +456,28 @@ async fn tinyfish_fetch(web: &WebConfig, key: Option<&str>, url: &str) -> Result
 
 /// Built-in fallback: GET plus HTML-to-markdown (htmd). Text and JSON pass through.
 async fn direct_fetch(url: &str) -> Result<String> {
-    let response = client()?
+    let (client, request) = client()?
         .get(url)
         .header(
             reqwest::header::ACCEPT,
             "text/html,application/xhtml+xml,text/plain,text/markdown,application/json;q=0.9,*/*;q=0.5",
         )
-        .send()
+        .build_split();
+    let request = request.map_err(|e| anyhow::anyhow!("fetch failed: {}", e.without_url()))?;
+    // What the page's header must not repeat.
+    let credentials = Credentials::sent(&request, None);
+    let response = client
+        .execute(request)
         .await
         .map_err(|e| anyhow::anyhow!("fetch failed: {}", e.without_url()))?;
     let status = response.status();
-    let content_type = response
+    let header = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
-        .to_ascii_lowercase();
+        .to_owned();
+    let content_type = header.to_ascii_lowercase();
     if status.is_redirection() {
         let location = response
             .headers()
@@ -505,7 +524,10 @@ async fn direct_fetch(url: &str) -> Result<String> {
         Ok(text)
     } else {
         bail!(
-            "{url} is {content_type}, not a text page; use `shell` (curl) to download binary files"
+            "{url} is {}, not a text page; use `shell` (curl) to download binary files",
+            // The server's header, quoted like any remote text.
+            provider_error::quote(&header, &credentials)
+                .unwrap_or_else(|| "of an unreadable type".into())
         )
     }
 }
@@ -674,5 +696,170 @@ mod tests {
                 .is_none()
             );
         }
+    }
+
+    /// Answers one request with `status`, `headers` and `body`.
+    async fn answering(
+        status: u16,
+        headers: &str,
+        body: Value,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (headers, body) = (headers.to_owned(), body.to_string());
+        let task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            let length = String::from_utf8_lossy(&request)
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            socket.read_exact(&mut vec![0; length]).await.unwrap();
+            let head = format!(
+                "HTTP/1.1 {status} X\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(body.as_bytes()).await.unwrap();
+        });
+        (url, task)
+    }
+
+    const KEY: &str = "web-secret-0123456789";
+
+    /// What a provider error saying `text` becomes: the key it echoes
+    /// redacted, one line, at most 200 characters.
+    fn echoing(text: &str) -> String {
+        format!("bad\u{202e} key {KEY}\r\n{text}{}", "x".repeat(600))
+    }
+
+    fn assert_bounded(message: &str, prefix: &str) {
+        let reason = message.strip_prefix(prefix).expect(message);
+        assert!(reason.starts_with("bad key [redacted] "), "{reason}");
+        assert_eq!(reason.chars().count(), 200, "{reason}");
+        assert!(
+            !message.contains(KEY) && !message.contains("SECRET"),
+            "{message}"
+        );
+    }
+
+    fn web(url: &str, provider: WebProvider) -> WebConfig {
+        WebConfig {
+            provider: Some(provider),
+            base_url: Some(url.into()),
+            ..WebConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejection_quotes_one_redacted_bounded_field() {
+        let body = json!({"error":{"message":echoing("")},"echo":"SECRET PROMPT"});
+        let (url, server) = answering(400, "Retry-After: 30\r\n", body).await;
+        let error = firecrawl_search(&web(&url, WebProvider::Firecrawl), Some(KEY), "q", 1)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        server.await.unwrap();
+        assert_bounded(
+            &error,
+            "Firecrawl: request failed (HTTP 400) (retry after 30s): ",
+        );
+        // Only a number of seconds is shown.
+        let body = json!({"echo":"SECRET PROMPT"});
+        let (url, server) = answering(429, "Retry-After: SECRET LATER\r\n", body).await;
+        let error = firecrawl_search(&web(&url, WebProvider::Firecrawl), Some(KEY), "q", 1)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        server.await.unwrap();
+        assert_eq!(error, "Firecrawl: rate limited (HTTP 429)");
+    }
+
+    #[tokio::test]
+    async fn an_in_band_failure_quotes_one_redacted_bounded_field() {
+        let body = json!({"success":false,"error":echoing(""),"data":"SECRET"});
+        let (url, server) = answering(200, "", body).await;
+        let error = firecrawl_search(&web(&url, WebProvider::Firecrawl), Some(KEY), "q", 1)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        server.await.unwrap();
+        assert_bounded(&error, "Firecrawl: ");
+        let page = "https://example.invalid/page";
+        let body =
+            json!({"success":true,"data":{"metadata":{"error":echoing("")},"markdown":"SECRET"}});
+        let (url, server) = answering(200, "", body).await;
+        let error = firecrawl_fetch(&web(&url, WebProvider::Firecrawl), Some(KEY), page)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        server.await.unwrap();
+        assert_bounded(&error, &format!("Firecrawl: {page}: "));
+        // TinyFish sends its key as a header, and the search query in the URL.
+        for failure in [json!({"error":echoing("")}), json!({"message":echoing("")})] {
+            let body = json!({"errors":[failure],"results":[{"text":"SECRET"}]});
+            let (url, server) = answering(200, "", body).await;
+            let error = tinyfish_fetch(&web(&url, WebProvider::Tinyfish), Some(KEY), page)
+                .await
+                .err()
+                .unwrap()
+                .to_string();
+            server.await.unwrap();
+            assert_bounded(&error, &format!("TinyFish: {page}: "));
+        }
+        let body = json!({"message":format!("no results for secret-query-77 {}", echoing(""))});
+        let (url, server) = answering(404, "", body).await;
+        let error = tinyfish_search(
+            &web(&url, WebProvider::Tinyfish),
+            Some(KEY),
+            "secret-query-77",
+            1,
+        )
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+        server.await.unwrap();
+        assert!(
+            error.starts_with(
+                "TinyFish: request failed (HTTP 404): no results for [redacted] bad key [redacted] "
+            ),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pages_content_type_is_quoted_without_what_the_request_sent() {
+        let header = format!(
+            "Content-Type: Application/X-Bin; echo=Page-Secret-0042 {}\r\n",
+            "x".repeat(300)
+        );
+        let (url, server) = answering(200, &header, json!("binary")).await;
+        let page = format!("{url}/file?token=Page-Secret-0042");
+        let error = direct_fetch(&page).await.err().unwrap().to_string();
+        server.await.unwrap();
+        let quoted = error
+            .strip_prefix(&format!("{page} is "))
+            .and_then(|e| {
+                e.strip_suffix(", not a text page; use `shell` (curl) to download binary files")
+            })
+            .expect(&error);
+        assert!(
+            quoted.starts_with("Application/X-Bin; echo=[redacted] xxx"),
+            "{quoted}"
+        );
+        assert_eq!(quoted.chars().count(), 200, "{quoted}");
     }
 }

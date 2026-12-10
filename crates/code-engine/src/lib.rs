@@ -8,6 +8,8 @@ mod exclusive;
 mod file_notices;
 mod file_text;
 mod flat;
+#[cfg(test)]
+mod fork_binding_tests;
 pub use code_config::SubagentMode;
 pub use context::{ClientPrompt, ClientPromptMode};
 mod finalize;
@@ -1259,7 +1261,7 @@ impl Session {
             let j = control.journal.lock().unwrap();
             j.histories
                 .get("root")
-                .filter(|_| j.requests.contains_key("root") && !j.shed_since_request("root"))
+                .filter(|_| j.checkpoint("root").is_some() && !j.shed_since_request("root"))
                 .and_then(|h| {
                     h.iter().rev().find_map(|e| {
                         if let HistoryEvent::Usage { usage } = e {
@@ -2448,10 +2450,11 @@ impl State {
         self.tools
             .configure_model(&self.agent_id, model.config.lsp.clone(), self.tool_names());
         request.tool_aliases = self.tool_names().names;
-        request.assets_dir = Some(assets);
-        request.agent_id = self.agent_id.clone();
-        request.session_id = self.id();
-        request.conversation_id = format!("{}:{}", self.id(), self.agent_id);
+        self.control
+            .journal
+            .lock()
+            .unwrap()
+            .bind(&mut request, &self.agent_id);
         request.capability_catalog = Some(
             self.context_state
                 .frozen
@@ -5887,7 +5890,14 @@ mod tests {
             assert_eq!(built(&state).0.config.strict_tools, Some(strict));
         }
         // A child keeps the settings it started with.
-        let mut profile = session.control.journal.lock().unwrap().requests["root"].clone();
+        let mut profile = session
+            .control
+            .journal
+            .lock()
+            .unwrap()
+            .checkpoint("root")
+            .unwrap()
+            .clone();
         state.model_override = Some("p/m".into());
         for window in [7000, 8000] {
             profile.primary_config.context_window = Some(window);

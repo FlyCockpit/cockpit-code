@@ -153,21 +153,16 @@ fn request(
     if model.wire() == ProviderType::Command || uncached || state.cache_expired(model) {
         return None;
     }
-    let (checkpoint, context, assets) = {
+    // The journal holds checkpoints bound to this session (`Journal::bind`),
+    // even a session fork's copies of its ancestor's.
+    let (checkpoint, context) = {
         let journal = state.control.journal.lock().unwrap();
         (
-            journal.requests.get(&state.agent_id).cloned()?,
+            journal.checkpoint(&state.agent_id).cloned()?,
             journal.contexts.get(&state.agent_id).copied(),
-            journal.dir.join("assets"),
         )
     };
-    // A session fork keeps its ancestor's checkpoints: rebind what is local,
-    // as a continued request does; none of it is in the sent bytes.
-    let mut author = checkpoint.request.clone();
-    author.assets_dir = Some(assets);
-    author.session_id = state.id();
-    author.agent_id = state.agent_id.clone();
-    let author = &author;
+    let author = &checkpoint.request;
     let model_field = format!("{{\"model\":{},", serde_json::json!(model.model_id));
     let history = state.history();
     // Only the very conversation the provider has cached: same model, wire
@@ -175,8 +170,6 @@ fn request(
     if checkpoint.provider_id != model.provider_id
         || checkpoint.config.kind != Some(model.wire())
         || !author.prefix.starts_with(model_field.as_bytes())
-        || !author.body.starts_with(&author.prefix)
-        || !author.body.ends_with(b"]}")
         || checkpoint.caching != model.caching()
         || context != Some(checkpoint.context)
         || history.len() < checkpoint.history_len
@@ -202,9 +195,7 @@ fn request(
             reasoning.clear();
         }
     }
-    let grown = history::append(author, &since).ok()?;
-    let mut fork = history::append_user(&grown, handoff).ok()?;
-    author.verify_fork_prefix(&fork).ok()?;
+    let mut fork = crate::hidden_fork::branch(author, &since, handoff).ok()?;
     // What the provider caches is what was sent: compare the bytes after every
     // send-time transformation (an inserted user message, legacy tool fields,
     // a saved Gemini body rewritten whole).

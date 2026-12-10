@@ -16,6 +16,7 @@
 //!   `generateParams` is merged last as an escape hatch.
 //! - `command`: uses the command-provider transport with reference attachments and binary outputFile.
 use super::{CommitBarrier, PermissionGate, PreparedOperation, ToolDefinition};
+use crate::model::provider_error;
 use crate::spaces::Space;
 use crate::spill::{self, Document, Limits, Spill, Spilled, Text};
 use crate::{paths::Resolver, schema::Tokens, schema::UsageRecord};
@@ -164,7 +165,7 @@ async fn execute_with(mut ctx: Context<'_>, limits: Limits) -> Result<Generated>
             let (value, document, usage) = tokio::select! {
                 _ = ctx.cancel.cancelled() => bail!("cancelled"),
                 r = tokio::time::timeout_at(deadline, send(kind_wire, &provider, &model, request, &ctx.temp, limits, ctx.cancel, async |client, request| {
-                    crate::model::bearer::send(&client, provider.login(), request, crate::model::connect_timeout(provider.timeouts.first_token_secs)).await.map(|(response, _)| response)
+                    crate::model::bearer::send(&client, provider.login(), request, crate::model::connect_timeout(provider.timeouts.first_token_secs)).await
                 })) =>
                     r.map_err(|_| timed_out())??,
             };
@@ -416,7 +417,10 @@ async fn send<F, Fut>(
 where
     F: FnOnce(reqwest::Client, reqwest::RequestBuilder) -> Fut,
     Fut: std::future::Future<
-            Output = std::result::Result<reqwest::Response, crate::schema::EngineError>,
+            Output = std::result::Result<
+                (reqwest::Response, provider_error::Credentials),
+                crate::schema::EngineError,
+            >,
         >,
 {
     let base = provider
@@ -439,7 +443,9 @@ where
     for (k, v) in provider.connection_headers() {
         request = request.header(k.as_str(), v.as_str());
     }
-    let response = send_request(client, request).await?;
+    let (response, credentials) = send_request(client, request).await?;
+    // What a provider's error must not repeat.
+    let credentials = credentials.with(provider.connection_secrets());
     let status = response.status();
     let header_cost = match provider.reported_cost(model) {
         Some(ReportedCost::Header { name, unit }) => response
@@ -509,10 +515,11 @@ where
                 status.as_u16()
             );
         }
-        let message = value["error"]["message"]
-            .as_str()
-            .or_else(|| value["error"].as_str())
-            .map(|s| document.prefix(s, 400))
+        // Quoted only when read whole (a long one may be spilled): cut before
+        // redaction, or by a failed read, it could end in part of a credential.
+        let message = provider_error::error_message(&value)
+            .and_then(|s| document.whole(s, provider_error::QUOTE_BYTES))
+            .and_then(|s| provider_error::quote(&s, &credentials))
             .unwrap_or_else(|| "request failed".into());
         bail!("generation failed (HTTP {}): {message}", status.as_u16());
     }
@@ -1001,6 +1008,10 @@ async fn command_provider(
 // Generation with a wsmp login (bearer, retry, logout).
 #[cfg(test)]
 mod login_tests;
+
+// What a provider's generation error may say.
+#[cfg(test)]
+mod error_tests;
 
 #[cfg(test)]
 mod tests {

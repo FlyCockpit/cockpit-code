@@ -264,8 +264,7 @@ async fn select(
         .journal
         .lock()
         .unwrap()
-        .requests
-        .get(&state.agent_id)
+        .checkpoint(&state.agent_id)
         .cloned()
         .ok_or_else(|| EngineError::bad("guidance requires the author's prepared checkpoint"))?;
     let author_model = state.model()?;
@@ -296,8 +295,8 @@ async fn select(
             checkpoint.request.cache_identity(),
             checkpoint.request.assets_dir.clone(),
         )?;
-        request.session_id = state.id();
-        request.conversation_id = checkpoint.request.conversation_identity().to_owned();
+        let journal = state.control.journal.lock().unwrap();
+        journal.bind(&mut request, &state.agent_id);
         request.tool_aliases = checkpoint.request.tool_aliases.clone();
         request.capability_catalog = checkpoint.request.capability_catalog.clone();
         request
@@ -499,8 +498,7 @@ pub(crate) async fn after_scope_apply(
             .journal
             .lock()
             .unwrap()
-            .requests
-            .get(&request.requester)
+            .checkpoint(&request.requester)
             .cloned()
             .ok_or_else(|| EngineError::bad("scope requester checkpoint unavailable"))?;
         let body: serde_json::Value = serde_json::from_slice(&checkpoint.request.body)

@@ -564,6 +564,24 @@ impl Document {
             _ => Text::Inline(s),
         }
     }
+    /// A string value read whole, if it has at most `chars` characters and
+    /// reads without error; otherwise `None`, never a part of it.
+    pub(crate) fn whole(&self, s: &str, chars: usize) -> Option<String> {
+        let text = match self.text(s) {
+            Text::Inline(s) => s.to_owned(),
+            Text::Stream(reader) => {
+                // A character is at most 4 bytes: one byte more shows a longer one.
+                let limit = chars as u64 * 4 + 1;
+                let mut bytes = Vec::new();
+                reader.take(limit).read_to_end(&mut bytes).ok()?;
+                if bytes.len() as u64 == limit {
+                    return None;
+                }
+                String::from_utf8(bytes).ok()?
+            }
+        };
+        (text.chars().count() <= chars).then_some(text)
+    }
     /// The first `chars` characters of a string value, for diagnostics.
     pub(crate) fn prefix(&self, s: &str, chars: usize) -> String {
         match self.text(s) {
@@ -895,6 +913,32 @@ mod tests {
 
     fn entries(dir: &Path) -> usize {
         std::fs::read_dir(dir).map_or(0, |d| d.count())
+    }
+
+    /// A spilled string is read whole or not at all: too long, or a read
+    /// that fails partway (here the file shrinks under it), gives `None`.
+    #[test]
+    fn a_string_is_read_whole_or_not_at_all() {
+        let root = tempfile::tempdir().unwrap();
+        let message = format!("start {} end", "x".repeat(4000));
+        let body = serde_json::json!({"error":{"message":message}}).to_string();
+        let spilled = spilled(root.path(), body.as_bytes());
+        let Spilled::File { file, .. } = &spilled else {
+            unreachable!()
+        };
+        let shared = file.try_clone().unwrap();
+        let token = CancellationToken::new();
+        let (value, document) =
+            Document::parse(spilled, limits(1 << 20, 1 << 20, 1 << 20), &token).unwrap();
+        let field = value["error"]["message"].as_str().unwrap();
+        assert_ne!(field, message, "the message stayed in the file");
+        assert_eq!(
+            document.whole(field, 4010).as_deref(),
+            Some(message.as_str())
+        );
+        assert_eq!(document.whole(field, 4009), None);
+        shared.set_len(body.len() as u64 / 2).unwrap();
+        assert_eq!(document.whole(field, 4010), None);
     }
 
     #[test]

@@ -3,7 +3,7 @@ pub(crate) mod bearer;
 pub use crate::http_client::login_client;
 pub mod command;
 pub mod history;
-mod provider_error;
+pub(crate) mod provider_error;
 mod retry;
 #[cfg(test)]
 mod tool_offer_tests;

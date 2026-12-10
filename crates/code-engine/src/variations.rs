@@ -118,8 +118,7 @@ pub(crate) async fn select(
         .journal
         .lock()
         .unwrap()
-        .requests
-        .get(&op.agent_id)
+        .checkpoint(&op.agent_id)
         .cloned()
         .ok_or_else(|| EngineError::bad("author checkpoint unavailable"))?;
     let provider_id = if checkpoint.provider_id.is_empty() {
