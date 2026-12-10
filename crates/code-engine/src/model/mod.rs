@@ -256,6 +256,13 @@ impl PreparedRequest {
         }
         Err(EngineError::bad("request tool choice is already forced"))
     }
+    /// `disable_tools` for a request whose choice may already be "none".
+    pub(crate) fn refuse_tool_calls(&mut self) -> Result<()> {
+        if self.switch_tool_choice("auto", "none")? || self.switch_tool_choice("none", "none")? {
+            return Ok(());
+        }
+        Err(EngineError::bad("request tool choice is forced"))
+    }
     pub(crate) fn enable_tools(&mut self) -> Result<()> {
         self.switch_tool_choice("none", "auto").map(|_| ())
     }
@@ -271,10 +278,15 @@ impl PreparedRequest {
         let (old, new) = (choice(from), choice(to));
         let prefix = std::str::from_utf8(&self.prefix)
             .map_err(|_| EngineError::bad("invalid request prefix"))?;
-        if !prefix.contains(&old) {
+        // The choice is the last field before the history; a tool schema
+        // earlier in the prefix can hold the very same bytes.
+        let Some(at) = prefix
+            .rfind(&old)
+            .filter(|at| matches!(&prefix[at + old.len()..], ",\"messages\":" | ",\"input\":"))
+        else {
             return Ok(false);
-        }
-        let prefix = prefix.replacen(&old, &new, 1).into_bytes();
+        };
+        let prefix = format!("{}{new}{}", &prefix[..at], &prefix[at + old.len()..]).into_bytes();
         let mut body = prefix.clone();
         body.extend_from_slice(&self.body[self.prefix.len()..]);
         self.prefix = prefix;
@@ -701,7 +713,7 @@ impl Model {
                 .and_then(|id| id.split('-').next())
                 .is_some_and(|family| family.eq_ignore_ascii_case("gemini"))
     }
-    pub(super) fn http_body(&self, request: &PreparedRequest) -> Result<Vec<u8>> {
+    pub(crate) fn http_body(&self, request: &PreparedRequest) -> Result<Vec<u8>> {
         // Old checkpoints can append history without preparing new tool schemas.
         // Keep their saved prefixes intact for fork validation and normalize at send.
         if request.offered_tools.is_empty() {

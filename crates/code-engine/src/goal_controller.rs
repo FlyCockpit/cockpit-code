@@ -721,10 +721,10 @@ pub(crate) async fn drive(
     }
     let mut next = match action {
         Action::Send(s, a) => Some((s, a)),
-        Action::Compact(f) => return crate::compact(state, f, tx, cancel).await,
+        Action::Compact(f) => return crate::compact(state, f, false, tx, cancel).await,
         Action::Prune => return crate::prune::apply(state, cancel, barrier),
         Action::IdleCompact => {
-            let result = crate::compact(state, None, tx, cancel).await?;
+            let result = crate::compact(state, None, false, tx, cancel).await?;
             state.control.emit(EngineEvent::IdleCompacted);
             return Ok(result);
         }

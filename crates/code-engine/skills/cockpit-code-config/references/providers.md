@@ -131,6 +131,14 @@ user's request and the tool call that the file was added for: for every file by 
 `helperModels` entry of its type if the agent may use it, else by the agent's own model once
 media fill half of the budget. Released files are not described.
 
+Compaction drafts its handoff as a fork of the agent's last request (usage kind `compaction`):
+the same bytes plus what happened since and one handoff instruction, so the prompt cache
+serves the conversation. Tools stay offered but cannot be called (`tool_choice` `none`, kept
+`auto` on Anthropic, where a change would drop the cached messages; a draft that calls a tool
+is rejected). The fork is never kept. It drafts from the transcript instead for command
+providers, after a request was too large, when the fork would not fit `contextWindow` or the
+request size limit, once the cache has expired (`cacheTtlSecs`), or when the fork fails.
+
 Idle compaction (TUI/ACP only, root only): provider defaults and model overrides
 `autocompactAtIdle` (optional positive seconds), `autocompactAtIdleMinPercent`
 (default 30, 0–100), `cacheTtlSecs` (positive, default 300). Prefer an idle delay

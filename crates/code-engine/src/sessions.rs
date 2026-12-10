@@ -650,6 +650,8 @@ pub(crate) struct Journal {
     pub(crate) fail_next_heartbeat_appends: usize,
     #[cfg(test)]
     pub(crate) fail_next_root_steer_appends: usize,
+    #[cfg(test)]
+    pub(crate) fail_next_usage_appends: usize,
     root_steers: BTreeMap<String, RootSteerRecord>,
     latest_root_history_message_seq: u64,
     pending_write_calls: BTreeMap<String, BTreeMap<String, PathBuf>>,
@@ -1338,6 +1340,8 @@ impl Journal {
             fail_next_heartbeat_appends: 0,
             #[cfg(test)]
             fail_next_root_steer_appends: 0,
+            #[cfg(test)]
+            fail_next_usage_appends: 0,
             root_steers: BTreeMap::new(),
             latest_root_history_message_seq: 0,
             pending_write_calls: BTreeMap::new(),
@@ -1519,6 +1523,8 @@ impl Journal {
                 fail_next_heartbeat_appends: 0,
                 #[cfg(test)]
                 fail_next_root_steer_appends: 0,
+                #[cfg(test)]
+                fail_next_usage_appends: 0,
                 root_steers: BTreeMap::new(),
                 latest_root_history_message_seq: 0,
                 pending_write_calls: BTreeMap::new(),
@@ -2037,6 +2043,11 @@ impl Journal {
         {
             self.fail_next_heartbeat_appends -= 1;
             return Err(bad("injected heartbeat write failure"));
+        }
+        #[cfg(test)]
+        if matches!(event, HistoryEvent::Usage { .. }) && self.fail_next_usage_appends > 0 {
+            self.fail_next_usage_appends -= 1;
+            return Err(bad("injected usage write failure"));
         }
         #[cfg(test)]
         if (matches!(event, HistoryEvent::RootSteer { .. }) || root_steer_transition.is_some())

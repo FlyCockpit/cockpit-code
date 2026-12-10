@@ -104,7 +104,7 @@ pub(crate) fn append(
 }
 /// What goes to the provider: without declared prefill support no request ends with
 /// an assistant message, whatever its history ends with.
-pub(super) fn ending_with_input(
+pub(crate) fn ending_with_input(
     request: &PreparedRequest,
 ) -> Result<std::borrow::Cow<'_, PreparedRequest>> {
     Ok(if request.wants_input {

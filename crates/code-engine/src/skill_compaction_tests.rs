@@ -64,7 +64,7 @@ async fn skill_selection_pending_results_survive_repeated_compaction_before_comm
             crate::compaction::tail_start(&state.history(), 0, 0),
             state.history().len()
         );
-        crate::compact(&mut state, None, &tx, &cancel)
+        crate::compact(&mut state, None, false, &tx, &cancel)
             .await
             .unwrap();
     }

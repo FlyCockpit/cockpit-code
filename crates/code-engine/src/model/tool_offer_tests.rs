@@ -105,6 +105,37 @@ fn requests_carry_tools_only_when_they_offer_some() {
     }
 }
 
+/// A tool schema can hold the bytes of a tool choice; only the request's own
+/// choice, the last field before the history, ever changes.
+#[test]
+fn tool_choice_switches_only_the_requests_own_field() {
+    let mut tool = script();
+    tool.schema["properties"]["options"] = json!({"type":"object","default":
+        {"a":{"tool_choice":"auto"},"b":{"tool_choice":{"type":"auto"}},
+         "c":{"tool_choice":"none"},"d":{"tool_choice":{"type":"none"}}}});
+    for wire in ["openai-chat", "openai-responses", "anthropic"] {
+        let model = model(wire, "http://127.0.0.1:9");
+        let mut request = model
+            .prepare("system", &[tool.clone()], &user_turn(), "s")
+            .unwrap();
+        let tools = |r: &PreparedRequest| {
+            serde_json::from_slice::<Value>(&r.body).unwrap()["tools"].clone()
+        };
+        let before = tools(&request);
+        request.disable_tools().unwrap();
+        assert_eq!(tools(&request), before, "{wire}");
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert!(body["tool_choice"].to_string().contains("none"), "{wire}");
+        request.refuse_tool_calls().unwrap();
+        request.enable_tools().unwrap();
+        assert_eq!(tools(&request), before, "{wire}");
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert!(body["tool_choice"].to_string().contains("auto"), "{wire}");
+        request.refuse_tool_calls().unwrap();
+        assert_eq!(tools(&request), before, "{wire}");
+    }
+}
+
 #[test]
 fn saved_empty_tools_leave_only_the_sent_body() {
     for (wire, choice) in [
@@ -221,7 +252,7 @@ fn streamed(text: &str) -> (u16, String) {
 
 /// Compaction gets a handoff, the approvals writer no changes, a turn "done".
 fn answer(request: &str) -> (u16, String) {
-    if request.contains("TRANSCRIPT DATA") {
+    if request.contains("TRANSCRIPT DATA") || request.contains("Compaction handoff.") {
         streamed(HANDOFF)
     } else if request.contains("typedMessage") {
         streamed(r#"{"changes":[]}"#)
@@ -266,13 +297,18 @@ async fn compaction_succeeds_on_a_server_that_rejects_empty_tools() {
         .any(|e| matches!(e, HistoryEvent::Compaction { .. }));
     assert!(compacted);
     let bodies = server.bodies();
+    // The draft is a fork of the conversation: its tools stay, uncallable.
+    let forks: Vec<_> = bodies
+        .iter()
+        .filter(|b| b.to_string().contains("Compaction handoff."))
+        .collect();
+    assert_eq!(forks.len(), 1);
+    assert!(forks[0]["tools"].as_array().is_some_and(|t| !t.is_empty()));
+    assert_eq!(forks[0]["tool_choice"], "none");
     let drafts = bodies
         .iter()
         .filter(|b| b.to_string().contains("TRANSCRIPT DATA"));
-    assert!(drafts.clone().count() > 0);
-    for draft in drafts {
-        assert!(draft.get("tools").is_none() && draft.get("tool_choice").is_none());
-    }
+    assert_eq!(drafts.count(), 0);
     // The model is tool-capable: its turn still offers tools, and no request
     // sent an empty list.
     let tools = |b: &&Value| b["tools"].as_array().map(Vec::len);

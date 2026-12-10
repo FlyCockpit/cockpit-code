@@ -228,7 +228,7 @@ impl State {
         Ok(self.shed(out)? > 0)
     }
     /// Whether the provider has forgotten this agent's last request.
-    fn cache_expired(&self, model: &model::Model) -> bool {
+    pub(crate) fn cache_expired(&self, model: &model::Model) -> bool {
         let mut ttl = model.config.cache_ttl_secs.unwrap_or(300);
         if model.caching() == code_config::PromptCaching::OneHour {
             ttl = ttl.max(LONG_TTL);

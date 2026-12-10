@@ -3194,6 +3194,18 @@ impl State {
         tx: &EventSender,
         cancel: &CancellationToken,
     ) -> Result<model::Completion, EngineError> {
+        self.stream_observed(model, request, tx, cancel).await?
+    }
+    /// `stream_model` keeping apart where a failure came from: the outer error
+    /// is the session's (scheduling, cancellation, recording the stream's
+    /// events), the inner one the model call's.
+    async fn stream_observed(
+        &self,
+        model: &model::Model,
+        request: &model::PreparedRequest,
+        tx: &EventSender,
+        cancel: &CancellationToken,
+    ) -> Result<Result<model::Completion, EngineError>, EngineError> {
         let (_short, _stream) = if self.control.scheduler.contains(&self.agent_id) {
             self.control
                 .scheduler
@@ -3250,14 +3262,14 @@ impl State {
         // Behind the call's last delta on the same stream.
         let _ = tx.send(EngineEvent::ReplyEnd);
         if interrupted && !cancel.is_cancelled() {
-            return Ok(model::Completion {
+            return Ok(Ok(model::Completion {
                 text,
                 status: CompletionStatus::Cancelled,
                 stop_reason: "interrupted".into(),
                 ..Default::default()
-            });
+            }));
         }
-        result
+        Ok(result)
     }
     fn model_event(
         &self,
@@ -3737,7 +3749,7 @@ async fn run(
         )?;
         let requested_focus = state.compact_request.lock().unwrap().take();
         if let Some(focus) = requested_focus {
-            Box::pin(compact(state, focus, tx, cancel)).await?;
+            Box::pin(compact(state, focus, false, tx, cancel)).await?;
         }
         state.apply_releases()?;
         Box::pin(state.read_for(&model, cancel)).await?;
@@ -3773,7 +3785,7 @@ async fn run(
                         )
                 })
             {
-                Box::pin(compact(state, None, tx, cancel)).await?;
+                Box::pin(compact(state, None, false, tx, cancel)).await?;
                 definitions = state.definitions();
                 request = state.prepare(&model, &definitions, &state.history())?;
             }
@@ -4859,7 +4871,7 @@ async fn compact_overflow(
     cancel: &CancellationToken,
 ) -> Result<(), EngineError> {
     // Boxed: its future would otherwise be part of every run's.
-    match Box::pin(compact(state, None, tx, cancel)).await {
+    match Box::pin(compact(state, None, true, tx, cancel)).await {
         Err(failure) if !cancel.is_cancelled() => {
             let why = format!("automatic compaction failed: {}", failure.message);
             Err(media_budget::overflow(error, &why))
@@ -4868,9 +4880,11 @@ async fn compact_overflow(
     }
 }
 
+/// `overflow`: a request just failed to fit, so a fork of it cannot fit either.
 async fn compact(
     state: &mut State,
     focus: Option<String>,
+    overflow: bool,
     tx: &EventSender,
     cancel: &CancellationToken,
 ) -> Result<String, EngineError> {
@@ -4943,20 +4957,33 @@ async fn compact(
     let mut focus = focus.unwrap_or_else(|| "all unfinished work".into());
     let focused = focus.clone();
     let mut shortenings = 0;
+    let mut forkable = !overflow;
     state.control.agent_status(&state.agent_id, "compacting")?;
     let (summary, events, context, active_model) = loop {
         // Its older prompt contexts would win over the new one on resume.
         let mut tail = history[tail_start..].to_vec();
         tail.retain(|e| !matches!(e, HistoryEvent::PromptContext { .. }));
-        let brief = compaction::draft(
-            state,
-            &model,
-            &history[..tail_start],
-            Some(&focus),
-            tx,
-            cancel,
-        )
-        .await?;
+        // The fork reuses the provider's cache; the transcript draft is the fallback.
+        let forked = if forkable {
+            compaction::fork(state, &model, &history, tail_start, &focus, tx, cancel).await?
+        } else {
+            None
+        };
+        forkable &= forked.is_some();
+        let brief = match forked {
+            Some(brief) => brief,
+            None => {
+                compaction::draft(
+                    state,
+                    &model,
+                    &history[..tail_start],
+                    Some(&focus),
+                    tx,
+                    cancel,
+                )
+                .await?
+            }
+        };
         let facts = progress::facts(&state.control, &state.agent_id);
         let git = compaction_git_status(&state.cwd).output();
         let git = tokio::select! {
