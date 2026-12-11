@@ -61,8 +61,8 @@ to a different origin.
 ## Credential storage and refresh
 
 Cockpit Code ships for Linux and macOS. Linux uses Secret Service when available,
-otherwise a private file. macOS and other systems use the file store; macOS will
-keep using it until a signing identity is available. The file is
+otherwise a private file. macOS uses the file store until a signing identity
+is available. Managed wsmp login is unavailable on Windows. The file is
 `<DATA>/credentials/<provider-id>.json`: directory mode 0700 and file mode 0600.
 Files are replaced atomically. File credential saves synchronize the directory
 before their tokens can be used: unsupported directory fsync is accepted, while
@@ -116,11 +116,11 @@ cockpit-code logout wsmp --provider-id work --yes
 cockpit-code logout wsmp --provider-id work --yes --remove-provider
 ```
 
-Logout attempts server revocation and deletes the local credential. The TUI
+Logout attempts server revocation and local credential removal. The TUI
 asks whether to remove the provider file too; the CLI keeps it unless
-`--remove-provider` is passed. A kept provider remains visible but needs a new
-login to make requests. The result says whether revocation was confirmed.
-If the server could not be reached, revoke the grant in wsmp's dashboard too.
+`--remove-provider` is passed. After successful credential removal, a kept
+provider remains visible and requires a new login to make requests.
+If revocation is unconfirmed, revoke the grant in wsmp's dashboard.
 
 You can revoke a lost machine's grant from the wsmp dashboard's connected apps.
 Dashboard revocation takes effect on the next model request and blocks refresh

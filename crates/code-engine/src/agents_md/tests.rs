@@ -135,7 +135,8 @@ impl Fixture {
         write(top.join("elsewhere/AGENTS.md"), "ELSEWHERE-SECRET");
         for dir in [&home, &repo] {
             write(dir.join("docs/guide.md"), "GUIDE");
-            write(dir.join("docs/GUIDE.MD"), "CASE GUIDE");
+            // Distinct stems keep both files on case-insensitive filesystems.
+            write(dir.join("docs/UPPER.MD"), "CASE GUIDE");
             write(dir.join("docs/guide.txt"), "TEXT GUIDE");
         }
         Self {
@@ -193,8 +194,8 @@ fn cases() -> Vec<(&'static str, Setup, Option<&'static str>)> {
             Some("GUIDE"),
         ),
         (
-            "a link to docs/GUIDE.MD",
-            |_, at, _| symlink("docs/GUIDE.MD", at).unwrap(),
+            "a link to docs/UPPER.MD",
+            |_, at, _| symlink("docs/UPPER.MD", at).unwrap(),
             Some("CASE GUIDE"),
         ),
         (
