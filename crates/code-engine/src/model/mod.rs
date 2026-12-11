@@ -419,6 +419,15 @@ impl Model {
     pub fn wire(&self) -> ProviderType {
         self.provider.kind
     }
+    pub(crate) fn matches_checkpoint(&self, checkpoint: &ChildRequest) -> bool {
+        let model_field = format!("{{\"model\":{},", json!(self.model_id));
+        checkpoint.provider_id == self.provider_id
+            && checkpoint.request.wire == self.wire()
+            && checkpoint
+                .request
+                .prefix
+                .starts_with(model_field.as_bytes())
+    }
     pub fn caching(&self) -> PromptCaching {
         self.provider.prompt_caching.clone()
     }
@@ -720,6 +729,11 @@ impl Model {
         tx: &EventSender,
         cancel: &CancellationToken,
     ) -> Result<Completion> {
+        if request.wire != self.wire() {
+            return Err(EngineError::bad(
+                "prepared request wire does not match selected model",
+            ));
+        }
         let request = &*history::ending_with_input(request)?;
         // Adapted from FlyCockpit's Cockpit: restart build+drain, never resume partial JSON/tool args.
         let retry_limit = request.retry_limit.min(crate::retry::MAX_RETRIES);

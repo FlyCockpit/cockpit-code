@@ -332,7 +332,10 @@ fn prepare(model: &Target<'_>, request: &PreparedRequest) -> Result<Invocation> 
             request.command_context.parent_conversation_id.clone(),
         ),
         ("depth", request.command_context.depth.to_string()),
-        ("isSubagent", (request.agent_id != "root").to_string()),
+        (
+            "isSubagent",
+            (request.command_context.depth > 0).to_string(),
+        ),
         ("agent", request.command_context.agent.clone()),
         ("model", model.model_id.to_owned()),
         ("provider", model.provider_id.to_owned()),
@@ -1028,6 +1031,42 @@ pub(super) async fn attempt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_subagent_flag_uses_the_conversation_lineage() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("providers")).unwrap();
+        let provider = json!({"type":"command", "command":{
+            "argv":["helper", "{conversationId}", "{parentConversationId}", "{depth}", "{isSubagent}"], "output":"jsonl"
+        }, "models":{"m":{}}});
+        std::fs::write(root.path().join("providers/p.json"), provider.to_string()).unwrap();
+        let store = code_config::ConfigStore::load(code_config::Directories {
+            config: root.path().into(),
+            data: root.path().into(),
+            cache: root.path().join("cache"),
+        })
+        .unwrap();
+        let (provider, config) = store.model("p/m").unwrap();
+        let model = Target::new("p", "m", provider, config);
+        let mut request: PreparedRequest =
+            serde_json::from_value(super::super::tests::request_value()).unwrap();
+        request.body = br#"{"messages":[]}"#.to_vec();
+        request.command_context.cwd = root.path().into();
+
+        for (bill_to, conversation, parent, depth, expected_depth, is_subagent) in [
+            ("root", "session:child", "session:root", 1, "1", "true"),
+            ("evaluator", "session:root", "", 0, "0", "false"),
+        ] {
+            request.agent_id = bill_to.into();
+            request.conversation_id = conversation.into();
+            request.command_context.parent_conversation_id = parent.into();
+            request.command_context.depth = depth;
+            assert_eq!(
+                prepare(&model, &request).unwrap().argv,
+                ["helper", conversation, parent, expected_depth, is_subagent]
+            );
+        }
+    }
 
     #[test]
     fn a_wrapped_http_413_is_recognized() {

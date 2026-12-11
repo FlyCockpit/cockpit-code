@@ -259,47 +259,63 @@ async fn select(
             state.model()?.id(),
         ));
     }
-    let checkpoint = state
-        .control
-        .journal
-        .lock()
-        .unwrap()
-        .checkpoint(&state.agent_id)
-        .cloned()
-        .ok_or_else(|| EngineError::bad("guidance requires the author's prepared checkpoint"))?;
-    let author_model = state.model()?;
     let model = if let Some(id) = &config.model {
         let mut settings = state.model_settings();
         settings.model = Some(id.clone());
         settings.effort = None;
         crate::build_model(&state.store, &settings)?
     } else {
-        author_model.clone()
+        state.model()?
     };
-    let author = if model.id() == author_model.id() {
-        checkpoint.request.clone()
-    } else {
-        let history = state.history();
-        if checkpoint.history_len > history.len()
-            || crate::model::history_hash(&history[..checkpoint.history_len])
-                != checkpoint.history_hash
-        {
-            return Err(EngineError::bad(
-                "guidance author prefix is no longer available for model override",
-            ));
+    let missing_prefix =
+        || EngineError::bad("guidance author prefix is no longer available for model override");
+    let (checkpoint, history) = {
+        let journal = state.control.journal.lock().unwrap();
+        let checkpoint = journal
+            .checkpoint(&state.agent_id)
+            .cloned()
+            .ok_or_else(|| {
+                EngineError::bad("guidance requires the author's prepared checkpoint")
+            })?;
+        // Settings and scope setup can observe a different model from this checkpoint.
+        let history = if model.matches_checkpoint(&checkpoint) {
+            None
+        } else {
+            let history = journal
+                .histories
+                .get(&state.agent_id)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            Some(
+                history
+                    .get(..checkpoint.history_len)
+                    .ok_or_else(missing_prefix)?
+                    .to_vec(),
+            )
+        };
+        (checkpoint, history)
+    };
+    let author = if let Some(history) = history {
+        if crate::model::history_hash(&history) != checkpoint.history_hash {
+            return Err(missing_prefix());
         }
         let mut request = model.prepare_with_assets(
             &checkpoint.system,
             &checkpoint.request.offered_tools,
-            &history[..checkpoint.history_len],
+            &history,
             checkpoint.request.cache_identity(),
             checkpoint.request.assets_dir.clone(),
         )?;
+        if model.wire() == code_config::ProviderType::Command {
+            request.command_context = state.command_context(&model);
+        }
         let journal = state.control.journal.lock().unwrap();
         journal.bind(&mut request, &state.agent_id);
         request.tool_aliases = checkpoint.request.tool_aliases.clone();
         request.capability_catalog = checkpoint.request.capability_catalog.clone();
         request
+    } else {
+        checkpoint.request
     };
     let seen = present_ids(state);
     let seen_summary = serde_json::to_string(&seen).unwrap();

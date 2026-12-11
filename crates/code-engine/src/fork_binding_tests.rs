@@ -117,7 +117,7 @@ fn assert_billed(events: &mut UnboundedReceiver<EngineEvent>, kind: &str, own: &
 
 /// Registers `child` under root with a copy of root's checkpoint.
 fn child_with_checkpoint(session: &Session, child: &str) {
-    let checkpoint = {
+    let (checkpoint, history) = {
         let mut journal = session.control.journal.lock().unwrap();
         journal
             .register(AgentRecord {
@@ -134,8 +134,20 @@ fn child_with_checkpoint(session: &Session, child: &str) {
         // As a command provider's child request names its parent.
         checkpoint.request.command_context.parent_conversation_id =
             format!("{}:root", journal.header.id);
-        checkpoint
+        let history = journal.histories["root"][..checkpoint.history_len].to_vec();
+        (checkpoint, history)
     };
+    // Restore the checkpoint's history without giving its notices new IDs.
+    session
+        .control
+        .commit(
+            child,
+            HistoryEvent::HistoryReplace {
+                history,
+                reason: "copy checkpoint history".into(),
+            },
+        )
+        .unwrap();
     session
         .control
         .commit(
@@ -391,16 +403,14 @@ fn two_models() -> Value {
     json!({"models":{"m":model, "m2":model}})
 }
 
-/// Runs the guidance selector after a write in the fork, with `guidance` config.
-async fn guidance_fork(guidance: Value) -> (Forked, Vec<PreparedRequest>) {
-    let forked = Forked::new(two_models(), json!({"guidance":guidance}), |_, config| {
-        let (name, text) = crate::guidance_library::starter_files()[0];
-        std::fs::create_dir_all(config.join("guidance")).unwrap();
-        std::fs::write(config.join("guidance").join(name), text).unwrap();
-    })
-    .await;
-    let path = forked.own.cwd().join("src").join("lib.rs");
-    let mut output = crate::tools::ToolOutput {
+fn seed_guidance_library(config: &std::path::Path) {
+    let (name, text) = crate::guidance_library::starter_files()[0];
+    std::fs::create_dir_all(config.join("guidance")).unwrap();
+    std::fs::write(config.join("guidance").join(name), text).unwrap();
+}
+
+fn applied_write(path: PathBuf) -> crate::tools::ToolOutput {
+    crate::tools::ToolOutput {
         details: ToolResultDetails {
             edits: vec![FileEdit {
                 path,
@@ -416,7 +426,16 @@ async fn guidance_fork(guidance: Value) -> (Forked, Vec<PreparedRequest>) {
             arguments: json!({}),
             complete: true,
         },
-    };
+    }
+}
+
+/// Runs the guidance selector after a write in the fork, with `guidance` config.
+async fn guidance_fork(guidance: Value) -> (Forked, Vec<PreparedRequest>) {
+    let forked = Forked::new(two_models(), json!({"guidance":guidance}), |_, config| {
+        seed_guidance_library(config);
+    })
+    .await;
+    let mut output = applied_write(forked.own.cwd().join("src/lib.rs"));
     let mut events = forked.own.subscribe();
     prepared("guidance");
     {
@@ -447,6 +466,147 @@ async fn guidance_on_another_model_in_a_session_fork_is_its_own() {
     let author = forked.author("root");
     assert_eq!(forks[0].cache_key, author.cache_key);
     assert!(contains(&forks[0].body, r#""model":"m2""#));
+    forked.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn guidance_command_override_uses_the_forked_child_context() {
+    let capture_dir = tempfile::tempdir().unwrap();
+    let capture = capture_dir.path().join("argv");
+    let helper = r#"cp "$1" "$0.messages"
+shift
+printf '%s\n' "$@" > "$0"
+printf '%s\n' '{"type":"tool_call","id":"select","name":"script","arguments":{"code":"inject(ids=[], reason=\"checked\")"}}' '{"type":"done","stopReason":"tool_use"}'"#;
+    let provider = json!({
+        "type":"command",
+        "command":{
+            "argv":["sh","-c",helper,capture,"{messagesFile}","{conversationId}","{parentConversationId}",
+                "{depth}","{isSubagent}","{cwd}","{permissionMode}","{model}","{cacheKey}"],
+            "output":"jsonl"
+        },
+        "models":{"m":{"contextWindow":1_000_000,"capabilities":{"input":["text"],"output":["text"],"tools":true}}}
+    });
+    let forked = Forked::new(
+        json!({}),
+        json!({"guidance":{"enabled":true,"model":"selector/m"}}),
+        |ancestor, config| {
+            child_with_checkpoint(ancestor, "child");
+            seed_guidance_library(config);
+            std::fs::write(config.join("providers/selector.json"), provider.to_string()).unwrap();
+        },
+    )
+    .await;
+    let cwd = forked.own.cwd().join("child-workspace");
+    std::fs::create_dir(&cwd).unwrap();
+    let path = cwd.join("lib.rs");
+    let mut output = applied_write(path.clone());
+    let request: crate::scopes::ScopeRequest = serde_json::from_value(json!({
+        "id":"scope-test", "requester":"child", "owner":"root", "path":path,
+        "cwd":cwd, "call":output.canonical_call, "status":"applied", "wait":false,
+        "created":"", "updated":""
+    }))
+    .unwrap();
+    let tools = forked.own.state.lock().await.tools.clone();
+    let mut events = forked.own.subscribe();
+    crate::guidance_selector::after_scope_apply(
+        forked.own.control.clone(),
+        forked.own.gate.clone(),
+        tools,
+        &request,
+        &mut output,
+        &CancellationToken::new(),
+    )
+    .await;
+
+    let selections = forked.own.guidance_selections(Some("child"));
+    assert_eq!(selections.len(), 1);
+    assert_eq!(selections[0].error, None);
+    let id = forked.own.id();
+    let captured = std::fs::read_to_string(&capture).unwrap();
+    assert_eq!(
+        captured.lines().collect::<Vec<_>>(),
+        [
+            &format!("{id}:child"),
+            &format!("{id}:root"),
+            "1",
+            "true",
+            cwd.to_str().unwrap(),
+            "yolo",
+            "m",
+            forked.author("child").cache_identity(),
+        ]
+    );
+    assert_billed(&mut events, "guidance", &id);
+
+    // A legacy continuation could stamp the new provider wire onto a checkpoint
+    // that still contained the old HTTP request for the same provider and model.
+    forked.own.set_model("selector/m").unwrap();
+    let legacy = {
+        let mut journal = forked.own.control.journal.lock().unwrap();
+        let checkpoint = journal.checkpoint_mut("root").unwrap();
+        checkpoint.provider_id = "selector".into();
+        checkpoint.config.kind = Some(code_config::ProviderType::Command);
+        checkpoint.clone()
+    };
+    let cwd = forked.own.cwd();
+    let mut output = applied_write(cwd.join("lib.rs"));
+    {
+        let mut state = forked.own.state.lock().await;
+        let model = state.model().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let error = model
+            .stream(&legacy.request, &tx, &cancel)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.message,
+            "prepared request wire does not match selected model"
+        );
+        state.continuing = true;
+        state.child_profile = Some(legacy.clone());
+        let resumed = state
+            .prepare(&model, &legacy.request.offered_tools, &state.history())
+            .unwrap();
+        let body: Value = serde_json::from_slice(&resumed.body).unwrap();
+        assert!(
+            body["system"].is_string(),
+            "continuation must rebuild for Command"
+        );
+        state.continuing = false;
+        state.child_profile = None;
+        crate::guidance_selector::after_write(&state, &mut output, &CancellationToken::new()).await;
+    }
+    let selections = forked.own.guidance_selections(Some("root"));
+    assert_eq!(selections.len(), 1);
+    assert_eq!(selections[0].error, None);
+    let captured = std::fs::read_to_string(&capture).unwrap();
+    assert_eq!(
+        captured.lines().collect::<Vec<_>>(),
+        [
+            &format!("{id}:root"),
+            "",
+            "0",
+            "false",
+            cwd.to_str().unwrap(),
+            "yolo",
+            "m",
+            forked.author("root").cache_identity(),
+        ]
+    );
+    let messages = capture.with_extension("messages");
+    let messages: Vec<Value> = serde_json::from_slice(&std::fs::read(messages).unwrap()).unwrap();
+    let handoff = messages.last().unwrap();
+    assert_eq!(handoff["kind"], "user");
+    assert!(
+        handoff["text"]
+            .as_str()
+            .unwrap()
+            .contains("guidance selector")
+    );
+    assert_billed(&mut events, "guidance", &id);
     forked.shutdown().await;
 }
 

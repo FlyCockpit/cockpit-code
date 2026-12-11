@@ -176,13 +176,10 @@ fn request(
         author.command_context.ephemeral = true;
     }
     let author = &author;
-    let model_field = format!("{{\"model\":{},", serde_json::json!(model.model_id));
     let history = state.history();
     // Only the very conversation the provider has cached: same model, wire
     // and cache policy, same context generation, and history that only grew.
-    if checkpoint.provider_id != model.provider_id
-        || checkpoint.config.kind != Some(model.wire())
-        || !author.prefix.starts_with(model_field.as_bytes())
+    if !model.matches_checkpoint(&checkpoint)
         || checkpoint.caching != model.caching()
         || context != Some(checkpoint.context)
         || history.len() < checkpoint.history_len

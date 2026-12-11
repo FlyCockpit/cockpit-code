@@ -2432,10 +2432,7 @@ impl State {
         let mut request = if self.continuing {
             if let Some(profile) = &self.child_profile {
                 let context = self.control.journal.lock().unwrap().contexts[&self.agent_id];
-                if profile.provider_id == model.provider_id
-                    && serde_json::from_slice::<serde_json::Value>(&profile.request.body)
-                        .ok()
-                        .is_some_and(|b| b["model"] == model.model_id)
+                if model.matches_checkpoint(profile)
                     && serde_json::to_value(definitions).ok()
                         == serde_json::to_value(&profile.request.offered_tools).ok()
                     && context == profile.context
