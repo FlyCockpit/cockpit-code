@@ -2,7 +2,7 @@
 use crate::schema::{EngineError, ErrorKind};
 use serde_json::Value;
 
-pub(super) fn is_provider_error(value: &Value) -> bool {
+pub(crate) fn is_provider_error(value: &Value) -> bool {
     value.get("error").is_some_and(|error| !error.is_null()) || value["type"] == "error"
 }
 

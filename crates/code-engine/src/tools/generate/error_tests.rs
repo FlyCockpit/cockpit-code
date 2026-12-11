@@ -33,10 +33,10 @@ async fn answering(status: u16, body: String) -> (String, tokio::task::JoinHandl
     (url, task)
 }
 
-async fn error_for(status: u16, body: Value) -> String {
+async fn generation_reply(wire: &str, status: u16, body: Value) -> Result<Generated> {
     let (url, server) = answering(status, body.to_string()).await;
     let (temp, session) = generation_session(json!({
-        "type":"openai-responses", "baseUrl":url,
+        "type":wire, "baseUrl":url,
         "headers":{"x-api-key":"gen-secret-0123456789"},
         "models":{"m":{"capabilities":{"output":["image"]}}}
     }));
@@ -49,7 +49,13 @@ async fn error_for(status: u16, body: Value) -> String {
     let result = generate_for_test(&session, &gate, &barrier, &cancel, &path).await;
     server.await.unwrap();
     session.shutdown().await.unwrap();
-    format!("{:#}", result.err().unwrap())
+    assert_eq!(path.exists(), result.is_ok(), "output path {path:?}");
+    result
+}
+
+async fn error_for(wire: &str, status: u16, body: Value) -> String {
+    let error = generation_reply(wire, status, body).await.err().unwrap();
+    format!("{error:#}")
 }
 
 #[tokio::test]
@@ -66,7 +72,7 @@ async fn a_generation_error_quotes_one_redacted_bounded_line() {
         // A 2xx reply can carry an error too.
         (200, json!({"error":long,"echo":"SECRET PROMPT"})),
     ] {
-        let message = error_for(status, body).await;
+        let message = error_for("openai-responses", status, body).await;
         let prefix = format!("generation failed (HTTP {status}): ");
         let reason = message.strip_prefix(&prefix).expect(&message);
         assert!(reason.starts_with("bad key [redacted] for xxx"), "{reason}");
@@ -77,10 +83,42 @@ async fn a_generation_error_quotes_one_redacted_bounded_line() {
 }
 
 #[tokio::test]
+async fn explicit_generation_failures_are_redacted_before_output_can_be_written() {
+    let responses = json!({
+        "status":"completed",
+        "error":null,
+        "output":[{"type":"image_generation_call","result":"aW1hZ2U="}]
+    });
+    let chat = json!({
+        "error":null,
+        "choices":[{"message":{"images":[{"image_url":{"url":"data:image/png;base64,aW1hZ2U="}}]}}]
+    });
+    for (wire, body) in [
+        ("openai-responses", responses.clone()),
+        ("openai-chat", chat),
+    ] {
+        generation_reply(wire, 200, body.clone()).await.unwrap();
+        let mut failed = body;
+        failed["type"] = json!("error");
+        failed["message"] = json!("bad key gen-secret-0123456789");
+        assert_eq!(
+            error_for(wire, 200, failed).await,
+            "generation failed (HTTP 200): bad key [redacted]"
+        );
+    }
+    let mut failed = responses;
+    failed["status"] = json!("failed");
+    assert_eq!(
+        error_for("openai-responses", 200, failed).await,
+        "generation failed (HTTP 200): request failed"
+    );
+}
+
+#[tokio::test]
 async fn a_generation_error_without_a_message_field_is_generic() {
     let body = json!({"error":{"code":7},"detail":["SECRET PROMPT"]});
     assert_eq!(
-        error_for(500, body).await,
+        error_for("openai-responses", 500, body).await,
         "generation failed (HTTP 500): request failed"
     );
 }

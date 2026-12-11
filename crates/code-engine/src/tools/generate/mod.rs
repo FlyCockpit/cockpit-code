@@ -508,7 +508,10 @@ where
             .map_err(network)?;
         Document::parse(Spilled::Memory(text.into_bytes()), limits, &token)?
     };
-    if !status.is_success() || value.get("error").is_some_and(|e| !e.is_null()) {
+    if !status.is_success()
+        || provider_error::is_provider_error(&value)
+        || (wire == ProviderType::OpenaiResponses && value["status"] == "failed")
+    {
         if provider.login().is_some() {
             bail!(
                 "generation failed (HTTP {}): request failed; check the wsmp login with cockpit-code doctor",
