@@ -5,7 +5,7 @@ use super::*;
 use crate::{
     harness_api::{ExternalHarnessCallbacks, SharedMcpDescriptor},
     read_only::ReadOnly,
-    script::{HostFunction, MontyRuntime, ScriptLimits, ScriptProgress, ScriptRuntime},
+    script::{HostFunction, MontyRuntime, ScriptLimits, ScriptProgress},
     tools::{PermissionGate, PreparedOperation},
 };
 use code_config::ConfigStore;
@@ -24,11 +24,7 @@ pub(super) fn clip_utf8(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_owned();
     }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut out = text[..end].to_owned();
+    let mut out = text[..text.floor_char_boundary(max_bytes)].to_owned();
     out.push_str("\n...[truncated]");
     out
 }
@@ -215,8 +211,6 @@ pub(super) async fn run_restricted_monty<C: ExternalHarnessCallbacks + ?Sized>(
         max_calls: script_cfg.max_calls.max(1),
     };
     let mut vm = MontyRuntime::new(cancel.clone());
-    vm.load_host_functions(functions)
-        .map_err(|e| format!("failed to initialize Monty script runtime: {e}"))?;
 
     let reader = ReadOnly::new_scoped(cwd.to_path_buf()).with_outputs(control.outputs_dir());
     let code_owned = code.to_owned();
@@ -226,7 +220,7 @@ pub(super) async fn run_restricted_monty<C: ExternalHarnessCallbacks + ?Sized>(
         truncated: false,
     };
     let (mut vm, mut stdout, initial_res) = tokio::task::spawn_blocking(move || {
-        let res = vm.run(&code_owned, limits, &mut stdout);
+        let res = vm.run(&code_owned, &functions, limits, &mut stdout);
         (vm, stdout, res)
     })
     .await

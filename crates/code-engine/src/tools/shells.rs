@@ -166,7 +166,8 @@ pub(crate) struct SecretRedactor {
     redact_fn: RedactFn,
     redact_prefix_fn: RedactPrefixFn,
     max_needle_fn: MaxNeedleFn,
-    spans_fn: Option<(&'static str, SpansFn)>,
+    marker: &'static str,
+    spans_fn: SpansFn,
 }
 
 impl SecretRedactor {
@@ -174,38 +175,25 @@ impl SecretRedactor {
         redact_fn: RedactFn,
         redact_prefix_fn: RedactPrefixFn,
         max_needle_fn: MaxNeedleFn,
+        marker: &'static str,
+        spans_fn: SpansFn,
     ) -> Self {
         Self {
             redact_fn,
             redact_prefix_fn,
             max_needle_fn,
-            spans_fn: None,
+            marker,
+            spans_fn,
         }
     }
 
-    /// With where in a text its secrets are, so a quote can redact them in
-    /// one pass with other matches (`provider_error::quote_with`), shown
-    /// as `marker`, as `redact` shows them.
-    pub(crate) fn with_spans(mut self, marker: &'static str, spans_fn: SpansFn) -> Self {
-        self.spans_fn = Some((marker, spans_fn));
-        self
+    /// Byte spans for merging secret and credential matches in diagnostic quotes.
+    pub(crate) fn spans(&self, text: &str) -> Vec<(usize, usize)> {
+        (self.spans_fn)(text)
     }
 
-    /// Byte spans of its secrets in `text`, if it was given them
-    /// (`with_spans`); `None` leaves `redact` to apply.
-    pub(crate) fn spans(&self, text: &str) -> Option<Vec<(usize, usize)>> {
-        self.spans_fn.as_ref().map(|(_, f)| f(text))
-    }
-
-    /// What `redact` replaces a secret with.
     pub(crate) fn marker(&self) -> &'static str {
-        self.spans_fn
-            .as_ref()
-            .map_or("[redacted]", |(marker, _)| marker)
-    }
-
-    pub(crate) fn has_spans(&self) -> bool {
-        self.spans_fn.is_some()
+        self.marker
     }
 
     pub(crate) fn redact(&self, text: &str) -> String {
@@ -818,6 +806,12 @@ mod tests {
                     (s[..limit].replace(SECRET, "[secret]"), limit, 0)
                 }),
                 std::sync::Arc::new(|| SECRET.len()),
+                "[secret]",
+                std::sync::Arc::new(|s| {
+                    s.match_indices(SECRET)
+                        .map(|(start, secret)| (start, start + secret.len()))
+                        .collect()
+                }),
             );
             let captured = capture_redacted(reader, redactor).await.unwrap();
             assert_eq!(
@@ -829,6 +823,7 @@ mod tests {
         let make_merge_redactor = |needles: Vec<String>| {
             let max_len = needles.iter().map(String::len).max().unwrap_or(0);
             let n1 = needles.clone();
+            let n3 = needles.clone();
             let n2 = needles;
             let merge = move |s: &str, pre_cov: usize, ns: &[String]| {
                 let mut spans = Vec::new();
@@ -897,6 +892,8 @@ mod tests {
                     (out, limit, 0)
                 }),
                 std::sync::Arc::new(move || max_len),
+                "[secret]",
+                std::sync::Arc::new(move |s| merge(s, 0, &n3)),
             )
         };
 

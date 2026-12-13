@@ -13,7 +13,6 @@ use crate::engine::{FileEdit, ReviewWait, SummaryAt, ToolCall, ToolResultData, T
 use crate::rows::{Meta, Row};
 use crate::theme::theme;
 use calls::{partial_field, pending_key};
-use code_engine::tool_names::current;
 pub use entry::PageKey;
 use entry::{Clip, Entry, Kind, Stream};
 use ratatui::text::{Line, Span};
@@ -232,12 +231,11 @@ fn is_generic_tool_title(title: &str) -> bool {
 }
 
 fn merge_tool_in_place(t: &mut Tool, incoming_name: String, incoming_args: Value) {
-    let normalized = current(&incoming_name).to_owned();
     let keep_existing_name = t.name.starts_with("harness.")
         && t.name != "harness.other"
-        && normalized == "harness.other";
+        && incoming_name == "harness.other";
     if !keep_existing_name {
-        t.name = normalized;
+        t.name = incoming_name;
     }
     match (&mut t.args, incoming_args) {
         (Value::Object(existing), Value::Object(incoming)) => {
@@ -791,7 +789,7 @@ impl Transcript {
         }
         let tool = Tool {
             id: id.clone(),
-            name: current(&name).to_owned(),
+            name,
             args,
             output: None,
             is_error: false,
@@ -819,7 +817,7 @@ impl Transcript {
             .or_else(|| {
                 self.entries
                     .iter()
-                    .position(|e| live(e, &|p| p.id.is_empty() || p.name == name))
+                    .position(|e| live(e, &|p| p.id.is_empty() || p.name == tool.name))
             });
         match at {
             Some(i) => self.entries[i].replace(Kind::Tool(Box::new(tool))),
@@ -859,7 +857,7 @@ impl Transcript {
         }
         self.push(Kind::Tool(Box::new(Tool {
             id,
-            name: current(&name).to_owned(),
+            name,
             args,
             output: None,
             is_error: false,
@@ -1041,7 +1039,7 @@ impl Transcript {
                 None => {
                     t.inner.push(Inner {
                         id: call.id.clone(),
-                        name: current(&call.name).to_owned(),
+                        name: call.name.clone(),
                         args: call.arguments.clone(),
                         output: None,
                         is_error: false,

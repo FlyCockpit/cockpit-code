@@ -2,7 +2,7 @@ use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) fn engine_event(event: EngineEvent) -> Option<UiEvent> {
-    translate(event)
+    translate(event, None, "root")
 }
 
 pub(crate) struct TestDir(pub PathBuf);

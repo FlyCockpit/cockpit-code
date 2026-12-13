@@ -160,21 +160,20 @@ impl FrozenContext {
         client: Option<&ClientPrompt>,
         project: Option<Scope>,
     ) -> Result<Self, EngineError> {
-        let inherited = global.filter(|g| !g.base_and_global.is_empty());
         let mut refused = vec![];
         // The global ones keep the scope the session's root read them under.
-        let mut agents_md_scopes: BTreeMap<PathBuf, Scope> = inherited
+        let mut agents_md_scopes: BTreeMap<PathBuf, Scope> = global
             .iter()
             .flat_map(|g| &g.agents_md_scopes)
             .filter(|(_, scope)| matches!(scope, Scope::Global { .. }))
             .map(|(path, scope)| (path.clone(), scope.clone()))
             .collect();
-        let base_overridden = match inherited {
+        let base_overridden = match global {
             Some(global) => global.base_overridden,
             None => client.and_then(ClientPrompt::overridden).is_some(),
         };
         let (base_and_global, global_skills, mut hashes, role_insert_at) =
-            if let Some(global) = inherited {
+            if let Some(global) = global {
                 (
                     global.base_and_global.clone(),
                     global.global_skills.clone(),
@@ -244,8 +243,7 @@ impl FrozenContext {
             .filter(|global| global.file_name() == path.file_name())
             .any(|global| {
                 *global == path
-                    || global.file_name() == path.file_name()
-                        && real_cwd.is_some()
+                    || real_cwd.is_some()
                         && global
                             .parent()
                             .and_then(|dir| crate::paths::existing(dir).ok())
@@ -283,7 +281,7 @@ impl FrozenContext {
                 .collect()
         });
         let tool_overrides = match global {
-            Some(global) => global.inherited_overrides(),
+            Some(global) => global.tool_overrides.clone(),
             None => crate::tool_names::snapshots(store),
         };
         Ok(Self {
@@ -469,39 +467,23 @@ impl FrozenContext {
         crate::tool_profiles::selected(&self.tool_profiles, model)
     }
     pub(crate) fn overrides(&self, model: &str) -> crate::tool_names::Overrides {
-        let overrides = crate::tool_names::frozen(&self.tool_overrides, model);
-        if self.offered_tools.is_none() {
-            return overrides;
+        crate::tool_names::frozen(&self.tool_overrides, model)
+    }
+    /// Compaction keeps the frozen surface but can omit individual requests.
+    /// Use the shell rendering only when the alias always names the shell.
+    pub fn display_tool_name<'a>(&self, name: &'a str) -> &'a str {
+        let mut shell = false;
+        for (tool, options) in self.tool_overrides.values().flatten() {
+            if options.name.as_deref() == Some(name) {
+                if tool != "shell" {
+                    return name;
+                }
+                shell = true;
+            }
         }
-        crate::tool_names::current_overrides(overrides, self.offered_historic(model))
+        if shell { "shell" } else { name }
     }
-    /// Whether `model`'s surface, else the one first offered, predates a rename.
-    fn offered_historic(&self, model: &str) -> bool {
-        let (owner, native, catalog) = match self.model_tools.get(model) {
-            Some(native) => (model, Some(native), self.model_catalogs.get(model)),
-            None => (
-                self.tool_model.as_deref().unwrap_or(""),
-                self.offered_tools.as_ref(),
-                self.offered_catalog.as_ref(),
-            ),
-        };
-        let overrides = crate::tool_names::frozen(&self.tool_overrides, owner);
-        let tools = native.into_iter().chain(catalog).flatten();
-        crate::tool_names::historic(&overrides, tools)
-    }
-    /// A session that shows another tool under a name that is now canonical
-    /// would run the wrong one.
-    pub(crate) fn refuse_shadowed(&self) -> Result<(), EngineError> {
-        crate::tool_names::refuse_shadowed(&self.tool_overrides)
-    }
-    /// This session's overrides for a surface that is yet to be frozen.
-    fn inherited_overrides(&self) -> BTreeMap<String, crate::tool_names::Overrides> {
-        let current = |(model, o): (&String, &crate::tool_names::Overrides)| {
-            let overrides = crate::tool_names::current_overrides(o.clone(), false);
-            (model.clone(), overrides)
-        };
-        self.tool_overrides.iter().map(current).collect()
-    }
+
     pub(crate) fn steering(&self, model: &str) -> Option<&ModelSteering> {
         self.model_steering.get(model)
     }
@@ -526,7 +508,6 @@ impl FrozenContext {
     /// The same prompt sources for another role, whose tool surfaces are frozen afresh.
     pub(crate) fn for_role(mut self, role: String) -> Self {
         self.role_prompt = role;
-        self.tool_overrides = self.inherited_overrides();
         self.offered_tools = None;
         self.model_tools.clear();
         self.offered_catalog = None;

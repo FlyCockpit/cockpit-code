@@ -22,8 +22,6 @@ use tokio_util::sync::CancellationToken;
 pub enum ExternalActionKind {
     Read,
     Edit,
-    Delete,
-    Move,
     Search,
     Execute,
     Fetch,
@@ -639,26 +637,6 @@ pub(crate) struct ExternalHarnessEntry {
 }
 
 impl ExternalHarnessEntry {
-    fn new(
-        handle: Arc<dyn ExternalHarnessHandle>,
-        not_gated_dedup: Arc<std::sync::Mutex<NotGatedDedup>>,
-    ) -> Self {
-        Self {
-            handle,
-            state: std::sync::Mutex::new(TurnQueueState {
-                active: false,
-                closed: false,
-                drain_after_turn: false,
-                live_steer_disabled: false,
-                turn_cancel: None,
-                turn_heartbeat_epoch: None,
-                pending_interrupt: None,
-                next_turn: std::collections::VecDeque::new(),
-            }),
-            not_gated_dedup,
-        }
-    }
-
     pub(crate) fn mark_not_gated_recorded(&self, tool_call_id: &str) -> bool {
         self.not_gated_dedup
             .lock()
@@ -959,18 +937,6 @@ impl ExternalHarnessRegistry {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id, Arc::clone(&entry));
-        entry
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn register(
-        &self,
-        id: String,
-        handle: Arc<dyn ExternalHarnessHandle>,
-        not_gated_dedup: Arc<std::sync::Mutex<NotGatedDedup>>,
-    ) -> Arc<ExternalHarnessEntry> {
-        let entry = Arc::new(ExternalHarnessEntry::new(handle, not_gated_dedup));
-        self.entries.lock().unwrap().insert(id, Arc::clone(&entry));
         entry
     }
 

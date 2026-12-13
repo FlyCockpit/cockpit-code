@@ -3,7 +3,7 @@
 use crate::{
     model::{Model, PreparedRequest},
     schema::{EngineError, EngineEvent, HiddenForkOutcome, HistoryEvent, ToolCall},
-    script::{HostFunction, MontyRuntime, ScriptLimits, ScriptProgress, ScriptRuntime},
+    script::{HostFunction, MontyRuntime, ScriptLimits, ScriptProgress},
 };
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
@@ -137,6 +137,7 @@ impl HiddenFork {
         request.agent_id = self.agent_id.clone();
         request.kind = self.purpose.clone();
         request.retry_limit = 0;
+        self.author.verify_fork_prefix(&request)?;
         #[cfg(test)]
         PREPARED.with_borrow_mut(|prepared| prepared.push(request.clone()));
         Ok(request)
@@ -301,7 +302,6 @@ impl HiddenFork {
         } else {
             self.prepare()?
         };
-        let mut called = false;
         let mut skill_nudged = false;
         let mut unknown_tools = crate::repair::UnknownTools::default();
         loop {
@@ -325,7 +325,6 @@ impl HiddenFork {
             if cancel.is_cancelled() {
                 return Err(EngineError::cancelled());
             }
-            self.author.verify_fork_prefix(&request)?;
             *steps += 1;
             let (private_tx, mut private_rx) = mpsc::unbounded_channel();
             let completion = {
@@ -452,13 +451,9 @@ impl HiddenFork {
                 continue;
             }
             if completion.tool_calls.is_empty() {
-                return if called {
-                    Ok(())
-                } else {
-                    Err(EngineError::bad(
-                        "hidden fork did not call a supplied function",
-                    ))
-                };
+                return Err(EngineError::bad(
+                    "hidden fork did not call a supplied function",
+                ));
             }
             let mut tail = vec![HistoryEvent::Assistant {
                 text: completion.text,
@@ -566,9 +561,8 @@ impl HiddenFork {
                     is_error,
                 });
             }
-            called |= accepted;
             // A successful supplied action is the branch's outcome; no acknowledgement step needed.
-            if called {
+            if accepted {
                 return Ok(());
             }
             if let Some(HistoryEvent::ToolResult { output, .. }) = tail.last_mut() {
@@ -609,17 +603,13 @@ impl HiddenFork {
         let cancel = cancel.clone();
         tokio::task::spawn_blocking(move || {
             let mut runtime = MontyRuntime::new(cancel.clone());
-            runtime
-                .load_host_functions(
-                    functions
-                        .iter()
-                        .map(|f| HostFunction {
-                            name: f.name.clone(),
-                            description: f.description.clone(),
-                        })
-                        .collect(),
-                )
-                .map_err(|_| EngineError::bad("hidden fork script setup failed"))?;
+            let hosts: Vec<_> = functions
+                .iter()
+                .map(|f| HostFunction {
+                    name: f.name.clone(),
+                    description: f.description.clone(),
+                })
+                .collect();
             // Guidance search/read stdout is private and bounded; other purposes discard it.
             let mut output = ForkPrint {
                 capture,
@@ -627,6 +617,7 @@ impl HiddenFork {
             };
             let mut progress = runtime.run(
                 &code,
+                &hosts,
                 ScriptLimits {
                     cpu_secs: 1,
                     max_calls: 32,

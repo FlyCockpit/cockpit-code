@@ -102,7 +102,7 @@ mod tokens;
 pub use discovery::{Instance, discover};
 pub use flow::choose_flow;
 pub use origin::{Origin, parse_instance};
-pub use owned::SHUTDOWN_TIMEOUT;
+pub use owned::{SHUTDOWN_TIMEOUT, finish_work};
 pub use session::{login, logout};
 pub use tokens::{access_token, describe, drain, reject};
 

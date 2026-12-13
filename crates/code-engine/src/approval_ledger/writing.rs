@@ -30,7 +30,9 @@ impl Writing {
     /// The message cannot be written: it is kept whole, as a restriction.
     pub fn unwritten(words: &UserWords, session: &str, reason: String) -> LedgerChange {
         let entry = LedgerEntry::verbatim(words, session, Origin::Unread { reason });
-        LedgerChange::Unwritten { entry }
+        LedgerChange::Unwritten {
+            entry: Box::new(entry),
+        }
     }
     /// Too long for the writer to read: it is kept whole.
     pub fn too_long(&self) -> Option<LedgerChange> {

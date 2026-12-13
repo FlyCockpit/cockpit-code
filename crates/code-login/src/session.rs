@@ -178,7 +178,7 @@ pub async fn logout(
     logout_transaction(client, request, ui, |reference, _| async move {
         // Include orphan keychain items only when an available service can own
         // them; a provider declaring keychain always retains actionable errors.
-        store::recovery_backends(&reference, true).await
+        store::recovery_backends(&reference).await
     })
     .await
 }
@@ -440,7 +440,7 @@ async fn previous(
     );
     let stores = match old.as_ref() {
         Some(old) => store::backend(old).map(|backend| vec![backend]),
-        None => store::recovery_backends(&fallback, true).await,
+        None => store::recovery_backends(&fallback).await,
     };
     let stores = match stores {
         Ok(stores) => stores,

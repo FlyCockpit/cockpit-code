@@ -20,17 +20,6 @@ const MAX_RESUMED_ENTRY_BYTES: usize = 3072;
 /// Maximum UTF-8 bytes inlined from a single text attachment for an external harness.
 const MAX_ATTACHMENT_INLINE_BYTES: usize = 8 * 1024;
 
-fn clip_utf8(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &text[..end])
-}
-
 fn resolve_attachment_path(att_path: &str, assets_dir: &Path) -> Option<PathBuf> {
     let raw = Path::new(att_path);
     if raw.is_absolute() {
@@ -216,24 +205,23 @@ pub(super) fn build_root_turn_prompt(
             }
             None => 0,
         };
+        let resumed_entry = |role, text: &str| {
+            let end = text.floor_char_boundary(MAX_RESUMED_ENTRY_BYTES);
+            let suffix = if end < text.len() { "…" } else { "" };
+            format!("{role}: {}{suffix}", &text[..end])
+        };
         let mut recent_entries = Vec::new();
         for ev in &prior[recent_start..] {
             match ev {
                 HistoryEvent::User { text, .. } if !text.trim().is_empty() => {
-                    recent_entries.push(format!(
-                        "User: {}",
-                        clip_utf8(text, MAX_RESUMED_ENTRY_BYTES)
-                    ));
+                    recent_entries.push(resumed_entry("User", text));
                 }
                 HistoryEvent::Assistant {
                     text,
                     native_reason,
                     ..
                 } if native_reason != "notice" && !text.trim().is_empty() => {
-                    recent_entries.push(format!(
-                        "Assistant: {}",
-                        clip_utf8(text, MAX_RESUMED_ENTRY_BYTES)
-                    ));
+                    recent_entries.push(resumed_entry("Assistant", text));
                 }
                 HistoryEvent::HarnessNotGated {
                     title,

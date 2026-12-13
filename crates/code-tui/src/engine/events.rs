@@ -24,9 +24,20 @@ pub(super) fn replay_items(
     let mut out = vec![];
     let mut spoke = false;
     let mut saw_harness_text = false;
+    let mut request: Option<&code_engine::model::PreparedRequest> = None;
+    let mut frozen: Option<&code_engine::context::FrozenContext> = None;
     let mut suggestions = std::collections::HashSet::new();
     for e in envelopes {
+        let display_name = |name| {
+            if let Some(request) = request {
+                request.display_tool_name(name)
+            } else {
+                frozen.map_or(name, |context| context.display_tool_name(name))
+            }
+        };
         match &e.event {
+            HistoryEvent::AgentRequest { checkpoint } => request = Some(&checkpoint.request),
+            HistoryEvent::PromptContext { context } => frozen = Some(context),
             HistoryEvent::User { text, attachments } => {
                 spoke = true;
                 let is_mid_turn_steer = e.root_steer_transition.as_deref().is_some_and(|t| {
@@ -65,7 +76,7 @@ pub(super) fn replay_items(
                 for c in tool_calls {
                     out.push(ReplayItem::ToolCall {
                         id: c.id.clone(),
-                        name: c.name.clone(),
+                        name: display_name(c.name.as_str()).into(),
                         args: c.arguments.clone(),
                     });
                 }
@@ -76,7 +87,10 @@ pub(super) fn replay_items(
                 result,
             } => out.push(ReplayItem::ScriptCall {
                 parent: parent_call_id.clone(),
-                call: call.clone(),
+                call: code_engine::schema::ToolCall {
+                    name: display_name(call.name.as_str()).into(),
+                    ..call.clone()
+                },
                 result: result.clone().map(|mut r| {
                     r.output = strip_guidance(strip_ctx(&r.output));
                     r
@@ -337,7 +351,7 @@ pub(super) fn subscribe(session: &Session, assets: PathBuf) -> EventRx {
                 Some((agent, id)) => summary_at(&session, agent, id).await,
                 None => None,
             };
-            let mut translated = translate(event);
+            let mut translated = translate(event, Some(&session), "root");
             if let Some(UiEvent::Compacted { at: known, .. }) =
                 translated.as_mut().map(|event| match event {
                     UiEvent::Child { event, .. } => &mut **event,
@@ -477,7 +491,13 @@ async fn summary_at(session: &Session, agent: String, id: String) -> Option<Summ
     .flatten()
 }
 
-pub(super) fn translate(event: EngineEvent) -> Option<UiEvent> {
+pub(super) fn translate(
+    event: EngineEvent,
+    session: Option<&Session>,
+    agent: &str,
+) -> Option<UiEvent> {
+    let display_name =
+        |name| session.map_or(name, |session| session.display_tool_name(agent, name));
     Some(match event {
         EngineEvent::LedgerRequest { request } => {
             UiEvent::LedgerRequest(super::convert::ledger_request(request))
@@ -580,7 +600,7 @@ pub(super) fn translate(event: EngineEvent) -> Option<UiEvent> {
         },
         EngineEvent::ToolStart { call } => UiEvent::ToolStart {
             id: call.id,
-            name: call.name,
+            name: display_name(call.name.as_str()).into(),
             args: call.arguments,
         },
         EngineEvent::ToolEnd {
@@ -798,12 +818,12 @@ pub(super) fn translate(event: EngineEvent) -> Option<UiEvent> {
                     | EngineEvent::HeartbeatChanged { .. }
             ) =>
         {
-            return translate(*event);
+            return translate(*event, session, agent);
         }
         EngineEvent::AgentEvent {
             agent_id, event, ..
         } => {
-            let event = translate(*event)?;
+            let event = translate(*event, session, &agent_id)?;
             #[cfg(windows)]
             if matches!(event, UiEvent::LedgerRequest(_) | UiEvent::GuidanceTrust(_)) {
                 // The owning App declines these even if the child has no view.
@@ -830,6 +850,7 @@ pub(super) fn translate(event: EngineEvent) -> Option<UiEvent> {
         // Script progress gets its own rows in a later TUI lane.
         EngineEvent::ScriptCall {
             job_id,
+            agent_id,
             call,
             parent_call_id,
             result,
@@ -838,7 +859,14 @@ pub(super) fn translate(event: EngineEvent) -> Option<UiEvent> {
         } => UiEvent::ScriptCall {
             job: job_id,
             parent: parent_call_id,
-            call,
+            call: code_engine::schema::ToolCall {
+                name: session
+                    .map_or(call.name.as_str(), |session| {
+                        session.display_tool_name(&agent_id, &call.name)
+                    })
+                    .into(),
+                ..call
+            },
             result: result.map(|mut r| {
                 r.output = strip_guidance(strip_ctx(&r.output));
                 r
@@ -948,7 +976,7 @@ mod tests {
     #[test]
     fn a_finished_model_call_ends_the_reply_of_its_agent() {
         assert!(matches!(
-            translate(EngineEvent::ReplyEnd),
+            translate(EngineEvent::ReplyEnd, None, "root"),
             Some(UiEvent::ReplyEnd)
         ));
         let child = EngineEvent::AgentEvent {
@@ -957,7 +985,7 @@ mod tests {
             event: Box::new(EngineEvent::ReplyEnd),
         };
         assert!(matches!(
-            translate(child),
+            translate(child, None, "root"),
             Some(UiEvent::Child { id, event }) if id == "child" && matches!(*event, UiEvent::ReplyEnd)
         ));
     }

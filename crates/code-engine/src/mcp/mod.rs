@@ -694,8 +694,6 @@ mod tests {
             std::sync::Arc::new(vault),
             std::sync::Arc::new(|text: &str, _, _| (text.to_owned(), 0, 0)),
             std::sync::Arc::new(|| 0),
-        )
-        .with_spans(
             "[secret]",
             std::sync::Arc::new(|text: &str| {
                 let needle = "vault-secret-0042";

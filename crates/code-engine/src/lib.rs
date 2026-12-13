@@ -2767,15 +2767,11 @@ impl State {
             (existing, shared, global, role, client, project)
         };
         let mut context = if let Some(existing) = existing {
-            existing.refuse_shadowed()?;
             existing
         } else {
             let mut context = if let Some(shared) = shared {
                 shared.for_role(role)
             } else {
-                if global.is_none() {
-                    tool_names::refuse_historic(&tool_names::snapshots(&self.store))?;
-                }
                 let context = context::FrozenContext::capture_in(
                     &self.store,
                     &self.cwd,
@@ -4178,7 +4174,7 @@ async fn run(
         if !completion.status.executable()
             && !matches!(
                 completion.status,
-                CompletionStatus::Refusal | CompletionStatus::Filtered | CompletionStatus::Paused
+                CompletionStatus::Refusal | CompletionStatus::Filtered
             )
         {
             state.control.emit_for(
@@ -4260,18 +4256,13 @@ async fn run(
             &state.agent_id,
             HistoryEvent::Assistant {
                 text: completion.text,
-                reasoning: completion.reasoning.clone(),
+                reasoning: completion.reasoning,
                 tool_calls: completion.tool_calls,
                 replay: completion.replay,
                 status: status.clone(),
                 native_reason: completion.stop_reason,
             },
         )?;
-        for block in completion.reasoning {
-            state
-                .control
-                .commit(&state.agent_id, HistoryEvent::Reasoning { block })?;
-        }
         for call in &calls {
             state.control.commit(
                 &state.agent_id,
@@ -4355,11 +4346,6 @@ async fn run(
                 continue;
             }
             return Ok(status.as_str().into());
-        }
-        if !status.executable() {
-            return Err(EngineError::bad(
-                "non-executable completion contained tool calls",
-            ));
         }
         let stop = stopped.as_deref();
         let tool_execution = async {

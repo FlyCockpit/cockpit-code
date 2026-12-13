@@ -1050,7 +1050,7 @@ impl Engine {
         self.session
             .goal_requests()
             .into_iter()
-            .filter_map(translate)
+            .filter_map(|event| translate(event, None, "root"))
             .collect()
     }
     pub fn goal_start(&mut self, text: &str) -> Result<(), String> {

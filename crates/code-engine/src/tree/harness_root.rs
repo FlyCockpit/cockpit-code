@@ -207,10 +207,14 @@ fn settle_live_steer(
                 control.queue_changed();
             }
         }
-        LiveSteerOutcome::DefiniteRefusal {
-            reason,
-            latch_session_off,
-        } => {
+        refusal @ (LiveSteerOutcome::DefiniteRefusal { .. } | LiveSteerOutcome::TurnStarting) => {
+            let (reason, latch_session_off) = match refusal {
+                LiveSteerOutcome::DefiniteRefusal {
+                    reason,
+                    latch_session_off,
+                } => (reason, latch_session_off),
+                _ => ("turn is still starting".into(), false),
+            };
             let mut q = control.queue.lock().unwrap();
             let commit_res = control.commit(
                 "root",
@@ -245,49 +249,6 @@ fn settle_live_steer(
                             breadcrumb: control.breadcrumb("root"),
                         });
                     }
-                    control.queue_changed();
-                }
-                Err(err) => {
-                    fail_closed_indeterminate_steer(
-                        control,
-                        q,
-                        handle,
-                        harness_name,
-                        active,
-                        format!(
-                            "refused mid-turn steer could not be recorded in journal: {}",
-                            err.message
-                        ),
-                        turn_cancel,
-                        pending_cancel,
-                        flags,
-                    );
-                }
-            }
-        }
-        LiveSteerOutcome::TurnStarting => {
-            let mut q = control.queue.lock().unwrap();
-            let commit_res = control.commit(
-                "root",
-                HistoryEvent::RootSteer {
-                    steer_id: active.steer_id.clone(),
-                    status: RootSteerStatus::Refused,
-                    text: active.message.text.clone(),
-                    harness: harness_name.to_owned(),
-                    reason: Some("turn is still starting".into()),
-                },
-            );
-            match commit_res {
-                Ok(_) => {
-                    q.release_root_live_steer(
-                        active.queue_id,
-                        &active.steer_id,
-                        true,
-                        true,
-                        Some(&active.steer_id),
-                    );
-                    drop(q);
-                    flags.live_steer_disabled = true;
                     control.queue_changed();
                 }
                 Err(err) => {

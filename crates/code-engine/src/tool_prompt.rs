@@ -4,7 +4,7 @@
 //! `[task,message]` appears only for an agent that has both tools. Only root has
 //! `decisions`, so that tool also marks guidance for root alone. Code spans in
 //! guidance use canonical tool names and are shown with the configured ones.
-use crate::tool_definition::{Names, ToolDefinition, current_role};
+use crate::tool_definition::{Names, ToolDefinition};
 use regex::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
@@ -25,17 +25,12 @@ pub(crate) struct AgentTools<'a> {
 impl AgentTools<'_> {
     /// Role text, the generated tool section, then the shared tool guidance.
     pub fn instructions(&self, role: &str) -> String {
-        let role = current_role(role);
-        [
-            self.guidance(&role),
-            self.section(),
-            self.guidance(GUIDANCE),
-        ]
-        .iter()
-        .map(|part| part.trim())
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n")
+        [self.guidance(role), self.section(), self.guidance(GUIDANCE)]
+            .iter()
+            .map(|part| part.trim())
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n")
             + "\n"
     }
     /// Engine-owned text without the lines whose tools this agent lacks.

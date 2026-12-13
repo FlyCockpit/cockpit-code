@@ -55,7 +55,6 @@ impl DialogOption {
     }
 }
 
-#[allow(dead_code)]
 pub enum Body {
     None,
     Markdown(String),

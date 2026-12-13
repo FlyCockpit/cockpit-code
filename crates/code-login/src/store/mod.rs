@@ -250,12 +250,11 @@ async fn choose_with_override(value: Option<&str>) -> Result<CredentialStoreKind
 }
 pub(crate) async fn recovery_backends(
     login: &LoginRef,
-    recover: bool,
 ) -> Result<Vec<Box<dyn CredentialStore>>, LoginError> {
     require_supported()?;
     let mut stores: Vec<Box<dyn CredentialStore>> =
         vec![Box::new(file::FileStore::new(credential_path(login)?))];
-    if login.store() == CredentialStoreKind::Keychain || (recover && keychain::available().await) {
+    if login.store() == CredentialStoreKind::Keychain || keychain::available().await {
         crate::persistence::secure_directory(&login.data_dir().join("credentials"))?;
         stores.push(Box::new(keychain::KeychainStore::for_provider(login)?));
     }

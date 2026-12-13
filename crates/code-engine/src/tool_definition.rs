@@ -3,20 +3,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::LazyLock};
 
-/// The name the `shell` tool had in sessions started before it was renamed.
-pub(crate) const HISTORIC_SHELL: &str = "bash";
-/// The current name of a tool named in a session's journal, for display.
-pub fn current(name: &str) -> &str {
-    match name {
-        HISTORIC_SHELL => "shell",
-        name => name,
-    }
-}
-/// Built-in role text from a session's journal, with the current tool names.
-pub(crate) fn current_role(text: &str) -> String {
-    text.replace(&format!("[{HISTORIC_SHELL}]"), "[shell]")
-        .replace(&format!("`{HISTORIC_SHELL}`"), "`shell`")
-}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolDefinition {
     pub name: String,

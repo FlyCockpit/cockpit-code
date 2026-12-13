@@ -143,20 +143,7 @@ impl Ledger {
     /// in; `own`: this session.
     pub fn apply(&mut self, change: &LedgerChange, (at, session): (u64, &str), own: &str) {
         match change {
-            LedgerChange::Read { message, entries } => {
-                if self.take(message).is_none() {
-                    return;
-                }
-                for entry in entries.iter().filter_map(|e| e.rule(session)) {
-                    self.add(entry);
-                }
-            }
-            LedgerChange::Unread { entry } => {
-                if let Some(entry) = entry.rule(session) {
-                    self.unwritten(entry);
-                }
-            }
-            LedgerChange::Unwritten { entry } => self.unwritten(entry.clone()),
+            LedgerChange::Unwritten { entry } => self.unwritten(entry.as_ref().clone()),
             LedgerChange::Written { message, steps } => {
                 let Some(words) = self.take(message) else {
                     return;
@@ -170,12 +157,6 @@ impl Ledger {
                     self.expire_once(&words.agent, words.sequence);
                 }
             }
-            LedgerChange::Revoked {
-                id,
-                restriction,
-                quote,
-                agent,
-            } => self.revoked_quote(id, *restriction, quote, agent, at),
             LedgerChange::Revoke { entry } => self.revoked(entry, at),
             LedgerChange::Used { ids, tool, .. } => {
                 for entry in self.entries.iter_mut().filter(|e| ids.contains(&e.id)) {
@@ -323,35 +304,6 @@ impl Ledger {
         if let Some(found) = found.filter(|&at| self.entries[at].live()) {
             self.end(found, REVOKED);
         }
-    }
-    /// Sessions from before rules: the user ended the entry `id`, a passage. Its
-    /// words then counted in no message sent before: as a permission to no agent,
-    /// as a restriction to the agent it was said to.
-    fn revoked_quote(&mut self, id: &str, restriction: bool, quote: &str, agent: &str, at: u64) {
-        let kind = if restriction {
-            Kind::Restriction
-        } else {
-            Kind::Permission
-        };
-        let same: Vec<usize> = (0..self.entries.len())
-            .filter(|&i| {
-                let e = &self.entries[i];
-                let old = matches!(
-                    e.origin,
-                    super::Origin::Quoted | super::Origin::Unread { .. }
-                );
-                // A message kept whole lifted what each of its passages ruled out.
-                let passage =
-                    restriction && super::legacy::passages(quote).contains(&e.summary.as_str());
-                let quoted = old && (e.summary == quote || passage);
-                let to = !restriction || e.source.agent == agent;
-                e.live() && e.kind == kind && quoted && to && e.source.sequence <= at
-            })
-            .collect();
-        for i in same {
-            self.end(i, REVOKED);
-        }
-        self.revoke(id, at);
     }
     fn resolved(
         &mut self,

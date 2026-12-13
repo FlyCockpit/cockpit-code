@@ -124,6 +124,47 @@ async fn replay_leaves_finished_contexts_on_disk_and_reads_stable_pages() {
 }
 
 #[test]
+fn compacted_replay_uses_the_frozen_shell_alias_without_a_request() {
+    let envelope = |sequence, event| EventEnvelope {
+        version: 1,
+        id: format!("event-{sequence}"),
+        session_id: "session".into(),
+        agent_id: "root".into(),
+        turn_id: None,
+        attempt_id: None,
+        sequence,
+        ts: "2026-12-13T00:00:00Z".into(),
+        words: None,
+        root_steer_transition: None,
+        event,
+    };
+    let context = serde_json::from_value(serde_json::json!({
+        "cwd": ".", "sharedPrompt": "", "rolePrompt": "", "skills": [], "sourceHashes": {},
+        "toolOverrides": {"": {"shell": {"name": "bash"}}}
+    }))
+    .unwrap();
+    let context = envelope(1, HistoryEvent::PromptContext { context });
+    let assistant = envelope(
+        2,
+        HistoryEvent::Assistant {
+            text: String::new(),
+            reasoning: vec![],
+            tool_calls: vec![ToolCall {
+                id: "call".into(),
+                name: "bash".into(),
+                arguments: serde_json::json!({"command": "pwd"}),
+                complete: true,
+            }],
+            replay: None,
+            status: code_engine::schema::CompletionStatus::ToolUse,
+            native_reason: "tool_use".into(),
+        },
+    );
+    let replay = replay_items("root", &[context, assistant], Path::new("."));
+    assert!(matches!(&replay[..], [ReplayItem::ToolCall { name, .. }] if name == "shell"));
+}
+
+#[test]
 fn a_calls_updates_stay_on_its_page_and_pages_stay_small() {
     let call = |id: &str| ReplayItem::ToolCall {
         id: id.into(),

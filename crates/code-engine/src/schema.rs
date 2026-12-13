@@ -255,6 +255,7 @@ pub enum HistoryEvent {
     PromptContext {
         context: Box<crate::context::FrozenContext>,
     },
+    /// Legacy standalone record retained for v1.0 and v1.1 journals.
     Reasoning {
         block: ReasoningBlock,
     },

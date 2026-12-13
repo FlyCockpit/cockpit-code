@@ -24,8 +24,6 @@ fn action_kind_str(kind: ExternalActionKind) -> &'static str {
     match kind {
         ExternalActionKind::Read => "read",
         ExternalActionKind::Edit => "edit",
-        ExternalActionKind::Delete => "delete",
-        ExternalActionKind::Move => "move",
         ExternalActionKind::Search => "search",
         ExternalActionKind::Execute => "execute",
         ExternalActionKind::Fetch => "fetch",
@@ -220,7 +218,7 @@ fn check_action_scope(
         );
     }
     match action_kind {
-        ExternalActionKind::Edit | ExternalActionKind::Delete | ExternalActionKind::Move => {
+        ExternalActionKind::Edit => {
             if is_read_only {
                 return Err(
                     "write/delete action is blocked under this agent's read-only scope (scope: [])"
@@ -639,7 +637,7 @@ async fn authorize_action_inner(
 
     let tool_name = match req.action_kind {
         ExternalActionKind::Execute => unreachable!(),
-        ExternalActionKind::Edit | ExternalActionKind::Delete | ExternalActionKind::Move => {
+        ExternalActionKind::Edit => {
             if resolved_pairs.is_empty() {
                 "mcp"
             } else {

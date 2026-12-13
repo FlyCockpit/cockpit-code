@@ -244,7 +244,6 @@ pub(super) fn ledger_rule(e: code_engine::LedgerEntry) -> super::views::LedgerRu
         code_engine::LedgerOrigin::Writer => "writer",
         code_engine::LedgerOrigin::Unread { .. } => "unread",
         code_engine::LedgerOrigin::Coverage { .. } => "coverage",
-        code_engine::LedgerOrigin::Quoted => "quoted",
     };
     super::views::LedgerRuleView {
         id: e.id,

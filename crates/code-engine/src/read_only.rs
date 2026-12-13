@@ -2,7 +2,7 @@
 use crate::permissions::referenced::{self, FileId};
 use crate::{
     schema::{EngineError, ToolCall},
-    script::{HostFunction, MontyRuntime, ScriptLimits, ScriptProgress, ScriptRuntime},
+    script::{HostFunction, MontyRuntime, ScriptLimits, ScriptProgress},
     tools::{CommitBarrier, PermissionGate, PreparedOperation, ToolBox, ToolDefinition},
 };
 use anyhow::{Result, bail};
@@ -506,13 +506,11 @@ impl ReadOnly {
             name: f.name.clone(),
             description: f.description.clone(),
         }));
-        runtime
-            .load_host_functions(hosts)
-            .map_err(|e| EngineError::bad(e.to_string()))?;
         let mut output = Capture(Vec::new());
         let (mut runtime, mut output, mut progress) = tokio::task::spawn_blocking(move || {
             let result = runtime.run(
                 &code,
+                &hosts,
                 ScriptLimits {
                     cpu_secs: 1,
                     max_calls: 32,

@@ -275,8 +275,7 @@ pub(crate) fn quote(text: &str, credentials: &Credentials) -> Option<String> {
 /// `quote`, with a script's `secrets` also redacted before the cap, in the
 /// same single pass over the normalized text as the credentials (the vault
 /// matches its secrets' normalized forms too), so no replacement can leave
-/// part of another match. A redactor that cannot say where its secrets are
-/// redacts the text as sent and once more after the credentials.
+/// part of another match.
 pub(crate) fn quote_with(
     text: &str,
     credentials: &Credentials,
@@ -287,15 +286,10 @@ pub(crate) fn quote_with(
     if text.len() > QUOTE_BYTES {
         return None;
     }
-    let opaque = secrets.filter(|s| !s.has_spans());
-    let sent = opaque.map(|s| s.redact(text));
-    let line = normalize(sent.as_deref().unwrap_or(text));
-    let found = secrets.and_then(|s| s.spans(&line)).unwrap_or_default();
+    let line = normalize(text);
+    let found = secrets.map(|s| s.spans(&line)).unwrap_or_default();
     let marker = secrets.map_or("[redacted]", |s| s.marker());
-    let mut line = redact(&line, credentials.spans(&line), found, marker);
-    if let Some(secrets) = opaque {
-        line = secrets.redact(&line);
-    }
+    let line = redact(&line, credentials.spans(&line), found, marker);
     if line.is_empty() {
         return None;
     }

@@ -1613,7 +1613,7 @@ mod tests {
     }
 
     #[test]
-    fn a_call_from_before_the_rename_renders_like_a_shell_call() {
+    fn shell_calls_are_distinct_from_local_commands() {
         let args = || serde_json::json!({"command": "make", "shell": "zsh", "background": true});
         let rows = |name: &str, live: bool| {
             let mut tr = Transcript::default();
@@ -1634,7 +1634,6 @@ mod tests {
         for live in [true, false] {
             let shell = rows("shell", live);
             assert!(shell[0].contains("make  (zsh)  (background)"), "{shell:?}");
-            assert_eq!(rows("bash", live), shell);
             assert!(!shell[0].contains("local"), "{shell:?}");
         }
         let mut tr = Transcript::default();

@@ -1677,8 +1677,6 @@ impl Session {
                     0
                 }
             }),
-        )
-        .with_spans(
             super::secrets::REDACTED,
             Arc::new(move |text: &str| {
                 let guard = sv.lock().unwrap();

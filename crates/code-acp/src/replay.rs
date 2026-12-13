@@ -38,6 +38,8 @@ pub fn replay(out: &Out, sid: &str, session: &Session) {
     let mut calls: HashMap<String, (String, Vec<Value>)> = HashMap::new();
     let mut harness_calls_started: HashSet<String> = HashSet::new();
     let mut context = None;
+    let mut request: Option<&code_engine::model::PreparedRequest> = None;
+    let mut frozen: Option<&code_engine::context::FrozenContext> = None;
     let mut spoke = false;
     let mut saw_harness_text = false;
     let mut suggestions = HashSet::new();
@@ -98,10 +100,21 @@ pub fn replay(out: &Out, sid: &str, session: &Session) {
         }
         if context != Some(current) {
             context = Some(current);
+            request = None;
+            frozen = None;
             spoke = false;
             saw_harness_text = false;
         }
+        let display_name = |name| {
+            if let Some(request) = request {
+                request.display_tool_name(name)
+            } else {
+                frozen.map_or(name, |context| context.display_tool_name(name))
+            }
+        };
         match &e.event {
+            HistoryEvent::AgentRequest { checkpoint } => request = Some(&checkpoint.request),
+            HistoryEvent::PromptContext { context } => frozen = Some(context),
             HistoryEvent::SkillSuggestion { suggestion } => {
                 if let Some(update) = crate::skill_suggestion::update(suggestion) {
                     out.update(sid, update);
@@ -158,18 +171,19 @@ pub fn replay(out: &Out, sid: &str, session: &Session) {
                     );
                 }
                 for c in tool_calls {
-                    let base = mapping::start_content(&c.name, &c.arguments, &cwd, None);
+                    let name = display_name(c.name.as_str());
+                    let base = mapping::start_content(name, &c.arguments, &cwd, None);
                     out.update(
                         sid,
                         json!({
                             "sessionUpdate": "tool_call", "toolCallId": c.id,
-                            "title": mapping::tool_title(&c.name, &c.arguments, Some(&cwd)),
-                            "kind": mapping::tool_kind(&c.name), "status": "in_progress",
+                            "title": mapping::tool_title(name, &c.arguments, Some(&cwd)),
+                            "kind": mapping::tool_kind(name), "status": "in_progress",
                             "content": base, "rawInput": c.arguments,
-                            "locations": mapping::locations(&c.name, &c.arguments, &cwd),
+                            "locations": mapping::locations(name, &c.arguments, &cwd),
                         }),
                     );
-                    calls.insert(c.id.clone(), (c.name.clone(), base));
+                    calls.insert(c.id.clone(), (name.into(), base));
                 }
             }
             HistoryEvent::ToolResult {
@@ -204,9 +218,10 @@ pub fn replay(out: &Out, sid: &str, session: &Session) {
                         "content":[mapping::text_content(&result.output)], "rawOutput":result,
                         "locations":mapping::edit_locations(&result.details)}));
                 } else {
+                    let name = display_name(call.name.as_str());
                     out.update(sid, json!({"sessionUpdate":"tool_call", "toolCallId":call.id,
-                        "title":mapping::tool_title(&call.name,&call.arguments,Some(&cwd)),
-                        "kind":mapping::tool_kind(&call.name), "status":"in_progress", "rawInput":call.arguments}));
+                        "title":mapping::tool_title(name,&call.arguments,Some(&cwd)),
+                        "kind":mapping::tool_kind(name), "status":"in_progress", "rawInput":call.arguments}));
                 }
             }
             HistoryEvent::HarnessPermission {

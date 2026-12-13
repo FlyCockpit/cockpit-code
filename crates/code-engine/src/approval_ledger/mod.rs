@@ -5,7 +5,6 @@
 //! one that could allow more, and alone writes the ledgers. Safety reviews read
 //! them. No agent can.
 mod context;
-mod legacy;
 mod plan;
 mod session;
 mod store;
@@ -125,8 +124,6 @@ pub enum Origin {
     /// The verifier did not confirm that the summaries keep every limit the
     /// message set: the message is kept whole too, as a restriction.
     Coverage { reason: String },
-    /// A passage of the message, word for word, from a session that predates rules.
-    Quoted,
 }
 /// One rule.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -295,25 +292,6 @@ pub enum Step {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LedgerChange {
-    /// Sessions from before rules: what the user's message `message` allowed and
-    /// ruled out, as passages of it.
-    Read {
-        message: String,
-        entries: Vec<legacy::Entry>,
-    },
-    /// Sessions from before rules: a message could not be read.
-    Unread { entry: legacy::Entry },
-    /// Sessions from before rules: the user ended the entry `id`, the passage
-    /// `quote` said to `agent`.
-    Revoked {
-        id: String,
-        #[serde(default)]
-        restriction: bool,
-        #[serde(default)]
-        quote: String,
-        #[serde(default)]
-        agent: String,
-    },
     /// One action of `agent`, with `tool`, used the one-time permissions `ids`.
     Used {
         ids: Vec<String>,
@@ -324,7 +302,7 @@ pub enum LedgerChange {
     Written { message: String, steps: Vec<Step> },
     /// The message could not be written: it is kept whole, and it ends what the
     /// session allowed before it, which it may have withdrawn.
-    Unwritten { entry: LedgerEntry },
+    Unwritten { entry: Box<LedgerEntry> },
     /// The user ended `entry`, as it was then.
     Revoke { entry: Box<LedgerEntry> },
     /// The user answered the request `request`. `note`: why it could not be done;

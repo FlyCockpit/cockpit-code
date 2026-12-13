@@ -542,46 +542,6 @@ async fn a_concurrent_session_sees_a_project_rule_on_its_next_review() {
 }
 
 #[tokio::test]
-async fn old_journal_quotes_resume_as_session_rules_with_revocations() {
-    let s = Reviewed::new(Setup {
-        mode: "manual",
-        ..Default::default()
-    });
-    for (id, text) in [
-        ("legacy-push", "You may push."),
-        ("legacy-touch", "You may touch x."),
-    ] {
-        s.says("root", text);
-        let mut journal = s.session.control.journal.lock().unwrap();
-        let words = journal.user_words().last().unwrap().clone();
-        let change = serde_json::from_value(json!({"type":"read","message":words.message,"entries":[{"id":id,"restriction":false,"quote":text,"message":words.message,"sequence":words.sequence,"agent":"root","time":words.time}]})).unwrap();
-        journal
-            .append("root", HistoryEvent::ApprovalLedger { change })
-            .unwrap();
-    }
-    let change = serde_json::from_value(json!({"type":"revoked","id":"legacy-push"})).unwrap();
-    s.session
-        .control
-        .journal
-        .lock()
-        .unwrap()
-        .append("root", HistoryEvent::ApprovalLedger { change })
-        .unwrap();
-    let config = s.session.config.lock().unwrap().clone();
-    let id = s.session.control.journal.lock().unwrap().header.id.clone();
-    s.session.shutdown().await.unwrap();
-    let resumed = Session::resume(config, &id, Default::default()).unwrap();
-    let entries = resumed.approval_ledger();
-    assert_eq!(entries.len(), 2);
-    assert!(entries.iter().all(|e| e.level == Level::Session));
-    assert_eq!(entries[0].summary, "You may push.");
-    assert!(entries[0].ended.is_some());
-    assert_eq!(entries[1].summary, "You may touch x.");
-    assert!(entries[1].live());
-    resumed.shutdown().await.unwrap();
-}
-
-#[tokio::test]
 async fn linked_messages_only_reveal_linked_typed_words_with_a_size_limit() {
     let s = Reviewed::new(Setup {
         mode: "manual",

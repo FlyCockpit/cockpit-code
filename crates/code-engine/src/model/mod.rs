@@ -189,6 +189,14 @@ impl PreparedRequest {
             .find_map(|(c, n)| (n == name).then_some(c.as_str()))
             .unwrap_or(name)
     }
+    /// The shell row renders the command, shell and background flag even when
+    /// the tool has a configured name. Other tools retain their display names.
+    pub fn display_tool_name<'a>(&self, name: &'a str) -> &'a str {
+        match self.canonical_tool_name(name) {
+            "shell" => "shell",
+            _ => name,
+        }
+    }
     /// Whether a fork of this request knows the tool `name`, under any of its
     /// names: forks run `script` even where the profile turns it off.
     pub(crate) fn knows_tool(&self, name: &str) -> bool {
@@ -594,7 +602,7 @@ impl Model {
                 }
                 (
                     "messages",
-                    anthropic_history(history, None, assets_dir.as_deref())?,
+                    anthropic_history(history, assets_dir.as_deref())?,
                 )
             }
             ProviderType::OpenaiChat => {
@@ -1879,6 +1887,17 @@ mod tests {
             "history_items":0, "offered_tools":[], "capability_catalog":[], "session_id":"session",
             "cache_key":"family", "conversation_id":"session:root", "agent_id":"root", "kind":"agent",
             "input_estimate":0, "retry_limit":0})
+    }
+
+    #[test]
+    fn shell_display_uses_the_requests_configured_alias() {
+        let mut data = request_value();
+        data["tool_aliases"] = serde_json::json!({"shell": "bash", "read": "look"});
+        let request: super::PreparedRequest = serde_json::from_value(data).unwrap();
+        assert_eq!(request.display_tool_name("bash"), "shell");
+        assert_eq!(request.display_tool_name("look"), "look");
+        let unconfigured: super::PreparedRequest = serde_json::from_value(request_value()).unwrap();
+        assert_eq!(unconfigured.display_tool_name("bash"), "bash");
     }
 
     #[test]

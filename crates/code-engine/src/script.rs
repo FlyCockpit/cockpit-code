@@ -44,36 +44,21 @@ pub enum ScriptProgress {
     /// The final value, or why it has no JSON form.
     Complete(Result<Value>),
 }
-/// A backend owns the suspended VM. All host calls are serviced outside this trait.
-/// No backend may invoke tools, filesystem or network directly.
-pub trait ScriptRuntime: Send {
-    fn load_host_functions(&mut self, functions: Vec<HostFunction>) -> Result<()>;
-    fn run(
-        &mut self,
-        code: &str,
-        limits: ScriptLimits,
-        output: &mut dyn Write,
-    ) -> Result<ScriptProgress>;
-    fn resume(
-        &mut self,
-        result: Result<Value, String>,
-        output: &mut dyn Write,
-    ) -> Result<ScriptProgress>;
-}
+/// Owns the suspended VM and yields host calls to the caller.
 pub struct MontyRuntime {
-    functions: Vec<HostFunction>,
     pending: Option<FunctionCall>,
     cancel: CancellationToken,
     callable: BTreeMap<MontyUuid, String>,
+    block_dir: bool,
     remaining_suspensions: usize,
 }
 impl MontyRuntime {
     pub fn new(cancel: CancellationToken) -> Self {
         Self {
-            functions: vec![],
             pending: None,
             cancel,
             callable: BTreeMap::new(),
+            block_dir: false,
             remaining_suspensions: 1000,
         }
     }
@@ -269,12 +254,6 @@ fn dir_blocked() -> MontyException {
     )
 }
 impl MontyRuntime {
-    /// `dir` reaches the host as an unknown function unless a tool is renamed to it.
-    /// Forks have no `tools.list`, so they keep their own unknown-name errors.
-    fn blocked_dir(&self, name: &str) -> bool {
-        let loaded = |tool| self.functions.iter().any(|f| f.name == tool);
-        name == "dir" && loaded("tools.list") && !loaded("dir")
-    }
     fn progress(
         &mut self,
         mut progress: RunProgress,
@@ -293,7 +272,9 @@ impl MontyRuntime {
                         json_value(value.as_ref(), 0).map_err(NotJson::final_value),
                     ));
                 }
-                RunProgress::FunctionCall(call) if self.blocked_dir(&call.function_name) => {
+                RunProgress::FunctionCall(call)
+                    if self.block_dir && call.function_name == "dir" =>
+                {
                     let mut printer = Printer {
                         output,
                         cancel: &self.cancel,
@@ -352,11 +333,12 @@ impl MontyRuntime {
                     });
                 }
                 RunProgress::NameLookup(lookup) => {
-                    let result = if lookup.object_id().is_none() && self.blocked_dir(&lookup.name) {
-                        NameLookupResult::Error(dir_blocked())
-                    } else {
-                        NameLookupResult::Undefined
-                    };
+                    let result =
+                        if lookup.object_id().is_none() && self.block_dir && lookup.name == "dir" {
+                            NameLookupResult::Error(dir_blocked())
+                        } else {
+                            NameLookupResult::Undefined
+                        };
                     let mut printer = Printer {
                         output,
                         cancel: &self.cancel,
@@ -376,21 +358,21 @@ impl MontyRuntime {
             }
         }
     }
-}
-impl ScriptRuntime for MontyRuntime {
-    fn load_host_functions(&mut self, functions: Vec<HostFunction>) -> Result<()> {
-        self.functions = functions;
-        Ok(())
-    }
-    fn run(
+
+    pub(crate) fn run(
         &mut self,
         code: &str,
+        functions: &[HostFunction],
         limits: ScriptLimits,
         output: &mut dyn Write,
     ) -> Result<ScriptProgress> {
         self.remaining_suspensions = limits.max_calls;
+        // Forks without tools.list keep their own unknown-name errors. An
+        // explicitly named dir host function takes precedence over this message.
+        let loaded = |tool| functions.iter().any(|f| f.name == tool);
+        self.block_dir = loaded("tools.list") && !loaded("dir");
         let mut root = Namespace::default();
-        for f in &self.functions {
+        for f in functions {
             let mut node = &mut root;
             for part in f.name.split('.') {
                 node = node.children.entry(part.into()).or_default();
@@ -418,7 +400,7 @@ impl ScriptRuntime for MontyRuntime {
         )?;
         self.progress(progress, output)
     }
-    fn resume(
+    pub(crate) fn resume(
         &mut self,
         result: Result<Value, String>,
         output: &mut dyn Write,
@@ -771,10 +753,7 @@ async fn run(
     let mut callable = defs.clone();
     callable.extend(catalog);
     callable.extend(skill_definitions());
-    let mut runtime: Box<dyn ScriptRuntime> = Box::new(MontyRuntime::new(cancel.clone()));
-    runtime
-        .load_host_functions(hosts)
-        .map_err(|e| EngineError::bad(e.to_string()))?;
+    let mut runtime = MontyRuntime::new(cancel.clone());
     let mut output = Output {
         foreground: state.tools.foreground.clone(),
         text: String::new(),
@@ -782,7 +761,7 @@ async fn run(
     };
     let max_calls = limits.max_calls;
     let (r, o, p) = tokio::task::spawn_blocking(move || {
-        let p = runtime.run(&code, limits, &mut output);
+        let p = runtime.run(&code, &hosts, limits, &mut output);
         (runtime, output, p)
     })
     .await

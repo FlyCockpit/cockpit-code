@@ -78,7 +78,7 @@ pub(crate) fn append(
         separate_replies(sanitized, request.wants_input, request.assistant_prefill);
     let history = history.as_slice();
     let items = match request.wire {
-        ProviderType::Anthropic => anthropic_history(history, None, request.assets_dir.as_deref())?,
+        ProviderType::Anthropic => anthropic_history(history, request.assets_dir.as_deref())?,
         ProviderType::OpenaiChat => {
             let mut items = chat_history("", history, request.assets_dir.as_deref())?;
             items.as_array_mut().unwrap().remove(0);
@@ -183,7 +183,6 @@ pub(super) fn chat_history(
 }
 pub(super) fn anthropic_history(
     history: &[HistoryEvent],
-    cache: Option<Value>,
     assets: Option<&std::path::Path>,
 ) -> Result<Value> {
     let mut out: Vec<Value> = vec![];
@@ -271,11 +270,6 @@ pub(super) fn anthropic_history(
         } else {
             out.push(json!({"role":role,"content":blocks}));
         }
-    }
-    if let (Some(last), Some(c)) = (out.last_mut(), cache)
-        && let Some(block) = last["content"].as_array_mut().and_then(|a| a.last_mut())
-    {
-        block["cache_control"] = c;
     }
     Ok(json!(out))
 }

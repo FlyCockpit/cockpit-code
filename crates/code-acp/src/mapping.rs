@@ -6,7 +6,6 @@ use code_engine::permissions::session_choice;
 use code_engine::schema::{
     ApprovalDecision, ApprovalRequest, QuestionAnswer, QuestionKind, QuestionSpec,
 };
-use code_engine::tool_names;
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 
@@ -105,7 +104,7 @@ pub fn tool_kind(name: &str) -> &'static str {
             _ => "other",
         };
     }
-    match tool_names::current(name) {
+    match name {
         "read" | "history" => "read",
         "write" | "edit" => "edit",
         "shell" => "execute",
@@ -141,7 +140,7 @@ pub fn tool_title(name: &str, args: &Value, cwd: Option<&Path>) -> String {
         }
     }
     let path = show_path(arg(args, "path"), cwd);
-    match tool_names::current(name) {
+    match name {
         "read" => format!("Read {path}"),
         "write" => format!("Write {path}"),
         "edit" => format!("Edit {path}"),
@@ -222,7 +221,7 @@ pub fn edit_locations(details: &code_engine::schema::ToolResultDetails) -> Vec<V
 /// command for shell, the code for script. `old_file` is the current text of a
 /// file about to be replaced by `write`.
 pub fn start_content(name: &str, args: &Value, cwd: &Path, old_file: Option<String>) -> Vec<Value> {
-    match tool_names::current(name) {
+    match name {
         "write" => vec![diff_content(
             &abs(cwd, arg(args, "path")),
             old_file,
@@ -787,13 +786,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_call_from_before_the_rename_maps_like_a_shell_call() {
+    fn shell_calls_show_the_command_and_selected_shell() {
         let args = json!({"command": "make", "shell": "zsh"});
-        for name in ["shell", "bash"] {
-            assert_eq!(tool_kind(name), "execute");
-            assert_eq!(tool_title(name, &args, None), "make (zsh)");
-            let content = start_content(name, &args, Path::new("/"), None);
-            assert_eq!(content, vec![text_content("```sh\nmake\n```")]);
-        }
+        assert_eq!(tool_kind("shell"), "execute");
+        assert_eq!(tool_title("shell", &args, None), "make (zsh)");
+        let content = start_content("shell", &args, Path::new("/"), None);
+        assert_eq!(content, vec![text_content("```sh\nmake\n```")]);
     }
 }

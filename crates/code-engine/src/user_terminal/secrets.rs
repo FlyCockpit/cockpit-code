@@ -1145,8 +1145,6 @@ mod quote_tests {
             Arc::new(move |text: &str| rv.lock().unwrap().redact_str(text)),
             Arc::new(|text: &str, _, _| (text.to_owned(), 0, 0)),
             Arc::new(|| 0),
-        )
-        .with_spans(
             REDACTED,
             Arc::new(move |text: &str| sv.lock().unwrap().spans(text)),
         )

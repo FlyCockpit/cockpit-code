@@ -1113,7 +1113,9 @@ async fn a_fork_before_writing_keeps_later_revocations() {
             reason: "why".into(),
         },
     );
-    let change = crate::LedgerChange::Unwritten { entry };
+    let change = crate::LedgerChange::Unwritten {
+        entry: Box::new(entry),
+    };
     unread
         .append("root", HistoryEvent::ApprovalLedger { change })
         .unwrap();

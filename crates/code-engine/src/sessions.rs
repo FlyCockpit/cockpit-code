@@ -447,7 +447,7 @@ fn with_append_rollback(
     Ok(())
 }
 
-/// Discard only an invalid, unterminated final record. Return whether a valid
+/// Discard only a torn, unterminated final record. Return whether a valid
 /// final record needs a newline before appending. Usually just the last byte
 /// needs checking; scan backwards in chunks only when the newline is missing.
 fn repair_context_tail(file: &mut File) -> io::Result<bool> {
@@ -482,6 +482,12 @@ fn repair_context_tail(file: &mut File) -> io::Result<bool> {
     if serde_json::from_slice::<EventEnvelope>(&tail).is_ok() {
         return Ok(true);
     }
+    if serde_json::from_slice::<Value>(&tail).is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid final event; refusing to alter canonical history",
+        ));
+    }
     file.set_len(tail_start)?;
     file.sync_all()?;
     Ok(false)
@@ -498,7 +504,7 @@ fn append_context(file: &mut File, bytes: &[u8]) -> io::Result<()> {
     })
 }
 
-/// Complete records are strict; a crash may leave an invalid final byte tail.
+/// Complete records are strict; a crash may leave a torn final byte tail.
 /// Read bytes so a split UTF-8 character in that tail is recoverable too.
 pub(crate) fn context_events(
     path: &Path,
@@ -531,7 +537,9 @@ pub(crate) fn context_events_containing<'a>(
         }
         let event: EventEnvelope = match serde_json::from_slice(&line) {
             Ok(event) => event,
-            Err(_) if !line.ends_with(b"\n") => return None,
+            Err(_) if !line.ends_with(b"\n") && serde_json::from_slice::<Value>(&line).is_err() => {
+                return None;
+            }
             Err(_) => {
                 return Some(Err(bad(format!(
                     "invalid event at {}:{}; refusing to alter canonical history",
@@ -1742,24 +1750,6 @@ impl Journal {
         write_json(&dir.join("session.json"), &snapshot.header)?;
         write_json(&dir.join("settings.json"), &snapshot.settings)?;
         fs::create_dir(dir.join("assets")).map_err(bad)?;
-        let mut retained: BTreeSet<String> = snapshot
-            .agents
-            .iter()
-            .filter(|(id, a)| id.as_str() == "root" || a.created_at <= boundary)
-            .map(|(id, _)| id.clone())
-            .collect();
-        loop {
-            let before = retained.len();
-            retained.retain(|id| {
-                snapshot.agents[id]
-                    .parent_id
-                    .as_ref()
-                    .is_none_or(|p| retained_parent(&snapshot.agents, p, &boundary))
-            });
-            if before == retained.len() {
-                break;
-            }
-        }
         // What the user revoked stays revoked, whichever point the fork starts at.
         let mut revoked: Vec<EventEnvelope> = snapshot
             .contexts
@@ -1770,10 +1760,7 @@ impl Journal {
                 let HistoryEvent::ApprovalLedger { change } = &e.event else {
                     return false;
                 };
-                matches!(
-                    change,
-                    crate::LedgerChange::Revoked { .. } | crate::LedgerChange::Revoke { .. }
-                )
+                matches!(change, crate::LedgerChange::Revoke { .. })
             })
             .cloned()
             .collect();
@@ -1790,25 +1777,33 @@ impl Journal {
                 .map(|(n, _)| *n)
                 .next_back()
         });
-        for agent in retained {
-            valid_id(&agent)?;
-            let path = dir.join("agents").join(&agent);
+        for (agent, record) in &snapshot.agents {
+            if (agent != "root" && record.created_at > boundary)
+                || !record
+                    .parent_id
+                    .as_ref()
+                    .is_none_or(|p| retained_parent(&snapshot.agents, p, &boundary))
+            {
+                continue;
+            }
+            valid_id(agent)?;
+            let path = dir.join("agents").join(agent);
             fs::create_dir_all(path.join("contexts")).map_err(bad)?;
-            write_json(&path.join("agent.json"), &snapshot.agents[&agent])?;
-            if let Some(contexts) = snapshot.contexts.get(&agent) {
+            write_json(&path.join("agent.json"), record)?;
+            if let Some(contexts) = snapshot.contexts.get(agent) {
                 for (n, events) in contexts {
-                    if agent == point.agent_id && *n > point.context {
+                    if agent == &point.agent_id && *n > point.context {
                         continue;
                     }
-                    if agent != point.agent_id
+                    if agent != &point.agent_id
                         && *n > 1
                         && events.first().is_some_and(|e| e.ts > boundary)
                     {
                         continue;
                     }
-                    let mut file = File::create(context_path(&dir, &agent, *n)).map_err(bad)?;
+                    let mut file = File::create(context_path(&dir, agent, *n)).map_err(bad)?;
                     for (i, envelope) in events.iter().enumerate() {
-                        if agent == point.agent_id && *n == point.context && i >= point.line {
+                        if agent == &point.agent_id && *n == point.context && i >= point.line {
                             break;
                         }
                         // A tree fork is one point in time, including siblings already alive then.
@@ -2553,6 +2548,26 @@ impl Journal {
                 job_mail_user_action_id(body).as_deref() == Some(item_id)
             })
         })
+    }
+}
+
+impl crate::Session {
+    /// Name used by interactive frontends to render a tool call.
+    pub fn display_tool_name<'a>(&self, agent: &str, name: &'a str) -> &'a str {
+        let journal = self.control.journal.lock().unwrap();
+        if let Some(checkpoint) = journal.requests.get(agent) {
+            return checkpoint.request.display_tool_name(name);
+        }
+        journal
+            .histories
+            .get(agent)
+            .and_then(|history| {
+                history.iter().rev().find_map(|event| match event {
+                    HistoryEvent::PromptContext { context } => Some(context.as_ref()),
+                    _ => None,
+                })
+            })
+            .map_or(name, |context| context.display_tool_name(name))
     }
 }
 
@@ -3950,6 +3965,37 @@ mod tests {
             let error = Journal::load(&store, &id, false).err().unwrap();
             assert!(error.message.contains("invalid event at"));
             assert!(error.message.contains(":2;"));
+            assert_eq!(fs::read(path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn an_unsupported_ledger_record_fails_to_load_and_cannot_be_truncated() {
+        for newline in [false, true] {
+            let (_temp, store, mut journal) = fixture();
+            let first = journal.append("root", user("one")).unwrap();
+            let path = context_path(&journal.dir, "root", 1);
+            let mut record = serde_json::to_value(first).unwrap();
+            record["kind"] = "approval_ledger".into();
+            record["change"] = serde_json::json!({
+                "type": "read",
+                "message": "a message with a restriction",
+                "entries": []
+            });
+            let mut bytes = serde_json::to_vec(&record).unwrap();
+            if newline {
+                bytes.push(b'\n');
+            }
+            append_raw(&path, &bytes);
+            let original = fs::read(&path).unwrap();
+            if !newline {
+                assert!(journal.append("root", user("two")).is_err());
+            }
+            let id = journal.header.id.clone();
+            journal.close().unwrap();
+
+            let error = Journal::load(&store, &id, false).err().unwrap();
+            assert!(error.message.contains("invalid event at"));
             assert_eq!(fs::read(path).unwrap(), original);
         }
     }

@@ -1324,7 +1324,8 @@ impl AcpSession {
                 json!({"sessionUpdate": "agent_thought_chunk", "content": text_block(&delta)}),
             ),
             EngineEvent::ToolStart { call } => {
-                let old = (call.name == "write")
+                let name = self.session.display_tool_name("root", &call.name);
+                let old = (name == "write")
                     .then(|| {
                         call.arguments["path"]
                             .as_str()
@@ -1333,15 +1334,15 @@ impl AcpSession {
                     .flatten()
                     .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() < 256 * 1024))
                     .and_then(|p| std::fs::read_to_string(p).ok());
-                let base = mapping::start_content(&call.name, &call.arguments, cwd, old);
+                let base = mapping::start_content(name, &call.arguments, cwd, old);
                 if v.has_call(&call.id) {
                     let mut frame = json!({
                         "sessionUpdate": "tool_call_update", "toolCallId": call.id,
-                        "title": mapping::tool_title(&call.name, &call.arguments, Some(cwd)),
-                        "kind": mapping::tool_kind_with_args(&call.name, &call.arguments),
+                        "title": mapping::tool_title(name, &call.arguments, Some(cwd)),
+                        "kind": mapping::tool_kind_with_args(name, &call.arguments),
                         "status": "in_progress",
                         "rawInput": call.arguments,
-                        "locations": mapping::locations(&call.name, &call.arguments, cwd),
+                        "locations": mapping::locations(name, &call.arguments, cwd),
                     });
                     if !base.is_empty()
                         && let Some(content) = v.update_call(&call.id, base)
@@ -1354,10 +1355,10 @@ impl AcpSession {
                         sid,
                         json!({
                             "sessionUpdate": "tool_call", "toolCallId": call.id,
-                            "title": mapping::tool_title(&call.name, &call.arguments, Some(cwd)),
-                            "kind": mapping::tool_kind_with_args(&call.name,&call.arguments), "status": "in_progress",
+                            "title": mapping::tool_title(name, &call.arguments, Some(cwd)),
+                            "kind": mapping::tool_kind_with_args(name,&call.arguments), "status": "in_progress",
                             "content": base, "rawInput": call.arguments,
-                            "locations": mapping::locations(&call.name, &call.arguments, cwd),
+                            "locations": mapping::locations(name, &call.arguments, cwd),
                         }),
                     );
                     for request in v.tool_started(out, sid, &call.id, base) {
@@ -1467,11 +1468,12 @@ impl AcpSession {
                         );
                     }
                 } else {
-                    let base = mapping::start_content(&call.name, &call.arguments, cwd, None);
+                    let name = self.session.display_tool_name(&agent_id, &call.name);
+                    let base = mapping::start_content(name, &call.arguments, cwd, None);
                     out.update(sid,json!({"sessionUpdate":"tool_call", "toolCallId":call.id,
-                        "title":mapping::tool_title(&call.name,&call.arguments,Some(cwd)),
-                        "kind":mapping::tool_kind_with_args(&call.name,&call.arguments),"status":"in_progress", "content":base,
-                        "rawInput":call.arguments,"locations":mapping::locations(&call.name,&call.arguments,cwd),
+                        "title":mapping::tool_title(name,&call.arguments,Some(cwd)),
+                        "kind":mapping::tool_kind_with_args(name,&call.arguments),"status":"in_progress", "content":base,
+                        "rawInput":call.arguments,"locations":mapping::locations(name,&call.arguments,cwd),
                         "_meta":{"cockpit-code":{"parentCallId":parent_call_id,"jobId":job_id}}}));
                     v.script_call_started(call.id, base);
                 }

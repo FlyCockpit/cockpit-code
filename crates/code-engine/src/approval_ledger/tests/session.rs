@@ -1,5 +1,5 @@
 use super::*;
-use crate::approval_ledger::{Lifted, Origin, Source, legacy, store::Stored};
+use crate::approval_ledger::{Lifted, Origin, Source, store::Stored};
 use serde_json::json;
 
 pub(super) fn words(text: &str, sequence: u64) -> UserWords {
@@ -135,7 +135,13 @@ fn an_unwritten_message_ends_what_was_allowed_before_it() {
             reason: "why".into(),
         },
     );
-    ledger.apply(&LedgerChange::Unwritten { entry }, (10, "s"), "s");
+    ledger.apply(
+        &LedgerChange::Unwritten {
+            entry: Box::new(entry),
+        },
+        (10, "s"),
+        "s",
+    );
     let summaries = live(&ledger);
     assert_eq!(summaries, ["never to main", "deploy", "stop all that"]);
     assert!(ledger.next().is_none());
@@ -329,68 +335,6 @@ fn project_and_global_rules_count_with_the_sessions() {
     assert_eq!(ledger.shown("m1"), Shown::Withdrawn);
 }
 #[test]
-fn an_old_journal_reads_as_session_rules() {
-    let old = |json: serde_json::Value| legacy::entry(json);
-    let base = json!({"message":"m1","sequence":1,"agent":"root","time":"t"});
-    let with = |extra: serde_json::Value| {
-        let mut entry = base.clone();
-        entry
-            .as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
-        old(entry)
-    };
-    let mut ledger = Ledger::default();
-    ledger.said(&words("x", 1));
-    let read = LedgerChange::Read {
-        message: "m1".into(),
-        entries: vec![
-            with(json!({"id":"p","restriction":false,"quote":"You may push."})),
-            with(json!({"id":"r","restriction":true,"quote":"Never to main."})),
-            with(
-                json!({"id":"o","restriction":false,"quote":"Push now.","dropped":"for one time","once":true}),
-            ),
-            with(
-                json!({"id":"d","restriction":false,"quote":"Maybe deploy.","dropped":"a part of a long message"}),
-            ),
-        ],
-    };
-    // As it was journaled.
-    let read: LedgerChange = serde_json::from_value(serde_json::to_value(&read).unwrap()).unwrap();
-    ledger.apply(&read, (2, "old"), "old");
-    let summaries: Vec<_> = ledger
-        .entries
-        .iter()
-        .map(|e| (e.id.as_str(), e.kind, e.once))
-        .collect();
-    assert_eq!(
-        summaries,
-        [
-            ("p", Kind::Permission, false),
-            ("r", Kind::Restriction, false),
-            ("o", Kind::Permission, true),
-        ]
-    );
-    assert_eq!(ledger.entries[0].summary, "You may push.");
-    assert_eq!(ledger.entries[0].origin, Origin::Quoted);
-    assert_eq!(ledger.entries[0].source.session, "old");
-    // An old revocation, with the fields it had.
-    let revoked: LedgerChange = serde_json::from_value(
-        json!({"type":"revoked","id":"p","restriction":false,"quote":"You may push.","agent":"root"}),
-    )
-    .unwrap();
-    ledger.apply(&revoked, (3, "old"), "old");
-    assert_eq!(ledger.entries[0].ended.as_deref(), Some(REVOKED));
-    // An old unread message.
-    ledger.said(&words("x", 4));
-    let unread: LedgerChange = serde_json::from_value(json!({"type":"unread","entry":{"id":"u","restriction":true,"unread":"why","quote":"stop","message":"m4","sequence":4,"agent":"root","time":"t"}})).unwrap();
-    ledger.apply(&unread, (5, "old"), "old");
-    assert!(ledger.next().is_none());
-    assert_eq!(ledger.shown("m4"), Shown::Unread);
-    // It ended the one-time permission from before it.
-    assert!(ledger.once_for("root").next().is_none());
-}
-#[test]
 fn a_stored_rule_ended_elsewhere_withdraws_its_message_here() {
     let mut ledger = Ledger::default();
     let mut stored = rule(Kind::Permission, "push to main", 1);
@@ -429,41 +373,6 @@ fn revoking_a_stored_permission_ends_what_older_unwritten_messages_allow() {
     };
     ledger.apply(&change, (4, "s"), "s");
     assert!(live(&ledger).is_empty());
-}
-#[test]
-fn an_old_revocation_ends_every_earlier_entry_with_its_words() {
-    let old = |id: &str, sequence: u64, agent: &str, restriction: bool| {
-        legacy::entry(
-            json!({"id":id,"restriction":restriction,"quote":"You may push.","message":format!("m{sequence}"),
-            "sequence":sequence,"agent":agent,"time":"t"}),
-        )
-    };
-    let mut ledger = Ledger::default();
-    for (n, entry) in [
-        old("a", 1, "root", false),
-        old("b", 2, "child", false),
-        old("c", 3, "child", true),
-        old("d", 4, "other", true),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let message = format!("m{}", n + 1);
-        ledger.said(&words("x", n as u64 + 1));
-        let read = LedgerChange::Read {
-            message,
-            entries: vec![entry],
-        };
-        ledger.apply(&read, (n as u64 + 1, "old"), "old");
-    }
-    let revoke = |id: &str, restriction: bool, agent: &str| -> LedgerChange {
-        serde_json::from_value(json!({"type":"revoked","id":id,"restriction":restriction,"quote":"You may push.","agent":agent})).unwrap()
-    };
-    // A permission ends for every agent; a restriction for the agent it was said to.
-    ledger.apply(&revoke("a", false, "root"), (10, "old"), "old");
-    ledger.apply(&revoke("c", true, "child"), (11, "old"), "old");
-    let left: Vec<&str> = ledger.live().map(|e| e.id.as_str()).collect();
-    assert_eq!(left, ["d"]);
 }
 #[test]
 fn a_used_one_time_permission_stays_marked_after_pruning() {
@@ -619,40 +528,6 @@ fn a_one_time_permission_ends_when_the_user_writes_again() {
     assert_eq!(ledger.shown("m1"), Shown::Withdrawn);
 }
 #[test]
-fn an_old_unusable_one_time_passage_allows_nothing_and_stays_marked() {
-    let mut ledger = Ledger::default();
-    ledger.said(&words("x", 1));
-    let entry = legacy::entry(
-        json!({"id":"o","restriction":false,"quote":"Push now.","dropped":"for one time",
-        "once":false,"message":"m1","sequence":1,"agent":"root","time":"t"}),
-    );
-    let read = LedgerChange::Read {
-        message: "m1".into(),
-        entries: vec![entry],
-    };
-    ledger.apply(&read, (1, "old"), "old");
-    assert_eq!(ledger.shown("m1"), Shown::Once { used: false });
-    assert_eq!(ledger.once_for("root").count(), 0);
-    assert!(ledger.standing().is_empty());
-}
-#[test]
-fn an_old_revocation_also_ends_unread_messages_with_its_words() {
-    let mut ledger = Ledger::default();
-    for sequence in [1, 2] {
-        ledger.said(&words("x", sequence));
-        let unread: LedgerChange = serde_json::from_value(json!({"type":"unread","entry":{"id":format!("u{sequence}"),
-            "restriction":true,"unread":"why","quote":"stop","message":format!("m{sequence}"),"sequence":sequence,
-            "agent":"root","time":"t"}})).unwrap();
-        ledger.apply(&unread, (sequence, "old"), "old");
-    }
-    let revoked: LedgerChange = serde_json::from_value(
-        json!({"type":"revoked","id":"u2","restriction":true,"quote":"stop","agent":"root"}),
-    )
-    .unwrap();
-    ledger.apply(&revoked, (3, "old"), "old");
-    assert!(ledger.live().next().is_none());
-}
-#[test]
 fn a_kept_rule_withdraws_its_message_even_after_both_histories_are_pruned() {
     let (mut ledger, _) = kept(false);
     // Enough ends to prune the session copy.
@@ -704,35 +579,6 @@ fn a_withdrawn_stored_message_is_never_read_by_a_review() {
     assert_eq!(ledger.stored_words("s", "m1"), None);
 }
 #[test]
-fn an_old_revocation_of_a_message_kept_whole_ends_its_passages() {
-    let mut ledger = Ledger::default();
-    let old = |id: &str, sequence: u64, quote: &str, unread: bool| {
-        let mut json = json!({"id":id,"restriction":true,"quote":quote,"message":format!("m{sequence}"),
-            "sequence":sequence,"agent":"root","time":"t"});
-        if unread {
-            json["unread"] = json!("why");
-        }
-        legacy::entry(json)
-    };
-    ledger.said(&words("x", 1));
-    let read = LedgerChange::Read {
-        message: "m1".into(),
-        entries: vec![old("q", 1, "Never push.", false)],
-    };
-    ledger.apply(&read, (1, "old"), "old");
-    ledger.said(&words("x", 2));
-    let unread = LedgerChange::Unread {
-        entry: old("u", 2, "Never push.\n\nNever deploy.", true),
-    };
-    ledger.apply(&unread, (2, "old"), "old");
-    let revoked: LedgerChange =
-        serde_json::from_value(json!({"type":"revoked","id":"u","restriction":true,
-        "quote":"Never push.\n\nNever deploy.","agent":"root"}))
-        .unwrap();
-    ledger.apply(&revoked, (3, "old"), "old");
-    assert!(ledger.live().next().is_none());
-}
-#[test]
 fn words_withdrawn_in_another_session_count_for_nothing_here() {
     let mut ledger = Ledger::default();
     let mut stored = rule(Kind::Restriction, "never deploy", 1);
@@ -743,17 +589,6 @@ fn words_withdrawn_in_another_session_count_for_nothing_here() {
     assert_eq!(ledger.shown("m1"), Shown::Withdrawn);
     assert!(ledger.stored_withdrawn("s", "m1"));
     assert_eq!(ledger.stored_words("s", "m1"), None);
-}
-#[test]
-fn old_passages_are_split_as_the_old_reader_split_them() {
-    let text = format!(
-        "Never push.\r\n  \r\nNever deploy.\n\n{}",
-        "word ".repeat(200)
-    );
-    let parts = legacy::passages(&text);
-    assert_eq!(&parts[..2], ["Never push.", "Never deploy."]);
-    assert!(parts.len() > 3);
-    assert!(parts.iter().all(|p| p.chars().count() <= 800));
 }
 #[test]
 fn withdrawals_that_could_not_be_forgotten_are_handed_out_again() {
