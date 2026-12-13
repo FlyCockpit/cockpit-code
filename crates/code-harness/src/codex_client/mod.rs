@@ -26,14 +26,16 @@ use crate::{
     relay::RelayRevoker,
     spec::LaunchPlan,
     types::{
-        HarnessCapabilities, HarnessError, HarnessEvent, HarnessEventSink, NotGatedAction,
-        RelayConnectionInfo, RelayToken, Result, SteerMode, SteerOutcome, TurnNotGatedBuffer,
-        TurnOutcome, TurnOutputSink, redact_token,
+        HarnessCapabilities, HarnessError, HarnessEventSink, NotGatedAction, RelayConnectionInfo,
+        RelayToken, Result, SteerMode, TurnNotGatedBuffer, TurnOutputSink, redact_token,
     },
 };
 use code_acp::{
     codec::{CLIENT_MAX_FRAME_BYTES, LineReader},
     rpc::{INVALID_PARAMS, METHOD_NOT_FOUND, Out, RpcError},
+};
+use code_engine::harness_api::{
+    ExternalHarnessEvent, ExternalHarnessSteerResult, ExternalHarnessTurnResult,
 };
 use code_engine::harness_api::{LiveSteerOutcome, LiveSteerReadiness};
 use serde_json::{Value, json};
@@ -494,7 +496,8 @@ impl CodexSession {
                     Ok(frame) => dispatch_codex_inbound(&ctx, frame, &mut callbacks).await,
                     Err(msg) => {
                         let clean = redact_token(&msg, ctx.secret.as_ref());
-                        ctx.events_tx.emit(HarnessEvent::Error { message: clean });
+                        ctx.events_tx
+                            .emit(ExternalHarnessEvent::Error { message: clean });
                         break;
                     }
                 }
@@ -701,13 +704,17 @@ impl CodexSession {
             .unwrap_or_else(|e| e.into_inner())
             .drain();
         for ng in to_emit {
-            self.events_tx.emit(HarnessEvent::NotGated(ng));
+            self.events_tx.emit(ng.into_event());
         }
         drained
     }
 
     /// Run one Codex turn with `approvalPolicy: "untrusted"` and wait for `turn/completed`.
-    pub async fn prompt(&self, text: &str, cancel: &CancellationToken) -> Result<TurnOutcome> {
+    pub async fn prompt(
+        &self,
+        text: &str,
+        cancel: &CancellationToken,
+    ) -> Result<ExternalHarnessTurnResult> {
         let _guard = self.prompt_lock.lock().await;
         if cancel.is_cancelled() || self.session_cancel.is_cancelled() || self.out.is_closed() {
             return Err(HarnessError::Cancelled);
@@ -898,16 +905,24 @@ impl CodexSession {
         let not_gated = self.take_pending_not_gated();
         let denials = self.bridge.take_turn_denials();
         let status = redact_token(&status, self.secret.as_ref());
-        self.events_tx.emit(HarnessEvent::TurnCompleted {
+        self.events_tx.emit(ExternalHarnessEvent::TurnCompleted {
             stop_reason: status.clone(),
         });
         turn_cancel.cancel();
         active_guard.completed = true;
-        Ok(TurnOutcome::new(status, text_out, not_gated).with_denials(denials))
+        Ok(ExternalHarnessTurnResult {
+            stop_reason: status,
+            text: text_out,
+            not_gated: not_gated
+                .into_iter()
+                .map(NotGatedAction::into_identity)
+                .collect(),
+            denials,
+        })
     }
 
     fn fail_closed_buffer_overflow(&self) {
-        self.events_tx.emit(HarnessEvent::Error {
+        self.events_tx.emit(ExternalHarnessEvent::Error {
             message: "codex startup notification buffer overflow".into(),
         });
         self.turn_mgr
@@ -1068,7 +1083,7 @@ impl CodexSession {
         }
     }
 
-    pub async fn steer(&self, text: &str) -> Result<SteerOutcome> {
+    pub async fn steer(&self, text: &str) -> Result<ExternalHarnessSteerResult> {
         if self.draining.load(std::sync::atomic::Ordering::Acquire) {
             return Err(HarnessError::Disabled(
                 "harness 'codex' is draining and cannot accept steers".into(),
@@ -1080,7 +1095,7 @@ impl CodexSession {
             .unwrap_or_else(|e| e.into_inner())
             .lookup_for_steer()
         {
-            SteerTurnLookup::Idle => return Ok(SteerOutcome::Idle),
+            SteerTurnLookup::Idle => return Ok(ExternalHarnessSteerResult::Idle),
             SteerTurnLookup::Starting => {
                 return Err(HarnessError::Protocol(
                     "codex turn is still starting; retry steer shortly".into(),
@@ -1098,7 +1113,7 @@ impl CodexSession {
                     redact_token(&e.message, self.secret.as_ref())
                 ))
             })?;
-        Ok(SteerOutcome::InjectedMidTurn)
+        Ok(ExternalHarnessSteerResult::InjectedMidTurn)
     }
 
     /// Cancel the active turn via `turn/interrupt`.
@@ -1116,7 +1131,7 @@ impl CodexSession {
         &self,
         text: &str,
         cancel: &CancellationToken,
-    ) -> Result<TurnOutcome> {
+    ) -> Result<ExternalHarnessTurnResult> {
         self.cancel_turn().await;
         self.prompt(text, cancel).await
     }
@@ -1365,7 +1380,7 @@ async fn dispatch_codex_inbound(ctx: &CodexReaderCtx, frame: Value, callbacks: &
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .redact_str(&message);
-            ctx.events_tx.emit(HarnessEvent::Notice { message });
+            ctx.events_tx.emit(ExternalHarnessEvent::Notice { message });
         }
         return;
     }
@@ -1388,7 +1403,7 @@ async fn dispatch_codex_inbound(ctx: &CodexReaderCtx, frame: Value, callbacks: &
         &ctx.turn_not_gated,
         notif,
     ) {
-        ctx.events_tx.emit(HarnessEvent::Error {
+        ctx.events_tx.emit(ExternalHarnessEvent::Error {
             message: "codex startup notification buffer overflow".into(),
         });
         ctx.turn_mgr
@@ -1426,7 +1441,7 @@ fn apply_codex_notification(
                 .handle_turn_completed(&turn_id, status);
             match outcome {
                 TurnCompletedOutcome::Completed(_stop_reason) => {
-                    // `CodexSession::prompt` emits `HarnessEvent::TurnCompleted`
+                    // `CodexSession::prompt` emits `ExternalHarnessEvent::TurnCompleted`
                     // AFTER flushing remaining deltas and pending not-gated actions.
                     turn_id_ready.notify_waiters();
                     false
@@ -1550,9 +1565,9 @@ fn apply_codex_notification(
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .record(not_gated.clone());
-                        events_tx.emit(HarnessEvent::NotGated(not_gated));
+                        events_tx.emit(not_gated.into_event());
                     }
-                    events_tx.emit(HarnessEvent::ToolCall(call));
+                    events_tx.emit(call.into_event());
                     false
                 }
                 BufferOutcome::Buffered | BufferOutcome::Ignored => false,
@@ -1581,7 +1596,7 @@ fn apply_codex_notification(
                         .unwrap_or_else(|e| e.into_inner())
                         .record_token_usage(&snapshot);
                     if let Some(usage) = maybe_usage {
-                        events_tx.emit(HarnessEvent::Usage(usage));
+                        events_tx.emit(usage.into_event());
                     }
                     false
                 }
@@ -1594,7 +1609,7 @@ fn apply_codex_notification(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .redact_str(&message);
-            events_tx.emit(HarnessEvent::Notice { message });
+            events_tx.emit(ExternalHarnessEvent::Notice { message });
             false
         }
         CodexNotification::Ignored => false,

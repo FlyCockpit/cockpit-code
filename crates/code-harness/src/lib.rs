@@ -27,24 +27,23 @@ pub mod types;
 
 pub use host::HarnessHost;
 
+use code_engine::harness_api::{ExternalHarnessSteerResult, ExternalHarnessTurnResult};
+
 use crate::{
     acp_client::AcpSession,
     adapter::{AdapterConfirm, AdapterManager, claude_adapter_for_host},
     client_fs::{ClientFsHandler, FsGate},
     codex_client::CodexSession,
-    permission::{HarnessGate, PermissionBridge},
+    permission::PermissionBridge,
     relay::RelayTokenLease,
     spec::{
         COPILOT_NPX_PACKAGE, HarnessTransport, LaunchPlan, apply_configured_env,
         build_claude_launch_plan, build_copilot_npx_launch_plan, build_custom_acp_launch_plan,
         build_native_launch_plan, default_binary_name, find_executable,
     },
-    types::{
-        HarnessCapabilities, HarnessError, HarnessEventSink, HarnessLaunchRequest, Result,
-        SteerOutcome, TurnOutcome,
-    },
+    types::{HarnessCapabilities, HarnessError, HarnessEventSink, HarnessLaunchRequest, Result},
 };
-use code_config::{HarnessKind, HarnessesConfig, ResolvedHarnessConfig};
+use code_config::{HarnessKind, ResolvedHarnessConfig};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
@@ -75,14 +74,18 @@ impl HarnessSession {
         self.capabilities().kind()
     }
 
-    pub async fn prompt(&self, text: &str, cancel: &CancellationToken) -> Result<TurnOutcome> {
+    pub async fn prompt(
+        &self,
+        text: &str,
+        cancel: &CancellationToken,
+    ) -> Result<ExternalHarnessTurnResult> {
         match &self.inner {
             SessionDriver::Acp(s) => s.prompt(text, cancel).await,
             SessionDriver::Codex(s) => s.prompt(text, cancel).await,
         }
     }
 
-    pub async fn steer(&self, text: &str) -> Result<SteerOutcome> {
+    pub async fn steer(&self, text: &str) -> Result<ExternalHarnessSteerResult> {
         match &self.inner {
             SessionDriver::Acp(s) => s.steer(text).await,
             SessionDriver::Codex(s) => s.steer(text).await,
@@ -146,7 +149,7 @@ impl HarnessSession {
         &self,
         text: &str,
         cancel: &CancellationToken,
-    ) -> Result<TurnOutcome> {
+    ) -> Result<ExternalHarnessTurnResult> {
         match &self.inner {
             SessionDriver::Acp(s) => s.interrupt_and_send(text, cancel).await,
             SessionDriver::Codex(s) => s.interrupt_and_send(text, cancel).await,
@@ -301,47 +304,6 @@ impl HarnessLauncher {
         Ok(build_native_launch_plan(resolved_cfg, bin))
     }
 
-    /// Resolve a [`LaunchPlan`] by harness name (built-in or custom ACP).
-    pub async fn resolve_launch_plan_by_name(
-        &self,
-        name: &str,
-        config: &HarnessesConfig,
-        confirm: &dyn AdapterConfirm,
-    ) -> Result<LaunchPlan> {
-        let resolved_cfg = config.resolve_name(name).ok_or_else(|| {
-            HarnessError::BinaryNotFound(format!("unknown harness '{name}' in configuration"))
-        })?;
-        self.resolve_launch_plan_for(&resolved_cfg, confirm).await
-    }
-
-    /// Resolve a [`LaunchPlan`] for `kind` under `config`, failing closed if the
-    /// harness is disabled or its binary/adapter is unavailable.
-    pub async fn resolve_launch_plan(
-        &self,
-        kind: HarnessKind,
-        config: &HarnessesConfig,
-        confirm: &dyn AdapterConfirm,
-    ) -> Result<LaunchPlan> {
-        let resolved_cfg = config.resolve(kind);
-        self.resolve_launch_plan_for(&resolved_cfg, confirm).await
-    }
-
-    /// Launch a harness child session using a pre-resolved [`LaunchPlan`]
-    /// (also used directly by deterministic fake-agent tests).
-    #[allow(clippy::too_many_arguments)]
-    pub async fn launch_with_plan(
-        plan: &LaunchPlan,
-        request: &HarnessLaunchRequest,
-        relay_lease: Option<RelayTokenLease>,
-        gate: Arc<dyn HarnessGate>,
-        fs_gate: Arc<dyn FsGate>,
-        events_tx: impl Into<HarnessEventSink>,
-    ) -> Result<HarnessSession> {
-        let bridge = Arc::new(PermissionBridge::new(gate));
-        Self::launch_with_plan_and_bridge(plan, request, relay_lease, bridge, fs_gate, events_tx)
-            .await
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub async fn launch_with_plan_and_bridge(
         plan: &LaunchPlan,
@@ -403,10 +365,7 @@ impl HarnessLauncher {
                 );
             }
         }
-        let relay_info = relay_lease
-            .as_ref()
-            .map(RelayTokenLease::info)
-            .or_else(|| request.relay());
+        let relay_info = relay_lease.as_ref().map(RelayTokenLease::info);
         let revoker = relay_lease.as_ref().map(RelayTokenLease::revoker);
         let timeout = Duration::from_secs(request.startup_timeout_secs());
 
@@ -474,31 +433,6 @@ impl HarnessLauncher {
         })
     }
 
-    /// Launch a harness child session using a [`ResolvedHarnessConfig`].
-    #[allow(clippy::too_many_arguments)]
-    pub async fn launch_resolved(
-        &self,
-        resolved_cfg: &ResolvedHarnessConfig,
-        request: &HarnessLaunchRequest,
-        relay_lease: Option<RelayTokenLease>,
-        confirm: &dyn AdapterConfirm,
-        gate: Arc<dyn HarnessGate>,
-        fs_gate: Arc<dyn FsGate>,
-        events_tx: impl Into<HarnessEventSink>,
-    ) -> Result<HarnessSession> {
-        let bridge = Arc::new(PermissionBridge::new(gate));
-        self.launch_resolved_with_bridge(
-            resolved_cfg,
-            request,
-            relay_lease,
-            confirm,
-            bridge,
-            fs_gate,
-            events_tx,
-        )
-        .await
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub async fn launch_resolved_with_bridge(
         &self,
@@ -523,38 +457,6 @@ impl HarnessLauncher {
             &effective_req,
             relay_lease,
             bridge,
-            fs_gate,
-            events_tx,
-        )
-        .await
-    }
-
-    /// Full production launch path: enforces `HarnessesConfig`, propagates the
-    /// configured startup timeout unless explicitly overridden on `request`,
-    /// resolves adapter, and connects using the harness's configured transport.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn launch(
-        &self,
-        config: &HarnessesConfig,
-        request: &HarnessLaunchRequest,
-        relay_lease: Option<RelayTokenLease>,
-        confirm: &dyn AdapterConfirm,
-        gate: Arc<dyn HarnessGate>,
-        fs_gate: Arc<dyn FsGate>,
-        events_tx: impl Into<HarnessEventSink>,
-    ) -> Result<HarnessSession> {
-        let resolved_cfg = config.resolve_name(request.harness_name()).ok_or_else(|| {
-            HarnessError::BinaryNotFound(format!(
-                "unknown harness '{}' in configuration",
-                request.harness_name()
-            ))
-        })?;
-        self.launch_resolved(
-            &resolved_cfg,
-            request,
-            relay_lease,
-            confirm,
-            gate,
             fs_gate,
             events_tx,
         )

@@ -7,28 +7,24 @@ use crate::{
     adapter::{AdapterArtifact, AdapterConfirm},
     cli_client::non_acp_mcp_notice,
     client_fs::{FsGate, FsOperation},
-    permission::{
-        GateDecision, HarnessActionKind, HarnessActionRequest, HarnessGate, PermissionBridge,
-        SafetyVerdict,
-    },
+    permission::{GateDecision, HarnessGate, PermissionBridge},
     relay::{
         McpRelayServer, RelayRevoker,
-        dispatch::{RelayBackend, RelayToolResult, SharedMcpTool},
+        dispatch::{RelayBackend, RelayToolResult},
         tokens::RelayScope,
     },
     types::{
-        HarnessError, HarnessEvent, HarnessEventSink, HarnessLaunchRequest,
-        MAX_UNTRUSTED_TEXT_BYTES, Result, SteerOutcome, clip_untrusted_text,
+        HarnessError, HarnessEventSink, HarnessLaunchRequest, MAX_UNTRUSTED_TEXT_BYTES, Result,
+        clip_untrusted_text,
     },
 };
 use async_trait::async_trait;
-use code_config::{HarnessKind, HarnessOverride, PermissionMode, ResolvedHarnessConfig};
+use code_config::{HarnessKind, HarnessOverride, ResolvedHarnessConfig};
 use code_engine::harness_api::{
-    AdapterDownloadPrompt, ExternalActionKind, ExternalActionRequest, ExternalGateDecision,
-    ExternalHarnessCallbacks, ExternalHarnessCapability, ExternalHarnessDenial,
-    ExternalHarnessEvent, ExternalHarnessHandle, ExternalHarnessHost, ExternalHarnessLaunchParams,
-    ExternalHarnessModelInfo, ExternalHarnessSteerResult, ExternalHarnessTurnResult,
-    ExternalRegistryPreview,
+    AdapterDownloadPrompt, ExternalActionRequest, ExternalHarnessCallbacks,
+    ExternalHarnessCapability, ExternalHarnessHandle, ExternalHarnessHost,
+    ExternalHarnessLaunchParams, ExternalHarnessSteerResult, ExternalHarnessTurnResult,
+    ExternalRegistryPreview, SharedMcpDescriptor,
 };
 use serde_json::Value;
 use std::{
@@ -206,13 +202,9 @@ impl RelayBackend for SessionRelayBackend {
         &self,
         scope: &RelayScope,
         server_filter: Option<&str>,
-    ) -> std::result::Result<Vec<SharedMcpTool>, String> {
+    ) -> std::result::Result<Vec<SharedMcpDescriptor>, String> {
         let (cb, _, cancel) = self.agent_context(scope.agent_id())?;
-        let items = cb.list_shared_mcp_tools(server_filter, &cancel).await?;
-        Ok(items
-            .into_iter()
-            .map(|d| SharedMcpTool::new(d.server, d.tool, d.description, d.input_schema))
-            .collect())
+        cb.list_shared_mcp_tools(server_filter, &cancel).await
     }
 
     async fn describe_mcp_tool(
@@ -220,15 +212,9 @@ impl RelayBackend for SessionRelayBackend {
         scope: &RelayScope,
         server: &str,
         tool: &str,
-    ) -> std::result::Result<SharedMcpTool, String> {
+    ) -> std::result::Result<SharedMcpDescriptor, String> {
         let (cb, _, cancel) = self.agent_context(scope.agent_id())?;
-        let d = cb.describe_shared_mcp_tool(server, tool, &cancel).await?;
-        Ok(SharedMcpTool::new(
-            d.server,
-            d.tool,
-            d.description,
-            d.input_schema,
-        ))
+        cb.describe_shared_mcp_tool(server, tool, &cancel).await
     }
 
     async fn call_mcp_tool(
@@ -338,49 +324,26 @@ struct RejectAllHarnessGate {
 }
 
 impl RejectAllHarnessGate {
-    async fn notify_attempt(&self, req: &HarnessActionRequest, cancel: &CancellationToken) {
-        let ext = ExternalActionRequest {
-            harness: req.harness().to_owned(),
-            tool_call_id: req.tool_call_id().to_owned(),
-            action_kind: map_action_kind(req.kind()),
-            title: req.title().to_owned(),
-            command: req.command().map(ToOwned::to_owned),
-            paths: req.paths().to_vec(),
-            raw_input: req.raw_input().cloned(),
-        };
+    async fn notify_attempt(&self, req: &ExternalActionRequest, cancel: &CancellationToken) {
         let _ = self
             .callbacks
-            .authorize_action(&self.agent_id, &self.cwd, ext, cancel)
+            .authorize_action(&self.agent_id, &self.cwd, req.clone(), cancel)
             .await;
     }
 }
 
 #[async_trait]
 impl HarnessGate for RejectAllHarnessGate {
-    fn mode(&self) -> PermissionMode {
-        PermissionMode::Manual
-    }
-
-    async fn review_action(
+    async fn authorize(
         &self,
-        req: &HarnessActionRequest,
-        cancel: &CancellationToken,
-    ) -> SafetyVerdict {
-        self.notify_attempt(req, cancel).await;
-        SafetyVerdict::Unsafe("tool-less auxiliary session forbids all tool actions".into())
-    }
-
-    async fn ask_user(
-        &self,
-        req: &HarnessActionRequest,
-        _reason: Option<&str>,
+        req: &ExternalActionRequest,
         cancel: &CancellationToken,
     ) -> GateDecision {
         self.notify_attempt(req, cancel).await;
         GateDecision::Reject("tool-less auxiliary session forbids all tool actions".into())
     }
 
-    async fn on_early_reject(&self, req: &HarnessActionRequest, cancel: &CancellationToken) {
+    async fn on_early_reject(&self, req: &ExternalActionRequest, cancel: &CancellationToken) {
         self.notify_attempt(req, cancel).await;
     }
 }
@@ -432,45 +395,14 @@ struct EngineHarnessGate {
 
 #[async_trait]
 impl HarnessGate for EngineHarnessGate {
-    fn mode(&self) -> PermissionMode {
-        // Always route through `ask_user`, where `SessionGate` applies the live
-        // session mode (Manual / Auto / Unattended / Yolo + protected checks).
-        PermissionMode::Manual
-    }
-
-    async fn review_action(
+    async fn authorize(
         &self,
-        _req: &HarnessActionRequest,
-        _cancel: &CancellationToken,
-    ) -> SafetyVerdict {
-        SafetyVerdict::Unsure("delegated to session gate".into())
-    }
-
-    async fn ask_user(
-        &self,
-        req: &HarnessActionRequest,
-        _reason: Option<&str>,
+        req: &ExternalActionRequest,
         cancel: &CancellationToken,
     ) -> GateDecision {
-        let ext = ExternalActionRequest {
-            harness: req.harness().to_owned(),
-            tool_call_id: req.tool_call_id().to_owned(),
-            action_kind: map_action_kind(req.kind()),
-            title: req.title().to_owned(),
-            command: req.command().map(ToOwned::to_owned),
-            paths: req.paths().to_vec(),
-            raw_input: req.raw_input().cloned(),
-        };
-        match self
-            .callbacks
-            .authorize_action(&self.agent_id, &self.cwd, ext, cancel)
+        self.callbacks
+            .authorize_action(&self.agent_id, &self.cwd, req.clone(), cancel)
             .await
-        {
-            ExternalGateDecision::AllowOnce => GateDecision::AllowOnce,
-            ExternalGateDecision::AllowAlways => GateDecision::AllowAlways,
-            ExternalGateDecision::Reject(msg) => GateDecision::Reject(msg),
-            ExternalGateDecision::Cancel => GateDecision::Cancel,
-        }
     }
 }
 
@@ -716,29 +648,8 @@ impl ExternalHarnessHandle for ConcurrentHarnessHandle {
             .await
             .map_err(|e| e.to_string())?;
         Ok(ExternalHarnessTurnResult {
-            stop_reason: outcome.stop_reason().to_owned(),
-            text: clip_untrusted_text(outcome.text(), MAX_UNTRUSTED_TEXT_BYTES),
-            not_gated: outcome
-                .not_gated()
-                .iter()
-                .map(|ng| {
-                    (
-                        ng.tool_call_id().to_owned(),
-                        ng.title().to_owned(),
-                        ng.kind().to_owned(),
-                    )
-                })
-                .collect(),
-            denials: outcome
-                .denials()
-                .iter()
-                .map(|d| ExternalHarnessDenial {
-                    tool_call_id: d.tool_call_id.clone(),
-                    title: d.title.clone(),
-                    kind: d.kind.clone(),
-                    reason: d.reason.clone(),
-                })
-                .collect(),
+            text: clip_untrusted_text(&outcome.text, MAX_UNTRUSTED_TEXT_BYTES),
+            ..outcome
         })
     }
 
@@ -746,11 +657,7 @@ impl ExternalHarnessHandle for ConcurrentHarnessHandle {
         let Some(session) = self.active_session() else {
             return Err("external harness session is closed".into());
         };
-        match session.steer(text).await.map_err(|e| e.to_string())? {
-            SteerOutcome::InjectedMidTurn => Ok(ExternalHarnessSteerResult::InjectedMidTurn),
-            SteerOutcome::QueuedForEndOfTurn => Ok(ExternalHarnessSteerResult::QueuedForEndOfTurn),
-            SteerOutcome::Idle => Ok(ExternalHarnessSteerResult::Idle),
-        }
+        session.steer(text).await.map_err(|e| e.to_string())
     }
 
     fn supports_confirmed_live_steer(&self) -> bool {
@@ -809,13 +716,7 @@ impl ExternalHarnessHandle for ConcurrentHarnessHandle {
         session
             .take_pending_not_gated()
             .into_iter()
-            .map(|ng| {
-                (
-                    ng.tool_call_id().to_owned(),
-                    ng.title().to_owned(),
-                    ng.kind().to_owned(),
-                )
-            })
+            .map(crate::types::NotGatedAction::into_identity)
             .collect()
     }
 
@@ -828,45 +729,7 @@ impl ExternalHarnessHandle for ConcurrentHarnessHandle {
             return Err("external harness session is closed".into());
         };
         session.cancel_turn().await;
-        let _turn_guard = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err("cancelled".into()),
-            g = self.turn_lock.lock() => g,
-        };
-        let Some(session) = self.active_session() else {
-            return Err("external harness session is closed".into());
-        };
-        let _relay_turn_guard = self.bind_relay_turn_cancel(cancel);
-        let prompt_text = self.prepend_cli_notice(text);
-        let outcome = session
-            .prompt(&prompt_text, cancel)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(ExternalHarnessTurnResult {
-            stop_reason: outcome.stop_reason().to_owned(),
-            text: clip_untrusted_text(outcome.text(), MAX_UNTRUSTED_TEXT_BYTES),
-            not_gated: outcome
-                .not_gated()
-                .iter()
-                .map(|ng| {
-                    (
-                        ng.tool_call_id().to_owned(),
-                        ng.title().to_owned(),
-                        ng.kind().to_owned(),
-                    )
-                })
-                .collect(),
-            denials: outcome
-                .denials()
-                .iter()
-                .map(|d| ExternalHarnessDenial {
-                    tool_call_id: d.tool_call_id.clone(),
-                    title: d.title.clone(),
-                    kind: d.kind.clone(),
-                    reason: d.reason.clone(),
-                })
-                .collect(),
-        })
+        self.prompt(text, cancel).await
     }
 
     async fn shutdown(&self) {
@@ -1104,7 +967,7 @@ impl ExternalHarnessHost for HarnessHost {
 
         let launcher = HarnessLauncher::new(params.config.directories().data)
             .map_err(|e| format!("failed to initialize harness launcher: {e}"))?;
-        let launch_req = HarnessLaunchRequest::for_name(params.harness.clone(), params.cwd.clone())
+        let launch_req = HarnessLaunchRequest::new(params.cwd.clone())
             .with_model(params.model.clone())
             .with_effort(params.effort.clone())
             .with_toolless(params.toolless)
@@ -1114,7 +977,7 @@ impl ExternalHarnessHost for HarnessHost {
         let cb_for_events = Arc::downgrade(&callbacks);
         let events_tx = HarnessEventSink::direct(move |ev| {
             if let Some(cb) = cb_for_events.upgrade() {
-                cb.on_event(&agent_for_events, map_event(ev));
+                cb.on_event(&agent_for_events, ev);
             }
         });
 
@@ -1191,7 +1054,6 @@ impl ExternalHarnessHost for HarnessHost {
     ) -> BTreeMap<String, ExternalHarnessCapability> {
         crate::probe::HarnessProbeCache::load(cache_dir)
             .into_iter_records()
-            .map(|(k, v)| (k, map_probe_to_engine(v)))
             .collect()
     }
 
@@ -1202,14 +1064,13 @@ impl ExternalHarnessHost for HarnessHost {
     ) {
         let _ = crate::probe::HarnessProbeCache::update_locked(cache_dir, |cache| {
             for rec in entries.values() {
-                let incoming = map_engine_to_probe(rec);
                 if cache
-                    .get(&incoming.harness)
-                    .is_some_and(|existing| existing.checked_at_unix > incoming.checked_at_unix)
+                    .get(&rec.harness)
+                    .is_some_and(|existing| existing.checked_at_unix > rec.checked_at_unix)
                 {
                     continue;
                 }
-                cache.upsert(incoming);
+                cache.upsert(rec.clone());
             }
         });
     }
@@ -1226,8 +1087,7 @@ impl ExternalHarnessHost for HarnessHost {
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> ExternalHarnessCapability {
-        let rec = crate::probe::probe_harness(&resolved, &data_dir, &cwd, timeout, cancel).await;
-        map_probe_to_engine(rec)
+        crate::probe::probe_harness(&resolved, &data_dir, &cwd, timeout, cancel).await
     }
 
     async fn resolve_registry_agent(
@@ -1285,123 +1145,5 @@ impl ExternalHarnessHost for HarnessHost {
             .install(data_dir, &plan)
             .await
             .map_err(|e| e.to_string())
-    }
-}
-
-fn map_probe_to_engine(rec: crate::probe::HarnessProbeRecord) -> ExternalHarnessCapability {
-    ExternalHarnessCapability {
-        harness: rec.harness,
-        checked_at_unix: rec.checked_at_unix,
-        installed: rec.installed,
-        logged_in: rec.logged_in,
-        models: rec
-            .models
-            .into_iter()
-            .map(|m| ExternalHarnessModelInfo {
-                id: m.id,
-                name: m.name,
-                description: m.description,
-                efforts: m.efforts,
-                default_effort: m.default_effort,
-                is_default: m.is_default,
-            })
-            .collect(),
-        default_model: rec.default_model,
-        agent_name: rec.agent_name,
-        agent_version: rec.agent_version,
-        steer_mode: rec.steer_mode,
-        error: rec.error,
-        config_fingerprint: rec.config_fingerprint,
-    }
-}
-
-fn map_engine_to_probe(rec: &ExternalHarnessCapability) -> crate::probe::HarnessProbeRecord {
-    crate::probe::HarnessProbeRecord {
-        harness: rec.harness.clone(),
-        checked_at_unix: rec.checked_at_unix,
-        installed: rec.installed,
-        logged_in: rec.logged_in,
-        models: rec
-            .models
-            .iter()
-            .map(|m| crate::probe::ProbedHarnessModel {
-                id: m.id.clone(),
-                name: m.name.clone(),
-                description: m.description.clone(),
-                efforts: m.efforts.clone(),
-                default_effort: m.default_effort.clone(),
-                is_default: m.is_default,
-            })
-            .collect(),
-        default_model: rec.default_model.clone(),
-        agent_name: rec.agent_name.clone(),
-        agent_version: rec.agent_version.clone(),
-        steer_mode: rec.steer_mode.clone(),
-        error: rec.error.clone(),
-        config_fingerprint: rec.config_fingerprint.clone(),
-    }
-}
-
-fn map_action_kind(kind: HarnessActionKind) -> ExternalActionKind {
-    match kind {
-        HarnessActionKind::Read => ExternalActionKind::Read,
-        HarnessActionKind::Edit => ExternalActionKind::Edit,
-        HarnessActionKind::Search => ExternalActionKind::Search,
-        HarnessActionKind::Execute => ExternalActionKind::Execute,
-        HarnessActionKind::Fetch => ExternalActionKind::Fetch,
-        HarnessActionKind::Mcp => ExternalActionKind::Mcp,
-        HarnessActionKind::Permissions => ExternalActionKind::Permissions,
-        HarnessActionKind::Other => ExternalActionKind::Other,
-    }
-}
-
-fn map_event(ev: HarnessEvent) -> ExternalHarnessEvent {
-    match ev {
-        HarnessEvent::TextDelta { text } => ExternalHarnessEvent::TextDelta { text },
-        HarnessEvent::ThinkingDelta { text } => ExternalHarnessEvent::ThinkingDelta { text },
-        HarnessEvent::ToolCall(tc) => ExternalHarnessEvent::ToolCall {
-            tool_call_id: tc.tool_call_id().to_owned(),
-            title: tc.title().to_owned(),
-            kind: tc.kind().to_owned(),
-            status: tc.status().to_owned(),
-            gated: tc.is_gated(),
-            raw_input: tc.raw_input().cloned(),
-            raw_output: tc.raw_output().cloned(),
-            content: tc.content().map(ToOwned::to_owned),
-            locations: tc.locations().to_vec(),
-            meta_tool_name: tc.meta_tool_name().map(ToOwned::to_owned),
-        },
-        HarnessEvent::NotGated(ng) => ExternalHarnessEvent::NotGated {
-            tool_call_id: ng.tool_call_id().to_owned(),
-            title: ng.title().to_owned(),
-            kind: ng.kind().to_owned(),
-        },
-        HarnessEvent::PermissionDecision(p) => ExternalHarnessEvent::PermissionDecision {
-            tool_call_id: p.tool_call_id,
-            title: p.title,
-            kind: p.kind,
-            decision: p.decision,
-            reason: p.reason,
-            command: p.command,
-            paths: p.paths,
-        },
-        HarnessEvent::ModeChanged { mode } => ExternalHarnessEvent::Notice {
-            message: format!("harness mode changed to {mode}"),
-        },
-        HarnessEvent::Usage(u) => ExternalHarnessEvent::Usage {
-            input_tokens: u.input_tokens,
-            output_tokens: u.output_tokens,
-            cache_read_tokens: u.cache_read_tokens,
-            cache_write_tokens: u.cache_write_tokens,
-            reasoning_tokens: u.reasoning_tokens,
-            context_used: u.context_used,
-            context_window: u.context_window,
-            cost_usd: u.cost_usd,
-        },
-        HarnessEvent::Notice { message } => ExternalHarnessEvent::Notice { message },
-        HarnessEvent::Error { message } => ExternalHarnessEvent::Error { message },
-        HarnessEvent::TurnCompleted { stop_reason } => {
-            ExternalHarnessEvent::TurnCompleted { stop_reason }
-        }
     }
 }

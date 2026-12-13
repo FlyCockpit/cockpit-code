@@ -335,16 +335,6 @@ pub const fn send_http_mcp_without_capability(kind: Option<HarnessKind>) -> bool
     matches!(kind, Some(HarnessKind::Agy))
 }
 
-/// ACP `clientCapabilities` JSON sent in `initialize` for a given harness.
-pub fn client_capabilities_for(kind: HarnessKind) -> Value {
-    client_capabilities_with_write(advertise_fs_write(kind))
-}
-
-/// ACP `clientCapabilities` JSON for any launch plan (built-in or custom).
-pub fn client_capabilities_with_write(write_text_file: bool) -> Value {
-    client_capabilities_with_fs(true, write_text_file)
-}
-
 /// ACP `clientCapabilities` JSON with explicit `readTextFile` and `writeTextFile` flags.
 pub fn client_capabilities_with_fs(read_text_file: bool, write_text_file: bool) -> Value {
     json!({
@@ -354,18 +344,6 @@ pub fn client_capabilities_with_fs(read_text_file: bool, write_text_file: bool) 
         },
         "terminal": false,
     })
-}
-
-/// Optional `_meta` object attached to ACP `session/new` to enforce strictest ask
-/// settings where the harness supports it.
-pub fn session_new_meta_for(kind: Option<HarnessKind>) -> Option<Value> {
-    session_new_meta_with_toolless(kind, false)
-}
-
-/// Optional `_meta` object attached to ACP `session/new`, additionally stripping
-/// built-in tools when `toolless` is true.
-pub fn session_new_meta_with_toolless(kind: Option<HarnessKind>, toolless: bool) -> Option<Value> {
-    session_new_meta_with_options(kind, toolless, false)
 }
 
 /// Optional `_meta` object attached to ACP `session/new` for tool-less auxiliary
@@ -774,7 +752,7 @@ mod tests {
 
     #[test]
     fn agy_never_advertises_write_text_file_and_forces_http_mcp() {
-        let caps = client_capabilities_for(HarnessKind::Agy);
+        let caps = client_capabilities_with_fs(true, advertise_fs_write(HarnessKind::Agy));
         assert_eq!(caps["fs"]["readTextFile"], true);
         assert_eq!(caps["fs"]["writeTextFile"], false);
         assert!(send_http_mcp_without_capability(Some(HarnessKind::Agy)));
@@ -808,7 +786,7 @@ mod tests {
                 .iter()
                 .any(|k| k == "CLAUDE_CODE_SESSION_ID")
         );
-        let meta = session_new_meta_for(Some(HarnessKind::Claude)).unwrap();
+        let meta = session_new_meta_with_options(Some(HarnessKind::Claude), false, false).unwrap();
         assert_eq!(
             meta["claudeCode"]["options"]["allowDangerouslySkipPermissions"],
             false

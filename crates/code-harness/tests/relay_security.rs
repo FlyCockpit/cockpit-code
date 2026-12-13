@@ -5,13 +5,14 @@
 
 use async_trait::async_trait;
 use code_config::{HarnessKind, HarnessOverride, HarnessesConfig};
+use code_engine::harness_api::SharedMcpDescriptor;
 use code_harness::{
     HarnessLauncher,
     adapter::{AdapterArtifact, AdapterConfirm},
     cli_client::McpCliClient,
     relay::{
         McpRelayServer,
-        dispatch::{RelayBackend, RelayToolResult, SharedMcpTool},
+        dispatch::{RelayBackend, RelayToolResult},
         tokens::RelayScope,
     },
     types::{HarnessError, Result},
@@ -27,13 +28,23 @@ impl RelayBackend for MockBackend {
         &self,
         _scope: &RelayScope,
         server_filter: Option<&str>,
-    ) -> std::result::Result<Vec<SharedMcpTool>, String> {
+    ) -> std::result::Result<Vec<SharedMcpDescriptor>, String> {
         let all = vec![
-            SharedMcpTool::new("docs", "search", "search docs", json!({"type": "object"})),
-            SharedMcpTool::new("secret_srv", "dump", "private", json!({"type": "object"})),
+            SharedMcpDescriptor {
+                server: "docs".into(),
+                tool: "search".into(),
+                description: "search docs".into(),
+                input_schema: json!({"type": "object"}),
+            },
+            SharedMcpDescriptor {
+                server: "secret_srv".into(),
+                tool: "dump".into(),
+                description: "private".into(),
+                input_schema: json!({"type": "object"}),
+            },
         ];
         Ok(match server_filter {
-            Some(srv) => all.into_iter().filter(|t| t.server() == srv).collect(),
+            Some(srv) => all.into_iter().filter(|t| t.server == srv).collect(),
             None => all,
         })
     }
@@ -43,13 +54,13 @@ impl RelayBackend for MockBackend {
         _scope: &RelayScope,
         server: &str,
         tool: &str,
-    ) -> std::result::Result<SharedMcpTool, String> {
-        Ok(SharedMcpTool::new(
-            server,
-            tool,
-            "tool desc",
-            json!({"type": "object", "properties": {"q": {"type": "string"}}}),
-        ))
+    ) -> std::result::Result<SharedMcpDescriptor, String> {
+        Ok(SharedMcpDescriptor {
+            server: server.into(),
+            tool: tool.into(),
+            description: "tool desc".into(),
+            input_schema: json!({"type": "object", "properties": {"q": {"type": "string"}}}),
+        })
     }
 
     async fn call_mcp_tool(
@@ -218,7 +229,7 @@ async fn relay_enforces_depth_limit_disabled_harnesses_user_queue_and_sharing_sw
     // `list` only returns shared server `docs`, never unshared `secret_srv`.
     let tools = cli.list(None).await.unwrap();
     assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0].server(), "docs");
+    assert_eq!(tools[0].server, "docs");
     assert!(cli.describe("secret_srv", "dump").await.is_err());
     assert!(cli.call("secret_srv", "dump", json!({})).await.is_err());
 
@@ -296,7 +307,7 @@ async fn relay_enforces_depth_limit_disabled_harnesses_user_queue_and_sharing_sw
         },
     );
     let err = launcher
-        .resolve_launch_plan(HarnessKind::Grok, &cfg, &DenyConfirm)
+        .resolve_launch_plan_for(&cfg.resolve(HarnessKind::Grok), &DenyConfirm)
         .await
         .unwrap_err();
     assert!(matches!(err, HarnessError::Disabled(ref name) if name == "grok"));

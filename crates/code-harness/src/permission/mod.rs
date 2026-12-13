@@ -1,93 +1,31 @@
 //! Permission bridge between external harnesses (ACP `session/request_permission`
 //! and Codex `item/*/requestApproval` + `mcpServer/elicitation/request`) and
-//! cockpit-code's unified permission gate across all four modes, plus tracking
+//! cockpit-code's session permission policy, plus tracking
 //! of actions that executed without asking ("not gated").
 
 mod not_gated;
 pub use not_gated::{InputDigest, NotGatedTracker, canonical_json_digest, content_sha256};
 
 use crate::types::{
-    HarnessDenial, NotGatedAction, RelayToken, clip_untrusted_text, redact_token, redact_token_json,
+    HarnessEventSink, NotGatedAction, RelayToken, clip_untrusted_text, redact_token,
+    redact_token_json,
 };
 use async_trait::async_trait;
-use code_config::{HarnessKind, PermissionMode};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::{
-    future::Future,
-    path::Path,
-    pin::Pin,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-    task::{Context, Poll},
+pub use code_engine::harness_api::ExternalGateDecision as GateDecision;
+use code_engine::harness_api::{
+    ExternalActionKind, ExternalActionRequest, ExternalHarnessDenial, ExternalHarnessEvent,
 };
+use serde_json::Value;
+use std::{path::Path, sync::Mutex};
 use tokio_util::sync::CancellationToken;
 
-struct TrackFirstPoll<F> {
-    inner: F,
-    entered: Arc<AtomicBool>,
-}
-
-impl<F: Future + Unpin> Future for TrackFirstPoll<F> {
-    type Output = F::Output;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.entered.store(true, Ordering::Release);
-        Pin::new(&mut self.inner).poll(cx)
-    }
-}
-
-const MAX_SUMMARY_BYTES: usize = 8 * 1024;
+pub(crate) const MAX_SUMMARY_BYTES: usize = 8 * 1024;
 const MAX_TURN_DENIALS: usize = 64;
 const MAX_DENIAL_REASON_BYTES: usize = 1024;
 /// Hard ceiling on executable command length accepted for authorization (256 KiB).
 /// Commands larger than this are rejected (fail closed) rather than truncated so
 /// trailing malicious shell payload can never bypass policy inspection.
 pub const MAX_COMMAND_AUTH_BYTES: usize = 256 * 1024;
-
-/// High-level category of a harness action requesting permission.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HarnessActionKind {
-    Read,
-    Edit,
-    Execute,
-    Search,
-    Fetch,
-    Mcp,
-    Permissions,
-    Other,
-}
-
-impl HarnessActionKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Read => "read",
-            Self::Edit => "edit",
-            Self::Execute => "execute",
-            Self::Search => "search",
-            Self::Fetch => "fetch",
-            Self::Mcp => "mcp",
-            Self::Permissions => "permissions",
-            Self::Other => "other",
-        }
-    }
-
-    pub fn from_acp_kind(raw: Option<&str>) -> Self {
-        match raw.unwrap_or("").to_ascii_lowercase().as_str() {
-            "read" => Self::Read,
-            "edit" | "write" | "delete" | "move" => Self::Edit,
-            "execute" | "shell" | "command" => Self::Execute,
-            "search" => Self::Search,
-            "fetch" => Self::Fetch,
-            "mcp" => Self::Mcp,
-            "permissions" => Self::Permissions,
-            _ => Self::Other,
-        }
-    }
-}
 
 /// One ACP permission option presented by the harness.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,147 +57,60 @@ impl AcpPermissionOption {
     }
 }
 
-/// Normalized action request forwarded to cockpit-code's permission gate.
-#[derive(Clone, Debug)]
-pub struct HarnessActionRequest {
-    harness: String,
-    tool_call_id: String,
-    kind: HarnessActionKind,
-    title: String,
-    command: Option<String>,
-    paths: Vec<String>,
-    raw_input: Option<Value>,
-}
-
-impl HarnessActionRequest {
-    pub fn new(
-        harness: impl Into<String>,
-        tool_call_id: impl Into<String>,
-        kind: HarnessActionKind,
-        title: impl Into<String>,
-    ) -> Self {
-        Self {
-            harness: harness.into(),
-            tool_call_id: tool_call_id.into(),
-            kind,
-            title: clip_untrusted_text(&title.into(), MAX_SUMMARY_BYTES),
-            command: None,
-            paths: Vec::new(),
-            raw_input: None,
-        }
+/// Prepare a request for engine authorization without leaking the active
+/// relay bearer token into journaled `PreparedOperation` records or UI prompts.
+/// Rejects fail-closed if execution-critical fields (`command`, `paths`, or
+/// any `raw_input` working-directory alias) literally contain the bearer token,
+/// and redacts the token from display and auxiliary metadata.
+fn sanitize_for_gate(
+    req: &ExternalActionRequest,
+    secret: Option<&RelayToken>,
+) -> std::result::Result<ExternalActionRequest, &'static str> {
+    let Some(tok) = secret.filter(|t| !t.expose().is_empty()) else {
+        return Ok(req.clone());
+    };
+    let needle = tok.expose();
+    if req.command.as_deref().is_some_and(|c| c.contains(needle))
+        || req.paths.iter().any(|p| p.contains(needle))
+    {
+        return Err("refused action request containing relay bearer token");
     }
-
-    pub fn with_command(mut self, command: Option<String>) -> Self {
-        // Preserve the full command for policy evaluation (never silently clip
-        // security semantics; `PermissionBridge::decide` fails closed if it
-        // exceeds `MAX_COMMAND_AUTH_BYTES`).
-        self.command = command;
-        self
-    }
-
-    pub fn is_command_oversized(&self) -> bool {
-        self.command
-            .as_ref()
-            .is_some_and(|c| c.len() > MAX_COMMAND_AUTH_BYTES)
-    }
-
-    pub fn with_paths(mut self, paths: Vec<String>) -> Self {
-        self.paths = paths;
-        self
-    }
-
-    pub fn with_raw_input(mut self, raw_input: Option<Value>) -> Self {
-        self.raw_input = raw_input;
-        self
-    }
-
-    pub fn harness(&self) -> &str {
-        &self.harness
-    }
-
-    pub fn harness_kind(&self) -> Option<HarnessKind> {
-        HarnessKind::parse(&self.harness)
-    }
-
-    pub fn tool_call_id(&self) -> &str {
-        &self.tool_call_id
-    }
-
-    pub fn kind(&self) -> HarnessActionKind {
-        self.kind
-    }
-
-    pub fn title(&self) -> &str {
-        &self.title
-    }
-
-    pub fn command(&self) -> Option<&str> {
-        self.command.as_deref()
-    }
-
-    pub fn paths(&self) -> &[String] {
-        &self.paths
-    }
-
-    pub fn raw_input(&self) -> Option<&Value> {
-        self.raw_input.as_ref()
-    }
-
-    /// Prepare a request for engine authorization without leaking the active
-    /// relay bearer token into journaled `PreparedOperation` records or UI prompts.
-    /// Rejects fail-closed if execution-critical fields (`command`, `paths`, or
-    /// any `raw_input` working-directory alias) literally contain the bearer token,
-    /// and redacts the token from display and auxiliary metadata.
-    pub fn sanitize_for_gate(
-        &self,
-        secret: Option<&RelayToken>,
-    ) -> std::result::Result<Self, &'static str> {
-        let Some(tok) = secret.filter(|t| !t.expose().is_empty()) else {
-            return Ok(self.clone());
-        };
-        let needle = tok.expose();
-        if self.command.as_deref().is_some_and(|c| c.contains(needle))
-            || self.paths.iter().any(|p| p.contains(needle))
-        {
-            return Err("refused action request containing relay bearer token");
-        }
-        if let Some(raw_obj) = self.raw_input.as_ref().and_then(Value::as_object) {
-            for key in [
-                "cwd",
-                "workdir",
-                "workingDirectory",
-                "working_directory",
-                "directory",
-                "dir",
-            ] {
-                if let Some(val) = raw_obj.get(key)
-                    && val.as_str().is_some_and(|s| s.contains(needle))
-                {
-                    return Err("refused action request with token-bearing working directory");
-                }
+    if let Some(raw_obj) = req.raw_input.as_ref().and_then(Value::as_object) {
+        for key in [
+            "cwd",
+            "workdir",
+            "workingDirectory",
+            "working_directory",
+            "directory",
+            "dir",
+        ] {
+            if let Some(val) = raw_obj.get(key)
+                && val.as_str().is_some_and(|s| s.contains(needle))
+            {
+                return Err("refused action request with token-bearing working directory");
             }
         }
-        if self.kind == HarnessActionKind::Permissions
-            && self
-                .raw_input
-                .as_ref()
-                .is_some_and(|v| json_contains_token(v, needle))
-        {
-            return Err("refused permissions request containing relay bearer token");
-        }
-        Ok(Self {
-            harness: self.harness.clone(),
-            tool_call_id: redact_token(&self.tool_call_id, Some(tok)),
-            kind: self.kind,
-            title: redact_token(&self.title, Some(tok)),
-            command: self.command.clone(),
-            paths: self.paths.clone(),
-            raw_input: self
-                .raw_input
-                .clone()
-                .map(|v| redact_token_json(v, Some(tok))),
-        })
     }
+    if req.action_kind == ExternalActionKind::Permissions
+        && req
+            .raw_input
+            .as_ref()
+            .is_some_and(|v| json_contains_token(v, needle))
+    {
+        return Err("refused permissions request containing relay bearer token");
+    }
+    Ok(ExternalActionRequest {
+        harness: req.harness.clone(),
+        tool_call_id: redact_token(&req.tool_call_id, Some(tok)),
+        action_kind: req.action_kind,
+        title: redact_token(&req.title, Some(tok)),
+        command: req.command.clone(),
+        paths: req.paths.clone(),
+        raw_input: req
+            .raw_input
+            .clone()
+            .map(|v| redact_token_json(v, Some(tok))),
+    })
 }
 
 fn json_contains_token(val: &Value, needle: &str) -> bool {
@@ -273,72 +124,24 @@ fn json_contains_token(val: &Value, needle: &str) -> bool {
     }
 }
 
-/// Safety reviewer verdict for an external harness action in `auto`/`unattended`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SafetyVerdict {
-    Safe,
-    Unsure(String),
-    Unsafe(String),
-}
-
-/// Final gate decision returned to the harness driver.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum GateDecision {
-    AllowOnce,
-    AllowAlways,
-    Reject(String),
-    Cancel,
-}
-
-impl GateDecision {
-    pub fn is_allowed(&self) -> bool {
-        matches!(self, Self::AllowOnce | Self::AllowAlways)
-    }
-}
-
-/// Engine-supplied permission backend evaluated under the session's active mode.
+/// Authorizes an action through the owning session's permission policy.
 #[async_trait]
 pub trait HarnessGate: Send + Sync {
-    /// Current permission mode of the owning cockpit-code session.
-    fn mode(&self) -> PermissionMode;
-
-    /// Whether this action requires explicit human/policy approval even in `yolo`
-    /// (for example, protected credential paths or outside-workspace writes).
-    fn requires_protected_approval(&self, _req: &HarnessActionRequest) -> Option<String> {
-        None
-    }
-
-    /// Ask the safety sidecar in `auto` / `unattended` mode.
-    async fn review_action(
+    async fn authorize(
         &self,
-        req: &HarnessActionRequest,
-        cancel: &CancellationToken,
-    ) -> SafetyVerdict;
-
-    /// Ask the human user in `manual` or when `auto` is unsure.
-    async fn ask_user(
-        &self,
-        req: &HarnessActionRequest,
-        reason: Option<&str>,
+        req: &ExternalActionRequest,
         cancel: &CancellationToken,
     ) -> GateDecision;
 
-    /// Optional notification hook invoked when `PermissionBridge::decide` rejects
-    /// an action early (e.g., oversized command) before mode evaluation. Default
-    /// is a no-op so normal permission modes keep `asked == 0, reviewed == 0`;
-    /// tool-less gates override this to abort the auxiliary session immediately.
-    async fn on_early_reject(&self, _req: &HarnessActionRequest, _cancel: &CancellationToken) {}
+    /// Gives tool-less sessions a chance to abort after a bridge-level refusal.
+    async fn on_early_reject(&self, _req: &ExternalActionRequest, _cancel: &CancellationToken) {}
 }
 
-/// Bridges harness approval prompts through [`HarnessGate`] according to mode policy:
-/// - `manual`: always asks the user.
-/// - `auto`: runs safety review; safe -> allow, unsafe -> reject, unsure -> ask user.
-/// - `unattended`: runs safety review; safe -> allow, unsure/unsafe -> reject (never blocks on human).
-/// - `yolo`: allows unless protected policy triggers, in which case asks (or denies if unattended).
+/// Bridges harness approval prompts into engine policy and tracks denied and ungated calls.
 pub struct PermissionBridge {
     gate: std::sync::Arc<dyn HarnessGate>,
     tracker: NotGatedTracker,
-    turn_denials: Mutex<Vec<HarnessDenial>>,
+    turn_denials: Mutex<Vec<ExternalHarnessDenial>>,
 }
 
 impl PermissionBridge {
@@ -390,7 +193,7 @@ impl PermissionBridge {
         if denials.len() >= MAX_TURN_DENIALS {
             return;
         }
-        denials.push(HarnessDenial {
+        denials.push(ExternalHarnessDenial {
             tool_call_id: clip_untrusted_text(&tool_call_id.into(), 256),
             title: clip_untrusted_text(&title.into(), MAX_DENIAL_REASON_BYTES),
             kind: clip_untrusted_text(&kind.into(), 64),
@@ -399,7 +202,7 @@ impl PermissionBridge {
     }
 
     /// Drain all permission denials recorded during the active turn.
-    pub fn take_turn_denials(&self) -> Vec<HarnessDenial> {
+    pub fn take_turn_denials(&self) -> Vec<ExternalHarnessDenial> {
         let mut denials = self.turn_denials.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *denials)
     }
@@ -446,17 +249,6 @@ impl PermissionBridge {
         );
     }
 
-    pub fn observe_tool_call(
-        &self,
-        tool_call_id: &str,
-        title: &str,
-        kind: &str,
-        status: &str,
-    ) -> Option<NotGatedAction> {
-        self.tracker
-            .observe_tool_call(tool_call_id, title, kind, status)
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn observe_tool_call_with_context(
         &self,
@@ -499,118 +291,90 @@ impl PermissionBridge {
         self.tracker.flush_deferred_not_gated()
     }
 
-    /// Evaluate a normalized harness action request under the active permission mode.
-    /// Races policy evaluation against `cancel` and rechecks cancellation before
-    /// returning any allowing decision so a late approval after cancel is never granted.
-    pub async fn decide(
+    /// Authorize the complete sanitized action, with cancellation taking precedence.
+    /// Once the engine gate has been polled, its guard owns permission journaling.
+    pub(crate) async fn decide(
         &self,
-        req: &HarnessActionRequest,
+        req: &ExternalActionRequest,
+        events: &HarnessEventSink,
+        secret: Option<&RelayToken>,
         cancel: &CancellationToken,
     ) -> GateDecision {
-        self.decide_with_audit(req, cancel).await.0
-    }
-
-    /// Variant of [`Self::decide`] that also returns `reached_ask_user`:
-    /// `true` iff `HarnessGate::ask_user` was polled (meaning the engine's
-    /// `authorize_action` RAII commit guard owns exactly-once permission
-    /// journaling even if cancelled mid-flight), or `false` if this bridge
-    /// returned early before polling `ask_user`.
-    pub(crate) async fn decide_with_audit(
-        &self,
-        req: &HarnessActionRequest,
-        cancel: &CancellationToken,
-    ) -> (GateDecision, bool) {
-        self.tracker.mark_gated(req.tool_call_id());
-        if cancel.is_cancelled() {
-            return (GateDecision::Cancel, false);
-        }
-        if req.is_command_oversized() {
-            self.gate.on_early_reject(req, cancel).await;
-            let reason = format!(
-                "command exceeds maximum authorization size ({MAX_COMMAND_AUTH_BYTES} bytes)"
-            );
-            self.record_denial(
-                req.tool_call_id(),
-                req.title(),
-                req.kind().as_str(),
-                reason.clone(),
-            );
-            return (GateDecision::Reject(reason), false);
-        }
-        let entered_ask_user = Arc::new(AtomicBool::new(false));
-        let decision = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => GateDecision::Cancel,
-            res = self.evaluate_mode(req, cancel, &entered_ask_user) => res,
+        let clean = match sanitize_for_gate(req, secret) {
+            Ok(clean) => clean,
+            Err(reason) => {
+                let tool_call_id = redact_token(&req.tool_call_id, secret);
+                let title = redact_token(&req.title, secret);
+                let kind = req.action_kind.as_str();
+                self.record_denial(&tool_call_id, &title, kind, reason);
+                events.emit(ExternalHarnessEvent::PermissionDecision {
+                    tool_call_id,
+                    title,
+                    kind: kind.into(),
+                    decision: "reject".into(),
+                    reason: Some(reason.into()),
+                    command: None,
+                    paths: vec![],
+                });
+                return GateDecision::Reject(reason.into());
+            }
         };
-        let reached_ask_user = entered_ask_user.load(Ordering::Acquire);
+        self.tracker.mark_gated(&clean.tool_call_id);
+        let oversized = clean
+            .command
+            .as_ref()
+            .is_some_and(|c| c.len() > MAX_COMMAND_AUTH_BYTES);
+        let mut reached_gate = false;
+        let decision = if cancel.is_cancelled() {
+            GateDecision::Cancel
+        } else if oversized {
+            self.gate.on_early_reject(&clean, cancel).await;
+            GateDecision::Reject(format!(
+                "command exceeds maximum authorization size ({MAX_COMMAND_AUTH_BYTES} bytes)"
+            ))
+        } else {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => GateDecision::Cancel,
+                decision = async {
+                    reached_gate = true;
+                    self.gate.authorize(&clean, cancel).await
+                } => decision,
+            }
+        };
         let decision = if cancel.is_cancelled() && decision.is_allowed() {
             GateDecision::Cancel
         } else {
             decision
         };
+        let kind = clean.action_kind.as_str();
         if let GateDecision::Reject(ref reason) = decision {
-            self.record_denial(
-                req.tool_call_id(),
-                req.title(),
-                req.kind().as_str(),
-                reason.clone(),
-            );
+            self.record_denial(&clean.tool_call_id, &clean.title, kind, reason);
         }
-        (decision, reached_ask_user)
-    }
-
-    async fn ask_user_tracked(
-        &self,
-        req: &HarnessActionRequest,
-        reason: Option<&str>,
-        cancel: &CancellationToken,
-        entered_ask_user: &Arc<AtomicBool>,
-    ) -> GateDecision {
-        TrackFirstPoll {
-            inner: self.gate.ask_user(req, reason, cancel),
-            entered: Arc::clone(entered_ask_user),
-        }
-        .await
-    }
-
-    async fn evaluate_mode(
-        &self,
-        req: &HarnessActionRequest,
-        cancel: &CancellationToken,
-        entered_ask_user: &Arc<AtomicBool>,
-    ) -> GateDecision {
-        let mode = self.gate.mode();
-        if let Some(reason) = self.gate.requires_protected_approval(req) {
-            return match mode {
-                PermissionMode::Unattended => GateDecision::Reject(reason),
-                _ => {
-                    self.ask_user_tracked(req, Some(&reason), cancel, entered_ask_user)
-                        .await
-                }
+        if !reached_gate {
+            let (label, reason) = match &decision {
+                GateDecision::AllowOnce | GateDecision::AllowAlways => ("allow", None),
+                GateDecision::Reject(reason) => ("reject", Some(clip_untrusted_text(reason, 1024))),
+                GateDecision::Cancel => ("cancel", None),
             };
+            events.emit(ExternalHarnessEvent::PermissionDecision {
+                tool_call_id: clean.tool_call_id,
+                title: clean.title,
+                kind: kind.into(),
+                decision: label.into(),
+                reason,
+                command: if oversized {
+                    None
+                } else {
+                    clean
+                        .command
+                        .as_deref()
+                        .map(|c| clip_untrusted_text(c, 4096))
+                },
+                paths: clean.paths.into_iter().take(16).collect(),
+            });
         }
-        match mode {
-            PermissionMode::Yolo => GateDecision::AllowOnce,
-            PermissionMode::Manual => {
-                self.ask_user_tracked(req, None, cancel, entered_ask_user)
-                    .await
-            }
-            PermissionMode::Auto => match self.gate.review_action(req, cancel).await {
-                SafetyVerdict::Safe => GateDecision::AllowOnce,
-                SafetyVerdict::Unsafe(reason) => GateDecision::Reject(reason),
-                SafetyVerdict::Unsure(reason) => {
-                    self.ask_user_tracked(req, Some(&reason), cancel, entered_ask_user)
-                        .await
-                }
-            },
-            PermissionMode::Unattended => match self.gate.review_action(req, cancel).await {
-                SafetyVerdict::Safe => GateDecision::AllowOnce,
-                SafetyVerdict::Unsure(reason) | SafetyVerdict::Unsafe(reason) => {
-                    GateDecision::Reject(reason)
-                }
-            },
-        }
+        decision
     }
 
     /// Map a [`GateDecision`] to the best matching ACP `optionId` (or `None` -> cancelled).
@@ -618,14 +382,7 @@ impl PermissionBridge {
     /// Never grants `allow_always` to the harness so cockpit-code remains the
     /// sole authority on subsequent actions; if `allow_once` is unavailable,
     /// returns `None` (`cancelled`) instead of escalating to permanent approval.
-    pub fn pick_acp_option(
-        decision: &GateDecision,
-        options: &[AcpPermissionOption],
-    ) -> Option<String> {
-        Self::pick_acp_option_with_hint(decision, options, None)
-    }
-
-    /// Variant of [`Self::pick_acp_option`] honoring an optional per-harness
+    /// Honors an optional per-harness
     /// `askPermissionOption` hint identifying which ACP option means "allow once /
     /// keep asking every time".
     pub fn pick_acp_option_with_hint(
@@ -672,131 +429,40 @@ mod tests {
     };
 
     struct MockGate {
-        mode: PermissionMode,
-        verdict: SafetyVerdict,
-        user_decision: GateDecision,
-        protected: Option<String>,
-        asked: AtomicUsize,
-        reviewed: AtomicUsize,
+        cancel_on_authorize: bool,
+        authorized: AtomicUsize,
+        early_rejects: AtomicUsize,
     }
 
     #[async_trait]
     impl HarnessGate for MockGate {
-        fn mode(&self) -> PermissionMode {
-            self.mode
-        }
-        fn requires_protected_approval(&self, _req: &HarnessActionRequest) -> Option<String> {
-            self.protected.clone()
-        }
-        async fn review_action(
+        async fn authorize(
             &self,
-            _req: &HarnessActionRequest,
-            _cancel: &CancellationToken,
-        ) -> SafetyVerdict {
-            self.reviewed.fetch_add(1, Ordering::SeqCst);
-            self.verdict.clone()
-        }
-        async fn ask_user(
-            &self,
-            _req: &HarnessActionRequest,
-            _reason: Option<&str>,
-            _cancel: &CancellationToken,
+            _req: &ExternalActionRequest,
+            cancel: &CancellationToken,
         ) -> GateDecision {
-            self.asked.fetch_add(1, Ordering::SeqCst);
-            self.user_decision.clone()
+            self.authorized.fetch_add(1, Ordering::SeqCst);
+            if self.cancel_on_authorize {
+                cancel.cancel();
+            }
+            GateDecision::AllowOnce
+        }
+
+        async fn on_early_reject(&self, _req: &ExternalActionRequest, _cancel: &CancellationToken) {
+            self.early_rejects.fetch_add(1, Ordering::SeqCst);
         }
     }
 
-    fn sample_req() -> HarnessActionRequest {
-        HarnessActionRequest::new("claude", "tc-1", HarnessActionKind::Execute, "Run ls")
-    }
-
-    #[tokio::test]
-    async fn mode_matrix_matches_owner_policy() {
-        let cancel = CancellationToken::new();
-
-        // Manual asks user, does not call safety reviewer.
-        let manual_gate = Arc::new(MockGate {
-            mode: PermissionMode::Manual,
-            verdict: SafetyVerdict::Safe,
-            user_decision: GateDecision::AllowOnce,
-            protected: None,
-            asked: AtomicUsize::new(0),
-            reviewed: AtomicUsize::new(0),
-        });
-        let bridge = PermissionBridge::new(manual_gate.clone());
-        assert_eq!(
-            bridge.decide(&sample_req(), &cancel).await,
-            GateDecision::AllowOnce
-        );
-        assert_eq!(manual_gate.asked.load(Ordering::SeqCst), 1);
-        assert_eq!(manual_gate.reviewed.load(Ordering::SeqCst), 0);
-
-        // Auto + unsure asks user.
-        let auto_unsure = Arc::new(MockGate {
-            mode: PermissionMode::Auto,
-            verdict: SafetyVerdict::Unsure("needs review".into()),
-            user_decision: GateDecision::Reject("nope".into()),
-            protected: None,
-            asked: AtomicUsize::new(0),
-            reviewed: AtomicUsize::new(0),
-        });
-        let bridge = PermissionBridge::new(auto_unsure.clone());
-        assert_eq!(
-            bridge.decide(&sample_req(), &cancel).await,
-            GateDecision::Reject("nope".into())
-        );
-        assert_eq!(auto_unsure.reviewed.load(Ordering::SeqCst), 1);
-        assert_eq!(auto_unsure.asked.load(Ordering::SeqCst), 1);
-
-        // Unattended + unsure denies without asking user.
-        let unattended_unsure = Arc::new(MockGate {
-            mode: PermissionMode::Unattended,
-            verdict: SafetyVerdict::Unsure("unsure".into()),
-            user_decision: GateDecision::AllowOnce,
-            protected: None,
-            asked: AtomicUsize::new(0),
-            reviewed: AtomicUsize::new(0),
-        });
-        let bridge = PermissionBridge::new(unattended_unsure.clone());
-        assert_eq!(
-            bridge.decide(&sample_req(), &cancel).await,
-            GateDecision::Reject("unsure".into())
-        );
-        assert_eq!(unattended_unsure.asked.load(Ordering::SeqCst), 0);
-
-        // Yolo allows without asking or reviewing, unless protected.
-        let yolo = Arc::new(MockGate {
-            mode: PermissionMode::Yolo,
-            verdict: SafetyVerdict::Unsafe("bad".into()),
-            user_decision: GateDecision::Reject("denied".into()),
-            protected: None,
-            asked: AtomicUsize::new(0),
-            reviewed: AtomicUsize::new(0),
-        });
-        let bridge = PermissionBridge::new(yolo.clone());
-        assert_eq!(
-            bridge.decide(&sample_req(), &cancel).await,
-            GateDecision::AllowOnce
-        );
-        assert_eq!(yolo.asked.load(Ordering::SeqCst), 0);
-        assert_eq!(yolo.reviewed.load(Ordering::SeqCst), 0);
-
-        // Protected path asks even in yolo.
-        let yolo_protected = Arc::new(MockGate {
-            mode: PermissionMode::Yolo,
-            verdict: SafetyVerdict::Safe,
-            user_decision: GateDecision::Reject("cred file".into()),
-            protected: Some("credential path".into()),
-            asked: AtomicUsize::new(0),
-            reviewed: AtomicUsize::new(0),
-        });
-        let bridge = PermissionBridge::new(yolo_protected.clone());
-        assert_eq!(
-            bridge.decide(&sample_req(), &cancel).await,
-            GateDecision::Reject("cred file".into())
-        );
-        assert_eq!(yolo_protected.asked.load(Ordering::SeqCst), 1);
+    fn request(command: Option<String>) -> ExternalActionRequest {
+        ExternalActionRequest {
+            harness: "claude".into(),
+            tool_call_id: "tc-1".into(),
+            action_kind: ExternalActionKind::Execute,
+            title: "Run command".into(),
+            command,
+            paths: vec![],
+            raw_input: None,
+        }
     }
 
     #[test]
@@ -807,15 +473,21 @@ mod tests {
             AcpPermissionOption::new("opt-rej".into(), "reject_once".into(), "Reject".into()),
         ];
         assert_eq!(
-            PermissionBridge::pick_acp_option(&GateDecision::AllowAlways, &opts).as_deref(),
+            PermissionBridge::pick_acp_option_with_hint(&GateDecision::AllowAlways, &opts, None)
+                .as_deref(),
             Some("opt-once")
         );
         assert_eq!(
-            PermissionBridge::pick_acp_option(&GateDecision::Reject("no".into()), &opts).as_deref(),
+            PermissionBridge::pick_acp_option_with_hint(
+                &GateDecision::Reject("no".into()),
+                &opts,
+                None
+            )
+            .as_deref(),
             Some("opt-rej")
         );
         assert_eq!(
-            PermissionBridge::pick_acp_option(&GateDecision::Cancel, &opts),
+            PermissionBridge::pick_acp_option_with_hint(&GateDecision::Cancel, &opts, None),
             None
         );
         // Never fall back to allow_always when allow_once is absent.
@@ -825,7 +497,11 @@ mod tests {
             "Always".into(),
         )];
         assert_eq!(
-            PermissionBridge::pick_acp_option(&GateDecision::AllowOnce, &always_only),
+            PermissionBridge::pick_acp_option_with_hint(
+                &GateDecision::AllowOnce,
+                &always_only,
+                None
+            ),
             None
         );
         // Never fall back to reject_always when reject_once is absent.
@@ -838,9 +514,10 @@ mod tests {
             ),
         ];
         assert_eq!(
-            PermissionBridge::pick_acp_option(
+            PermissionBridge::pick_acp_option_with_hint(
                 &GateDecision::Reject("blocked".into()),
                 &reject_always_only,
+                None,
             ),
             None
         );
@@ -849,82 +526,92 @@ mod tests {
     #[tokio::test]
     async fn long_commands_are_not_truncated_and_oversized_commands_fail_closed() {
         let cancel = CancellationToken::new();
-        // A 12 KiB command (above 8 KiB display summary cap) preserves its full tail.
-        let padding = "#".repeat(10 * 1024);
-        let long_cmd = format!("echo ok\n{padding}\nrm -rf /");
-        let req =
-            HarnessActionRequest::new("claude", "tc-long", HarnessActionKind::Execute, "run long")
-                .with_command(Some(long_cmd.clone()));
-        assert_eq!(req.command(), Some(long_cmd.as_str()));
-        assert!(!req.is_command_oversized());
-
-        // Commands above MAX_COMMAND_AUTH_BYTES are rejected fail-closed before calling gate.
-        let huge_cmd = "a".repeat(MAX_COMMAND_AUTH_BYTES + 1);
-        let huge_req =
-            HarnessActionRequest::new("claude", "tc-huge", HarnessActionKind::Execute, "run huge")
-                .with_command(Some(huge_cmd));
-        assert!(huge_req.is_command_oversized());
-
-        let yolo = Arc::new(MockGate {
-            mode: PermissionMode::Yolo,
-            verdict: SafetyVerdict::Safe,
-            user_decision: GateDecision::AllowOnce,
-            protected: None,
-            asked: AtomicUsize::new(0),
-            reviewed: AtomicUsize::new(0),
+        let gate = Arc::new(MockGate {
+            cancel_on_authorize: false,
+            authorized: AtomicUsize::new(0),
+            early_rejects: AtomicUsize::new(0),
         });
-        let bridge = PermissionBridge::new(yolo.clone());
-        let decision = bridge.decide(&huge_req, &cancel).await;
+        let bridge = PermissionBridge::new(gate.clone());
+        let events = HarnessEventSink::direct(|_| {});
+        let long_command = "x".repeat(MAX_COMMAND_AUTH_BYTES);
+        let req = request(Some(long_command.clone()));
+        assert_eq!(
+            sanitize_for_gate(&req, None).unwrap().command,
+            Some(long_command)
+        );
+        assert_eq!(
+            bridge.decide(&req, &events, None, &cancel).await,
+            GateDecision::AllowOnce
+        );
+
+        let huge_req = request(Some("a".repeat(MAX_COMMAND_AUTH_BYTES + 1)));
+        let decision = bridge.decide(&huge_req, &events, None, &cancel).await;
         assert!(matches!(decision, GateDecision::Reject(_)));
-        assert_eq!(yolo.asked.load(Ordering::SeqCst), 0);
-        assert_eq!(yolo.reviewed.load(Ordering::SeqCst), 0);
+        assert_eq!(gate.authorized.load(Ordering::SeqCst), 1);
+        assert_eq!(gate.early_rejects.load(Ordering::SeqCst), 1);
+        assert_eq!(bridge.take_turn_denials().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_authorization_cannot_grant_permission() {
+        let gate = Arc::new(MockGate {
+            cancel_on_authorize: true,
+            authorized: AtomicUsize::new(0),
+            early_rejects: AtomicUsize::new(0),
+        });
+        let bridge = PermissionBridge::new(gate.clone());
+        let events = HarnessEventSink::direct(|_| panic!("the polled gate owns the audit"));
+        assert_eq!(
+            bridge
+                .decide(&request(None), &events, None, &CancellationToken::new())
+                .await,
+            GateDecision::Cancel
+        );
+        assert_eq!(gate.authorized.load(Ordering::SeqCst), 1);
+        assert!(bridge.take_turn_denials().is_empty());
     }
 
     #[test]
     fn sanitize_for_gate_rejects_secret_in_command_or_paths_and_redacts_metadata() {
-        let tok = RelayToken::new("relay-secret-xyz".into());
+        let token = RelayToken::new("relay-secret-xyz".into());
+        let sanitize = |req| sanitize_for_gate(req, Some(&token));
+        let bad_command = request(Some("echo relay-secret-xyz".into()));
+        assert!(sanitize(&bad_command).is_err());
 
-        let bad_cmd =
-            HarnessActionRequest::new("claude", "tc-1", HarnessActionKind::Execute, "run")
-                .with_command(Some("echo relay-secret-xyz".into()));
-        assert!(bad_cmd.sanitize_for_gate(Some(&tok)).is_err());
+        let bad_path = ExternalActionRequest {
+            paths: vec!["dir/relay-secret-xyz.txt".into()],
+            ..request(None)
+        };
+        assert!(sanitize(&bad_path).is_err());
 
-        let bad_path = HarnessActionRequest::new("claude", "tc-2", HarnessActionKind::Read, "read")
-            .with_paths(vec!["dir/relay-secret-xyz.txt".into()]);
-        assert!(bad_path.sanitize_for_gate(Some(&tok)).is_err());
+        let bad_cwd = ExternalActionRequest {
+            raw_input: Some(serde_json::json!({"cwd": "/tmp/relay-secret-xyz"})),
+            ..request(Some("ls".into()))
+        };
+        assert!(sanitize(&bad_cwd).is_err());
 
-        let bad_cwd =
-            HarnessActionRequest::new("claude", "tc-3", HarnessActionKind::Execute, "run")
-                .with_command(Some("ls".into()))
-                .with_raw_input(Some(serde_json::json!({
-                    "cwd": "/tmp/relay-secret-xyz"
-                })));
-        assert!(bad_cwd.sanitize_for_gate(Some(&tok)).is_err());
+        let bad_permissions = ExternalActionRequest {
+            action_kind: ExternalActionKind::Permissions,
+            raw_input: Some(serde_json::json!({
+                "permissions": { "fileSystem": { "write": ["/tmp/relay-secret-xyz"] } }
+            })),
+            ..request(None)
+        };
+        assert!(sanitize(&bad_permissions).is_err());
 
-        let bad_perms =
-            HarnessActionRequest::new("codex", "tc-4", HarnessActionKind::Permissions, "grant")
-                .with_raw_input(Some(serde_json::json!({
-                    "permissions": { "fileSystem": { "write": ["/tmp/relay-secret-xyz"] } }
-                })));
-        assert!(bad_perms.sanitize_for_gate(Some(&tok)).is_err());
-
-        let meta_leak = HarnessActionRequest::new(
-            "claude",
-            "tc-relay-secret-xyz",
-            HarnessActionKind::Execute,
-            "Run relay-secret-xyz",
-        )
-        .with_command(Some("ls -la".into()))
-        .with_raw_input(Some(serde_json::json!({
-            "relay-secret-xyz": "val relay-secret-xyz"
-        })));
-        let clean = meta_leak.sanitize_for_gate(Some(&tok)).unwrap();
-        assert!(!clean.tool_call_id().contains("relay-secret-xyz"));
-        assert!(!clean.title().contains("relay-secret-xyz"));
-        assert_eq!(clean.command(), Some("ls -la"));
+        let metadata = ExternalActionRequest {
+            tool_call_id: "tc-relay-secret-xyz".into(),
+            title: "Run relay-secret-xyz".into(),
+            raw_input: Some(serde_json::json!({"relay-secret-xyz": "val relay-secret-xyz"})),
+            ..request(Some("ls -la".into()))
+        };
+        let clean = sanitize(&metadata).unwrap();
+        assert!(!clean.tool_call_id.contains("relay-secret-xyz"));
+        assert!(!clean.title.contains("relay-secret-xyz"));
+        assert_eq!(clean.command.as_deref(), Some("ls -la"));
         assert!(
             !clean
-                .raw_input()
+                .raw_input
                 .unwrap()
                 .to_string()
                 .contains("relay-secret-xyz")

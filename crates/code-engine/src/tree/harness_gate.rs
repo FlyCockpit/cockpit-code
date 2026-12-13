@@ -20,19 +20,6 @@ const MAX_JOURNAL_CMD_BYTES: usize = 4096;
 const MAX_JOURNAL_PATH_BYTES: usize = 512;
 const MAX_JOURNAL_PATHS: usize = 16;
 
-fn action_kind_str(kind: ExternalActionKind) -> &'static str {
-    match kind {
-        ExternalActionKind::Read => "read",
-        ExternalActionKind::Edit => "edit",
-        ExternalActionKind::Search => "search",
-        ExternalActionKind::Execute => "execute",
-        ExternalActionKind::Fetch => "fetch",
-        ExternalActionKind::Mcp => "mcp",
-        ExternalActionKind::Permissions => "permissions",
-        ExternalActionKind::Other => "other",
-    }
-}
-
 fn harness_name_for_agent(control: &Control, agent_id: &str) -> Option<String> {
     if let Some(h) = control.external_harnesses.get(agent_id) {
         return Some(h.harness_name().to_owned());
@@ -464,7 +451,7 @@ pub(super) async fn authorize_action(
         agent_id,
         tool_call_id: req.tool_call_id.clone(),
         harness: Some(req.harness.clone()),
-        action_kind: action_kind_str(req.action_kind),
+        action_kind: req.action_kind.as_str(),
         title: req.title.clone(),
         command: req.command.clone(),
         paths: req.paths.clone(),

@@ -15,12 +15,13 @@ use crate::{
     spec::{
         HarnessTransport, LaunchPlan, apply_configured_env, build_claude_launch_plan,
         build_custom_acp_launch_plan, build_native_launch_plan, default_binary_name,
-        find_executable, session_new_meta_for,
+        find_executable, session_new_meta_with_options,
     },
     types::{HarnessError, MAX_UNTRUSTED_TEXT_BYTES, clip_untrusted_text},
 };
 use code_acp::codec::LineReader;
 use code_config::{HarnessKind, ResolvedHarnessConfig};
+use code_engine::harness_api::{ExternalHarnessCapability, ExternalHarnessModelInfo};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -49,51 +50,14 @@ const MAX_PROBED_MODELS: usize = 256;
 /// Maximum length of short untrusted metadata fields (model IDs, names, versions).
 const MAX_PROBE_FIELD_BYTES: usize = 256;
 
-/// One model advertised by a probed external harness.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProbedHarnessModel {
-    pub id: String,
-    pub name: String,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub efforts: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_effort: Option<String>,
-    #[serde(default)]
-    pub is_default: bool,
-}
-
-/// Cached capability check result for one harness.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HarnessProbeRecord {
-    pub harness: String,
-    pub checked_at_unix: u64,
-    pub installed: bool,
-    pub logged_in: bool,
-    #[serde(default)]
-    pub models: Vec<ProbedHarnessModel>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub steer_mode: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(default)]
-    pub config_fingerprint: String,
-}
-
-impl HarnessProbeRecord {
-    pub fn is_fresh(&self, now_unix: u64, ttl_secs: u64, current_fingerprint: &str) -> bool {
-        self.config_fingerprint == current_fingerprint
-            && now_unix.saturating_sub(self.checked_at_unix) < ttl_secs
-    }
+fn is_fresh(
+    record: &ExternalHarnessCapability,
+    now_unix: u64,
+    ttl_secs: u64,
+    fingerprint: &str,
+) -> bool {
+    record.config_fingerprint == fingerprint
+        && now_unix.saturating_sub(record.checked_at_unix) < ttl_secs
 }
 
 /// Persistent on-disk cache document (`<cache_dir>/harnesses-capabilities.json`).
@@ -103,7 +67,7 @@ pub struct HarnessProbeCache {
     #[serde(default = "cache_schema_version")]
     pub version: u32,
     #[serde(default)]
-    entries: BTreeMap<String, HarnessProbeRecord>,
+    entries: BTreeMap<String, ExternalHarnessCapability>,
 }
 
 fn cache_schema_version() -> u32 {
@@ -151,19 +115,19 @@ impl HarnessProbeCache {
         res
     }
 
-    pub fn upsert(&mut self, record: HarnessProbeRecord) {
+    pub fn upsert(&mut self, record: ExternalHarnessCapability) {
         self.entries.insert(record.harness.clone(), record);
     }
 
-    pub fn get(&self, name: &str) -> Option<&HarnessProbeRecord> {
+    pub fn get(&self, name: &str) -> Option<&ExternalHarnessCapability> {
         self.entries.get(&name.trim().to_ascii_lowercase())
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&str, &HarnessProbeRecord)> {
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &ExternalHarnessCapability)> {
         self.entries.iter().map(|(k, v)| (k.as_str(), v))
     }
 
-    pub fn into_iter_records(self) -> impl Iterator<Item = (String, HarnessProbeRecord)> {
+    pub fn into_iter_records(self) -> impl Iterator<Item = (String, ExternalHarnessCapability)> {
         self.entries.into_iter()
     }
 
@@ -365,13 +329,13 @@ pub async fn probe_harness(
     cwd: &Path,
     timeout: Duration,
     cancel: &CancellationToken,
-) -> HarnessProbeRecord {
+) -> ExternalHarnessCapability {
     let now = now_unix_secs();
     let fp = config_fingerprint(cfg);
     let plan = match resolve_probe_plan(cfg, data_dir) {
         Ok(plan) => plan,
         Err(reason) => {
-            let mut rec = HarnessProbeRecord {
+            let mut rec = ExternalHarnessCapability {
                 harness: cfg.name().to_owned(),
                 checked_at_unix: now,
                 installed: false,
@@ -399,7 +363,7 @@ pub async fn probe_with_plan(
     timeout: Duration,
     fingerprint: &str,
     cancel: &CancellationToken,
-) -> HarnessProbeRecord {
+) -> ExternalHarnessCapability {
     let now = now_unix_secs();
     let harness_name = plan.name().to_owned();
     let plan_owned = plan.clone();
@@ -410,7 +374,7 @@ pub async fn probe_with_plan(
     // Run blocking stdio handshake on a dedicated thread so a hanging/hostile
     // subprocess can be forcibly killed on timeout/cancellation without leaking
     // tokio worker threads.
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<HarnessProbeRecord>();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<ExternalHarnessCapability>();
     let killer_slot: std::sync::Arc<std::sync::Mutex<ProbeProcessSlot>> =
         std::sync::Arc::new(std::sync::Mutex::new(ProbeProcessSlot::default()));
     let killer_for_thread = std::sync::Arc::clone(&killer_slot);
@@ -430,14 +394,14 @@ pub async fn probe_with_plan(
         });
 
     if let Err(err) = spawn_res {
-        let mut rec = HarnessProbeRecord {
+        let mut rec = ExternalHarnessCapability {
             harness: harness_name,
             checked_at_unix: now,
             installed: true,
             logged_in: false,
             error: Some(format!("failed to spawn probe thread: {err}")),
             config_fingerprint: fingerprint.to_owned(),
-            ..HarnessProbeRecord::default()
+            ..ExternalHarnessCapability::default()
         };
         merge_static_models(&mut rec, static_models);
         return rec;
@@ -462,14 +426,14 @@ pub async fn probe_with_plan(
     match result {
         Ok(rec) => rec,
         Err(reason) => {
-            let mut rec = HarnessProbeRecord {
+            let mut rec = ExternalHarnessCapability {
                 harness: plan.name().to_owned(),
                 checked_at_unix: now,
                 installed: true,
                 logged_in: false,
                 error: Some(reason),
                 config_fingerprint: fingerprint.to_owned(),
-                ..HarnessProbeRecord::default()
+                ..ExternalHarnessCapability::default()
             };
             merge_static_models(&mut rec, static_models);
             rec
@@ -507,14 +471,14 @@ fn run_blocking_probe(
     now: u64,
     fingerprint: &str,
     proc_slot: &std::sync::Arc<std::sync::Mutex<ProbeProcessSlot>>,
-) -> HarnessProbeRecord {
-    let mut rec = HarnessProbeRecord {
+) -> ExternalHarnessCapability {
+    let mut rec = ExternalHarnessCapability {
         harness: plan.name().to_owned(),
         checked_at_unix: now,
         installed: true,
         logged_in: false,
         config_fingerprint: fingerprint.to_owned(),
-        ..HarnessProbeRecord::default()
+        ..ExternalHarnessCapability::default()
     };
 
     if proc_slot
@@ -637,7 +601,7 @@ fn probe_acp_stdio(
     cwd: &Path,
     stdin: &mut std::process::ChildStdin,
     reader: &mut LineReader<std::process::ChildStdout>,
-    rec: &mut HarnessProbeRecord,
+    rec: &mut ExternalHarnessCapability,
 ) -> std::result::Result<(), String> {
     send_json_line(
         stdin,
@@ -682,7 +646,7 @@ fn probe_acp_stdio(
         "cwd": cwd.to_string_lossy(),
         "mcpServers": [],
     });
-    if let Some(meta) = session_new_meta_for(plan.kind()) {
+    if let Some(meta) = session_new_meta_with_options(plan.kind(), false, false) {
         new_params["_meta"] = meta;
     }
     send_json_line(
@@ -714,7 +678,7 @@ fn probe_acp_stdio(
     let efforts = sess.available_efforts().to_vec();
     let default_effort = sess.default_effort().map(ToOwned::to_owned);
     for m in sess.available_models() {
-        rec.models.push(ProbedHarnessModel {
+        rec.models.push(ExternalHarnessModelInfo {
             id: m.id.clone(),
             name: m.name.clone(),
             description: clip_untrusted_text(&m.description, MAX_UNTRUSTED_TEXT_BYTES.min(1024)),
@@ -730,7 +694,7 @@ fn probe_codex_stdio(
     plan: &LaunchPlan,
     stdin: &mut std::process::ChildStdin,
     reader: &mut LineReader<std::process::ChildStdout>,
-    rec: &mut HarnessProbeRecord,
+    rec: &mut ExternalHarnessCapability,
 ) -> std::result::Result<(), String> {
     send_json_line(
         stdin,
@@ -835,7 +799,7 @@ fn probe_codex_stdio(
         if is_default {
             rec.default_model = Some(id.to_owned());
         }
-        rec.models.push(ProbedHarnessModel {
+        rec.models.push(ExternalHarnessModelInfo {
             id: id.to_owned(),
             name,
             description: clip_untrusted_text(&description, 1024),
@@ -847,13 +811,13 @@ fn probe_codex_stdio(
     Ok(())
 }
 
-fn merge_static_models(rec: &mut HarnessProbeRecord, static_models: &[String]) {
+fn merge_static_models(rec: &mut ExternalHarnessCapability, static_models: &[String]) {
     for raw in static_models {
         let id = raw.trim();
         if id.is_empty() || id.contains('/') || rec.models.iter().any(|m| m.id == id) {
             continue;
         }
-        rec.models.push(ProbedHarnessModel {
+        rec.models.push(ExternalHarnessModelInfo {
             id: id.to_owned(),
             name: id.to_owned(),
             description: String::new(),
@@ -864,7 +828,7 @@ fn merge_static_models(rec: &mut HarnessProbeRecord, static_models: &[String]) {
     }
 }
 
-fn sanitize_probe_record(rec: &mut HarnessProbeRecord) {
+fn sanitize_probe_record(rec: &mut ExternalHarnessCapability) {
     rec.models.truncate(MAX_PROBED_MODELS);
     for m in &mut rec.models {
         m.id = clip_untrusted_text(&m.id, MAX_PROBE_FIELD_BYTES);
@@ -945,7 +909,7 @@ pub async fn refresh_probe_cache(
         if !force
             && cache
                 .get(resolved.name())
-                .is_some_and(|r| r.is_fresh(now, DEFAULT_PROBE_TTL_SECS, &fp))
+                .is_some_and(|r| is_fresh(r, now, DEFAULT_PROBE_TTL_SECS, &fp))
         {
             continue;
         }
@@ -991,12 +955,12 @@ mod tests {
         let mut cache = HarnessProbeCache::load(tmp.path());
         assert!(cache.entries.is_empty());
 
-        let rec = HarnessProbeRecord {
+        let rec = ExternalHarnessCapability {
             harness: "agy".into(),
             checked_at_unix: 1000,
             installed: true,
             logged_in: true,
-            models: vec![ProbedHarnessModel {
+            models: vec![ExternalHarnessModelInfo {
                 id: "gemini-4-neon-high".into(),
                 name: "Gemini 4 Neon High".into(),
                 description: "fast".into(),
@@ -1017,9 +981,9 @@ mod tests {
         let loaded = HarnessProbeCache::load(tmp.path());
         let got = loaded.get("agy").unwrap();
         assert_eq!(got, &rec);
-        assert!(got.is_fresh(1100, 300, "abcd1234"));
-        assert!(!got.is_fresh(1400, 300, "abcd1234"));
-        assert!(!got.is_fresh(1100, 300, "changed"));
+        assert!(is_fresh(got, 1100, 300, "abcd1234"));
+        assert!(!is_fresh(got, 1400, 300, "abcd1234"));
+        assert!(!is_fresh(got, 1100, 300, "changed"));
     }
 
     #[tokio::test]

@@ -1142,12 +1142,12 @@ async fn engine_harness_startup_probe_cache_slow_timeout_and_auth_failure() {
 
     // Seed a stale cache entry for `codex` so startup immediately exposes it while refreshing.
     let mut seed_cache = code_harness::probe::HarnessProbeCache::default();
-    seed_cache.upsert(code_harness::probe::HarnessProbeRecord {
+    seed_cache.upsert(code_engine::harness_api::ExternalHarnessCapability {
         harness: "codex".into(),
         checked_at_unix: 1, // stale!
         installed: true,
         logged_in: true,
-        models: vec![code_harness::probe::ProbedHarnessModel {
+        models: vec![code_engine::harness_api::ExternalHarnessModelInfo {
             id: "stale-cached-model".into(),
             name: "Stale Cached".into(),
             ..Default::default()

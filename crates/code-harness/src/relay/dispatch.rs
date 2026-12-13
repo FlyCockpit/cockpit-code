@@ -9,53 +9,11 @@ use crate::{
     types::{MAX_UNTRUSTED_TEXT_BYTES, RELAY_SERVER_NAME, clip_untrusted_text},
 };
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
+use code_engine::harness_api::SharedMcpDescriptor;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
-
-/// Metadata for one shared MCP tool returned by `cockpit/mcp_list` / `describe`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SharedMcpTool {
-    server: String,
-    name: String,
-    description: String,
-    input_schema: Value,
-}
-
-impl SharedMcpTool {
-    pub fn new(
-        server: impl Into<String>,
-        name: impl Into<String>,
-        description: impl Into<String>,
-        input_schema: Value,
-    ) -> Self {
-        Self {
-            server: server.into(),
-            name: name.into(),
-            description: description.into(),
-            input_schema,
-        }
-    }
-
-    pub fn server(&self) -> &str {
-        &self.server
-    }
-
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    pub fn description(&self) -> &str {
-        &self.description
-    }
-
-    pub fn input_schema(&self) -> &Value {
-        &self.input_schema
-    }
-}
 
 /// Tool call outcome returned by a [`RelayBackend`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,14 +60,14 @@ pub trait RelayBackend: Send + Sync {
         &self,
         scope: &RelayScope,
         server_filter: Option<&str>,
-    ) -> std::result::Result<Vec<SharedMcpTool>, String>;
+    ) -> std::result::Result<Vec<SharedMcpDescriptor>, String>;
 
     async fn describe_mcp_tool(
         &self,
         scope: &RelayScope,
         server: &str,
         tool: &str,
-    ) -> std::result::Result<SharedMcpTool, String>;
+    ) -> std::result::Result<SharedMcpDescriptor, String>;
 
     async fn call_mcp_tool(
         &self,
@@ -399,9 +357,9 @@ async fn handle_cli_list(
     }
     match backend.list_mcp_tools(scope, server_filter).await {
         Ok(tools) => {
-            let filtered: Vec<SharedMcpTool> = tools
+            let filtered: Vec<SharedMcpDescriptor> = tools
                 .into_iter()
-                .filter(|t| scope.is_mcp_server_shared(t.server()))
+                .filter(|t| scope.is_mcp_server_shared(&t.server))
                 .collect();
             rpc_ok(id, json!({ "sharingEnabled": true, "tools": filtered }))
         }

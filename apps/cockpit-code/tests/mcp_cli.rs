@@ -3,11 +3,12 @@
 
 use async_trait::async_trait;
 use code_config::HarnessKind;
+use code_engine::harness_api::SharedMcpDescriptor;
 use code_harness::{
     cli_client::{ENV_MCP_TOKEN, ENV_MCP_URL},
     relay::{
         McpRelayServer,
-        dispatch::{RelayBackend, RelayToolResult, SharedMcpTool},
+        dispatch::{RelayBackend, RelayToolResult},
         tokens::RelayScope,
     },
 };
@@ -23,13 +24,13 @@ impl RelayBackend for CliRelayBackend {
         &self,
         _scope: &RelayScope,
         _server_filter: Option<&str>,
-    ) -> Result<Vec<SharedMcpTool>, String> {
-        Ok(vec![SharedMcpTool::new(
-            "docs",
-            "search",
-            "Search docs",
-            json!({ "type": "object", "properties": { "q": { "type": "string" } } }),
-        )])
+    ) -> Result<Vec<SharedMcpDescriptor>, String> {
+        Ok(vec![SharedMcpDescriptor {
+            server: "docs".into(),
+            tool: "search".into(),
+            description: "Search docs".into(),
+            input_schema: json!({ "type": "object", "properties": { "q": { "type": "string" } } }),
+        }])
     }
 
     async fn describe_mcp_tool(
@@ -37,13 +38,13 @@ impl RelayBackend for CliRelayBackend {
         _scope: &RelayScope,
         server: &str,
         tool: &str,
-    ) -> Result<SharedMcpTool, String> {
-        Ok(SharedMcpTool::new(
-            server,
-            tool,
-            "Search docs",
-            json!({ "type": "object", "properties": { "q": { "type": "string" } } }),
-        ))
+    ) -> Result<SharedMcpDescriptor, String> {
+        Ok(SharedMcpDescriptor {
+            server: server.into(),
+            tool: tool.into(),
+            description: "Search docs".into(),
+            input_schema: json!({ "type": "object", "properties": { "q": { "type": "string" } } }),
+        })
     }
 
     async fn call_mcp_tool(

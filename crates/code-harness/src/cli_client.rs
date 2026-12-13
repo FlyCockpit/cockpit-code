@@ -5,10 +5,8 @@
 //! verifies the URL is loopback HTTP (no proxy, pinned `localhost` -> 127.0.0.1)
 //! before transmitting the token, and speaks JSON-RPC 2.0 to the live relay.
 
-use crate::{
-    relay::dispatch::SharedMcpTool,
-    types::{HarnessError, RelayConnectionInfo, RelayToken, Result},
-};
+use crate::types::{HarnessError, RelayConnectionInfo, RelayToken, Result};
+use code_engine::harness_api::SharedMcpDescriptor;
 use serde_json::{Value, json};
 use std::{
     env,
@@ -125,7 +123,7 @@ impl McpCliClient {
         })
     }
 
-    pub async fn list(&self, server: Option<&str>) -> Result<Vec<SharedMcpTool>> {
+    pub async fn list(&self, server: Option<&str>) -> Result<Vec<SharedMcpDescriptor>> {
         let params = match server {
             Some(s) => json!({ "server": s }),
             None => json!({}),
@@ -136,7 +134,7 @@ impl McpCliClient {
             .map_err(|e| HarnessError::Relay(format!("invalid mcp_list response: {e}")))
     }
 
-    pub async fn describe(&self, server: &str, tool: &str) -> Result<SharedMcpTool> {
+    pub async fn describe(&self, server: &str, tool: &str) -> Result<SharedMcpDescriptor> {
         let result = self
             .rpc(
                 "cockpit/mcp_describe",

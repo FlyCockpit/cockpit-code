@@ -30,6 +30,21 @@ pub enum ExternalActionKind {
     Other,
 }
 
+impl ExternalActionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Edit => "edit",
+            Self::Execute => "execute",
+            Self::Search => "search",
+            Self::Fetch => "fetch",
+            Self::Mcp => "mcp",
+            Self::Permissions => "permissions",
+            Self::Other => "other",
+        }
+    }
+}
+
 /// Permission request originating from an external harness child.
 #[derive(Clone, Debug)]
 pub struct ExternalActionRequest {
@@ -51,10 +66,18 @@ pub enum ExternalGateDecision {
     Cancel,
 }
 
+impl ExternalGateDecision {
+    pub fn is_allowed(&self) -> bool {
+        matches!(self, Self::AllowOnce | Self::AllowAlways)
+    }
+}
+
 /// Descriptor for a shared MCP tool exposed over the loopback relay.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SharedMcpDescriptor {
     pub server: String,
+    #[serde(rename = "name")]
     pub tool: String,
     pub description: String,
     pub input_schema: Value,
@@ -126,7 +149,8 @@ pub enum ExternalHarnessEvent {
 }
 
 /// One permission denial observed during an external harness turn.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExternalHarnessDenial {
     pub tool_call_id: String,
     pub title: String,

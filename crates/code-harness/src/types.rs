@@ -1,6 +1,7 @@
 //! Shared value types for external harness drivers, events, and errors.
 
 use code_config::HarnessKind;
+use code_engine::harness_api::ExternalHarnessEvent;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{fmt, path::PathBuf, sync::Arc};
@@ -130,18 +131,6 @@ impl SteerMode {
     }
 }
 
-/// Outcome of a steer request on a harness session.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SteerOutcome {
-    /// Delivered into the active turn immediately.
-    InjectedMidTurn,
-    /// Queued locally until the current turn finishes.
-    QueuedForEndOfTurn,
-    /// Session has no active turn; caller should start a new turn via `prompt`.
-    Idle,
-}
-
 /// Negotiated capabilities reported after connecting to a harness.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -256,6 +245,21 @@ impl HarnessToolCall {
         }
     }
 
+    pub(crate) fn into_event(self) -> ExternalHarnessEvent {
+        ExternalHarnessEvent::ToolCall {
+            tool_call_id: self.tool_call_id,
+            title: self.title,
+            kind: self.kind,
+            status: self.status,
+            gated: self.gated,
+            raw_input: self.raw_input,
+            raw_output: self.raw_output,
+            content: self.content,
+            locations: self.locations,
+            meta_tool_name: self.meta_tool_name,
+        }
+    }
+
     pub fn with_gated(mut self, gated: bool) -> Self {
         self.gated = gated;
         self
@@ -342,6 +346,19 @@ impl NotGatedAction {
         }
     }
 
+    pub(crate) fn into_identity(self) -> (String, String, String) {
+        (self.tool_call_id, self.title, self.kind)
+    }
+
+    pub(crate) fn into_event(self) -> ExternalHarnessEvent {
+        let (tool_call_id, title, kind) = self.into_identity();
+        ExternalHarnessEvent::NotGated {
+            tool_call_id,
+            title,
+            kind,
+        }
+    }
+
     pub fn tool_call_id(&self) -> &str {
         &self.tool_call_id
     }
@@ -390,6 +407,19 @@ pub struct HarnessUsage {
 }
 
 impl HarnessUsage {
+    pub(crate) fn into_event(self) -> ExternalHarnessEvent {
+        ExternalHarnessEvent::Usage {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cache_read_tokens: self.cache_read_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            reasoning_tokens: self.reasoning_tokens,
+            context_used: self.context_used,
+            context_window: self.context_window,
+            cost_usd: self.cost_usd,
+        }
+    }
+
     /// True when at least one token counter was explicitly reported.
     pub(crate) fn has_token_usage(&self) -> bool {
         self.input_tokens.is_some()
@@ -572,67 +602,26 @@ impl HarnessUsage {
     }
 }
 
-/// One permission denial recorded during an external harness turn.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HarnessDenial {
-    pub tool_call_id: String,
-    pub title: String,
-    pub kind: String,
-    pub reason: String,
-}
-
-/// Permission decision emitted on early harness-layer bypasses (such as relay
-/// token sanitization or oversized command rejection) that do not reach the
-/// engine's `authorize_action` callback.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HarnessPermissionDecision {
-    pub tool_call_id: String,
-    pub title: String,
-    pub kind: String,
-    pub decision: String,
-    pub reason: Option<String>,
-    pub command: Option<String>,
-    pub paths: Vec<String>,
-}
-
-/// Structured streaming events emitted by a running external harness session.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum HarnessEvent {
-    TextDelta { text: String },
-    ThinkingDelta { text: String },
-    ToolCall(HarnessToolCall),
-    NotGated(NotGatedAction),
-    PermissionDecision(HarnessPermissionDecision),
-    ModeChanged { mode: String },
-    Usage(HarnessUsage),
-    Notice { message: String },
-    TurnCompleted { stop_reason: String },
-    Error { message: String },
-}
-
-/// Sink for streaming [`HarnessEvent`]s out of a live external harness session.
+/// Sink for streaming [`ExternalHarnessEvent`]s out of a live external harness session.
 ///
 /// Production sessions use [`HarnessEventSink::Direct`] to invoke the engine's
 /// lossless callback synchronously in causal order without a bounded intermediate
 /// channel or background pump task that could drop bursts or race turn end.
 #[derive(Clone)]
 pub enum HarnessEventSink {
-    Channel(mpsc::Sender<HarnessEvent>),
-    Direct(Arc<dyn Fn(HarnessEvent) + Send + Sync>),
+    Channel(mpsc::Sender<ExternalHarnessEvent>),
+    Direct(Arc<dyn Fn(ExternalHarnessEvent) + Send + Sync>),
 }
 
 impl HarnessEventSink {
     pub fn direct<F>(f: F) -> Self
     where
-        F: Fn(HarnessEvent) + Send + Sync + 'static,
+        F: Fn(ExternalHarnessEvent) + Send + Sync + 'static,
     {
         Self::Direct(Arc::new(f))
     }
 
-    pub fn emit(&self, event: HarnessEvent) {
+    pub fn emit(&self, event: ExternalHarnessEvent) {
         match self {
             Self::Channel(tx) => {
                 let _ = tx.try_send(event);
@@ -642,59 +631,16 @@ impl HarnessEventSink {
     }
 }
 
-impl From<mpsc::Sender<HarnessEvent>> for HarnessEventSink {
-    fn from(tx: mpsc::Sender<HarnessEvent>) -> Self {
+impl From<mpsc::Sender<ExternalHarnessEvent>> for HarnessEventSink {
+    fn from(tx: mpsc::Sender<ExternalHarnessEvent>) -> Self {
         Self::Channel(tx)
-    }
-}
-
-/// Result of completing one harness turn.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TurnOutcome {
-    stop_reason: String,
-    text: String,
-    not_gated: Vec<NotGatedAction>,
-    denials: Vec<HarnessDenial>,
-}
-
-impl TurnOutcome {
-    pub fn new(stop_reason: String, text: String, not_gated: Vec<NotGatedAction>) -> Self {
-        Self {
-            stop_reason,
-            text,
-            not_gated,
-            denials: Vec::new(),
-        }
-    }
-
-    pub fn with_denials(mut self, denials: Vec<HarnessDenial>) -> Self {
-        self.denials = denials;
-        self
-    }
-
-    pub fn stop_reason(&self) -> &str {
-        &self.stop_reason
-    }
-
-    pub fn text(&self) -> &str {
-        &self.text
-    }
-
-    pub fn not_gated(&self) -> &[NotGatedAction] {
-        &self.not_gated
-    }
-
-    pub fn denials(&self) -> &[HarnessDenial] {
-        &self.denials
     }
 }
 
 /// Common launch parameters for starting a harness child session.
 #[derive(Clone, Debug)]
 pub struct HarnessLaunchRequest {
-    harness: String,
     cwd: PathBuf,
-    relay: Option<RelayConnectionInfo>,
     startup_timeout_secs: Option<u64>,
     model: Option<String>,
     effort: Option<String>,
@@ -703,26 +649,15 @@ pub struct HarnessLaunchRequest {
 }
 
 impl HarnessLaunchRequest {
-    pub fn new(kind: HarnessKind, cwd: PathBuf) -> Self {
-        Self::for_name(kind.as_str(), cwd)
-    }
-
-    pub fn for_name(harness: impl Into<String>, cwd: PathBuf) -> Self {
+    pub fn new(cwd: PathBuf) -> Self {
         Self {
-            harness: harness.into().trim().to_ascii_lowercase(),
             cwd,
-            relay: None,
             startup_timeout_secs: None,
             model: None,
             effort: None,
             toolless: false,
             read_only_scope: false,
         }
-    }
-
-    pub fn with_relay(mut self, relay: Option<RelayConnectionInfo>) -> Self {
-        self.relay = relay;
-        self
     }
 
     pub fn with_startup_timeout_secs(mut self, secs: u64) -> Self {
@@ -758,14 +693,6 @@ impl HarnessLaunchRequest {
         self.read_only_scope
     }
 
-    pub fn harness_name(&self) -> &str {
-        &self.harness
-    }
-
-    pub fn kind(&self) -> Option<HarnessKind> {
-        HarnessKind::parse(&self.harness)
-    }
-
     pub fn model(&self) -> Option<&str> {
         self.model.as_deref()
     }
@@ -776,10 +703,6 @@ impl HarnessLaunchRequest {
 
     pub fn cwd(&self) -> &PathBuf {
         &self.cwd
-    }
-
-    pub fn relay(&self) -> Option<&RelayConnectionInfo> {
-        self.relay.as_ref()
     }
 
     pub fn startup_timeout_override(&self) -> Option<u64> {
@@ -1139,20 +1062,20 @@ impl TurnStreamOutputs {
     pub fn emit(self, sink: &HarnessEventSink) {
         let emit_thinking = |delta: String, trunc: bool| {
             if !delta.is_empty() {
-                sink.emit(HarnessEvent::ThinkingDelta { text: delta });
+                sink.emit(ExternalHarnessEvent::ThinkingDelta { text: delta });
             }
             if trunc {
-                sink.emit(HarnessEvent::Notice {
+                sink.emit(ExternalHarnessEvent::Notice {
                     message: "external harness reasoning truncated at byte limit".into(),
                 });
             }
         };
         let emit_text = |delta: String, trunc: bool| {
             if !delta.is_empty() {
-                sink.emit(HarnessEvent::TextDelta { text: delta });
+                sink.emit(ExternalHarnessEvent::TextDelta { text: delta });
             }
             if trunc {
-                sink.emit(HarnessEvent::Notice {
+                sink.emit(ExternalHarnessEvent::Notice {
                     message: "external harness output truncated at byte limit".into(),
                 });
             }

@@ -364,14 +364,6 @@ pub enum CodexNotification {
     Ignored,
 }
 
-pub fn parse_notification(
-    method: &str,
-    params: &Value,
-    is_gated: impl Fn(&str) -> bool,
-) -> CodexNotification {
-    parse_notification_with_secret(method, params, None, is_gated)
-}
-
 pub fn parse_notification_with_secret(
     method: &str,
     params: &Value,
@@ -773,7 +765,7 @@ mod tests {
 
     #[test]
     fn enriches_codex_file_change_web_search_command_and_mcp_items() {
-        let fc = parse_notification(
+        let fc = parse_notification_with_secret(
             "item/completed",
             &json!({
                 "turnId": "t-1",
@@ -784,6 +776,7 @@ mod tests {
                     "changes": [{ "path": "src/lib.rs", "kind": "update" }, { "path": "src/main.rs", "kind": "update" }]
                 }
             }),
+            None,
             |_| true,
         );
         let CodexNotification::ToolItem { call, .. } = fc else {
@@ -794,7 +787,7 @@ mod tests {
         assert_eq!(call.locations(), &["src/lib.rs", "src/main.rs"]);
         assert_eq!(call.content(), Some("edited src/lib.rs, src/main.rs"));
 
-        let ws = parse_notification(
+        let ws = parse_notification_with_secret(
             "item/started",
             &json!({
                 "turnId": "t-1",
@@ -804,6 +797,7 @@ mod tests {
                     "query": "rust acp protocol"
                 }
             }),
+            None,
             |_| false,
         );
         let CodexNotification::ToolItem { call, .. } = ws else {
@@ -812,7 +806,7 @@ mod tests {
         assert_eq!(call.kind(), "fetch");
         assert_eq!(call.title(), "Web search: rust acp protocol");
 
-        let cmd = parse_notification(
+        let cmd = parse_notification_with_secret(
             "item/completed",
             &json!({
                 "turnId": "t-1",
@@ -825,6 +819,7 @@ mod tests {
                     "exitCode": 0
                 }
             }),
+            None,
             |_| true,
         );
         let CodexNotification::ToolItem { call, .. } = cmd else {
@@ -842,7 +837,7 @@ mod tests {
             "raw_input must not duplicate command output: {cmd_in}"
         );
 
-        let mcp = parse_notification(
+        let mcp = parse_notification_with_secret(
             "item/completed",
             &json!({
                 "turnId": "t-1",
@@ -856,6 +851,7 @@ mod tests {
                     "result": { "content": [{ "type": "text", "text": "found 3 hits" }] }
                 }
             }),
+            None,
             |_| true,
         );
         let CodexNotification::ToolItem { call, .. } = mcp else {
@@ -937,7 +933,7 @@ mod tests {
         let mut tracker = CodexTokenUsageTracker::default();
 
         // Initial zero snapshot only emits context_window, never fabricates 0-token call.
-        let init = parse_notification(
+        let init = parse_notification_with_secret(
             "thread/tokenUsage/updated",
             &json!({
                 "threadId": "thr-1",
@@ -948,6 +944,7 @@ mod tests {
                     "modelContextWindow": 258400
                 }
             }),
+            None,
             |_| false,
         );
         let CodexNotification::TokenUsage { turn_id, snapshot } = init else {
@@ -959,7 +956,7 @@ mod tests {
         assert_eq!(u0.context_window, Some(258400));
 
         // Step 1: 400 in, 100 out, 50 cached, 20 reasoning.
-        let s1 = parse_notification(
+        let s1 = parse_notification_with_secret(
             "thread/tokenUsage/updated",
             &json!({
                 "threadId": "thr-1",
@@ -970,6 +967,7 @@ mod tests {
                     "modelContextWindow": 258400
                 }
             }),
+            None,
             |_| false,
         );
         let CodexNotification::TokenUsage { snapshot, .. } = s1 else {
@@ -986,7 +984,7 @@ mod tests {
         assert!(tracker.record(&snapshot).is_none());
 
         // Step 2: cumulative total grows by +600 in, +150 out, +100 cached, +30 reasoning.
-        let s2 = parse_notification(
+        let s2 = parse_notification_with_secret(
             "thread/tokenUsage/updated",
             &json!({
                 "threadId": "thr-1",
@@ -997,6 +995,7 @@ mod tests {
                     "modelContextWindow": 258400
                 }
             }),
+            None,
             |_| false,
         );
         let CodexNotification::TokenUsage { snapshot, .. } = s2 else {

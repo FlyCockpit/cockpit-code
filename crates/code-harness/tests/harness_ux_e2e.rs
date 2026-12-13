@@ -361,13 +361,16 @@ async fn codex_root_streaming_preserves_order_paragraphs_and_bursts_inc2() {
 #[tokio::test]
 async fn acp_queued_steer_drains_deferred_not_gated_before_subturn_completion_inc2() {
     use async_trait::async_trait;
-    use code_config::{HarnessKind, PermissionMode};
+    use code_config::HarnessKind;
+    use code_engine::harness_api::{
+        ExternalActionRequest, ExternalHarnessEvent, ExternalHarnessSteerResult,
+    };
     use code_harness::{
         HarnessLauncher,
         client_fs::{FsGate, FsOperation},
-        permission::{GateDecision, HarnessActionRequest, HarnessGate, SafetyVerdict},
+        permission::{GateDecision, HarnessGate, PermissionBridge},
         spec::{HarnessTransport, LaunchPlan},
-        types::{HarnessEvent, HarnessEventSink, HarnessLaunchRequest, Result, SteerOutcome},
+        types::{HarnessEventSink, HarnessLaunchRequest, Result},
     };
     use std::path::Path;
     use std::sync::{Arc, Mutex};
@@ -376,20 +379,9 @@ async fn acp_queued_steer_drains_deferred_not_gated_before_subturn_completion_in
     struct AllowGate;
     #[async_trait]
     impl HarnessGate for AllowGate {
-        fn mode(&self) -> PermissionMode {
-            PermissionMode::Yolo
-        }
-        async fn review_action(
+        async fn authorize(
             &self,
-            _: &HarnessActionRequest,
-            _: &CancellationToken,
-        ) -> SafetyVerdict {
-            SafetyVerdict::Safe
-        }
-        async fn ask_user(
-            &self,
-            _: &HarnessActionRequest,
-            _: Option<&str>,
+            _: &ExternalActionRequest,
             _: &CancellationToken,
         ) -> GateDecision {
             GateDecision::AllowOnce
@@ -419,12 +411,12 @@ async fn acp_queued_steer_drains_deferred_not_gated_before_subturn_completion_in
     )
     .with_env("FAKE_ACP_FLAVOR", "grok");
 
-    let recorded: Arc<Mutex<Vec<HarnessEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded: Arc<Mutex<Vec<ExternalHarnessEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let ready_notify = Arc::new(tokio::sync::Notify::new());
     let rec_cb = Arc::clone(&recorded);
     let notify_cb = Arc::clone(&ready_notify);
     let sink = HarnessEventSink::direct(move |ev| {
-        if let HarnessEvent::TextDelta { ref text } = ev
+        if let ExternalHarnessEvent::TextDelta { ref text } = ev
             && text.contains("subturn1_ready;")
         {
             notify_cb.notify_one();
@@ -433,11 +425,11 @@ async fn acp_queued_steer_drains_deferred_not_gated_before_subturn_completion_in
     });
 
     let session = Arc::new(
-        HarnessLauncher::launch_with_plan(
+        HarnessLauncher::launch_with_plan_and_bridge(
             &plan,
-            &HarnessLaunchRequest::new(HarnessKind::Grok, dir.path().to_path_buf()),
+            &HarnessLaunchRequest::new(dir.path().to_path_buf()),
             None,
-            Arc::new(AllowGate),
+            Arc::new(PermissionBridge::new(Arc::new(AllowGate))),
             Arc::new(AllowFs),
             sink,
         )
@@ -454,39 +446,38 @@ async fn acp_queued_steer_drains_deferred_not_gated_before_subturn_completion_in
         .expect("subturn 1 readiness delta");
     assert_eq!(
         session.steer("followup_steer").await.unwrap(),
-        SteerOutcome::QueuedForEndOfTurn
+        ExternalHarnessSteerResult::QueuedForEndOfTurn
     );
 
     let outcome = turn.await.unwrap().unwrap();
     assert!(
-        outcome.text().contains("subturn1_ready;")
-            && outcome.text().contains("echo:followup_steer"),
+        outcome.text.contains("subturn1_ready;") && outcome.text.contains("echo:followup_steer"),
         "expected both subturns in combined text: {:?}",
-        outcome.text()
+        outcome.text
     );
     assert_eq!(
-        outcome.not_gated().len(),
+        outcome.not_gated.len(),
         1,
         "deferred not_gated from subturn 1 must be preserved in combined TurnOutcome"
     );
-    assert_eq!(outcome.not_gated()[0].tool_call_id(), "tc-deferred-steer-1");
+    assert_eq!(outcome.not_gated[0].0, "tc-deferred-steer-1");
 
     {
         let evs = recorded.lock().unwrap();
         let ng_idx = evs
             .iter()
             .position(|e| {
-                matches!(e, HarnessEvent::NotGated(ng) if ng.tool_call_id() == "tc-deferred-steer-1")
+                matches!(e, ExternalHarnessEvent::NotGated { tool_call_id, .. } if tool_call_id == "tc-deferred-steer-1")
             })
             .expect("deferred NotGated event must be emitted");
         let first_completed = evs
             .iter()
-            .position(|e| matches!(e, HarnessEvent::TurnCompleted { .. }))
+            .position(|e| matches!(e, ExternalHarnessEvent::TurnCompleted { .. }))
             .expect("subturn 1 TurnCompleted must be emitted");
         let subturn2_text = evs
             .iter()
             .position(|e| {
-                matches!(e, HarnessEvent::TextDelta { text } if text.contains("echo:followup_steer"))
+                matches!(e, ExternalHarnessEvent::TextDelta { text } if text.contains("echo:followup_steer"))
             })
             .expect("subturn 2 text must be emitted");
         assert!(

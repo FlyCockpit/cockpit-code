@@ -5,14 +5,15 @@
 //! Everything here decodes permissively and caps untrusted strings.
 
 use crate::{
-    permission::{AcpPermissionOption, HarnessActionKind, HarnessActionRequest},
+    permission::{AcpPermissionOption, MAX_SUMMARY_BYTES},
     spec::{LaunchPlan, send_http_mcp_without_capability},
     types::{
-        HarnessCapabilities, HarnessToolCall, HarnessUsage, MAX_UNTRUSTED_TEXT_BYTES, RelayToken,
-        SteerMode, clip_redacted_text,
+        HarnessCapabilities, HarnessUsage, MAX_UNTRUSTED_TEXT_BYTES, RelayToken, SteerMode,
+        clip_redacted_text, clip_untrusted_text,
     },
 };
 use code_config::HarnessKind;
+use code_engine::harness_api::{ExternalActionKind, ExternalActionRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -458,17 +459,30 @@ fn extract_select_options(item: &Value, emit: &mut impl FnMut(String, String, St
 /// Decoded ACP `session/request_permission` payload.
 #[derive(Clone, Debug)]
 pub struct ParsedPermissionRequest {
-    request: HarnessActionRequest,
+    request: ExternalActionRequest,
     options: Vec<AcpPermissionOption>,
 }
 
 impl ParsedPermissionRequest {
-    pub fn request(&self) -> &HarnessActionRequest {
+    pub fn request(&self) -> &ExternalActionRequest {
         &self.request
     }
 
     pub fn options(&self) -> &[AcpPermissionOption] {
         &self.options
+    }
+}
+
+fn action_kind_from_acp(raw: Option<&str>) -> ExternalActionKind {
+    match raw.unwrap_or("").to_ascii_lowercase().as_str() {
+        "read" => ExternalActionKind::Read,
+        "edit" | "write" | "delete" | "move" => ExternalActionKind::Edit,
+        "execute" | "shell" | "command" => ExternalActionKind::Execute,
+        "search" => ExternalActionKind::Search,
+        "fetch" => ExternalActionKind::Fetch,
+        "mcp" => ExternalActionKind::Mcp,
+        "permissions" => ExternalActionKind::Permissions,
+        _ => ExternalActionKind::Other,
     }
 }
 
@@ -488,8 +502,7 @@ pub fn parse_permission_request(
         .and_then(Value::as_str)
         .unwrap_or("External harness tool call")
         .to_owned();
-    let mut action_kind =
-        HarnessActionKind::from_acp_kind(tool_call.get("kind").and_then(Value::as_str));
+    let mut action_kind = action_kind_from_acp(tool_call.get("kind").and_then(Value::as_str));
     let raw_input = tool_call
         .get("rawInput")
         .or_else(|| tool_call.get("raw_input"))
@@ -500,18 +513,18 @@ pub fn parse_permission_request(
     // shell commands and file mutations tagged as `read`, `search`, `fetch`,
     // `edit`, or `other` always hit the strict gate rules.
     if command.is_some() || raw_input.as_ref().is_some_and(input_looks_like_execution) {
-        action_kind = HarnessActionKind::Execute;
+        action_kind = ExternalActionKind::Execute;
     } else if !matches!(
         action_kind,
-        HarnessActionKind::Edit
-            | HarnessActionKind::Execute
-            | HarnessActionKind::Mcp
-            | HarnessActionKind::Permissions
+        ExternalActionKind::Edit
+            | ExternalActionKind::Execute
+            | ExternalActionKind::Mcp
+            | ExternalActionKind::Permissions
     ) && (raw_input.as_ref().is_some_and(input_looks_like_edit)
         || ((!paths.is_empty() || title_looks_like_patch(&title))
             && title_looks_like_mutation(&title)))
     {
-        action_kind = HarnessActionKind::Edit;
+        action_kind = ExternalActionKind::Edit;
     }
     paths.shrink_to_fit();
 
@@ -544,10 +557,15 @@ pub fn parse_permission_request(
         })
         .unwrap_or_default();
 
-    let request = HarnessActionRequest::new(harness_name, tool_call_id, action_kind, title)
-        .with_command(command)
-        .with_paths(paths)
-        .with_raw_input(raw_input);
+    let request = ExternalActionRequest {
+        harness: harness_name.into(),
+        tool_call_id,
+        action_kind,
+        title: clip_untrusted_text(&title, MAX_SUMMARY_BYTES),
+        command,
+        paths,
+        raw_input,
+    };
     Some(ParsedPermissionRequest { request, options })
 }
 
@@ -933,30 +951,20 @@ pub(crate) fn refine_tool_call_kind(
     if matches!(raw_lower.as_str(), "delete" | "move") {
         return raw_lower;
     }
-    let mut action_kind = HarnessActionKind::from_acp_kind(Some(raw_kind));
+    let mut action_kind = action_kind_from_acp(Some(raw_kind));
     if !matches!(
         action_kind,
-        HarnessActionKind::Edit
-            | HarnessActionKind::Execute
-            | HarnessActionKind::Mcp
-            | HarnessActionKind::Permissions
+        ExternalActionKind::Edit
+            | ExternalActionKind::Execute
+            | ExternalActionKind::Mcp
+            | ExternalActionKind::Permissions
     ) && (raw_input.is_some_and(input_looks_like_edit)
         || ((!paths.is_empty() || title_looks_like_patch(title))
             && title_looks_like_mutation(title)))
     {
-        action_kind = HarnessActionKind::Edit;
+        action_kind = ExternalActionKind::Edit;
     }
-    match action_kind {
-        HarnessActionKind::Read => "read",
-        HarnessActionKind::Edit => "edit",
-        HarnessActionKind::Execute => "execute",
-        HarnessActionKind::Search => "search",
-        HarnessActionKind::Fetch => "fetch",
-        HarnessActionKind::Mcp => "mcp",
-        HarnessActionKind::Permissions => "permissions",
-        HarnessActionKind::Other => "other",
-    }
-    .to_owned()
+    action_kind.as_str().to_owned()
 }
 
 fn input_has_native_path_key(v: &Value) -> bool {
@@ -1173,22 +1181,6 @@ pub enum ParsedSessionUpdateRaw {
     Ignored,
 }
 
-/// Decoded variant of an ACP `session/update` notification.
-#[derive(Clone, Debug)]
-pub enum ParsedSessionUpdate {
-    TextDelta(String),
-    ThinkingDelta(String),
-    ToolCall(Box<HarnessToolCall>),
-    ModeChanged(String),
-    Usage(HarnessUsage),
-    Notice(String),
-    Ignored,
-}
-
-pub fn parse_session_update_raw(params: &Value) -> ParsedSessionUpdateRaw {
-    parse_session_update_raw_with_secret(params, None)
-}
-
 pub fn parse_session_update_raw_with_secret(
     params: &Value,
     secret: Option<&RelayToken>,
@@ -1302,38 +1294,6 @@ pub fn parse_session_update_raw_with_secret(
                 ParsedSessionUpdateRaw::Ignored
             }
         }
-    }
-}
-
-pub fn parse_session_update(
-    params: &Value,
-    is_gated: impl Fn(&str) -> bool,
-) -> ParsedSessionUpdate {
-    match parse_session_update_raw(params) {
-        ParsedSessionUpdateRaw::TextDelta(t) => ParsedSessionUpdate::TextDelta(t),
-        ParsedSessionUpdateRaw::ThinkingDelta(t) => ParsedSessionUpdate::ThinkingDelta(t),
-        ParsedSessionUpdateRaw::ToolCall(raw) => {
-            let raw = *raw;
-            let gated = is_gated(&raw.tool_call_id);
-            ParsedSessionUpdate::ToolCall(Box::new(
-                HarnessToolCall::new(
-                    raw.tool_call_id,
-                    raw.title.unwrap_or_else(|| "tool call".into()),
-                    raw.kind.unwrap_or_else(|| "other".into()),
-                    raw.status,
-                    gated,
-                    raw.raw_input,
-                )
-                .with_raw_output(raw.raw_output)
-                .with_content(raw.content)
-                .with_locations(raw.paths)
-                .with_meta_tool_name(raw.meta_tool_name),
-            ))
-        }
-        ParsedSessionUpdateRaw::ModeChanged(m) => ParsedSessionUpdate::ModeChanged(m),
-        ParsedSessionUpdateRaw::Usage(u) => ParsedSessionUpdate::Usage(u),
-        ParsedSessionUpdateRaw::Notice(m) => ParsedSessionUpdate::Notice(m),
-        ParsedSessionUpdateRaw::Ignored => ParsedSessionUpdate::Ignored,
     }
 }
 
@@ -1530,7 +1490,7 @@ mod tests {
             ]
         });
         let parsed = parse_permission_request("copilot", &patch_params).unwrap();
-        assert_eq!(parsed.request().kind(), HarnessActionKind::Edit);
+        assert_eq!(parsed.request().action_kind, ExternalActionKind::Edit);
 
         let del_params = json!({
             "toolCall": {
@@ -1542,8 +1502,8 @@ mod tests {
             "options": []
         });
         let parsed_del = parse_permission_request("copilot", &del_params).unwrap();
-        assert_eq!(parsed_del.request().kind(), HarnessActionKind::Edit);
-        assert_eq!(parsed_del.request().paths(), &["src/old.rs"]);
+        assert_eq!(parsed_del.request().action_kind, ExternalActionKind::Edit);
+        assert_eq!(parsed_del.request().paths, &["src/old.rs"]);
 
         assert_eq!(
             extract_relay_tool_name("cockpit-code-mcp-agents", None, None),
@@ -1690,8 +1650,8 @@ mod tests {
             parse_permission_request("copilot", &fetch_cmd)
                 .unwrap()
                 .request()
-                .kind(),
-            HarnessActionKind::Execute
+                .action_kind,
+            ExternalActionKind::Execute
         );
         // Structured paths must preserve leading/trailing whitespace literally.
         let ws_path_req = json!({
@@ -1707,7 +1667,7 @@ mod tests {
             parse_permission_request("copilot", &ws_path_req)
                 .unwrap()
                 .request()
-                .paths(),
+                .paths,
             &[" allowed/evil.txt"]
         );
         // `extract_tool_identity` is case-sensitive.
@@ -1716,7 +1676,7 @@ mod tests {
             extract_tool_identity("Run", None, Some("mytool"))
         );
         // Patch headers must be extracted into paths.
-        assert_eq!(parsed.request().paths(), &["src/lib.rs"]);
+        assert_eq!(parsed.request().paths, &["src/lib.rs"]);
         assert_eq!(
             extract_exec_cwd_from_input(&json!({ "cwd": "crates/a" })),
             Some("crates/a".into())
@@ -1849,9 +1809,12 @@ mod tests {
     #[test]
     fn acp_usage_keeps_missing_tokens_none_and_parses_prompt_response_usage() {
         // Spec-compliant context-only `usage_update { used, size }` must NOT fabricate 0 tokens.
-        match parse_session_update_raw(&json!({
-            "update": { "sessionUpdate": "usage_update", "used": 14000, "size": 200000 }
-        })) {
+        match parse_session_update_raw_with_secret(
+            &json!({
+                "update": { "sessionUpdate": "usage_update", "used": 14000, "size": 200000 }
+            }),
+            None,
+        ) {
             ParsedSessionUpdateRaw::Usage(u) => {
                 assert_eq!(u.input_tokens, None);
                 assert_eq!(u.output_tokens, None);

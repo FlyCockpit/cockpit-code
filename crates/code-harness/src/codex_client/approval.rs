@@ -2,70 +2,13 @@
 //! cockpit-code's [`PermissionBridge`] and builds the exact Codex reply.
 
 use crate::{
-    permission::{GateDecision, HarnessActionKind, HarnessActionRequest, PermissionBridge},
-    types::{
-        HarnessEvent, HarnessEventSink, HarnessPermissionDecision, RelayToken, clip_untrusted_text,
-        redact_token,
-    },
+    permission::{GateDecision, MAX_SUMMARY_BYTES, PermissionBridge},
+    types::{HarnessEventSink, RelayToken, clip_untrusted_text},
 };
 use code_acp::rpc::RpcError;
+use code_engine::harness_api::{ExternalActionKind, ExternalActionRequest};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
-
-async fn evaluate_codex_request(
-    req: &HarnessActionRequest,
-    bridge: &PermissionBridge,
-    events_tx: &HarnessEventSink,
-    secret: Option<&RelayToken>,
-    cancel: &CancellationToken,
-) -> GateDecision {
-    match req.sanitize_for_gate(secret) {
-        Ok(clean) => {
-            let oversized = clean.is_command_oversized();
-            let (decision, reached_gate) = bridge.decide_with_audit(&clean, cancel).await;
-            if !reached_gate {
-                let (dec_str, reason) = match &decision {
-                    GateDecision::AllowOnce | GateDecision::AllowAlways => ("allow", None),
-                    GateDecision::Reject(r) => ("reject", Some(clip_untrusted_text(r, 1024))),
-                    GateDecision::Cancel => ("cancel", None),
-                };
-                events_tx.emit(HarnessEvent::PermissionDecision(
-                    HarnessPermissionDecision {
-                        tool_call_id: clean.tool_call_id().to_owned(),
-                        title: clean.title().to_owned(),
-                        kind: clean.kind().as_str().to_owned(),
-                        decision: dec_str.into(),
-                        reason,
-                        command: if oversized {
-                            None
-                        } else {
-                            clean.command().map(|c| clip_untrusted_text(c, 4096))
-                        },
-                        paths: clean.paths().iter().take(16).cloned().collect(),
-                    },
-                ));
-            }
-            decision
-        }
-        Err(reason) => {
-            let clean_id = redact_token(req.tool_call_id(), secret);
-            let clean_title = redact_token(req.title(), secret);
-            bridge.record_denial(&clean_id, &clean_title, req.kind().as_str(), reason);
-            events_tx.emit(HarnessEvent::PermissionDecision(
-                HarnessPermissionDecision {
-                    tool_call_id: clean_id,
-                    title: clean_title,
-                    kind: req.kind().as_str().to_owned(),
-                    decision: "reject".into(),
-                    reason: Some(reason.to_owned()),
-                    command: None,
-                    paths: Vec::new(),
-                },
-            ));
-            GateDecision::Reject(reason.to_owned())
-        }
-    }
-}
 
 fn codex_decision_str(decision: &GateDecision) -> &'static str {
     // Never return `acceptForSession` so cockpit-code remains sole judge.
@@ -97,11 +40,16 @@ pub async fn handle_approval_request(
                 .as_deref()
                 .map(|c| format!("Run {c}"))
                 .unwrap_or_else(|| "Codex command execution".into());
-            let req =
-                HarnessActionRequest::new("codex", item_id, HarnessActionKind::Execute, title)
-                    .with_command(command)
-                    .with_raw_input(Some(params.clone()));
-            let decision = evaluate_codex_request(&req, bridge, events_tx, secret, cancel).await;
+            let req = ExternalActionRequest {
+                harness: "codex".into(),
+                tool_call_id: item_id,
+                action_kind: ExternalActionKind::Execute,
+                title: clip_untrusted_text(&title, MAX_SUMMARY_BYTES),
+                command,
+                paths: vec![],
+                raw_input: Some(params.clone()),
+            };
+            let decision = bridge.decide(&req, events_tx, secret, cancel).await;
             Ok(json!({ "decision": codex_decision_str(&decision) }))
         }
         "item/fileChange/requestApproval" => {
@@ -113,10 +61,16 @@ pub async fn handle_approval_request(
             } else {
                 format!("Edit {}", paths.join(", "))
             };
-            let req = HarnessActionRequest::new("codex", item_id, HarnessActionKind::Edit, title)
-                .with_paths(paths)
-                .with_raw_input(Some(params.clone()));
-            let decision = evaluate_codex_request(&req, bridge, events_tx, secret, cancel).await;
+            let req = ExternalActionRequest {
+                harness: "codex".into(),
+                tool_call_id: item_id,
+                action_kind: ExternalActionKind::Edit,
+                title: clip_untrusted_text(&title, MAX_SUMMARY_BYTES),
+                command: None,
+                paths,
+                raw_input: Some(params.clone()),
+            };
+            let decision = bridge.decide(&req, events_tx, secret, cancel).await;
             Ok(json!({ "decision": codex_decision_str(&decision) }))
         }
         "item/permissions/requestApproval" => {
@@ -130,10 +84,16 @@ pub async fn handle_approval_request(
                 .get("reason")
                 .and_then(Value::as_str)
                 .unwrap_or("Codex permission request");
-            let req =
-                HarnessActionRequest::new("codex", item_id, HarnessActionKind::Permissions, reason)
-                    .with_raw_input(Some(params.clone()));
-            let decision = evaluate_codex_request(&req, bridge, events_tx, secret, cancel).await;
+            let req = ExternalActionRequest {
+                harness: "codex".into(),
+                tool_call_id: item_id,
+                action_kind: ExternalActionKind::Permissions,
+                title: clip_untrusted_text(reason, MAX_SUMMARY_BYTES),
+                command: None,
+                paths: vec![],
+                raw_input: Some(params.clone()),
+            };
+            let decision = bridge.decide(&req, events_tx, secret, cancel).await;
             if decision.is_allowed() {
                 Ok(json!({ "permissions": requested, "scope": "turn" }))
             } else {
@@ -155,14 +115,16 @@ pub async fn handle_approval_request(
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| format!("mcp-elicitation:{server}"));
             bridge.mark_gated(&id);
-            let req = HarnessActionRequest::new(
-                "codex",
-                id,
-                HarnessActionKind::Mcp,
-                format!("MCP {server}: {message}"),
-            )
-            .with_raw_input(Some(params.clone()));
-            let decision = evaluate_codex_request(&req, bridge, events_tx, secret, cancel).await;
+            let req = ExternalActionRequest {
+                harness: "codex".into(),
+                tool_call_id: id,
+                action_kind: ExternalActionKind::Mcp,
+                title: clip_untrusted_text(&format!("MCP {server}: {message}"), MAX_SUMMARY_BYTES),
+                command: None,
+                paths: vec![],
+                raw_input: Some(params.clone()),
+            };
+            let decision = bridge.decide(&req, events_tx, secret, cancel).await;
             Ok(json!({ "action": codex_decision_str(&decision) }))
         }
         other => Err(RpcError::new(
@@ -201,29 +163,18 @@ fn extract_file_change_paths(params: &Value) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::permission::{HarnessGate, SafetyVerdict};
+    use crate::permission::HarnessGate;
     use async_trait::async_trait;
-    use code_config::PermissionMode;
+    use code_engine::harness_api::ExternalHarnessEvent;
     use std::sync::{Arc, Mutex};
 
     struct FixedGate(GateDecision);
 
     #[async_trait]
     impl HarnessGate for FixedGate {
-        fn mode(&self) -> PermissionMode {
-            PermissionMode::Manual
-        }
-        async fn review_action(
+        async fn authorize(
             &self,
-            _req: &HarnessActionRequest,
-            _cancel: &CancellationToken,
-        ) -> SafetyVerdict {
-            SafetyVerdict::Unsure("manual".into())
-        }
-        async fn ask_user(
-            &self,
-            _req: &HarnessActionRequest,
-            _reason: Option<&str>,
+            _req: &ExternalActionRequest,
             _cancel: &CancellationToken,
         ) -> GateDecision {
             self.0.clone()
@@ -233,7 +184,7 @@ mod tests {
     #[tokio::test]
     async fn codex_approval_maps_cancel_distinct_from_decline_and_records_sanitize_denial() {
         let cancel = CancellationToken::new();
-        let events: Arc<Mutex<Vec<HarnessEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events: Arc<Mutex<Vec<ExternalHarnessEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let events_capture = Arc::clone(&events);
         let sink = HarnessEventSink::direct(move |ev| {
             events_capture.lock().unwrap().push(ev);
@@ -280,7 +231,7 @@ mod tests {
         let evs = events.lock().unwrap();
         assert!(evs.iter().any(|e| matches!(
             e,
-            HarnessEvent::PermissionDecision(p) if p.decision == "reject" && p.tool_call_id == "c2"
+            ExternalHarnessEvent::PermissionDecision { decision, tool_call_id, .. } if decision == "reject" && tool_call_id == "c2"
         )));
     }
 }

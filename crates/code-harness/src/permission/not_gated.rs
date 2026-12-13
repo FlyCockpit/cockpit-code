@@ -703,40 +703,8 @@ impl NotGatedTracker {
         out
     }
 
-    /// Observe a tool call update; if it completed without asking our gate,
-    /// returns a [`NotGatedAction`] once per `tool_call_id`. Unmatched
-    /// `in_progress`/`running` updates are deferred until terminal status or
-    /// turn-end flush so late-arriving callbacks can settle without false positives.
-    pub fn observe_tool_call(
-        &self,
-        tool_call_id: &str,
-        title: &str,
-        kind: &str,
-        status: &str,
-    ) -> Option<NotGatedAction> {
-        self.observe_tool_call_with_context(
-            tool_call_id,
-            title,
-            title,
-            kind,
-            status,
-            None,
-            None,
-            Path::new(""),
-            &[],
-            false,
-            InputDigest::Absent,
-            None,
-            None,
-            None,
-        )
-    }
-
-    /// Context-aware variant that avoids false positives for verified
-    /// `cockpit-code-mcp` loopback relay calls, authorized ACP `fs/*` client
-    /// calls, and harnesses that use a different `toolCallId` on permission
-    /// prompts vs tool-call status updates — without allowing unrelated actions
-    /// to consume another call's credit.
+    /// Recognize completed ungated calls once per ID. Verified relay and client-fs
+    /// credits match the actual action, and pending calls can wait for a callback.
     #[allow(clippy::too_many_arguments)]
     pub fn observe_tool_call_with_context(
         &self,
@@ -951,23 +919,83 @@ mod tests {
         tracker.mark_gated("tc-gated");
         assert!(
             tracker
-                .observe_tool_call("tc-gated", "Read a", "read", "completed")
+                .observe_tool_call_with_context(
+                    "tc-gated",
+                    "Read a",
+                    "Read a",
+                    "read",
+                    "completed",
+                    None,
+                    None,
+                    Path::new(""),
+                    &[],
+                    false,
+                    InputDigest::Absent,
+                    None,
+                    None,
+                    None
+                )
                 .is_none()
         );
         // Pending call is not flagged yet.
         assert!(
             tracker
-                .observe_tool_call("tc-raw", "Read b", "read", "pending")
+                .observe_tool_call_with_context(
+                    "tc-raw",
+                    "Read b",
+                    "Read b",
+                    "read",
+                    "pending",
+                    None,
+                    None,
+                    Path::new(""),
+                    &[],
+                    false,
+                    InputDigest::Absent,
+                    None,
+                    None,
+                    None
+                )
                 .is_none()
         );
         // Running/completed ungated call is flagged once.
         let flagged = tracker
-            .observe_tool_call("tc-raw", "Read b", "read", "completed")
+            .observe_tool_call_with_context(
+                "tc-raw",
+                "Read b",
+                "Read b",
+                "read",
+                "completed",
+                None,
+                None,
+                Path::new(""),
+                &[],
+                false,
+                InputDigest::Absent,
+                None,
+                None,
+                None,
+            )
             .expect("should flag ungated call");
         assert_eq!(flagged.tool_call_id(), "tc-raw");
         assert!(
             tracker
-                .observe_tool_call("tc-raw", "Read b", "read", "completed")
+                .observe_tool_call_with_context(
+                    "tc-raw",
+                    "Read b",
+                    "Read b",
+                    "read",
+                    "completed",
+                    None,
+                    None,
+                    Path::new(""),
+                    &[],
+                    false,
+                    InputDigest::Absent,
+                    None,
+                    None,
+                    None
+                )
                 .is_none()
         );
     }
@@ -1355,12 +1383,42 @@ mod tests {
         // Oversized toolCallIds are tracked via fixed-size SHA-256 digests and clipped in output.
         let huge_id = "x".repeat(8192);
         let huge_ng = tracker
-            .observe_tool_call(&huge_id, "Run huge", "execute", "completed")
+            .observe_tool_call_with_context(
+                &huge_id,
+                "Run huge",
+                "Run huge",
+                "execute",
+                "completed",
+                None,
+                None,
+                Path::new(""),
+                &[],
+                false,
+                InputDigest::Absent,
+                None,
+                None,
+                None,
+            )
             .expect("oversized id reported once");
         assert!(huge_ng.tool_call_id().len() <= MAX_TRACKER_ID_BYTES + 32);
         assert!(
             tracker
-                .observe_tool_call(&huge_id, "Run huge", "execute", "completed")
+                .observe_tool_call_with_context(
+                    &huge_id,
+                    "Run huge",
+                    "Run huge",
+                    "execute",
+                    "completed",
+                    None,
+                    None,
+                    Path::new(""),
+                    &[],
+                    false,
+                    InputDigest::Absent,
+                    None,
+                    None,
+                    None
+                )
                 .is_none()
         );
 

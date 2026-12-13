@@ -4,18 +4,20 @@
 //! ungated item tracking, and token expiry after shutdown.
 
 use async_trait::async_trait;
-use code_config::{HarnessKind, PermissionMode};
+use code_config::HarnessKind;
+use code_engine::harness_api::SharedMcpDescriptor;
+use code_engine::harness_api::{ExternalActionRequest, ExternalHarnessSteerResult};
 use code_harness::{
     HarnessLauncher,
     client_fs::{FsGate, FsOperation},
-    permission::{GateDecision, HarnessActionRequest, HarnessGate, SafetyVerdict},
+    permission::{GateDecision, HarnessGate, PermissionBridge},
     relay::{
         McpRelayServer,
-        dispatch::{RelayBackend, RelayToolResult, SharedMcpTool},
+        dispatch::{RelayBackend, RelayToolResult},
         tokens::RelayScope,
     },
     spec::{HarnessTransport, LaunchPlan},
-    types::{HarnessLaunchRequest, Result, SteerMode, SteerOutcome},
+    types::{HarnessLaunchRequest, Result, SteerMode},
 };
 use serde_json::{Value, json};
 use std::{
@@ -26,31 +28,16 @@ use std::{
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-struct StaticGate {
-    mode: PermissionMode,
-    verdict: SafetyVerdict,
-    user: GateDecision,
-}
+struct StaticGate(GateDecision);
 
 #[async_trait]
 impl HarnessGate for StaticGate {
-    fn mode(&self) -> PermissionMode {
-        self.mode
-    }
-    async fn review_action(
+    async fn authorize(
         &self,
-        _req: &HarnessActionRequest,
-        _cancel: &CancellationToken,
-    ) -> SafetyVerdict {
-        self.verdict.clone()
-    }
-    async fn ask_user(
-        &self,
-        _req: &HarnessActionRequest,
-        _reason: Option<&str>,
+        _req: &ExternalActionRequest,
         _cancel: &CancellationToken,
     ) -> GateDecision {
-        self.user.clone()
+        self.0.clone()
     }
 }
 
@@ -76,7 +63,7 @@ impl RelayBackend for CodexTestRelay {
         &self,
         _scope: &RelayScope,
         _server_filter: Option<&str>,
-    ) -> std::result::Result<Vec<SharedMcpTool>, String> {
+    ) -> std::result::Result<Vec<SharedMcpDescriptor>, String> {
         Ok(vec![])
     }
     async fn describe_mcp_tool(
@@ -84,8 +71,13 @@ impl RelayBackend for CodexTestRelay {
         _scope: &RelayScope,
         server: &str,
         tool: &str,
-    ) -> std::result::Result<SharedMcpTool, String> {
-        Ok(SharedMcpTool::new(server, tool, "", json!({})))
+    ) -> std::result::Result<SharedMcpDescriptor, String> {
+        Ok(SharedMcpDescriptor {
+            server: server.into(),
+            tool: tool.into(),
+            description: "".into(),
+            input_schema: json!({}),
+        })
     }
     async fn call_mcp_tool(
         &self,
@@ -131,17 +123,15 @@ async fn codex_all_four_approvals_mcp_relay_ungated_and_token_expiry() {
     let lease = relay.issue_lease(scope).unwrap();
     let token_copy = lease.info().token().clone();
 
-    // Allow path (Manual -> user allows).
+    // A one-shot allowance applies to each request.
     let (tx, _rx) = mpsc::channel(256);
-    let session = HarnessLauncher::launch_with_plan(
+    let session = HarnessLauncher::launch_with_plan_and_bridge(
         &fake_codex_plan(),
-        &HarnessLaunchRequest::new(HarnessKind::Codex, dir.path().to_path_buf()),
+        &HarnessLaunchRequest::new(dir.path().to_path_buf()),
         Some(lease),
-        Arc::new(StaticGate {
-            mode: PermissionMode::Manual,
-            verdict: SafetyVerdict::Safe,
-            user: GateDecision::AllowOnce,
-        }),
+        Arc::new(PermissionBridge::new(Arc::new(StaticGate(
+            GateDecision::AllowOnce,
+        )))),
         Arc::new(NoopFsGate),
         tx,
     )
@@ -158,36 +148,34 @@ async fn codex_all_four_approvals_mcp_relay_ungated_and_token_expiry() {
         .await
         .unwrap();
     assert!(
-        out.text()
+        out.text
             .contains("cmd=accept,fc=accept,perm_net=true,elicit=accept;"),
         "{}",
-        out.text()
+        out.text
     );
     assert!(
-        out.text()
+        out.text
             .contains("relay=codex-script(child-codex):mcp.docs.codex_ping();"),
         "{}",
-        out.text()
+        out.text
     );
-    assert_eq!(out.not_gated().len(), 1);
-    assert_eq!(out.not_gated()[0].tool_call_id(), "cmd-ungated");
+    assert_eq!(out.not_gated.len(), 1);
+    assert_eq!(out.not_gated[0].0, "cmd-ungated");
 
     session.shutdown().await;
     assert_eq!(relay.active_token_count(), 0);
     let cli = code_harness::cli_client::McpCliClient::new(relay.url(), token_copy).unwrap();
     assert!(cli.list(None).await.is_err());
 
-    // Unattended + unsure declines all four approvals without asking user.
+    // A denial declines each approval request.
     let (tx2, _rx2) = mpsc::channel(256);
-    let session2 = HarnessLauncher::launch_with_plan(
+    let session2 = HarnessLauncher::launch_with_plan_and_bridge(
         &fake_codex_plan(),
-        &HarnessLaunchRequest::new(HarnessKind::Codex, dir.path().to_path_buf()),
+        &HarnessLaunchRequest::new(dir.path().to_path_buf()),
         None,
-        Arc::new(StaticGate {
-            mode: PermissionMode::Unattended,
-            verdict: SafetyVerdict::Unsure("unsure".into()),
-            user: GateDecision::AllowOnce,
-        }),
+        Arc::new(PermissionBridge::new(Arc::new(StaticGate(
+            GateDecision::Reject("unsure".into()),
+        )))),
         Arc::new(NoopFsGate),
         tx2,
     )
@@ -199,10 +187,10 @@ async fn codex_all_four_approvals_mcp_relay_ungated_and_token_expiry() {
         .unwrap();
     assert!(
         denied
-            .text()
+            .text
             .contains("cmd=decline,fc=decline,perm_net=false,elicit=decline;"),
         "{}",
-        denied.text()
+        denied.text
     );
     session2.shutdown().await;
     relay.shutdown().await;
@@ -213,15 +201,13 @@ async fn codex_native_turn_steer_and_interrupt() {
     let dir = tempfile::tempdir().unwrap();
     let (tx, _rx) = mpsc::channel(256);
     let session = Arc::new(
-        HarnessLauncher::launch_with_plan(
+        HarnessLauncher::launch_with_plan_and_bridge(
             &fake_codex_plan(),
-            &HarnessLaunchRequest::new(HarnessKind::Codex, dir.path().to_path_buf()),
+            &HarnessLaunchRequest::new(dir.path().to_path_buf()),
             None,
-            Arc::new(StaticGate {
-                mode: PermissionMode::Yolo,
-                verdict: SafetyVerdict::Safe,
-                user: GateDecision::AllowOnce,
-            }),
+            Arc::new(PermissionBridge::new(Arc::new(StaticGate(
+                GateDecision::AllowOnce,
+            )))),
             Arc::new(NoopFsGate),
             tx,
         )
@@ -235,9 +221,9 @@ async fn codex_native_turn_steer_and_interrupt() {
     let turn = tokio::spawn(async move { s1.prompt("STEER_WAIT", &c1).await });
     tokio::time::sleep(Duration::from_millis(120)).await;
     let res = session.steer("pivot-now").await.unwrap();
-    assert_eq!(res, SteerOutcome::InjectedMidTurn);
+    assert_eq!(res, ExternalHarnessSteerResult::InjectedMidTurn);
     let out = turn.await.unwrap().unwrap();
-    assert!(out.text().contains("steered=pivot-now;"), "{}", out.text());
+    assert!(out.text.contains("steered=pivot-now;"), "{}", out.text);
 
     // Native turn/interrupt + replacement prompt.
     let s2 = Arc::clone(&session);
@@ -248,7 +234,7 @@ async fn codex_native_turn_steer_and_interrupt() {
         .interrupt_and_send("after-interrupt", &CancellationToken::new())
         .await
         .unwrap();
-    assert_eq!(replaced.text(), "codex:after-interrupt");
+    assert_eq!(replaced.text, "codex:after-interrupt");
     let _ = turn2.await;
 
     Arc::try_unwrap(session).ok().unwrap().shutdown().await;
@@ -260,8 +246,8 @@ async fn codex_native_turn_steer_and_interrupt() {
 /// and writes ZERO `turn/steer` frames on the wire.
 #[tokio::test]
 async fn codex_ready_turn_steer_live_after_clear_queued_steers_sends_zero_wire_bytes() {
+    use code_engine::harness_api::ExternalHarnessEvent;
     use code_engine::harness_api::{LiveSteerOutcome, LiveSteerReadiness};
-    use code_harness::types::HarnessEvent;
 
     let dir = tempfile::tempdir().unwrap();
     let steer_log = dir.path().join("direct_drain_steer.log");
@@ -272,15 +258,13 @@ async fn codex_ready_turn_steer_live_after_clear_queued_steers_sends_zero_wire_b
 
     let (tx, mut rx) = mpsc::channel(64);
     let session = Arc::new(
-        HarnessLauncher::launch_with_plan(
+        HarnessLauncher::launch_with_plan_and_bridge(
             &plan,
-            &HarnessLaunchRequest::new(HarnessKind::Codex, dir.path().to_path_buf()),
+            &HarnessLaunchRequest::new(dir.path().to_path_buf()),
             None,
-            Arc::new(StaticGate {
-                mode: PermissionMode::Yolo,
-                verdict: SafetyVerdict::Safe,
-                user: GateDecision::AllowOnce,
-            }),
+            Arc::new(PermissionBridge::new(Arc::new(StaticGate(
+                GateDecision::AllowOnce,
+            )))),
             Arc::new(NoopFsGate),
             tx,
         )
@@ -301,7 +285,7 @@ async fn codex_ready_turn_steer_live_after_clear_queued_steers_sends_zero_wire_b
         tokio::select! {
             _ = &mut dl => panic!("timed out waiting for codex Ready turn; seen={seen:?}"),
             ev = rx.recv() => match ev {
-                Some(HarnessEvent::TextDelta { text }) => {
+                Some(ExternalHarnessEvent::TextDelta { text }) => {
                     seen.push_str(&text);
                     if seen.contains("waiting;") {
                         break;

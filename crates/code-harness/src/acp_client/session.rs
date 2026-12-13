@@ -20,10 +20,9 @@ use crate::{
         LaunchPlan, client_capabilities_with_fs, preferred_ask_mode, session_new_meta_with_options,
     },
     types::{
-        HarnessCapabilities, HarnessError, HarnessEvent, HarnessEventSink,
-        HarnessPermissionDecision, HarnessToolCall, NotGatedAction, RELAY_SERVER_NAME,
-        RelayConnectionInfo, RelayToken, Result, SteerMode, SteerOutcome, TurnNotGatedBuffer,
-        TurnOutcome, TurnOutputSink, clip_untrusted_text, redact_token,
+        HarnessCapabilities, HarnessError, HarnessEventSink, HarnessToolCall, NotGatedAction,
+        RELAY_SERVER_NAME, RelayConnectionInfo, RelayToken, Result, SteerMode, TurnNotGatedBuffer,
+        TurnOutputSink, clip_untrusted_text, redact_token,
     },
 };
 use code_acp::{
@@ -31,7 +30,10 @@ use code_acp::{
     rpc::{INVALID_PARAMS, METHOD_NOT_FOUND, Out, RpcError},
 };
 use code_config::HarnessKind;
-use code_engine::harness_api::{LiveSteerOutcome, LiveSteerReadiness};
+use code_engine::harness_api::{
+    ExternalHarnessEvent, ExternalHarnessSteerResult, ExternalHarnessTurnResult, LiveSteerOutcome,
+    LiveSteerReadiness,
+};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -258,7 +260,7 @@ impl AcpSession {
                         let clean = redact_token(&msg, reader_ctx.secret.as_ref());
                         reader_ctx
                             .events_tx
-                            .emit(HarnessEvent::Error { message: clean });
+                            .emit(ExternalHarnessEvent::Error { message: clean });
                         break;
                     }
                 }
@@ -566,14 +568,18 @@ impl AcpSession {
             .unwrap_or_else(|e| e.into_inner())
             .drain();
         for ng in to_emit {
-            self.events_tx.emit(HarnessEvent::NotGated(ng));
+            self.events_tx.emit(ng.into_event());
         }
         drained
     }
 
     /// Execute one prompt turn (plus any queued end-of-turn steers) under a
     /// single operation cancellation token and outer RAII drop guard.
-    pub async fn prompt(&self, text: &str, cancel: &CancellationToken) -> Result<TurnOutcome> {
+    pub async fn prompt(
+        &self,
+        text: &str,
+        cancel: &CancellationToken,
+    ) -> Result<ExternalHarnessTurnResult> {
         let _guard = self.prompt_lock.lock().await;
         if cancel.is_cancelled() || self.session_cancel.is_cancelled() || self.out.is_closed() {
             return Err(HarnessError::Cancelled);
@@ -723,7 +729,7 @@ impl AcpSession {
                                 Ok(joined) => joined,
                                 Err(_) => {
                                     self.send_cancel_once();
-                                    self.events_tx.emit(HarnessEvent::Error {
+                                    self.events_tx.emit(ExternalHarnessEvent::Error {
                                         message: "agy mid-turn steer timed out during drain".into(),
                                     });
                                     return Err(HarnessError::Timeout(
@@ -735,7 +741,7 @@ impl AcpSession {
                     };
                     let _ = batch.0.pop_front();
                     if let Ok(Err(err)) = awaited {
-                        self.events_tx.emit(HarnessEvent::Error {
+                        self.events_tx.emit(ExternalHarnessEvent::Error {
                             message: err.to_string(),
                         });
                     }
@@ -798,7 +804,7 @@ impl AcpSession {
             combined_denials.extend(self.bridge.take_turn_denials());
             if let Some(steer_text) = next_steer {
                 self.events_tx
-                    .emit(HarnessEvent::TurnCompleted { stop_reason });
+                    .emit(ExternalHarnessEvent::TurnCompleted { stop_reason });
                 if self.session_cancel.is_cancelled() || self.out.is_closed() {
                     return Err(HarnessError::Cancelled);
                 }
@@ -852,15 +858,20 @@ impl AcpSession {
                 current_prompt_seq = next_seq;
                 continue;
             }
-            self.events_tx.emit(HarnessEvent::TurnCompleted {
+            self.events_tx.emit(ExternalHarnessEvent::TurnCompleted {
                 stop_reason: stop_reason.clone(),
             });
             op_cancel.cancel();
             prompt_guard.completed = true;
-            return Ok(
-                TurnOutcome::new(stop_reason, combined_text, combined_not_gated)
-                    .with_denials(combined_denials),
-            );
+            return Ok(ExternalHarnessTurnResult {
+                stop_reason,
+                text: combined_text,
+                not_gated: combined_not_gated
+                    .into_iter()
+                    .map(NotGatedAction::into_identity)
+                    .collect(),
+                denials: combined_denials,
+            });
         }
     }
 
@@ -907,7 +918,7 @@ impl AcpSession {
                 .unwrap_or_else(|e| e.into_inner())
                 .on_prompt_response_for(prompt_seq, usage)
         {
-            self.events_tx.emit(HarnessEvent::Usage(reconciled));
+            self.events_tx.emit(reconciled.into_event());
         }
         let raw_stop_reason = res
             .get("stopReason")
@@ -919,7 +930,7 @@ impl AcpSession {
     }
 
     /// Steer the active turn atomically under `turn_state`.
-    pub async fn steer(&self, text: &str) -> Result<SteerOutcome> {
+    pub async fn steer(&self, text: &str) -> Result<ExternalHarnessSteerResult> {
         {
             let st = self.turn_state.lock().unwrap_or_else(|e| e.into_inner());
             if st.draining {
@@ -932,7 +943,7 @@ impl AcpSession {
         match self.capabilities.steer_mode() {
             SteerMode::AcpSteering => {
                 if !self.is_turn_active() {
-                    return Ok(SteerOutcome::Idle);
+                    return Ok(ExternalHarnessSteerResult::Idle);
                 }
                 let res = self
                     .out
@@ -946,7 +957,7 @@ impl AcpSession {
                     )
                     .await;
                 if res.is_ok() {
-                    return Ok(SteerOutcome::InjectedMidTurn);
+                    return Ok(ExternalHarnessSteerResult::InjectedMidTurn);
                 }
                 let mut st = self.turn_state.lock().unwrap_or_else(|e| e.into_inner());
                 if st.draining {
@@ -957,9 +968,9 @@ impl AcpSession {
                 }
                 if st.active {
                     st.queued_steers.push_back(text.to_owned());
-                    Ok(SteerOutcome::QueuedForEndOfTurn)
+                    Ok(ExternalHarnessSteerResult::QueuedForEndOfTurn)
                 } else {
-                    Ok(SteerOutcome::Idle)
+                    Ok(ExternalHarnessSteerResult::Idle)
                 }
             }
             SteerMode::AcpConcurrentPrompt => {
@@ -978,7 +989,7 @@ impl AcpSession {
                         .as_ref()
                         .is_some_and(CancellationToken::is_cancelled)
                 {
-                    return Ok(SteerOutcome::Idle);
+                    return Ok(ExternalHarnessSteerResult::Idle);
                 }
                 let secret = self.secret.clone();
                 let usage_tracker = Arc::clone(&self.usage_tracker);
@@ -1020,13 +1031,13 @@ impl AcpSession {
                             .unwrap_or_else(|e| e.into_inner())
                             .on_prompt_response_for(prompt_seq, usage)
                     {
-                        events_tx.emit(HarnessEvent::Usage(reconciled));
+                        events_tx.emit(reconciled.into_event());
                     }
                     Ok(())
                 });
                 st.agy_dispatched = true;
                 st.agy_steers.push_back(handle);
-                Ok(SteerOutcome::InjectedMidTurn)
+                Ok(ExternalHarnessSteerResult::InjectedMidTurn)
             }
             SteerMode::EndOfTurnQueue | SteerMode::CodexTurnSteer => {
                 let mut st = self.turn_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1037,10 +1048,10 @@ impl AcpSession {
                     )));
                 }
                 if !st.active {
-                    return Ok(SteerOutcome::Idle);
+                    return Ok(ExternalHarnessSteerResult::Idle);
                 }
                 st.queued_steers.push_back(text.to_owned());
-                Ok(SteerOutcome::QueuedForEndOfTurn)
+                Ok(ExternalHarnessSteerResult::QueuedForEndOfTurn)
             }
         }
     }
@@ -1241,7 +1252,7 @@ impl AcpSession {
         &self,
         text: &str,
         cancel: &CancellationToken,
-    ) -> Result<TurnOutcome> {
+    ) -> Result<ExternalHarnessTurnResult> {
         self.cancel_turn();
         self.prompt(text, cancel).await
     }
@@ -1366,17 +1377,8 @@ fn dispatch_inbound(ctx: &ReaderContext, frame: Value, callbacks: &mut JoinSet<(
             }
             if let Some(parsed) = parse_permission_request(&ctx.harness_name, &params) {
                 let req = parsed.request();
-                let kind_str = match req.kind() {
-                    crate::permission::HarnessActionKind::Read => "read",
-                    crate::permission::HarnessActionKind::Edit => "edit",
-                    crate::permission::HarnessActionKind::Execute => "execute",
-                    crate::permission::HarnessActionKind::Search => "search",
-                    crate::permission::HarnessActionKind::Fetch => "fetch",
-                    crate::permission::HarnessActionKind::Mcp => "mcp",
-                    crate::permission::HarnessActionKind::Permissions => "permissions",
-                    crate::permission::HarnessActionKind::Other => "other",
-                };
-                let exec_cwd = req.raw_input().and_then(extract_exec_cwd_from_input);
+                let kind_str = req.action_kind.as_str();
+                let exec_cwd = req.raw_input.as_ref().and_then(extract_exec_cwd_from_input);
                 let perm_tc = params.get("toolCall").or_else(|| params.get("tool_call"));
                 let perm_meta_tool = perm_tc.and_then(|tc| {
                     tc.pointer("/_meta/claudeCode/toolName")
@@ -1390,33 +1392,33 @@ fn dispatch_inbound(ctx: &ReaderContext, frame: Value, callbacks: &mut JoinSet<(
                 let perm_raw_output = perm_tc
                     .and_then(|tc| tc.get("rawOutput").or_else(|| tc.get("raw_output")))
                     .cloned();
-                let mut seed_paths = req.paths().to_vec();
+                let mut seed_paths = req.paths.clone();
                 for p in perm_diff_paths {
                     if !seed_paths.iter().any(|existing| existing == &p) {
                         seed_paths.push(p);
                     }
                 }
                 let tool_identity =
-                    extract_tool_identity(req.title(), req.raw_input(), perm_meta_tool);
+                    extract_tool_identity(&req.title, req.raw_input.as_ref(), perm_meta_tool);
                 ctx.bridge.record_gated_signature(
-                    req.tool_call_id(),
+                    &req.tool_call_id,
                     &tool_identity,
                     kind_str,
-                    req.command(),
+                    req.command.as_deref(),
                     exec_cwd.as_deref(),
                     &ctx.cwd,
-                    req.paths(),
-                    req.raw_input(),
+                    &req.paths,
+                    req.raw_input.as_ref(),
                 );
                 ctx.tool_calls
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .seed_permission(PermissionSeed {
-                        id: req.tool_call_id(),
-                        title: req.title(),
+                        id: &req.tool_call_id,
+                        title: &req.title,
                         kind: kind_str,
                         paths: &seed_paths,
-                        raw_input: req.raw_input(),
+                        raw_input: req.raw_input.as_ref(),
                         raw_output: perm_raw_output,
                         content: perm_content,
                         meta_tool_name: perm_meta_tool,
@@ -1605,13 +1607,15 @@ fn dispatch_inbound(ctx: &ReaderContext, frame: Value, callbacks: &mut JoinSet<(
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .record(not_gated.clone());
-                    ctx.events_tx.emit(HarnessEvent::NotGated(not_gated));
+                    ctx.events_tx.emit(not_gated.into_event());
                 }
-                ctx.events_tx.emit(HarnessEvent::ToolCall(tc));
+                ctx.events_tx.emit(tc.into_event());
             }
             ParsedSessionUpdateRaw::ModeChanged(mode) => {
                 let mode = redact_token(&mode, ctx.secret.as_ref());
-                ctx.events_tx.emit(HarnessEvent::ModeChanged { mode });
+                ctx.events_tx.emit(ExternalHarnessEvent::Notice {
+                    message: format!("harness mode changed to {mode}"),
+                });
             }
             ParsedSessionUpdateRaw::Usage(usage) => {
                 if let Some(reconciled) = ctx
@@ -1620,12 +1624,12 @@ fn dispatch_inbound(ctx: &ReaderContext, frame: Value, callbacks: &mut JoinSet<(
                     .unwrap_or_else(|e| e.into_inner())
                     .on_stream_update(usage)
                 {
-                    ctx.events_tx.emit(HarnessEvent::Usage(reconciled));
+                    ctx.events_tx.emit(reconciled.into_event());
                 }
             }
             ParsedSessionUpdateRaw::Notice(message) => {
                 let message = redact_token(&message, ctx.secret.as_ref());
-                ctx.events_tx.emit(HarnessEvent::Notice { message });
+                ctx.events_tx.emit(ExternalHarnessEvent::Notice { message });
             }
             ParsedSessionUpdateRaw::Ignored => {}
         }
@@ -1658,56 +1662,8 @@ async fn handle_server_request(
                 return;
             };
             let req = parsed.request();
-            bridge.mark_gated(req.tool_call_id());
-            let decision = match req.sanitize_for_gate(secret) {
-                Ok(clean) => {
-                    let oversized = clean.is_command_oversized();
-                    let (decision, reached_gate) = bridge.decide_with_audit(&clean, cancel).await;
-                    if !reached_gate {
-                        let (dec_str, reason) = match &decision {
-                            crate::permission::GateDecision::AllowOnce
-                            | crate::permission::GateDecision::AllowAlways => ("allow", None),
-                            crate::permission::GateDecision::Reject(r) => {
-                                ("reject", Some(clip_untrusted_text(r, 1024)))
-                            }
-                            crate::permission::GateDecision::Cancel => ("cancel", None),
-                        };
-                        events_tx.emit(HarnessEvent::PermissionDecision(
-                            HarnessPermissionDecision {
-                                tool_call_id: clean.tool_call_id().to_owned(),
-                                title: clean.title().to_owned(),
-                                kind: clean.kind().as_str().to_owned(),
-                                decision: dec_str.into(),
-                                reason,
-                                command: if oversized {
-                                    None
-                                } else {
-                                    clean.command().map(|c| clip_untrusted_text(c, 4096))
-                                },
-                                paths: clean.paths().iter().take(16).cloned().collect(),
-                            },
-                        ));
-                    }
-                    decision
-                }
-                Err(reason) => {
-                    let clean_id = redact_token(req.tool_call_id(), secret);
-                    let clean_title = redact_token(req.title(), secret);
-                    bridge.record_denial(&clean_id, &clean_title, req.kind().as_str(), reason);
-                    events_tx.emit(HarnessEvent::PermissionDecision(
-                        HarnessPermissionDecision {
-                            tool_call_id: clean_id,
-                            title: clean_title,
-                            kind: req.kind().as_str().to_owned(),
-                            decision: "reject".into(),
-                            reason: Some(reason.to_owned()),
-                            command: None,
-                            paths: Vec::new(),
-                        },
-                    ));
-                    crate::permission::GateDecision::Reject(reason.to_owned())
-                }
-            };
+            bridge.mark_gated(&req.tool_call_id);
+            let decision = bridge.decide(req, events_tx, secret, cancel).await;
             let outcome = PermissionBridge::pick_acp_option_with_hint(
                 &decision,
                 parsed.options(),
@@ -1734,17 +1690,15 @@ async fn handle_server_request(
                 let clean_path = redact_token(path, secret);
                 let title = format!("client fs read: {clean_path}");
                 bridge.record_denial("", &title, "read", reason);
-                events_tx.emit(HarnessEvent::PermissionDecision(
-                    HarnessPermissionDecision {
-                        tool_call_id: String::new(),
-                        title,
-                        kind: "read".into(),
-                        decision: "reject".into(),
-                        reason: Some(reason.into()),
-                        command: None,
-                        paths: vec![clean_path],
-                    },
-                ));
+                events_tx.emit(ExternalHarnessEvent::PermissionDecision {
+                    tool_call_id: String::new(),
+                    title,
+                    kind: "read".into(),
+                    decision: "reject".into(),
+                    reason: Some(reason.into()),
+                    command: None,
+                    paths: vec![clean_path],
+                });
                 out.fail(id, RpcError::new(-32001, reason));
                 return;
             }
@@ -1775,32 +1729,28 @@ async fn handle_server_request(
                     }
                     if !reached_gate {
                         if matches!(err, HarnessError::Cancelled) {
-                            events_tx.emit(HarnessEvent::PermissionDecision(
-                                HarnessPermissionDecision {
-                                    tool_call_id: String::new(),
-                                    title,
-                                    kind: "read".into(),
-                                    decision: "cancel".into(),
-                                    reason: None,
-                                    command: None,
-                                    paths: vec![clean_path],
-                                },
-                            ));
+                            events_tx.emit(ExternalHarnessEvent::PermissionDecision {
+                                tool_call_id: String::new(),
+                                title,
+                                kind: "read".into(),
+                                decision: "cancel".into(),
+                                reason: None,
+                                command: None,
+                                paths: vec![clean_path],
+                            });
                         } else if matches!(
                             err,
                             HarnessError::PermissionDenied(_) | HarnessError::PathViolation(_)
                         ) {
-                            events_tx.emit(HarnessEvent::PermissionDecision(
-                                HarnessPermissionDecision {
-                                    tool_call_id: String::new(),
-                                    title,
-                                    kind: "read".into(),
-                                    decision: "reject".into(),
-                                    reason: Some(clip_untrusted_text(&err_msg, 1024)),
-                                    command: None,
-                                    paths: vec![clean_path],
-                                },
-                            ));
+                            events_tx.emit(ExternalHarnessEvent::PermissionDecision {
+                                tool_call_id: String::new(),
+                                title,
+                                kind: "read".into(),
+                                decision: "reject".into(),
+                                reason: Some(clip_untrusted_text(&err_msg, 1024)),
+                                command: None,
+                                paths: vec![clean_path],
+                            });
                         }
                     }
                     out.fail(id, RpcError::new(-32001, err_msg));
@@ -1823,17 +1773,15 @@ async fn handle_server_request(
                 let clean_path = redact_token(path, secret);
                 let title = format!("client fs write: {clean_path}");
                 bridge.record_denial("", &title, "edit", reason);
-                events_tx.emit(HarnessEvent::PermissionDecision(
-                    HarnessPermissionDecision {
-                        tool_call_id: String::new(),
-                        title,
-                        kind: "edit".into(),
-                        decision: "reject".into(),
-                        reason: Some(reason.into()),
-                        command: None,
-                        paths: vec![clean_path],
-                    },
-                ));
+                events_tx.emit(ExternalHarnessEvent::PermissionDecision {
+                    tool_call_id: String::new(),
+                    title,
+                    kind: "edit".into(),
+                    decision: "reject".into(),
+                    reason: Some(reason.into()),
+                    command: None,
+                    paths: vec![clean_path],
+                });
                 out.fail(id, RpcError::new(-32001, reason));
                 return;
             }
@@ -1856,32 +1804,28 @@ async fn handle_server_request(
                     }
                     if !reached_gate {
                         if matches!(err, HarnessError::Cancelled) {
-                            events_tx.emit(HarnessEvent::PermissionDecision(
-                                HarnessPermissionDecision {
-                                    tool_call_id: String::new(),
-                                    title,
-                                    kind: "edit".into(),
-                                    decision: "cancel".into(),
-                                    reason: None,
-                                    command: None,
-                                    paths: vec![clean_path],
-                                },
-                            ));
+                            events_tx.emit(ExternalHarnessEvent::PermissionDecision {
+                                tool_call_id: String::new(),
+                                title,
+                                kind: "edit".into(),
+                                decision: "cancel".into(),
+                                reason: None,
+                                command: None,
+                                paths: vec![clean_path],
+                            });
                         } else if matches!(
                             err,
                             HarnessError::PermissionDenied(_) | HarnessError::PathViolation(_)
                         ) {
-                            events_tx.emit(HarnessEvent::PermissionDecision(
-                                HarnessPermissionDecision {
-                                    tool_call_id: String::new(),
-                                    title,
-                                    kind: "edit".into(),
-                                    decision: "reject".into(),
-                                    reason: Some(clip_untrusted_text(&err_msg, 1024)),
-                                    command: None,
-                                    paths: vec![clean_path],
-                                },
-                            ));
+                            events_tx.emit(ExternalHarnessEvent::PermissionDecision {
+                                tool_call_id: String::new(),
+                                title,
+                                kind: "edit".into(),
+                                decision: "reject".into(),
+                                reason: Some(clip_untrusted_text(&err_msg, 1024)),
+                                command: None,
+                                paths: vec![clean_path],
+                            });
                         }
                     }
                     out.fail(id, RpcError::new(-32001, err_msg));

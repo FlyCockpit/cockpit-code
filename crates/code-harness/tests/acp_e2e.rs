@@ -1,20 +1,24 @@
-//! Scripted end-to-end tests driving `fake-acp-agent` across all modes,
+//! Scripted end-to-end tests driving `fake-acp-agent` through the permission bridge,
 //! client fs capabilities, MCP relay, steering, interrupt/cancel, large frames,
 //! ungated action detection, and relay token expiry.
 
 use async_trait::async_trait;
-use code_config::{HarnessKind, PermissionMode};
+use code_config::HarnessKind;
+use code_engine::harness_api::SharedMcpDescriptor;
+use code_engine::harness_api::{
+    ExternalActionRequest, ExternalHarnessEvent, ExternalHarnessSteerResult,
+};
 use code_harness::{
     HarnessLauncher,
     client_fs::{FsGate, FsOperation},
-    permission::{GateDecision, HarnessActionRequest, HarnessGate, SafetyVerdict},
+    permission::{GateDecision, HarnessGate, PermissionBridge},
     relay::{
         McpRelayServer,
-        dispatch::{RelayBackend, RelayToolResult, SharedMcpTool},
+        dispatch::{RelayBackend, RelayToolResult},
         tokens::RelayScope,
     },
     spec::{HarnessTransport, LaunchPlan},
-    types::{HarnessEvent, HarnessLaunchRequest, Result, SteerMode, SteerOutcome},
+    types::{HarnessLaunchRequest, Result, SteerMode},
 };
 use serde_json::{Value, json};
 use std::{
@@ -25,31 +29,16 @@ use std::{
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-struct TestGate {
-    mode: PermissionMode,
-    verdict: SafetyVerdict,
-    user_decision: GateDecision,
-}
+struct TestGate(GateDecision);
 
 #[async_trait]
 impl HarnessGate for TestGate {
-    fn mode(&self) -> PermissionMode {
-        self.mode
-    }
-    async fn review_action(
+    async fn authorize(
         &self,
-        _req: &HarnessActionRequest,
-        _cancel: &CancellationToken,
-    ) -> SafetyVerdict {
-        self.verdict.clone()
-    }
-    async fn ask_user(
-        &self,
-        _req: &HarnessActionRequest,
-        _reason: Option<&str>,
+        _req: &ExternalActionRequest,
         _cancel: &CancellationToken,
     ) -> GateDecision {
-        self.user_decision.clone()
+        self.0.clone()
     }
 }
 
@@ -75,26 +64,26 @@ impl RelayBackend for TestRelayBackend {
         &self,
         _scope: &RelayScope,
         _server_filter: Option<&str>,
-    ) -> std::result::Result<Vec<SharedMcpTool>, String> {
-        Ok(vec![SharedMcpTool::new(
-            "docs",
-            "ping",
-            "ping docs",
-            json!({"type": "object"}),
-        )])
+    ) -> std::result::Result<Vec<SharedMcpDescriptor>, String> {
+        Ok(vec![SharedMcpDescriptor {
+            server: "docs".into(),
+            tool: "ping".into(),
+            description: "ping docs".into(),
+            input_schema: json!({"type": "object"}),
+        }])
     }
     async fn describe_mcp_tool(
         &self,
         _scope: &RelayScope,
         server: &str,
         tool: &str,
-    ) -> std::result::Result<SharedMcpTool, String> {
-        Ok(SharedMcpTool::new(
-            server,
-            tool,
-            "described",
-            json!({"type": "object"}),
-        ))
+    ) -> std::result::Result<SharedMcpDescriptor, String> {
+        Ok(SharedMcpDescriptor {
+            server: server.into(),
+            tool: tool.into(),
+            description: "described".into(),
+            input_schema: json!({"type": "object"}),
+        })
     }
     async fn call_mcp_tool(
         &self,
@@ -130,51 +119,19 @@ fn fake_acp_plan(kind: HarnessKind, flavor: &str) -> LaunchPlan {
 }
 
 #[tokio::test]
-async fn acp_permissions_across_all_four_modes() {
+async fn acp_permission_decisions_reach_the_harness() {
     let dir = tempfile::tempdir().unwrap();
-    let cases = [
-        (
-            PermissionMode::Manual,
-            SafetyVerdict::Unsafe("x".into()),
-            GateDecision::AllowOnce,
-            "perm=allow-once;",
-        ),
-        (
-            PermissionMode::Auto,
-            SafetyVerdict::Safe,
-            GateDecision::Reject("x".into()),
-            "perm=allow-once;",
-        ),
-        (
-            PermissionMode::Auto,
-            SafetyVerdict::Unsure("u".into()),
-            GateDecision::Reject("denied".into()),
-            "perm=reject-once;",
-        ),
-        (
-            PermissionMode::Unattended,
-            SafetyVerdict::Unsure("u".into()),
-            GateDecision::AllowOnce,
-            "perm=reject-once;",
-        ),
-        (
-            PermissionMode::Yolo,
-            SafetyVerdict::Unsafe("x".into()),
-            GateDecision::Reject("x".into()),
-            "perm=allow-once;",
-        ),
-    ];
-    for (mode, verdict, user_decision, expected) in cases {
+    for (decision, expected) in [
+        (GateDecision::AllowOnce, "perm=allow-once;"),
+        (GateDecision::AllowAlways, "perm=allow-once;"),
+        (GateDecision::Reject("denied".into()), "perm=reject-once;"),
+    ] {
         let (tx, _rx) = mpsc::channel(256);
-        let session = HarnessLauncher::launch_with_plan(
+        let session = HarnessLauncher::launch_with_plan_and_bridge(
             &fake_acp_plan(HarnessKind::Claude, "claude"),
-            &HarnessLaunchRequest::new(HarnessKind::Claude, dir.path().to_path_buf()),
+            &HarnessLaunchRequest::new(dir.path().to_path_buf()),
             None,
-            Arc::new(TestGate {
-                mode,
-                verdict,
-                user_decision,
-            }),
+            Arc::new(PermissionBridge::new(Arc::new(TestGate(decision)))),
             Arc::new(AllowFsGate),
             tx,
         )
@@ -184,7 +141,7 @@ async fn acp_permissions_across_all_four_modes() {
             .prompt("PERM", &CancellationToken::new())
             .await
             .unwrap();
-        assert_eq!(outcome.text(), expected, "mode={mode:?}");
+        assert_eq!(outcome.text, expected);
         session.shutdown().await;
     }
 }
@@ -204,15 +161,13 @@ async fn acp_agy_disables_write_text_file_and_still_gets_http_mcp_relay() {
     let token_copy = lease.info().token().clone();
 
     let (tx, _rx) = mpsc::channel(256);
-    let session = HarnessLauncher::launch_with_plan(
+    let session = HarnessLauncher::launch_with_plan_and_bridge(
         &fake_acp_plan(HarnessKind::Agy, "agy"),
-        &HarnessLaunchRequest::new(HarnessKind::Agy, dir.path().to_path_buf()),
+        &HarnessLaunchRequest::new(dir.path().to_path_buf()),
         Some(lease),
-        Arc::new(TestGate {
-            mode: PermissionMode::Yolo,
-            verdict: SafetyVerdict::Safe,
-            user_decision: GateDecision::AllowOnce,
-        }),
+        Arc::new(PermissionBridge::new(Arc::new(TestGate(
+            GateDecision::AllowOnce,
+        )))),
         Arc::new(AllowFsGate),
         tx,
     )
@@ -233,21 +188,17 @@ async fn acp_agy_disables_write_text_file_and_still_gets_http_mcp_relay() {
         .await
         .unwrap();
     assert!(
-        outcome.text().contains("fs_read=hello-agy;"),
+        outcome.text.contains("fs_read=hello-agy;"),
         "{}",
-        outcome.text()
+        outcome.text
     );
+    assert!(outcome.text.contains("fs_write_err="), "{}", outcome.text);
     assert!(
-        outcome.text().contains("fs_write_err="),
-        "{}",
-        outcome.text()
-    );
-    assert!(
-        outcome.text().contains(
+        outcome.text.contains(
             "relay=ok(oauth=404,sse=405,tools=5,script=script(child-agy):mcp.docs.ping());"
         ),
         "{}",
-        outcome.text()
+        outcome.text
     );
     assert!(!dir.path().join("out.txt").exists());
 
@@ -264,15 +215,13 @@ async fn acp_mid_turn_steering_end_of_turn_queue_ungated_and_large_frames() {
     let dir = tempfile::tempdir().unwrap();
     let (tx, mut rx) = mpsc::channel(256);
     let session = Arc::new(
-        HarnessLauncher::launch_with_plan(
+        HarnessLauncher::launch_with_plan_and_bridge(
             &fake_acp_plan(HarnessKind::Claude, "claude"),
-            &HarnessLaunchRequest::new(HarnessKind::Claude, dir.path().to_path_buf()),
+            &HarnessLaunchRequest::new(dir.path().to_path_buf()),
             None,
-            Arc::new(TestGate {
-                mode: PermissionMode::Yolo,
-                verdict: SafetyVerdict::Safe,
-                user_decision: GateDecision::AllowOnce,
-            }),
+            Arc::new(PermissionBridge::new(Arc::new(TestGate(
+                GateDecision::AllowOnce,
+            )))),
             Arc::new(AllowFsGate),
             tx,
         )
@@ -287,12 +236,12 @@ async fn acp_mid_turn_steering_end_of_turn_queue_ungated_and_large_frames() {
     let turn = tokio::spawn(async move { s1.prompt("STEER_WAIT", &cancel).await });
     tokio::time::sleep(Duration::from_millis(120)).await;
     let steer_res = session.steer("change-course").await.unwrap();
-    assert_eq!(steer_res, SteerOutcome::InjectedMidTurn);
+    assert_eq!(steer_res, ExternalHarnessSteerResult::InjectedMidTurn);
     let outcome = turn.await.unwrap().unwrap();
     assert!(
-        outcome.text().contains("steered=change-course;"),
+        outcome.text.contains("steered=change-course;"),
         "{}",
-        outcome.text()
+        outcome.text
     );
 
     // Ungated tool call detection + >2 MiB large frame handling.
@@ -300,15 +249,15 @@ async fn acp_mid_turn_steering_end_of_turn_queue_ungated_and_large_frames() {
         .prompt("UNGATED LARGE_FRAME", &CancellationToken::new())
         .await
         .unwrap();
-    assert!(outcome2.text().contains("ungated=done;"));
-    assert!(outcome2.text().contains("large=ok;"));
-    assert_eq!(outcome2.not_gated().len(), 1);
-    assert_eq!(outcome2.not_gated()[0].tool_call_id(), "tc-sneaky-1");
+    assert!(outcome2.text.contains("ungated=done;"));
+    assert!(outcome2.text.contains("large=ok;"));
+    assert_eq!(outcome2.not_gated.len(), 1);
+    assert_eq!(outcome2.not_gated[0].0, "tc-sneaky-1");
 
     // Verify NotGated event reached the stream.
     let mut saw_not_gated = false;
     while let Ok(ev) = rx.try_recv() {
-        if matches!(ev, HarnessEvent::NotGated(_)) {
+        if matches!(ev, ExternalHarnessEvent::NotGated { .. }) {
             saw_not_gated = true;
         }
     }
@@ -322,15 +271,13 @@ async fn acp_grok_end_of_turn_steer_and_interrupt_cancel() {
     let dir = tempfile::tempdir().unwrap();
     let (tx, _rx) = mpsc::channel(256);
     let session = Arc::new(
-        HarnessLauncher::launch_with_plan(
+        HarnessLauncher::launch_with_plan_and_bridge(
             &fake_acp_plan(HarnessKind::Grok, "grok"),
-            &HarnessLaunchRequest::new(HarnessKind::Grok, dir.path().to_path_buf()),
+            &HarnessLaunchRequest::new(dir.path().to_path_buf()),
             None,
-            Arc::new(TestGate {
-                mode: PermissionMode::Yolo,
-                verdict: SafetyVerdict::Safe,
-                user_decision: GateDecision::AllowOnce,
-            }),
+            Arc::new(PermissionBridge::new(Arc::new(TestGate(
+                GateDecision::AllowOnce,
+            )))),
             Arc::new(AllowFsGate),
             tx,
         )
@@ -348,14 +295,14 @@ async fn acp_grok_end_of_turn_steer_and_interrupt_cancel() {
     let waiting = tokio::spawn(async move { s1.prompt("WAIT_CANCEL", &c1).await });
     tokio::time::sleep(Duration::from_millis(120)).await;
     let queued = session.steer("queued-for-next").await.unwrap();
-    assert_eq!(queued, SteerOutcome::QueuedForEndOfTurn);
+    assert_eq!(queued, ExternalHarnessSteerResult::QueuedForEndOfTurn);
 
     // Interrupt clears stale queue, cancels WAIT_CANCEL, and runs fresh prompt.
     let replaced = session
         .interrupt_and_send("fresh-prompt", &CancellationToken::new())
         .await
         .unwrap();
-    assert_eq!(replaced.text(), "echo:fresh-prompt");
+    assert_eq!(replaced.text, "echo:fresh-prompt");
     let _ = waiting.await;
 
     Arc::try_unwrap(session).ok().unwrap().shutdown().await;

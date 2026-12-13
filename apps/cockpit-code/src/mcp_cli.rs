@@ -113,9 +113,9 @@ pub async fn run(command: &McpCommand, as_json: bool) -> Result<(), Box<dyn std:
                 for tool in tools {
                     println!(
                         "{}.{}\t{}",
-                        tool.server(),
-                        tool.name(),
-                        tool.description().lines().next().unwrap_or("")
+                        tool.server,
+                        tool.tool,
+                        tool.description.lines().next().unwrap_or("")
                     );
                 }
             }
@@ -127,13 +127,13 @@ pub async fn run(command: &McpCommand, as_json: bool) -> Result<(), Box<dyn std:
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&desc)?);
             } else {
-                println!("{}.{}", desc.server(), desc.name());
-                if !desc.description().is_empty() {
-                    println!("{}", desc.description());
+                println!("{}.{}", desc.server, desc.tool);
+                if !desc.description.is_empty() {
+                    println!("{}", desc.description);
                 }
                 println!(
                     "inputSchema:\n{}",
-                    serde_json::to_string_pretty(desc.input_schema())?
+                    serde_json::to_string_pretty(&desc.input_schema)?
                 );
             }
             Ok(())
