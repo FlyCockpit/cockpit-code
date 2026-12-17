@@ -5,6 +5,8 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+# Keep unmaintained advisories for the whole graph; cargo-deny 0.22 defaults to workspace only.
+unmaintained = "all"
 ignore = [
     # bincode 1 is unmaintained. Only syntect's bundled syntax dumps use it.
     { id = "RUSTSEC-2025-0141", reason = "via syntect built-in assets only" },
