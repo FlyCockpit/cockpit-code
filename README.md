@@ -110,7 +110,7 @@ brew upgrade FlyCockpit/tap/cockpit-code
 If you don't use Homebrew, each [GitHub release](https://github.com/FlyCockpit/cockpit-code/releases) has `cockpit-code-<version>-<target>.tar.gz` archives for Linux (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`) and macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`), a `cockpit-code.rb` Homebrew formula, a `SHA256SUMS` file and the third-party license notices. The Linux binaries are statically linked with musl, so they run on any distribution, glibc or musl based. HTTPS uses the operating system's certificate store, and falls back to bundled Mozilla root certificates when none is available. Download the archive for your platform, check it and put the binary on your `PATH`:
 
 ```sh
-VERSION=1.1.0
+VERSION=1.1.1
 TARGET=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl, aarch64-apple-darwin, x86_64-apple-darwin
 BASE=https://github.com/FlyCockpit/cockpit-code/releases/download/v$VERSION
 curl -fsSLO "$BASE/cockpit-code-$VERSION-$TARGET.tar.gz"
