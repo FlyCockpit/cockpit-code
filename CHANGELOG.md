@@ -4,6 +4,18 @@ All notable changes to Cockpit Code are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.1.1 - 2026-12-17
+
+### Changed
+
+- Simplified external harness authorization and shared engine types across `code-harness` and `code-engine`.
+- Removed prerelease compatibility paths and simplified engine internals.
+- Updated 24 Rust lockfile dependencies within the seven-day release-age policy, bumped `cargo-deny-action` to v2.1.5, and pinned `unmaintained = "all"` in `deny.toml`.
+
+### Security
+
+- Redacted diagnostics from explicit in-band media generation failures.
+
 ## 1.1.0 - 2026-12-11
 
 ### Added
