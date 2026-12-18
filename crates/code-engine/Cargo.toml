@@ -54,7 +54,7 @@ anyhow = "1"
 similar = "3"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 tiktoken-rs = "0.12"
-brush-parser = "0.4"
+brush-parser = "0.5"
 htmd = "0.5"
 base64 = "0.23"
 unicode-general-category = "1.1"
