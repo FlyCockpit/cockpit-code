@@ -300,7 +300,16 @@ fn firecrawl_base(web: &WebConfig) -> String {
 
 fn bearer(request: reqwest::RequestBuilder, key: Option<&str>) -> reqwest::RequestBuilder {
     match key {
-        Some(key) => request.bearer_auth(key),
+        Some(key) => {
+            let value = format!("Bearer {key}");
+            match reqwest::header::HeaderValue::from_bytes(value.as_bytes()) {
+                Ok(mut hv) => {
+                    hv.set_sensitive(true);
+                    request.header(reqwest::header::AUTHORIZATION, hv)
+                }
+                Err(_) => request.header(reqwest::header::AUTHORIZATION, value.as_bytes()),
+            }
+        }
         None => request,
     }
 }
@@ -405,7 +414,7 @@ async fn tinyfish_search(
     let request = client()?
         .get(tinyfish_urls(web).0)
         .query(&[("query", query)])
-        .header("X-API-Key", key);
+        .header("X-API-Key", key.as_bytes());
     let (value, _) = provider_json("TinyFish", request, Some(key)).await?;
     // The API has no result-count parameter; it is trimmed here.
     Ok(value["results"]
@@ -429,7 +438,7 @@ async fn tinyfish_fetch(web: &WebConfig, key: Option<&str>, url: &str) -> Result
     let key = tinyfish_key(key)?;
     let request = client()?
         .post(tinyfish_urls(web).1)
-        .header("X-API-Key", key)
+        .header("X-API-Key", key.as_bytes())
         .json(&json!({"urls": [url], "format": "markdown"}));
     let (value, credentials) = provider_json("TinyFish", request, Some(key)).await?;
     // Per-URL failures arrive with HTTP 200 in `errors[]`.
