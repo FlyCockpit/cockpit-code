@@ -39,7 +39,7 @@ impl SseClient {
             .get(&self.endpoint)
             .header("Accept", "text/event-stream");
         for (k, v) in &self.headers {
-            builder = builder.header(k, v);
+            builder = builder.header(k, v.as_bytes());
         }
         builder
     }
@@ -49,7 +49,7 @@ impl SseClient {
             .post(url)
             .header("content-type", "application/json");
         for (k, v) in &self.headers {
-            builder = builder.header(k, v);
+            builder = builder.header(k, v.as_bytes());
         }
         builder
     }

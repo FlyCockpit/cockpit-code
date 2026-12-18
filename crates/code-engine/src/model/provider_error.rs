@@ -514,8 +514,8 @@ mod tests {
         let request = reqwest::Client::new()
             .post("http://127.0.0.1/v1")
             .header("x-api-key", "pass%41word-0042")
-            .header("x-utf8-key", "clé-secrète-0042")
-            .header("proxy-authorization", format!("Basic {basic}"))
+            .header("x-utf8-key", "clé-secrète-0042".as_bytes())
+            .header("proxy-authorization", format!("Basic {basic}").as_bytes())
             .build()
             .unwrap();
         let credentials = Credentials::sent(&request, None);

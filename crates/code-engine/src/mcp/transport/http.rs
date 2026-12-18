@@ -37,7 +37,7 @@ impl HttpClient {
             .header("Content-Type", "application/json")
             .header("Accept", "application/json, text/event-stream");
         for (k, v) in &self.headers {
-            builder = builder.header(k, v);
+            builder = builder.header(k, v.as_bytes());
         }
         if let Some(id) = &self.session_id {
             builder = builder.header("Mcp-Session-Id", id);

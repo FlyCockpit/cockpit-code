@@ -441,7 +441,7 @@ where
     })?;
     let mut request = client.post(format!("{base}{suffix}")).json(&body);
     for (k, v) in provider.connection_headers() {
-        request = request.header(k.as_str(), v.as_str());
+        request = request.header(k.as_str(), v.as_bytes());
     }
     let (response, credentials) = send_request(client, request).await?;
     // What a provider's error must not repeat.

@@ -61,11 +61,11 @@ unicode-general-category = "1.1"
 percent-encoding = "2.3"
 # The proxy matcher reqwest builds its clients with, to know what it sends.
 hyper-util = { version = "0.1.21", default-features = false, features = ["client-proxy"] }
-http = "1"
+http = "1.6"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 
-monty = "1.6"
-monty-types = "1.6"
+monty = "1.7"
+monty-types = "1.7"
 webpki-root-certs = "1.0.12"
 
 [dev-dependencies]

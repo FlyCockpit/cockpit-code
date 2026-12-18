@@ -908,7 +908,7 @@ impl Model {
             headers.insert(
                 HeaderName::from_bytes(k.as_bytes())
                     .map_err(|_| EngineError::bad("invalid provider header name"))?,
-                HeaderValue::from_str(v)
+                HeaderValue::from_bytes(v.as_bytes())
                     .map_err(|_| EngineError::bad("invalid provider header value"))?,
             );
         }
