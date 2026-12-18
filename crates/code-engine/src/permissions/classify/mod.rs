@@ -748,11 +748,6 @@ impl Decomposer {
                 self.compound = true;
                 self.state_change = true;
             }
-            // `[[ ... ]]` runs no external program — a shell builtin test.
-            Command::ExtendedTest(_, _) => {
-                self.compound = true;
-                self.state_change = true;
-            }
         }
     }
 
@@ -796,6 +791,8 @@ impl Decomposer {
             CompoundCommand::Arithmetic(_)
             | CompoundCommand::ArithmeticForClause(_)
             | CompoundCommand::Coprocess(_) => self.state_change = true,
+            // `[[ ... ]]` runs no external program — a shell builtin test.
+            CompoundCommand::ExtendedTest(_) => self.state_change = true,
         }
     }
 
