@@ -14,7 +14,7 @@ code-config = { path = "../code-config" }
 code-login = { path = "../code-login" }
 serde.workspace = true
 serde_json.workspace = true
-serde-saphyr = "2.1"
+serde-saphyr = "3.0"
 toml = "1.2"
 thiserror.workspace = true
 tokio.workspace = true
