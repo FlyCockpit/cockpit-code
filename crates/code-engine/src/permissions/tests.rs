@@ -658,6 +658,10 @@ fn inline_interpreter_programs_and_command_options_get_no_grant_key() {
         "php -r x",
         "lua -e x",
         "Rscript -e x",
+        "Rscript4.4 -e x",
+        "R -e x",
+        "R4.4 -e x",
+        "RSCRIPT -e x",
         "awk '{print}' file",
         "gawk -f prog file",
         "tar -I zstd -xf a.tar",
@@ -667,6 +671,9 @@ fn inline_interpreter_programs_and_command_options_get_no_grant_key() {
         "tar --to-command=sh -xf a.tar",
         "tar --checkpoint-action=exec=sh -xf a.tar",
         "sort --compress-program=sh file",
+        "split --filter='cat /etc/passwd' file",
+        "split --fil=sh file",
+        "split -l 1 --filter sh file",
         "git rebase -x 'rm -rf /' main",
         "git difftool -x sh",
         "git difftool --extcmd=sh",
@@ -770,6 +777,7 @@ async fn output_policy_reads_partially_quoted_output_paths() {
     // The outputs directory spelled so no substring of the command equals it.
     let hidden = format!("{head}/{}''{}", &last[..1], &last[1..]);
     std::os::unix::fs::symlink("/etc/passwd", cwd.join("-n")).unwrap();
+    std::os::unix::fs::symlink(&outputs, cwd.join("artifacts")).unwrap();
     // A repository file with the same name must not stand in for a new
     // output file (the tool resolver's suffix salvage).
     std::fs::write(cwd.join("README.md"), "x").unwrap();
@@ -810,6 +818,9 @@ async fn output_policy_reads_partially_quoted_output_paths() {
         format!("case \"$(cp README.md {hidden}/artifact.txt)\" in *) ;; esac"),
         format!("case x in $(cp README.md {hidden}/artifact.txt)) ;; esac"),
         format!(": > {hidden}/README.md"),
+        // A value the program finds after a `/` in a short-option cluster
+        // (gcc passes `-Map artifacts/artifact.txt` to the linker).
+        "gcc hello.c -Wl,-rpath,/work/lib,-Map,artifacts/artifact.txt".to_owned(),
     ] {
         assert!(!command.contains(&dir), "{command}");
         let op = shell(&command, &cwd, None);
@@ -1128,6 +1139,63 @@ fn session_grants_check_option_values_program_paths_and_the_run_directory() {
     let elsewhere = shell("rg needle README.md", &other, Some(other.clone()));
     assert_eq!(command_key(&elsewhere), Some("bash:rg:needle".into()));
     assert!(!granted(&grants, &elsewhere));
+}
+
+/// Programs that compute where they write by substituting model-written
+/// text into an operand get no grant key, even with harmless relative
+/// operands: no operand names the destination (`bsdtar -s '_x_/r_p'`
+/// writes `/r`, `rename.ul repo/x out /r/repo/x` moves to `/r/out`).
+#[test]
+fn name_substituting_programs_get_no_grant_key() {
+    let cwd = Path::new("/");
+    for command in [
+        "split --filter=sh file",
+        "split --fil=sh file",
+        "split -l 1 --filter sh file",
+        "bsdtar -xf archive.tar -s _a_b_",
+        "bsdtar -xf archive.tar -s.a.b.",
+        "bsdtar -xsf ,a,b, archive.tar",
+        "tar -xf archive.tar -s .a.b.",
+        "tar xsf ,a,b, archive.tar",
+        "gtar --transform=s,a,b, -xf archive.tar",
+        "tar --transform=s,a,b, -xf archive.tar",
+        "tar --xform s,a,b, -xf archive.tar",
+        "tar --tra=s,a,b, -xf archive.tar",
+        "pax -r -s ,a,b, -f archive.pax",
+        "rename a b a",
+        "rename.ul repo/item escaped repo/item",
+        "RENAME.UL repo/item escaped repo/item",
+        "Rename a b a",
+        "BSDTAR -xf archive.tar -s ,a,b,",
+        "Tar --xform s,a,b, -xf archive.tar",
+        "SPLIT --filter=sh file",
+        "MMV a b",
+        // Wrappers, whatever their case, hide the program they run.
+        "ENV rename.ul a b a",
+        "Env rename a b a",
+        "/usr/bin/ENV rename.ul a b a",
+        "SUDO rename a b a",
+        "XARGS rename a b",
+        "prename s/a/b/ a",
+        "file-rename s/a/b/ a",
+        "perl-rename s/a/b/ a",
+        "mmv a b",
+    ] {
+        let op = shell(command, cwd, None);
+        assert_eq!(command_key(&op), None, "{command}");
+        assert!(!static_read_only(command, cwd, "bash"), "{command}");
+    }
+    // The same programs without a substitution keep their keys.
+    for command in [
+        "split -l 1 file",
+        "bsdtar -xf archive.tar",
+        "tar -xf archive.tar",
+        "tar xf archive.tar",
+        "pax -r -f archive.pax",
+    ] {
+        let op = shell(command, cwd, None);
+        assert!(command_key(&op).is_some(), "{command}");
+    }
 }
 
 #[test]
