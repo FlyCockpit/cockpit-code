@@ -509,6 +509,13 @@ impl SecretVault {
                 }
             }
         }
+        for note in &mut details.variation_notes {
+            let next = self.redact_str(note);
+            if next != *note {
+                zeroize_string_full(note);
+                *note = next;
+            }
+        }
     }
 
     /// Safely format a secret string using ONLY simple `{}`, `{0}`, or `{name}`

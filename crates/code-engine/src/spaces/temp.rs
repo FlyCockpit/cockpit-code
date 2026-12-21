@@ -54,10 +54,11 @@ impl Temp {
             .find(|root| target.starts_with(root))
     }
     /// Whether a symlink in a root, on the way `named` takes, leads out of
-    /// every root.
+    /// every root (including into Cockpit Code's own directories). Symlinks
+    /// inside Cockpit Code's own directories are handled by their own rules.
     #[cfg(unix)]
     pub(super) fn escapes(&self, named: &Path) -> bool {
-        let inside = |path: &Path| self.roots.iter().any(|root| path.starts_with(root));
+        let inside = |path: &Path| self.inside(path).is_some();
         let mut at = PathBuf::new();
         for part in named.components() {
             if part == std::path::Component::ParentDir {
@@ -184,6 +185,8 @@ mod tests {
         symlink(&tmp, base.join("alias")).unwrap();
         symlink(base.join("outside"), tmp.join("out")).unwrap();
         symlink(tmp.join("dir"), tmp.join("in")).unwrap();
+        symlink(base.join("outside"), tmp.join("state/out")).unwrap();
+        symlink(tmp.join("state"), tmp.join("into-own")).unwrap();
         let dirs = Temp::new(
             vec![base.join("alias")],
             vec![tmp.join("state")],
@@ -196,6 +199,8 @@ mod tests {
         for root in [&tmp, &base.join("alias")] {
             assert!(escapes(root.join("out/new")));
             assert!(escapes(root.join("dir/../out/new")));
+            assert!(escapes(root.join("into-own/new")));
+            assert!(!escapes(root.join("state/out/new")));
             assert!(!escapes(root.join("in/new")));
             assert!(!escapes(root.join("new")));
             // `..` after the link does not hide it.

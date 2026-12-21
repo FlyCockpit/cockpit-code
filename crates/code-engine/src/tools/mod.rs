@@ -558,10 +558,10 @@ impl ToolBox {
         self.spaces = Some(Arc::new(spaces));
         self
     }
-    /// Keeps the foreground run's call in step with the dispatcher's resolved call.
-    pub(crate) fn revise_foreground(&self, call: &ToolCall) {
+    /// Keeps the foreground run's call and variation notes in step with the dispatcher.
+    pub(crate) fn revise_foreground(&self, call: &ToolCall, notes: &[String]) {
         if let Some(foreground) = &self.foreground {
-            foreground.revise(call);
+            foreground.revise(call, notes);
         }
     }
     pub(crate) fn launched_child(&self, id: &str) {
@@ -720,8 +720,8 @@ impl ToolBox {
             ),
             def(
                 "shell",
-                "Run OS commands/processes; script orchestrates harness calls/discovery. Fresh shell per call, no startup files. Optional cwd resolves against your agent cwd. TMPDIR is the session's scratch directory. Scope and permission rules are unchanged; no shell state persists. Files you have read or subscribed to that change while it runs are listed as its changes. Output previews compressed. Large output is saved to a session file for read/grep. A command still running after yieldMs (0–600000 ms; default 15000, tty 1000) continues as a background job: you get its jobId and output so far. background:true does so at once. In script, `shell` without yieldMs/tty/background waits for the end. timeout_secs (1–600) is a hard kill limit from the start that also applies to background jobs; default none, or 120 when script waits for the end. Jobs end with you; jobs wait/output/kill collects them. tty:true uses a PTY; jobs.input(jobId,chars) sends input to tty/background jobs (in script also yieldMs ones), empty chars polls.",
-                json!({"command":{"type":"string","x-cockpit-aliases":["cmd"]},"timeout_secs":{"type":"integer","minimum":1,"maximum":600,"x-cockpit-aliases":["timeoutSecs"]},"background":{"type":"boolean"},"tty":{"type":"boolean"},"shell":{"type":"string","description":"Installed shell to run command in; the default is listed first"},"yieldMs":{"type":"integer","minimum":0,"maximum":600000},"cwd":{"type":"string","description":"Working directory, absolute or relative to agent cwd; default agent cwd"}}),
+                "Run OS commands/processes; script orchestrates harness calls/discovery. Fresh shell per call, no startup files. Optional cwd resolves against your agent cwd. TMPDIR is the session's scratch directory. Scope and permission rules are unchanged; no shell state persists. Files you have read or subscribed to that change while it runs are listed as its changes. Output previews compressed. Large output is saved to a session file for read/grep. A command still running after yieldMs (0–600000 ms; default 15000, tty 1000) continues as a background job: you get its jobId and output so far. background:true does so at once. In script, `shell` without yieldMs/tty/background waits for the end. timeout_secs (1–86400) is a hard kill limit from the start that also applies to background jobs; omit it on background/yielded jobs for no timeout (default none, or 120 when script waits for the end). Jobs end with you; jobs wait/output/kill collects them. tty:true uses a PTY; jobs.input(jobId,chars) sends input to tty/background jobs (in script also yieldMs ones), empty chars polls.",
+                json!({"command":{"type":"string","x-cockpit-aliases":["cmd"]},"timeout_secs":{"type":"integer","minimum":1,"maximum":86400,"x-cockpit-aliases":["timeoutSecs"]},"background":{"type":"boolean"},"tty":{"type":"boolean"},"shell":{"type":"string","description":"Installed shell to run command in; the default is listed first"},"yieldMs":{"type":"integer","minimum":0,"maximum":600000},"cwd":{"type":"string","description":"Working directory, absolute or relative to agent cwd; default agent cwd"}}),
                 json!(["command"]),
             ),
             def(
@@ -947,7 +947,16 @@ impl ToolBox {
             if let Some(path) = &prepared.target {
                 self.resolver.validate(path)?;
             }
-            self.revise_foreground(&prepared.call);
+            let redact = self.secret_redactor.as_ref();
+            details.variation_notes = variation_notes
+                .into_iter()
+                .map(|n| cap_at(&n, 1024))
+                .map(|n| match redact {
+                    Some(r) => r.redact(&n),
+                    None => n,
+                })
+                .collect();
+            self.revise_foreground(&prepared.call, &details.variation_notes);
             let output = match prepared.call.name.as_str() {
                 "lsp" => self.lsp(&prepared.call.arguments, &cancel).await,
                 name if crate::intel::NAMES.contains(&name) => {
@@ -1044,13 +1053,7 @@ impl ToolBox {
                         .await?
                 }
             }?;
-            Ok(if variation_notes.is_empty() {
-                output
-            } else {
-                // Bounded, to leave an edit's summary and replaced text room under the cap.
-                let notes = cap_at(&variation_notes.join("\n"), 1024);
-                format!("{notes}\n{output}")
-            })
+            Ok(output)
         }
         .await;
         if let Some(redact) = &self.secret_redactor {
@@ -1979,7 +1982,7 @@ fn line_endings(body: &str, old: &[u8]) -> String {
 pub fn cap(body: &str) -> String {
     cap_at(body, 8192)
 }
-fn cap_at(body: &str, limit: usize) -> String {
+pub(crate) fn cap_at(body: &str, limit: usize) -> String {
     if body.len() <= limit {
         return body.into();
     }

@@ -39,12 +39,34 @@ impl Spaces {
         project: &Path,
         temp: Vec<PathBuf>,
     ) -> Self {
-        let own = [&directories.config, &directories.data, &directories.cache];
         let scratch = Scratch::new(&directories.cache, session);
+        Self::from_scratch(directories, scratch, project, temp)
+    }
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_cache_scratch(
+        directories: &code_config::Directories,
+        session: &str,
+        project: &Path,
+    ) -> Self {
+        let scratch = Scratch::with_short_root(&directories.cache, session, None);
+        Self::from_scratch(directories, scratch, project, crate::paths::temp_dirs())
+    }
+    fn from_scratch(
+        directories: &code_config::Directories,
+        scratch: Scratch,
+        project: &Path,
+        temp: Vec<PathBuf>,
+    ) -> Self {
+        let own = vec![
+            directories.config.clone(),
+            directories.data.clone(),
+            directories.cache.clone(),
+            scratch.base().to_owned(),
+        ];
         Self {
             scratch_in_project: scratch.path().starts_with(project),
             scratch,
-            temp: Temp::new(temp, own.map(PathBuf::clone).into(), project),
+            temp: Temp::new(temp, own, project),
         }
     }
     /// The scratch directory, unless its writes are reviewed.

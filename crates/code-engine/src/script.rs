@@ -1150,11 +1150,12 @@ async fn dispatch(
                     value
                 }
             });
-            return Ok(if let Some(note) = note {
-                json!({"result":result,"variationNote":note})
-            } else {
-                result
-            });
+            if let Some(note) = note {
+                details
+                    .variation_notes
+                    .push(crate::tools::cap_at(&note, 1024));
+            }
+            return Ok(result);
         }
         let (base, action) = name
             .split_once('.')

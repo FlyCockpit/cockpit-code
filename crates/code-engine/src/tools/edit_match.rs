@@ -548,6 +548,14 @@ mod tests {
         let (output, body) = edit(&tools, &format!("{long}  \nb\n"), args).await;
         assert!(!output.is_error && output.output.contains("match stage line_trim"));
         assert!(
+            !output.output.contains("why "),
+            "variation notes must stay out of tool output: {}",
+            output.output
+        );
+        assert_eq!(output.details.variation_notes.len(), 1);
+        assert!(output.details.variation_notes[0].starts_with("why "));
+        assert!(output.details.variation_notes[0].len() <= 1060);
+        assert!(
             output
                 .output
                 .contains("\nreplaced text (differs from old_string):\nstart"),

@@ -717,6 +717,62 @@ struct SafetyVerdict {
     #[serde(skip)]
     pins: referenced::Pins,
 }
+pub(super) const REVIEW_RETRY_DELAYS_MS: [u64; 2] = [250, 750];
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(super) struct InvalidVerdict(pub(super) String);
+
+pub(super) fn is_retryable_review_error(err: &anyhow::Error, cancel: &CancellationToken) -> bool {
+    if cancel.is_cancelled()
+        || err.is::<TimedOut>()
+        || err.is::<crate::approval_ledger::LedgerError>()
+    {
+        return false;
+    }
+    err.is::<InvalidVerdict>()
+        || err
+            .downcast_ref::<crate::schema::EngineError>()
+            .is_some_and(|e| e.retryable)
+}
+
+pub(super) fn review_retry_delay(err: &anyhow::Error, default_ms: u64) -> std::time::Duration {
+    let base = std::time::Duration::from_millis(default_ms);
+    err.downcast_ref::<crate::schema::EngineError>()
+        .and_then(|e| e.retry_after_secs)
+        .map(std::time::Duration::from_secs)
+        .map_or(base, |hint| hint.max(base))
+}
+
+pub(super) fn review_unavailable_reason(
+    err: &anyhow::Error,
+    store: &ConfigStore,
+    id: Option<&str>,
+) -> String {
+    let raw = err.to_string();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "safety model unavailable" {
+        return "safety model unavailable".into();
+    }
+    let env_secrets: Vec<String> = std::env::vars_os()
+        .filter_map(|(k, v)| {
+            code_config::is_credential_name(&k.to_string_lossy())
+                .then(|| v.to_string_lossy().into_owned())
+        })
+        .collect();
+    let creds = id
+        .and_then(|m| store.model(m))
+        .map(|(provider, _)| crate::model::provider_error::Credentials::for_provider(provider))
+        .unwrap_or_default()
+        .with(&env_secrets);
+    match crate::model::provider_error::quote(trimmed, &creds) {
+        Some(detail) if detail != "safety model unavailable" => {
+            format!("safety model unavailable: {detail}")
+        }
+        _ => "safety model unavailable".into(),
+    }
+}
+
 /// The safety model `id`, set up for short answers.
 fn safety_model(store: &ConfigStore, id: Option<&str>) -> Result<Model> {
     let unavailable = || anyhow::anyhow!("safety model unavailable");
@@ -1113,6 +1169,7 @@ impl SessionGate {
         // Everything else a review waits for counts, the user's messages, project
         // guidance and every request, but not the waits for a model slot (another
         // call may be streaming): they have a bound of their own.
+        let mut retries = 0usize;
         let (result, stamp) = loop {
             let seen = self.seen_by_review(op, id.as_deref(), cancel, &clock);
             let (context, stamp) = match Box::pin(seen).await {
@@ -1122,9 +1179,24 @@ impl SessionGate {
             let request =
                 self.sidecar_request(op, context, cancel, id.as_deref(), &clock, &on_start);
             let result = Box::pin(request).await;
-            // Judged without what the user said or withdrew meanwhile.
-            if result.is_err() || stamp == self.stamp() {
+            if result.is_ok() {
+                // Judged without what the user said or withdrew meanwhile.
+                if stamp == self.stamp() {
+                    break (result, stamp);
+                }
+                continue;
+            }
+            let err = result.as_ref().unwrap_err();
+            if retries >= REVIEW_RETRY_DELAYS_MS.len() || !is_retryable_review_error(err, cancel) {
                 break (result, stamp);
+            }
+            let delay = review_retry_delay(err, REVIEW_RETRY_DELAYS_MS[retries]);
+            retries += 1;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break (result, stamp),
+                why = clock.expired() => break (Err(why.into()), stamp),
+                _ = tokio::time::sleep(delay) => {}
             }
         };
         let late = result
@@ -1133,10 +1205,18 @@ impl SessionGate {
             .and_then(|e| e.downcast_ref::<TimedOut>())
             .map(TimedOut::to_string);
         let timed_out = late.is_some();
+        let failure_reason = result.as_ref().err().map(|e| match e {
+            _ if timed_out => late.clone().unwrap_or_default(),
+            e if e.is::<crate::approval_ledger::LedgerError>() => e.to_string(),
+            e => {
+                let store = self.config.lock().unwrap().clone();
+                review_unavailable_reason(e, &store, id.as_deref())
+            }
+        });
         let (verdict, reason) = match &result {
             Ok(v) => (Some(v.verdict.name().into()), v.reason.clone()),
             Err(_) if timed_out => (Some("timeout".into()), late.clone().unwrap_or_default()),
-            Err(e) => (None, e.to_string()),
+            Err(_) => (None, failure_reason.clone().unwrap_or_default()),
         };
         review(&id, "finished", verdict, Some(reason));
         // Not a verdict that rests on what the user allowed for one time.
@@ -1150,12 +1230,8 @@ impl SessionGate {
             }
             reads.1.insert(dir);
         }
-        let review = result.map_err(|e| ReviewFailure {
-            reason: match e {
-                _ if timed_out => late.unwrap_or_default(),
-                e if e.is::<crate::approval_ledger::LedgerError>() => e.to_string(),
-                _ => "safety model unavailable".into(),
-            },
+        let review = result.map_err(|_| ReviewFailure {
+            reason: failure_reason.unwrap_or_else(|| "safety model unavailable".into()),
             unavailable: None,
         });
         (review, stamp, clock)
@@ -1271,7 +1347,8 @@ impl SessionGate {
             );
             let reply = bounded(check, cancel, &stop, clock).await??;
             (
-                crate::tree::harness_aux::extract_json_object(&reply)?,
+                crate::tree::harness_aux::extract_json_object(&reply)
+                    .map_err(|e| InvalidVerdict(e.to_string()))?,
                 referenced::Pins::default(),
             )
         } else {
@@ -1304,7 +1381,9 @@ impl SessionGate {
                     && (!once || v.one_time.is_some() || matches!(v.verdict, Verdict::Unsafe))
             })
             .map(|verdict| SafetyVerdict { pins, ..verdict })
-            .ok_or_else(|| anyhow::anyhow!("reviewer returned invalid verdict"))?;
+            .ok_or_else(|| {
+                anyhow::Error::new(InvalidVerdict("reviewer returned invalid verdict".into()))
+            })?;
         let approval_id = uuid::Uuid::new_v4().to_string();
         self.control.commit(
             &op.agent_id,

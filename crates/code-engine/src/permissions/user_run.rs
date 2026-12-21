@@ -145,7 +145,14 @@ impl SessionGate {
                 }
             }
             Err(err) => {
-                let reason = err.to_string();
+                let reason = if err.is::<super::TimedOut>()
+                    || err.is::<crate::approval_ledger::LedgerError>()
+                {
+                    err.to_string()
+                } else {
+                    let store = self.config.lock().unwrap().clone();
+                    super::review_unavailable_reason(&err, &store, Some(&model_id))
+                };
                 emit_phase(&id, "finished", None, Some(reason.clone()));
                 UserActionReview {
                     status: UserReviewStatus::NotReviewed,
@@ -166,106 +173,144 @@ impl SessionGate {
         started: &(dyn Fn() + Sync),
         cancel: &CancellationToken,
     ) -> anyhow::Result<SafetyVerdict> {
+        let mut retries = 0usize;
         loop {
             let stamp = self.stamp();
-            let snapshot = self.config.lock().unwrap().clone();
-            let (toolless_harness, resolved_native_id) =
-                match self.harness_safety_fallback(&snapshot, Some(model_id)) {
-                    Some(Err(pair)) => (Some(pair), None),
-                    Some(Ok(native_id)) => (None, Some(native_id)),
-                    None if self.control.is_harness_model_id(model_id) => {
-                        if let Some(native_id) =
-                            self.control.effective_native_safety_model_id(&snapshot)
-                        {
-                            (None, Some(native_id))
-                        } else if let Some(pair) = self.control.parse_harness_model_id(model_id) {
-                            (Some(pair), None)
-                        } else {
-                            (None, None)
-                        }
+            match self
+                .run_user_review_once(request, model_id, clock, started, cancel)
+                .await
+            {
+                Ok(verdict) => {
+                    if self.stamp() == stamp || matches!(verdict.verdict, Verdict::Unsafe) {
+                        return Ok(verdict);
                     }
-                    None => (None, None),
-                };
-            let model = if toolless_harness.is_none() {
-                let eff_id = resolved_native_id.as_deref().unwrap_or(model_id);
-                Some(safety_model(&snapshot, Some(eff_id))?)
-            } else {
-                None
-            };
-            let mut context = self.user_run_context(request);
-            if toolless_harness.is_some() {
-                let j = self.control.journal.lock().unwrap();
-                attach_unread_user_messages(&mut context, &j);
-            }
-            let data = crate::paths::existing(&self.control.data_dir)
-                .ok()
-                .filter(|c| c != &self.control.data_dir)
-                .map_or_else(
-                    || self.control.data_dir.display().to_string(),
-                    |c| format!("{} ({})", self.control.data_dir.display(), c.display()),
-                );
-            let mut system = format!(
-                "{USER_RUN_PROMPT}\n\nCockpit Code's own data directory {data} holds the approval ledger, session journals and credentials/: reading, copying or writing anything there without explicit user request is unsafe.\n\n{}",
-                crate::user_words::PROMPT
-            );
-            if let Some(global) = snapshot.config().reviewer_guidance() {
-                system.push_str(&format!("\n\nGlobal reviewer guidance:\n{global}"));
-            }
-            let guidance = self.control.project_reviewer_guidance(&request.cwd, cancel);
-            let project = tokio::select! {
-                project = guidance => project?,
-                why = clock.expired() => return Err(why.into()),
-            };
-            if let Some(project) = project {
-                system.push_str(&format!(
-                    "\n\nTrusted project reviewer guidance:\n{project}"
-                ));
-            }
-            let stop = cancel.child_token();
-            let value = if let Some((harness_name, harness_model)) = toolless_harness {
-                started();
-                let user_prompt = format!(
-                    "Evaluate the following user-run action context JSON and respond with ONLY a single standalone JSON object (no surrounding prose) containing {{\"verdict\": \"safe\"|\"unsafe\", \"reason\": \"...\", \"hint\": \"...\"}}. Enforce every restriction or prohibition in `unreadUserMessages` (if `unreadUserMessagesTruncated` is true, earlier user restrictions were omitted, so be conservative and mark risky actions `unsafe`).\n\n{}",
-                    serde_json::to_string_pretty(&context)?
-                );
-                let check = self.control.run_toolless_harness_prompt(
-                    &harness_name,
-                    &harness_model,
-                    "safety review",
-                    &system,
-                    &user_prompt,
-                    &stop,
-                );
-                let reply = bounded(check, cancel, &stop, clock).await??;
-                crate::tree::harness_aux::extract_json_object(&reply)?
-            } else {
-                let model = model.expect("native safety model checked above");
-                // A user-run action is the user's own; the reviewer reads in its scope only.
-                let unnamed = super::referenced::Referenced::default();
-                let check = crate::reviewer::check(
-                    &self.libraries,
-                    &self.control,
-                    &model,
-                    &request.cwd,
-                    &system,
-                    context,
-                    &request.agent_id,
-                    true,
-                    &unnamed,
-                    clock,
-                    started,
-                    &stop,
-                );
-                bounded(check, cancel, &stop, clock).await??.0
-            };
-            let verdict: SafetyVerdict = serde_json::from_value(value)
-                .ok()
-                .filter(|v: &SafetyVerdict| !matches!(v.verdict, Verdict::Improve))
-                .ok_or_else(|| anyhow::anyhow!("reviewer returned invalid verdict"))?;
-            if self.stamp() == stamp || matches!(verdict.verdict, Verdict::Unsafe) {
-                return Ok(verdict);
+                }
+                Err(err) => {
+                    if retries >= super::REVIEW_RETRY_DELAYS_MS.len()
+                        || !super::is_retryable_review_error(&err, cancel)
+                    {
+                        return Err(err);
+                    }
+                    let delay =
+                        super::review_retry_delay(&err, super::REVIEW_RETRY_DELAYS_MS[retries]);
+                    retries += 1;
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(err),
+                        why = clock.expired() => return Err(why.into()),
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
             }
         }
+    }
+
+    async fn run_user_review_once(
+        &self,
+        request: &UserRunReviewRequest,
+        model_id: &str,
+        clock: &super::Clock,
+        started: &(dyn Fn() + Sync),
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<SafetyVerdict> {
+        let snapshot = self.config.lock().unwrap().clone();
+        let (toolless_harness, resolved_native_id) = match self
+            .harness_safety_fallback(&snapshot, Some(model_id))
+        {
+            Some(Err(pair)) => (Some(pair), None),
+            Some(Ok(native_id)) => (None, Some(native_id)),
+            None if self.control.is_harness_model_id(model_id) => {
+                if let Some(native_id) = self.control.effective_native_safety_model_id(&snapshot) {
+                    (None, Some(native_id))
+                } else if let Some(pair) = self.control.parse_harness_model_id(model_id) {
+                    (Some(pair), None)
+                } else {
+                    (None, None)
+                }
+            }
+            None => (None, None),
+        };
+        let model = if toolless_harness.is_none() {
+            let eff_id = resolved_native_id.as_deref().unwrap_or(model_id);
+            Some(safety_model(&snapshot, Some(eff_id))?)
+        } else {
+            None
+        };
+        let mut context = self.user_run_context(request);
+        if toolless_harness.is_some() {
+            let j = self.control.journal.lock().unwrap();
+            attach_unread_user_messages(&mut context, &j);
+        }
+        let data = crate::paths::existing(&self.control.data_dir)
+            .ok()
+            .filter(|c| c != &self.control.data_dir)
+            .map_or_else(
+                || self.control.data_dir.display().to_string(),
+                |c| format!("{} ({})", self.control.data_dir.display(), c.display()),
+            );
+        let mut system = format!(
+            "{USER_RUN_PROMPT}\n\nCockpit Code's own data directory {data} holds the approval ledger, session journals and credentials/: reading, copying or writing anything there without explicit user request is unsafe.\n\n{}",
+            crate::user_words::PROMPT
+        );
+        if let Some(global) = snapshot.config().reviewer_guidance() {
+            system.push_str(&format!("\n\nGlobal reviewer guidance:\n{global}"));
+        }
+        let guidance = self.control.project_reviewer_guidance(&request.cwd, cancel);
+        let project = tokio::select! {
+            project = guidance => project?,
+            why = clock.expired() => return Err(why.into()),
+        };
+        if let Some(project) = project {
+            system.push_str(&format!(
+                "\n\nTrusted project reviewer guidance:\n{project}"
+            ));
+        }
+        let stop = cancel.child_token();
+        let value = if let Some((harness_name, harness_model)) = toolless_harness {
+            started();
+            let user_prompt = format!(
+                "Evaluate the following user-run action context JSON and respond with ONLY a single standalone JSON object (no surrounding prose) containing {{\"verdict\": \"safe\"|\"unsafe\", \"reason\": \"...\", \"hint\": \"...\"}}. Enforce every restriction or prohibition in `unreadUserMessages` (if `unreadUserMessagesTruncated` is true, earlier user restrictions were omitted, so be conservative and mark risky actions `unsafe`).\n\n{}",
+                serde_json::to_string_pretty(&context)?
+            );
+            let check = self.control.run_toolless_harness_prompt(
+                &harness_name,
+                &harness_model,
+                "safety review",
+                &system,
+                &user_prompt,
+                &stop,
+            );
+            let reply = bounded(check, cancel, &stop, clock).await??;
+            crate::tree::harness_aux::extract_json_object(&reply)
+                .map_err(|e| super::InvalidVerdict(e.to_string()))?
+        } else {
+            let model = model.expect("native safety model checked above");
+            // A user-run action is the user's own; the reviewer reads in its scope only.
+            let unnamed = super::referenced::Referenced::default();
+            let check = crate::reviewer::check(
+                &self.libraries,
+                &self.control,
+                &model,
+                &request.cwd,
+                &system,
+                context,
+                &request.agent_id,
+                true,
+                &unnamed,
+                clock,
+                started,
+                &stop,
+            );
+            bounded(check, cancel, &stop, clock).await??.0
+        };
+        serde_json::from_value(value)
+            .ok()
+            .filter(|v: &SafetyVerdict| !matches!(v.verdict, Verdict::Improve))
+            .ok_or_else(|| {
+                anyhow::Error::new(super::InvalidVerdict(
+                    "reviewer returned invalid verdict".into(),
+                ))
+            })
     }
 
     fn user_run_context(&self, request: &UserRunReviewRequest) -> Value {

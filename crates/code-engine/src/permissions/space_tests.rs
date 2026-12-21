@@ -49,6 +49,11 @@ async fn shell_gets_the_scratch_directory_as_tmpdir() {
         .await;
         let scratch = s.session.control.spaces.scratch();
         assert!(
+            scratch.to_string_lossy().len() < 48,
+            "scratch path should stay short for Unix IPC sockets: {}",
+            scratch.display()
+        );
+        assert!(
             out.output.contains(&format!("<{}>", scratch.display())),
             "{}",
             out.output
@@ -102,8 +107,11 @@ async fn only_plain_files_of_the_own_scratch_directory_skip_review() {
         out.output
     );
     // Another session's scratch directory is refused in every mode.
-    let other = scratch.parent().unwrap().join("other");
-    std::fs::create_dir(&other).unwrap();
+    let other_session = format!("other-{}", uuid::Uuid::new_v4());
+    let other_spaces =
+        crate::spaces::Spaces::new(&s.session.control.directories, &other_session, &s.root);
+    other_spaces.create_scratch().unwrap();
+    let other = other_spaces.scratch().to_owned();
     // Not even when the project has a file of that name.
     std::fs::write(s.root.join("new"), "project").unwrap();
     let before = s.reviews();
@@ -116,6 +124,7 @@ async fn only_plain_files_of_the_own_scratch_directory_skip_review() {
     assert!(out.output.contains("another session"), "{}", out.output);
     assert_eq!(s.reviews(), before);
     assert!(!other.join("new").exists());
+    other_spaces.close();
     s.session.shutdown().await.unwrap();
 }
 
@@ -257,7 +266,7 @@ async fn scratch_inside_the_project_is_private_deleted_and_reviewed() {
         cache: s.root.join("cache"),
         ..s.session.control.directories.clone()
     };
-    let spaces = || crate::spaces::Spaces::new(&directories, "session", &s.root);
+    let spaces = || crate::spaces::Spaces::with_cache_scratch(&directories, "session", &s.root);
     let held = spaces();
     let tools = s.agent("child", "a").with_spaces(spaces());
     let path = held.scratch().join("sub/file");

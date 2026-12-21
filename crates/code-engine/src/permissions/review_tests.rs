@@ -388,7 +388,16 @@ async fn a_failed_review_is_not_retried_for_the_same_call() {
         let asked = async {
             while let Some(event) = events.recv().await {
                 if let EngineEvent::ApprovalRequest { request } = event {
-                    assert_eq!(request.reason, "safety model unavailable");
+                    assert!(
+                        request.reason.starts_with("safety model unavailable:"),
+                        "{}",
+                        request.reason
+                    );
+                    assert!(
+                        request.reason.contains("command provider exited 1"),
+                        "{}",
+                        request.reason
+                    );
                     cancel.cancel();
                     return;
                 }
@@ -403,12 +412,129 @@ async fn a_failed_review_is_not_retried_for_the_same_call() {
         if mode == "auto" {
             assert!(tokio::join!(call, asked).0.is_error);
         } else {
-            assert!(call.await.output.contains("safety model unavailable"));
+            let output = call.await.output;
+            assert!(
+                output.contains("safety model unavailable: command provider exited 1"),
+                "{output}"
+            );
         }
         assert_eq!(s.reviews(), 1, "{mode}");
         assert!(!s.root.join("a/x").exists());
         s.session.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn transient_safety_review_errors_retry_up_to_two_times_and_recover() {
+    // Attempt 1: transient command exit 75; Attempt 2: invalid JSON verdict; Attempt 3: safe.
+    let script = r#"n=$(wc -c < "$2/reviews" | tr -d ' '); if [ "$n" -eq 1 ]; then exit 75; fi; if [ "$n" -eq 2 ]; then printf '%s\n' '{"type":"text","delta":"not json"}' '{"type":"done","stopReason":"end_turn"}'; exit 0; fi"#;
+    let s = Reviewed::new(Setup {
+        mode: "unattended",
+        script,
+        ..Default::default()
+    });
+    let tools = s.agent("child", "a");
+    let out = run(&tools, "shell", json!({"command": "touch recovered"})).await;
+    assert!(!out.is_error, "{}", out.output);
+    assert_eq!(s.reviews(), 3);
+    assert!(s.root.join("a/recovered").exists());
+    s.session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn exhausted_transient_safety_retries_stop_at_three_and_redact_secrets() {
+    let secret = "sk-safety-secret-9876543210";
+    let script = format!(
+        r#"printf '%s\n' '{{"type":"error","message":"upstream 503 with {secret}","retryable":true}}'; exit 0"#
+    );
+    let s = Reviewed::new(Setup {
+        mode: "unattended",
+        script: &script,
+        ..Default::default()
+    });
+    // Also verify env/provider credential redaction directly.
+    let tools = s.agent("child", "a");
+    let out = run(&tools, "shell", json!({"command": "touch never"})).await;
+    assert!(out.is_error);
+    assert!(
+        out.output.contains("safety model unavailable:"),
+        "{}",
+        out.output
+    );
+    assert!(out.output.contains("upstream 503"), "{}", out.output);
+    assert_eq!(s.reviews(), 3);
+    assert!(!s.root.join("a/never").exists());
+    // Verify `review_unavailable_reason` redacts configured provider secrets.
+    let redacted = super::review_unavailable_reason(
+        &anyhow::anyhow!("upstream failed with {secret}"),
+        &s.session.control.config.lock().unwrap(),
+        None,
+    );
+    assert!(redacted.starts_with("safety model unavailable: "));
+    // Now with a store that knows the secret via a provider header.
+    let provider_temp = tempfile::tempdir().unwrap();
+    let cfg_dir = provider_temp.path().join("config");
+    std::fs::create_dir_all(cfg_dir.join("providers")).unwrap();
+    std::fs::write(
+        cfg_dir.join("config.json"),
+        crate::test_support::session_config(json!({})).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        cfg_dir.join("providers/p.json"),
+        json!({
+            "type": "openai-responses",
+            "baseUrl": "https://example.invalid/v1",
+            "headers": {"Authorization": format!("Bearer {secret}")},
+            "models": {"m": {"capabilities": {"input": ["text"], "output": ["text"]}}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let store = code_config::ConfigStore::load(code_config::Directories {
+        config: cfg_dir,
+        data: provider_temp.path().join("data"),
+        cache: provider_temp.path().join("cache"),
+    })
+    .unwrap();
+    assert!(store.model("p/m").is_some(), "provider fixture must load");
+    let redacted = super::review_unavailable_reason(
+        &anyhow::anyhow!("upstream failed with {secret}"),
+        &store,
+        Some("p/m"),
+    );
+    assert!(
+        redacted.contains("[redacted]") && !redacted.contains(secret),
+        "{redacted}"
+    );
+    s.session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn transient_safety_retry_respects_review_timeout_budget() {
+    let script = r#"printf '%s\n' '{"type":"error","message":"rate limited","retryable":true,"retryAfterSecs":60}'; exit 0"#;
+    let s = Reviewed::new(Setup {
+        mode: "unattended",
+        script,
+        timeout_secs: 1,
+        ..Default::default()
+    });
+    let tools = s.agent("child", "a");
+    let started = std::time::Instant::now();
+    let out = run(&tools, "shell", json!({"command": "touch slow"})).await;
+    assert!(out.is_error);
+    assert!(
+        out.output.contains("timed out"),
+        "expected timeout within review budget: {}",
+        out.output
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "retry sleep escaped reviewTimeoutSecs budget: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(s.reviews(), 1);
+    s.session.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -876,7 +1002,9 @@ async fn a_self_evaluation_past_the_review_deadline_keeps_the_original() {
     let mut outputs = vec![];
     while let Some(event) = turn.recv().await {
         match event {
-            EngineEvent::ToolEnd { output, .. } => outputs.push(output),
+            EngineEvent::ToolEnd {
+                output, details, ..
+            } => outputs.push((output, details)),
             EngineEvent::TurnEnd { .. } => break,
             _ => {}
         }
@@ -884,7 +1012,15 @@ async fn a_self_evaluation_past_the_review_deadline_keeps_the_original() {
     let made = std::fs::read_to_string(s.root.join("made"));
     assert_eq!(made.unwrap(), "original");
     assert!(
-        outputs[0].contains("self-evaluation timed out; kept the original"),
+        !outputs[0].0.contains("self-evaluation timed out"),
+        "{outputs:?}"
+    );
+    assert!(
+        outputs[0]
+            .1
+            .variation_notes
+            .iter()
+            .any(|n| n.contains("self-evaluation timed out; kept the original")),
         "{outputs:?}"
     );
     assert_eq!(s.reviews(), 1);

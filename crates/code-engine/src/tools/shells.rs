@@ -484,7 +484,7 @@ impl ShellLimits {
         };
         Ok(Self {
             yield_ms: limit("yieldMs", 0, 600_000)?,
-            timeout: limit("timeout_secs", 1, 600)?.map(std::time::Duration::from_secs),
+            timeout: limit("timeout_secs", 1, 86_400)?.map(std::time::Duration::from_secs),
         })
     }
 
@@ -545,6 +545,17 @@ mod tests {
             3
         );
         assert_eq!(names(&Shells::resolve_in(OsStr::new("."), false)), ["sh"]);
+    }
+
+    #[test]
+    fn shell_limits_allow_24h_timeout_and_unbounded_background_default() {
+        let ok = ShellLimits::new(&serde_json::json!({"timeout_secs": 86_400})).unwrap();
+        assert_eq!(ok.timeout, Some(std::time::Duration::from_secs(86_400)));
+        assert!(ShellLimits::new(&serde_json::json!({"timeout_secs": 1})).is_ok());
+        assert!(ShellLimits::new(&serde_json::json!({"timeout_secs": 0})).is_err());
+        assert!(ShellLimits::new(&serde_json::json!({"timeout_secs": 86_401})).is_err());
+        let none = ShellLimits::new(&serde_json::json!({})).unwrap();
+        assert_eq!(none.timeout, None);
     }
 
     #[test]

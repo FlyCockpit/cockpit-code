@@ -4773,7 +4773,12 @@ fn execute_inner<'a>(
             }
             approved_target = operation.target;
         }
-        state.tools.revise_foreground(&call);
+        let fg_notes: Vec<String> = variation_note
+            .as_deref()
+            .map(|note| tools::cap_at(note, 1024))
+            .into_iter()
+            .collect();
+        state.tools.revise_foreground(&call, &fg_notes);
         match call.name.as_str(){
             "release_asset" => state.release_asset(&call.arguments),
             "terminal" => user_terminal::execute(state, &call, &cancel).await,
@@ -4821,7 +4826,7 @@ fn execute_inner<'a>(
             _=>tree::execute(state, &call, &cancel, barrier.clone(), tx, approved_target.as_deref()).await,
 
         }
-    }.await.map(|output|if let Some(note)=variation_note {format!("{note}\n{output}")} else {output});
+    }.await;
         if !tree::handles(&call)
             && !matches!(
                 call.name.as_str(),
@@ -4842,9 +4847,16 @@ fn execute_inner<'a>(
         {
             return state.tools.execute(call, cancel, barrier, tx).await;
         }
+        let details = ToolResultDetails {
+            variation_notes: variation_note
+                .into_iter()
+                .map(|note| tools::cap_at(&note, 1024))
+                .collect(),
+            ..Default::default()
+        };
         match result {
             Ok(output) => ToolOutput {
-                details: Default::default(),
+                details,
                 output: if state.script_depth > 0
                     || call.name == "terminal" // bounded, and never in a file
                     || call.name == "user_script" // bounded and redacted, never in a file

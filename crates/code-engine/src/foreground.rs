@@ -33,6 +33,7 @@ pub(crate) struct Output {
     changed: tokio::sync::Notify,
     child: Mutex<Option<String>>,
     canonical: Mutex<Option<ToolCall>>,
+    variation_notes: Mutex<Vec<String>>,
     yield_at: Mutex<Option<Instant>>,
 }
 impl Output {
@@ -47,20 +48,25 @@ impl Output {
             changed: tokio::sync::Notify::new(),
             child: Mutex::default(),
             canonical: Mutex::default(),
+            variation_notes: Mutex::default(),
             yield_at: Mutex::default(),
         };
         *output.canonical.lock().unwrap() = Some(call.clone());
         Ok(output)
     }
     /// The dispatcher's resolved form of this run's call replaces the provisional one.
-    pub fn revise(&self, call: &ToolCall) {
+    pub fn revise(&self, call: &ToolCall, notes: &[String]) {
         let mut canonical = self.canonical.lock().unwrap();
         if canonical
             .as_ref()
             .is_some_and(|current| current.id == call.id)
         {
             *canonical = Some(call.clone());
+            *self.variation_notes.lock().unwrap() = notes.to_vec();
         }
+    }
+    fn variation_notes(&self) -> Vec<String> {
+        self.variation_notes.lock().unwrap().clone()
     }
     /// Whether `id` is this run's own call, not one a script in it makes.
     pub fn owns(&self, id: &str) -> bool {
@@ -362,14 +368,18 @@ pub(crate) async fn execute(
                     if !streamed { let _ = runner.append(report.as_bytes()); }
                     let _ = control.finish_job(&runner.id, status, report, transcript);
                 }));
-                let output = if canonical.name == "shell" {
+                let details = ToolResultDetails {
+                    variation_notes: output.variation_notes(),
+                    ..Default::default()
+                };
+                let yielded = if canonical.name == "shell" {
                     job.set_input(crate::jobs::Input::Closed).await;
                     state.control.yielded_output(&job.id)
                 } else {
                     Ok(output.moved(&job.id, reason))
                 };
-                return match output {
-                    Ok(output) => ToolOutput { details: Default::default(), canonical_call: canonical, output, is_error: false },
+                return match yielded {
+                    Ok(output) => ToolOutput { details, canonical_call: canonical, output, is_error: false },
                     Err(error) => failure(canonical, error),
                 };
             }
@@ -661,7 +671,7 @@ mod tests {
             ("yieldMs", json!(600_001)),
             ("yieldMs", json!(-1)),
             ("timeout_secs", json!(0)),
-            ("timeout_secs", json!(601)),
+            ("timeout_secs", json!(86_401)),
         ] {
             let mut arguments = json!({"command":"true","tty":true});
             arguments[key] = value;
@@ -673,6 +683,65 @@ mod tests {
             );
         }
         assert!(session.jobs().is_empty());
+        drop(state);
+        session.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn yielded_background_job_preserves_variation_notes_in_details() {
+        struct NoteGate;
+        #[async_trait::async_trait]
+        impl crate::tools::PermissionGate for NoteGate {
+            async fn revise(
+                &self,
+                op: &crate::tools::PreparedOperation,
+                improve: bool,
+                _cancel: &CancellationToken,
+            ) -> anyhow::Result<Option<(ToolCall, String)>> {
+                Ok(improve.then(|| {
+                    (
+                        op.call.clone(),
+                        "improved 3 candidates; applied variation 1: safer flags".into(),
+                    )
+                }))
+            }
+            async fn authorize(
+                &self,
+                _op: &crate::tools::PreparedOperation,
+                _cancel: &CancellationToken,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+        let (temp, session) = session("yolo").await;
+        let mut state = session.state.lock().await;
+        state
+            .control
+            .commit(
+                "root",
+                HistoryEvent::User {
+                    text: "go".into(),
+                    attachments: vec![],
+                },
+            )
+            .unwrap();
+        state.gate = Arc::new(NoteGate);
+        state.tools = state.tools.clone().with_gate(state.gate.clone());
+        let output = run(
+            &state,
+            "shell",
+            json!({"command":"while [ ! -e go ]; do sleep 0.02; done","yieldMs":100}),
+        )
+        .await;
+        let value = result(&output);
+        assert_eq!(value["status"], "running");
+        assert!(!output.output.contains("improved 3 candidates"));
+        assert_eq!(
+            output.details.variation_notes,
+            vec!["improved 3 candidates; applied variation 1: safer flags"]
+        );
+        std::fs::write(temp.path().join("go"), "").unwrap();
+        let _ = finished(&session, value["jobId"].as_str().unwrap()).await;
         drop(state);
         session.shutdown().await.unwrap();
     }

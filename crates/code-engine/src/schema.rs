@@ -63,6 +63,8 @@ pub struct ToolResultDetails {
     pub duration_ms: Option<u64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub edits: Vec<FileEdit>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub variation_notes: Vec<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

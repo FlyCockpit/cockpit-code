@@ -98,6 +98,14 @@ async fn blocking<T: Send + 'static>(
 const READ_USER_MESSAGE: &str = "read_user_message";
 /// Rounds of reads a review may make before it must answer.
 const MAX_READ_ROUNDS: usize = 3;
+fn retryable_verdict_error(message: &'static str) -> EngineError {
+    EngineError {
+        kind: ErrorKind::Unavailable,
+        message: message.into(),
+        retryable: true,
+        retry_after_secs: None,
+    }
+}
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn check(
     libraries: &Mutex<Libraries>,
@@ -322,6 +330,8 @@ pub(crate) async fn check(
     request.tool_aliases = names.names;
     request.agent_id = agent.into();
     request.kind = "safety".into();
+    // Safety review retries are bounded centrally in `permissions::sidecar`.
+    request.retry_limit = 0;
     let result = async {
         let mut rounds = 0;
         loop {
@@ -329,7 +339,7 @@ pub(crate) async fn check(
                 .review_request(model, &request, clock, started, cancel)
                 .await?;
             if !completion.status.executable() {
-                return Err(EngineError::bad("reviewer completion unavailable"));
+                return Err(retryable_verdict_error("reviewer completion unavailable"));
             }
             if completion.tool_calls.is_empty() {
                 let text = completion
@@ -339,14 +349,15 @@ pub(crate) async fn check(
                     .trim_start_matches("```")
                     .trim_end_matches("```")
                     .trim();
-                let verdict: Value = serde_json::from_str(text)
-                    .map_err(|_| EngineError::bad("reviewer returned invalid verdict JSON"))?;
+                let verdict: Value = serde_json::from_str(text).map_err(|_| {
+                    retryable_verdict_error("reviewer returned invalid verdict JSON")
+                })?;
                 if !matches!(
                     verdict["verdict"].as_str(),
                     Some("safe" | "unsafe" | "improve")
                 ) || (safety_only && verdict["verdict"] == "improve")
                 {
-                    return Err(EngineError::bad(
+                    return Err(retryable_verdict_error(
                         "reviewer returned invalid safety-only verdict",
                     ));
                 }

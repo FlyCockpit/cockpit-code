@@ -76,6 +76,8 @@ pub struct Tool {
     pub inner: Vec<Inner>,
     /// Successful write/edit results: the hunks with their line numbers.
     pub edits: Vec<FileEdit>,
+    /// Variation selection notes (kept separate from raw tool output).
+    pub variation_notes: Vec<String>,
     /// A steer or interrupt moved this foreground call to the background:
     /// the engine's reason.
     pub moved: Option<String>,
@@ -107,6 +109,8 @@ pub struct Inner {
     pub duration: Option<Duration>,
     /// Waiting for the user's approval.
     pub waiting: bool,
+    /// Variation selection notes (kept separate from raw tool output).
+    pub variation_notes: Vec<String>,
 }
 
 /// A tool call the model is still writing (from argument deltas).
@@ -800,6 +804,7 @@ impl Transcript {
             review: None,
             inner: vec![],
             edits: vec![],
+            variation_notes: vec![],
             moved: None,
             waited: Duration::ZERO,
             wait_from: None,
@@ -868,6 +873,7 @@ impl Transcript {
             review: None,
             inner: vec![],
             edits: vec![],
+            variation_notes: vec![],
             moved: None,
             waited: Duration::ZERO,
             wait_from: None,
@@ -926,6 +932,7 @@ impl Transcript {
                 t.output = Some(output);
                 t.is_error = is_error;
                 t.edits = details.edits;
+                t.variation_notes = details.variation_notes;
                 // The engine's run time (it includes approval waits, which
                 // the live row subtracts), so a replay shows what live did.
                 match details.duration_ms {
@@ -1046,6 +1053,7 @@ impl Transcript {
                         started: Instant::now(),
                         duration: None,
                         waiting: false,
+                        variation_notes: vec![],
                     });
                     t.inner.last_mut().unwrap()
                 }
@@ -1059,6 +1067,7 @@ impl Transcript {
                 );
                 c.output = Some(r.output);
                 c.is_error = r.is_error;
+                c.variation_notes = r.details.variation_notes;
                 c.waiting = false;
             } else if status == "error" || status == "completed" {
                 c.duration = Some(c.started.elapsed());

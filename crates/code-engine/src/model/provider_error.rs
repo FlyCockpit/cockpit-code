@@ -38,7 +38,6 @@ impl std::fmt::Debug for Credentials {
 impl Credentials {
     /// `rejected`: a login token the server refused before this request.
     pub(crate) fn sent(request: &reqwest::Request, rejected: Option<&str>) -> Self {
-        use base64::{Engine, engine::general_purpose::STANDARD};
         let headers = request.headers().iter();
         let headers = headers.filter(|(name, _)| !PLAIN_HEADERS.contains(&name.as_str()));
         let mut values: Vec<String> = vec![];
@@ -47,32 +46,30 @@ impl Credentials {
         // reqwest adds the proxy's own as it sends, as `Proxy-Authorization`.
         let proxy = crate::http_client::proxy_credentials(request.url());
         for value in headers.chain(proxy) {
-            let value = value.as_str();
-            values.push(value.to_owned());
-            values.extend(value.split_whitespace().map(str::to_owned));
-            // Basic is `user:password`, the password free to hold colons;
-            // schemes are case-insensitive.
-            let basic = value
-                .split_once(' ')
-                .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("basic"));
-            let basic = basic.and_then(|(_, b)| STANDARD.decode(b.trim()).ok());
-            if let Some(pair) = basic.and_then(|b| String::from_utf8(b).ok()) {
-                if let Some((user, password)) = pair.split_once(':') {
-                    values.extend([user, password].map(str::to_owned));
-                }
-                values.push(pair);
-            }
+            push_header_value(&mut values, &value);
         }
         values.extend(rejected.map(str::to_owned));
-        let url = request.url();
-        values.extend([url.username(), url.password().unwrap_or("")].map(str::to_owned));
-        values.extend(url.query_pairs().map(|(_, v)| v.into_owned()));
-        // As sent, too: a server can quote the URL it was asked for.
-        let raw = url.query().into_iter().flat_map(|q| q.split('&'));
-        values.extend(
-            raw.filter_map(|p| p.split_once('='))
-                .map(|(_, v)| v.to_owned()),
-        );
+        push_url(&mut values, request.url());
+        Self::of(values)
+    }
+    /// Credentials a configured provider may carry in its secrets, headers,
+    /// connection URL, or command environment.
+    pub(crate) fn for_provider(provider: &code_config::Provider) -> Self {
+        let mut values: Vec<String> = provider.connection_secrets().to_vec();
+        for (name, value) in provider.connection_headers() {
+            if !PLAIN_HEADERS.contains(&name.to_ascii_lowercase().as_str()) {
+                push_header_value(&mut values, value);
+            }
+        }
+        if let Some(url) = provider
+            .connection_url()
+            .and_then(|u| url::Url::parse(u).ok())
+        {
+            push_url(&mut values, &url);
+        }
+        if let Some(env) = provider.command_env() {
+            values.extend(env.values().cloned());
+        }
         Self::of(values)
     }
     /// These and `configured`: values the configuration expanded into the
@@ -103,6 +100,35 @@ impl Credentials {
     fn spans(&self, text: &str) -> Vec<(usize, usize)> {
         self.0.iter().flat_map(|c| occurrences(text, c)).collect()
     }
+}
+
+fn push_header_value(values: &mut Vec<String>, value: &str) {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    values.push(value.to_owned());
+    values.extend(value.split_whitespace().map(str::to_owned));
+    // Basic is `user:password`, the password free to hold colons;
+    // schemes are case-insensitive.
+    let basic = value
+        .split_once(' ')
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("basic"));
+    let basic = basic.and_then(|(_, b)| STANDARD.decode(b.trim()).ok());
+    if let Some(pair) = basic.and_then(|b| String::from_utf8(b).ok()) {
+        if let Some((user, password)) = pair.split_once(':') {
+            values.extend([user, password].map(str::to_owned));
+        }
+        values.push(pair);
+    }
+}
+
+fn push_url(values: &mut Vec<String>, url: &url::Url) {
+    values.extend([url.username(), url.password().unwrap_or("")].map(str::to_owned));
+    values.extend(url.query_pairs().map(|(_, v)| v.into_owned()));
+    // As sent, too: a server can quote the URL it was asked for.
+    let raw = url.query().into_iter().flat_map(|q| q.split('&'));
+    values.extend(
+        raw.filter_map(|p| p.split_once('='))
+            .map(|(_, v)| v.to_owned()),
+    );
 }
 
 /// Every occurrence of `needle` in `text`, overlapping ones too, as byte

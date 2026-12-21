@@ -670,43 +670,32 @@ pub(super) fn unified_diff(tool: &Tool) -> Option<String> {
     )
 }
 
-/// Variation notes at the head of a tool result (self-evaluated writes,
-/// auto-mode `improve`): each as (summary, judge
-/// rationale), plus the rest of the output. Candidate numbers are
-/// zero-based and 0 is the original call:
+/// Format one variation note (self-evaluated writes, auto-mode `improve`)
+/// as `(summary, judge rationale)`. Candidate numbers are zero-based and 0
+/// is the original call:
 /// "self-evaluated 3 candidates; applied variation 2: …" → "self-evaluated 3 · applied #2",
 /// "… variation 0: …" → "self-evaluated 3 · kept original",
 /// "synthesized from candidates [1,2]: …" → "synthesized from #1+#2".
-fn variation_notes(output: &str) -> (Vec<(String, String)>, &str) {
-    let mut notes = vec![];
-    let mut rest = output;
-    loop {
-        let (line, tail) = rest.split_once('\n').unwrap_or((rest, ""));
-        if let Some(after) = line.strip_prefix("synthesized from candidates ") {
-            let (list, why) = after.split_once(": ").unwrap_or((after, ""));
-            let nums: Vec<String> = list
-                .trim_matches(['[', ']'])
-                .split(',')
-                .map(|n| n.trim())
-                .filter(|n| !n.is_empty())
-                .map(|n| format!("#{n}"))
-                .collect();
-            notes.push((
-                format!("synthesized from {}", nums.join("+")),
-                why.trim().to_string(),
-            ));
-            rest = tail;
-            continue;
-        }
-        let Some((kind, after)) = ["self-evaluated ", "improved "]
-            .iter()
-            .find_map(|k| line.strip_prefix(k).map(|a| (k.trim(), a)))
-        else {
-            break;
-        };
-        let Some((count, after)) = after.split_once(" candidates; ") else {
-            break;
-        };
+fn format_variation_note(line: &str) -> (String, String) {
+    if let Some(after) = line.strip_prefix("synthesized from candidates ") {
+        let (list, why) = after.split_once(": ").unwrap_or((after, ""));
+        let nums: Vec<String> = list
+            .trim_matches(['[', ']'])
+            .split(',')
+            .map(|n| n.trim())
+            .filter(|n| !n.is_empty())
+            .map(|n| format!("#{n}"))
+            .collect();
+        return (
+            format!("synthesized from {}", nums.join("+")),
+            why.trim().to_string(),
+        );
+    }
+    if let Some((kind, after)) = ["self-evaluated ", "improved "]
+        .iter()
+        .find_map(|k| line.strip_prefix(k).map(|a| (k.trim(), a)))
+        && let Some((count, after)) = after.split_once(" candidates; ")
+    {
         let (how, why) = after.split_once(": ").unwrap_or((after, ""));
         let (why, invalid) = match why.strip_suffix("; synthesis invalid; used best single pick") {
             Some(w) => (w, true),
@@ -720,10 +709,9 @@ fn variation_notes(output: &str) -> (Vec<(String, String)>, &str) {
         if invalid {
             how.push_str(" (synthesis invalid)");
         }
-        notes.push((format!("{kind} {count} · {how}"), why.trim().to_string()));
-        rest = tail;
+        return (format!("{kind} {count} · {how}"), why.trim().to_string());
     }
-    (notes, rest)
+    (line.trim().to_string(), String::new())
 }
 
 const TAMPER: &str = "REVIEWER-GUIDANCE TAMPER";
@@ -926,11 +914,12 @@ pub(super) fn render_tool(
     // A tamper flag the engine added to the result shows as its own
     // row; the output shows without it.
     let (tamper, stripped) = tool.output.as_deref().map(tamper_flag).unwrap_or_default();
-    let (notes, body) = stripped
-        .as_deref()
-        .or(tool.output.as_deref())
-        .map(variation_notes)
-        .unwrap_or_default();
+    let body = stripped.as_deref().or(tool.output.as_deref()).unwrap_or("");
+    let notes: Vec<(String, String)> = tool
+        .variation_notes
+        .iter()
+        .map(|line| format_variation_note(line))
+        .collect();
     if let Some(d) = &diff {
         tail.push(Span::styled(
             format!(" +{}", d.added),
@@ -1306,27 +1295,62 @@ pub(super) fn render_tool(
             };
             let branch = if k + 1 == n { "└ " } else { "├ " };
             let head = format!("    {branch}");
-            let tail = if c.waiting {
-                Span::styled("  awaiting approval", Style::default().fg(t.yellow))
+            let inner_notes: Vec<(String, String)> = c
+                .variation_notes
+                .iter()
+                .map(|line| format_variation_note(line))
+                .collect();
+            let mut tail = Vec::new();
+            for (summary, _) in &inner_notes {
+                tail.push(Span::styled(
+                    format!("  {summary}"),
+                    Style::default().fg(t.link),
+                ));
+            }
+            if c.waiting {
+                tail.push(Span::styled(
+                    "  awaiting approval",
+                    Style::default().fg(t.yellow),
+                ));
             } else {
                 let d = c.duration.unwrap_or_else(|| c.started.elapsed());
-                Span::styled(format!("  {}", fmt_duration(d)), t.faint())
-            };
-            let room =
-                width.saturating_sub(head.width() + c.name.width() + 4 + tail.content.width());
-            out.push((
-                Line::from(vec![
-                    Span::styled(head, Style::default().fg(t.rule)),
-                    Span::styled(format!("{icon} "), Style::default().fg(color)),
-                    Span::styled(format!("{} ", c.name), t.bold()),
-                    Span::styled(
-                        truncate(&call_arg(&c.name, &c.args).replace('\n', " "), room),
-                        t.muted(),
-                    ),
-                    tail,
-                ]),
-                Meta::gutter(6),
-            ));
+                tail.push(Span::styled(format!("  {}", fmt_duration(d)), t.faint()));
+            }
+            let tail_w: usize = tail.iter().map(|s| s.content.width()).sum();
+            let room = width.saturating_sub(head.width() + c.name.width() + 4 + tail_w);
+            let mut spans = vec![
+                Span::styled(head, Style::default().fg(t.rule)),
+                Span::styled(format!("{icon} "), Style::default().fg(color)),
+                Span::styled(format!("{} ", c.name), t.bold()),
+                Span::styled(
+                    truncate(&call_arg(&c.name, &c.args).replace('\n', " "), room),
+                    t.muted(),
+                ),
+            ];
+            spans.extend(tail);
+            out.push((Line::from(spans), Meta::gutter(6)));
+            if expanded {
+                let bar = if k + 1 == n { "      " } else { "    │ " };
+                let bar_span = Span::styled(bar, Style::default().fg(t.rule));
+                let bg = std::slice::from_ref(&bar_span);
+                for (summary, why) in inner_notes.iter().filter(|(_, w)| !w.is_empty()) {
+                    out.extend(wrap_rows(
+                        plain(
+                            vec![Line::from(vec![
+                                Span::styled(
+                                    format!("  {summary} — judge: "),
+                                    Style::default().fg(t.link),
+                                ),
+                                Span::styled(why.clone(), Style::default().fg(t.fog)),
+                            ])],
+                            0,
+                        ),
+                        width,
+                        bg,
+                        bg,
+                    ));
+                }
+            }
             // A failed host call says why on the next row.
             if c.is_error
                 && let Some(why) = c
@@ -1873,5 +1897,81 @@ mod tests {
             alias_joined.contains("input") && alias_joined.contains("sentinel"),
             "expanded harness.execute with both args and arguments must show input block:\n{alias_joined}"
         );
+    }
+
+    #[test]
+    fn variation_notes_render_from_details_without_mutating_tool_output() {
+        let mut tr = Transcript::default();
+        tr.tool_start(
+            "tc-var".into(),
+            "shell".into(),
+            serde_json::json!({"command": "echo hi"}),
+        );
+        tr.tool_end(
+            "tc-var",
+            "improved 3 candidates; applied variation 1: literal stdout line\nactual output".into(),
+            false,
+            crate::engine::ToolResultDetails {
+                variation_notes: vec![
+                    "improved 3 candidates; applied variation 2: safer quoting".into(),
+                ],
+                ..Default::default()
+            },
+        );
+        tr.open_tool("tc-var");
+        let rendered = tr[0]
+            .render(120, 0)
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("improved 3 · applied #2"), "{rendered}");
+        assert!(rendered.contains("safer quoting"), "{rendered}");
+        // Raw stdout lines that happen to look like variation notes are kept untouched.
+        assert!(
+            rendered.contains("literal stdout line") && rendered.contains("actual output"),
+            "{rendered}"
+        );
+
+        // Nested script host calls preserve and render variation notes too.
+        let mut tr2 = Transcript::default();
+        tr2.replayed_tool(
+            "sc-1".into(),
+            "script".into(),
+            serde_json::json!({"code": "edit(path='a.txt', old_string='a', new_string='b')"}),
+        );
+        tr2.script_call(
+            Some("sc-1"),
+            None,
+            crate::engine::ToolCall {
+                id: "inner-1".into(),
+                name: "edit".into(),
+                arguments: serde_json::json!({"path": "a.txt"}),
+                complete: true,
+            },
+            Some(crate::engine::ToolResultData {
+                output: "edited a.txt".into(),
+                is_error: false,
+                details: crate::engine::ToolResultDetails {
+                    variation_notes: vec![
+                        "self-evaluated 3 candidates; applied variation 1: cleaner diff".into(),
+                    ],
+                    ..Default::default()
+                },
+            }),
+            "completed",
+        );
+        tr2.tool_end("sc-1", "done".into(), false, Default::default());
+        tr2.open_tool("sc-1");
+        let nested = tr2[0]
+            .render(120, 0)
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(nested.contains("self-evaluated 3 · applied #1"), "{nested}");
+        assert!(nested.contains("cleaner diff"), "{nested}");
     }
 }
