@@ -4,6 +4,24 @@ All notable changes to Cockpit Code are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.1.2 - 2026-12-21
+
+### Changed
+
+- Raised the `shell` tool's `timeout_secs` limit from 600 to 86400 seconds (24 hours) and clarified that omitting `timeout_secs` on background or yielded jobs leaves them without a timeout.
+- Placed Unix per-session scratch `TMPDIR` directories under a short private OS-temp root (`/tmp/cc-<uid>/<short-id>`, `/private/tmp/cc-<uid>/<short-id>` on macOS) so Unix-domain sockets inside `$TMPDIR` stay well within `UNIX_PATH_MAX`, preserving ownership, anchor, writability, `O_NOFOLLOW`, and `flock` guards with fallback to the cache directory.
+- Upgraded workspace dependencies within the seven-day release-age policy (`monty 1.7.0`, `http 1.6.0`, `rustls 0.23.49`, `notify 9.0.0`, `brush-parser 0.5.0`, `serde-saphyr 3.1.0`, `windows-sys 0.101.0`, `htmd 0.7.0`, `getrandom 0.4.4`, `similar 3.3.0`, `tokio 1.54.2`, `tree-sitter 0.27.3`, `agent-client-protocol-schema 1.25.0`), updated configured provider, MCP, and web API key headers to byte-based `http::HeaderValue` construction, updated TLS key-exchange assertions to rustls 0.23.49 defaults (hybrid X25519MLKEM768 with classical P-384 fallback share), and updated the `dtolnay/rust-toolchain` action SHA in CI and release workflows.
+
+### Fixed
+
+- Kept variation selection notes out of raw tool stdout and JSON results by storing them in separate `ToolResultDetails.variation_notes` metadata across direct tool calls, nested `script` host calls, and yielded background jobs, while rendering them in the TUI without mutating tool output.
+- Added bounded retries (up to 2 retries inside `permissions.reviewTimeoutSecs`) for transient safety-model provider, network, and invalid-verdict failures across both tool and user-run safety reviews, and included a short credential-redacted diagnostic when all attempts fail.
+
+### Security
+
+- Required explicit approval or safety review for credential-shaped paths across every file, search, LSP, intelligence, context, guidance, subscription, and generation tool, including symlinks and shell redirections.
+- Refused session grants for operand-rewriting shell programs and classified shell program names case-insensitively.
+
 ## 1.1.1 - 2026-12-17
 
 ### Changed
