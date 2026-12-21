@@ -330,6 +330,26 @@ fn commandless_effects_never_become_empty_or_grantable() {
 }
 
 #[test]
+fn simple_command_spans_are_char_indexed_across_multibyte_utf8() {
+    let command = "echo \"café\" && ls";
+    let chars: Vec<char> = command.chars().collect();
+    let Classification::Parsed {
+        simple_commands, ..
+    } = classify(command)
+    else {
+        panic!("expected parsed commands");
+    };
+    let slices: Vec<String> = simple_commands
+        .iter()
+        .map(|cmd| {
+            let span = cmd.span.expect("expected char span");
+            chars[span.start..span.end].iter().collect()
+        })
+        .collect();
+    assert_eq!(slices, vec!["echo \"café\"", "ls"]);
+}
+
+#[test]
 fn session_grants_do_not_widen_to_effects_or_higher_risk() {
     let temp = tempfile::tempdir().unwrap();
     let cwd = temp.path().canonicalize().unwrap();

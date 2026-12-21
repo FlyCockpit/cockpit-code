@@ -130,7 +130,7 @@ fn parse(path: &Path, content: &str) -> Result<Vec<GuidanceItem>, EngineError> {
                 duplicate_keys: serde_saphyr::DuplicateKeyPolicy::PassThrough,
                 strict_booleans: true,
                 leading_zero_numbers_as_strings: true,
-                underscored_numbers_as_strings: true,
+                allow_numeric_underscores: false,
                 non_finite_float_policy: serde_saphyr::NonFiniteFloatPolicy::PassThrough,
             },
         )

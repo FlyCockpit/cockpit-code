@@ -379,7 +379,7 @@ fn check_file(file: &File) -> io::Result<()> {
     if !metadata.is_file()
         || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
         || info.NumberOfLinks != 1
-        || info.DeletePending
+        || info.DeletePending != 0
     {
         return Err(io::Error::other(
             "publication requires a regular file with one name",
@@ -487,7 +487,7 @@ fn rename(file: &File, parent: &File, name: &OsStr, replace: bool) -> io::Result
 }
 
 fn disposition(file: &File) -> io::Result<()> {
-    let info = FILE_DISPOSITION_INFORMATION { DeleteFile: true };
+    let info = FILE_DISPOSITION_INFORMATION { DeleteFile: 1 };
     let mut status = IO_STATUS_BLOCK::default();
     // SAFETY: the handle and both information buffers are valid for the synchronous call.
     nt_result(unsafe {

@@ -116,6 +116,8 @@ mod tests {
     };
 
     const X25519MLKEM768: u16 = 0x11ec;
+    const SECP256R1: u16 = 0x0017;
+    const SECP384R1: u16 = 0x0018;
     const X25519: u16 = 0x001d;
 
     /// The groups a client offers: (supported_groups, key_share groups),
@@ -211,9 +213,13 @@ mod tests {
         assert_eq!(attempts.get(), 2);
         for client in [platform, bundled] {
             let (supported, shares) = offered_groups(client);
-            assert_eq!(supported[..2], [X25519MLKEM768, X25519], "{supported:04x?}");
-            // A classical-only server still picks X25519 without a retry.
-            assert_eq!(shares, [X25519MLKEM768, X25519], "{shares:04x?}");
+            assert_eq!(
+                supported,
+                [X25519MLKEM768, SECP384R1, X25519, SECP256R1],
+                "{supported:04x?}"
+            );
+            // A classical-only server still picks P-384 without a retry.
+            assert_eq!(shares, [X25519MLKEM768, SECP384R1], "{shares:04x?}");
         }
     }
 

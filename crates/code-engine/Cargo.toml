@@ -14,7 +14,7 @@ code-config = { path = "../code-config" }
 code-login = { path = "../code-login" }
 serde.workspace = true
 serde_json.workspace = true
-serde-saphyr = "2.1"
+serde-saphyr = "3"
 toml = "1.2"
 thiserror.workspace = true
 tokio.workspace = true
@@ -22,13 +22,11 @@ tokio-util.workspace = true
 futures-util.workspace = true
 tempfile.workspace = true
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "query"] }
-# Not used directly: reqwest builds its rustls config from the aws-lc-rs
-# default provider but turns off rustls's default features, which drops
-# `prefer-post-quantum`. Cargo unifies features, so this puts hybrid
-# X25519MLKEM768 first (with a classical X25519 share in the same
-# ClientHello) for every client. `http_client::tests` checks the real
-# ClientHello, so a reqwest move to another rustls fails there.
-rustls = { version = "0.23.47", default-features = false, features = ["prefer-post-quantum"] }
+# Already reqwest's TLS stack; this direct edge sets the floor whose
+# aws-lc-rs default order `http_client::tests` checks: hybrid
+# X25519MLKEM768 first, then classical P-384, X25519 and P-256 (sending
+# X25519MLKEM768 and P-384 shares in the first ClientHello).
+rustls = { version = "0.23.49", default-features = false }
 async-trait = "0.1"
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.11"
@@ -36,7 +34,7 @@ libc = "0.2"
 regex = "1"
 ignore = "0.4"
 globset = "0.4"
-notify = "8"
+notify = "9"
 tree-sitter = "0.27"
 tree-sitter-rust = "0.24"
 tree-sitter-typescript = "0.23"
@@ -54,8 +52,8 @@ anyhow = "1"
 similar = "3"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 tiktoken-rs = "0.12"
-brush-parser = "0.4"
-htmd = "0.5"
+brush-parser = "0.5"
+htmd = "0.7"
 base64 = "0.23"
 unicode-general-category = "1.1"
 percent-encoding = "2.3"
@@ -76,4 +74,4 @@ intel-c = ["dep:tree-sitter-c"]
 intel-cpp = ["dep:tree-sitter-cpp"]
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
+windows-sys = { version = "0.101", features = ["Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }

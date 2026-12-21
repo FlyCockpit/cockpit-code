@@ -171,8 +171,8 @@ pub struct SimpleCommandInfo {
 }
 
 /// A 0-based, end-exclusive **char** range into the original command
-/// string. Char-indexed (matching `brush-parser`'s `SourcePosition.index`,
-/// which counts chars) so multi-byte input slices correctly.
+/// string, converted from `brush-parser`'s UTF-8 `byte_offset` spans so
+/// multi-byte input slices correctly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CharSpan {
     pub start: usize,
@@ -502,9 +502,9 @@ pub(crate) fn plain_lists_in(shell: &str, command: &str) -> Option<Vec<PlainList
     }
 }
 
-fn plain_lists(command: &str, sh_mode: bool) -> Option<Vec<PlainList>> {
+fn plain_lists(command_source: &str, sh_mode: bool) -> Option<Vec<PlainList>> {
     let mut lists = vec![];
-    for list in &parse(command, sh_mode).ok()?.complete_commands {
+    for list in &parse(command_source, sh_mode).ok()?.complete_commands {
         for ast::CompoundListItem(and_or, separator) in &list.0 {
             if !matches!(separator, ast::SeparatorOperator::Sequence) {
                 return None;
@@ -519,7 +519,7 @@ fn plain_lists(command: &str, sh_mode: bool) -> Option<Vec<PlainList>> {
                     return None;
                 }
                 let commands = pipeline.seq.iter().map(|command| match command {
-                    Command::Simple(simple) => plain_simple(simple, sh_mode),
+                    Command::Simple(simple) => plain_simple(simple, command_source, sh_mode),
                     _ => None,
                 });
                 plain.pipelines.push(commands.collect::<Option<_>>()?);
@@ -530,7 +530,7 @@ fn plain_lists(command: &str, sh_mode: bool) -> Option<Vec<PlainList>> {
     (!lists.is_empty()).then_some(lists)
 }
 
-fn plain_simple(simple: &SimpleCommand, sh_mode: bool) -> Option<SimpleCommandInfo> {
+fn plain_simple(simple: &SimpleCommand, source: &str, sh_mode: bool) -> Option<SimpleCommandInfo> {
     let mut simple = simple.clone();
     if simple.prefix.as_ref().is_some_and(|p| !p.0.is_empty()) {
         return None;
@@ -550,6 +550,7 @@ fn plain_simple(simple: &SimpleCommand, sh_mode: bool) -> Option<SimpleCommandIn
         });
     }
     let mut acc = Decomposer {
+        source,
         sh_mode,
         ..Decomposer::default()
     };
@@ -601,6 +602,7 @@ fn analyze(command: &str, sh_mode: bool) -> Analysis {
     }
 
     let mut acc = Decomposer {
+        source: command,
         sh_mode,
         ..Decomposer::default()
     };
@@ -648,7 +650,8 @@ fn analyze(command: &str, sh_mode: bool) -> Analysis {
 /// Accumulates simple commands while walking the AST, tracking whether
 /// the source turned out to be compound.
 #[derive(Default)]
-struct Decomposer {
+struct Decomposer<'a> {
+    source: &'a str,
     sh_mode: bool,
     simple_commands: Vec<SimpleCommandInfo>,
     compound: bool,
@@ -683,7 +686,7 @@ struct Decomposer {
     commandless: bool,
 }
 
-impl Decomposer {
+impl Decomposer<'_> {
     /// The one simple command walked, when nothing around it has effects.
     fn into_bare_command(mut self) -> Option<SimpleCommandInfo> {
         let info = self.simple_commands.pop()?;
@@ -748,11 +751,6 @@ impl Decomposer {
                 self.compound = true;
                 self.state_change = true;
             }
-            // `[[ ... ]]` runs no external program — a shell builtin test.
-            Command::ExtendedTest(_, _) => {
-                self.compound = true;
-                self.state_change = true;
-            }
         }
     }
 
@@ -795,7 +793,8 @@ impl Decomposer {
             // be auto-granted regardless.
             CompoundCommand::Arithmetic(_)
             | CompoundCommand::ArithmeticForClause(_)
-            | CompoundCommand::Coprocess(_) => self.state_change = true,
+            | CompoundCommand::Coprocess(_)
+            | CompoundCommand::ExtendedTest(_) => self.state_change = true,
         }
     }
 
@@ -931,12 +930,13 @@ impl Decomposer {
         let execution_bearing_option =
             has_execution_bearing_option(&args, program_basename(&class_name));
         // Source span of this simple command within the original string,
-        // from the AST's `SourceLocation`. `index` counts chars (the
-        // tokenizer advances it once per `char`), so the range slices a
-        // `char`-indexed view correctly. `end` is exclusive.
-        let span = sc.location().map(|loc| CharSpan {
-            start: loc.start.index,
-            end: loc.end.index,
+        // converted from the AST's UTF-8 `byte_offset` `SourceSpan` to char
+        // offsets so the range slices a `char`-indexed view correctly. `end`
+        // is exclusive.
+        let span = sc.location().and_then(|loc| {
+            let start = self.source.get(..loc.start.byte_offset)?.chars().count();
+            let end = self.source.get(..loc.end.byte_offset)?.chars().count();
+            Some(CharSpan { start, end })
         });
         self.pipelines.push(self.pipeline);
         self.simple_commands.push(SimpleCommandInfo {
