@@ -4732,16 +4732,40 @@ fn execute_inner<'a>(
             return Ok(generated.output);
         }
         let mut approved_target = None;
-        if let Some((target,scope)) = external_metadata(state,&call)? {
-            let mut operation = state.metadata_operation(call.clone(),Some(target));
+        if let Some((target, scope, named)) = external_metadata(state, &call)? {
+            let mut operation = state.metadata_operation(call.clone(), Some(target));
             operation.cwd = scope;
-            if let Some((revised,note)) = state.gate.revise(&operation,true,&cancel).await.map_err(|e|EngineError::bad(e.to_string()))? {
+            if call.name == "task" {
+                operation.requested.arguments["cwd"] = serde_json::json!(named);
+            }
+            if let Some((revised, note)) = state
+                .gate
+                .revise(&operation, true, &cancel)
+                .await
+                .map_err(|e| EngineError::bad(e.to_string()))?
+            {
                 call = revised;
                 variation_note = Some(note);
-                let resolved = external_metadata(state,&call)?;
-                let scope = resolved.as_ref().map(|(_,scope)|scope.clone()).unwrap_or_else(||if call.name == "task" {state.control.journal.lock().unwrap().header.cwd.clone()} else {state.cwd.clone()});
-                operation = state.metadata_operation(call.clone(),resolved.map(|(target,_)|target));
+                let resolved = external_metadata(state, &call)?;
+                let scope = resolved
+                    .as_ref()
+                    .map(|(_, scope, _)| scope.clone())
+                    .unwrap_or_else(|| {
+                        if call.name == "task" {
+                            state.control.journal.lock().unwrap().header.cwd.clone()
+                        } else {
+                            state.cwd.clone()
+                        }
+                    });
+                let revised_named = resolved.as_ref().map(|(_, _, named)| named.clone());
+                operation =
+                    state.metadata_operation(call.clone(), resolved.map(|(target, _, _)| target));
                 operation.cwd = scope;
+                if call.name == "task"
+                    && let Some(named) = revised_named
+                {
+                    operation.requested.arguments["cwd"] = serde_json::json!(named);
+                }
             }
             state.gate.authorize(&operation,&cancel).await.map_err(|e|EngineError::bad(e.to_string()))?;
             if let Some(path) = &operation.target {
@@ -4852,7 +4876,7 @@ fn execute_inner<'a>(
 fn external_metadata(
     state: &State,
     call: &ToolCall,
-) -> Result<Option<(PathBuf, PathBuf)>, EngineError> {
+) -> Result<Option<(PathBuf, PathBuf, PathBuf)>, EngineError> {
     let resolver = paths::Resolver::new(state.cwd.clone());
     let raw = if call.name == "history" {
         let j = state.control.journal.lock().unwrap();
@@ -4875,6 +4899,9 @@ fn external_metadata(
     let Some(raw) = raw else {
         return Ok(None);
     };
+    let named = resolver
+        .named(&raw)
+        .map_err(|e| EngineError::bad(e.to_string()))?;
     let target = resolver
         .resolve(&raw)
         .map_err(|e| EngineError::bad(e.to_string()))?;
@@ -4883,10 +4910,16 @@ fn external_metadata(
     } else {
         state.cwd.clone()
     };
-    if call.name == "task" && target.starts_with(&scope) {
+    // A child started in a credential-shaped directory reads its files
+    // (AGENTS.md) into its prompt, so it follows the credential rule.
+    if call.name == "task"
+        && target.starts_with(&scope)
+        && !sensitive_paths::credential_path(&target)
+        && !sensitive_paths::credential_file(&named)
+    {
         return Ok(None);
     }
-    Ok(Some((target, scope)))
+    Ok(Some((target, scope, named)))
 }
 fn compaction_git_status(cwd: &std::path::Path) -> tokio::process::Command {
     let mut command = tokio::process::Command::new("git");

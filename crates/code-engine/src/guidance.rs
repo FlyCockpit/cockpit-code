@@ -145,6 +145,14 @@ fn validate_parent(path: &Path, expected: &Path) -> anyhow::Result<()> {
 }
 fn read_content(path: &Path) -> Result<Option<Vec<u8>>, EngineError> {
     use std::io::Read;
+    // Guidance redirected to a credential-shaped file is never read into a
+    // reviewer prompt.
+    if crate::sensitive_paths::credential_redirect(path) {
+        return Err(EngineError::bad(format!(
+            "reviewer guidance {} resolves to a credential-shaped path; refusing to read it",
+            path.display()
+        )));
+    }
     // Nonblocking, so a FIFO left at the path cannot hang a review.
     let opened = crate::file_text::open(path);
     match opened {

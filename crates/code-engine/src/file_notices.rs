@@ -26,8 +26,11 @@ impl ReadMemory {
     /// and leads into no credential store the name is not already one of.
     pub fn remember(&mut self, path: &Path, bytes: &[u8]) {
         self.forget(path);
+        if crate::sensitive_paths::credential_file(path) {
+            return;
+        }
         if let Some((real, text)) = guarded(path, bytes)
-            && !(credential(&real) && !credential(path))
+            && !credential(&real)
         {
             self.store(path, real, text);
         }
@@ -39,8 +42,12 @@ impl ReadMemory {
     pub fn advance(&mut self, path: &Path, bytes: &[u8]) {
         let seen = self.texts.get(path).map(|(_, real, _)| real.clone());
         self.forget(path);
+        if crate::sensitive_paths::credential_file(path) {
+            return;
+        }
         if let Some((real, text)) = guarded(path, bytes)
-            && (seen.as_ref() == Some(&real) || (real == path && !credential(&real)))
+            && !credential(&real)
+            && (seen.as_ref() == Some(&real) || real == path)
         {
             self.store(path, real, text);
         }
@@ -85,6 +92,13 @@ impl ReadMemory {
     /// That `path` changed, as a diff against its text now while it is still
     /// the same real file, guarded as when it was remembered.
     pub fn notice(&self, path: &Path) -> String {
+        // Never quote a credential-shaped file: reading it again asks.
+        if crate::sensitive_paths::credential_file(path) {
+            return format!(
+                "{} changed; it is credential-shaped, so no diff is shown. Reading it asks for approval.",
+                path.display()
+            );
+        }
         let now = self.texts.get(path).and_then(|(_, real, _)| {
             current(path)
                 .filter(|(now, _)| now == real && !real.as_os_str().is_empty())
@@ -263,13 +277,14 @@ mod tests {
         std::fs::rename(top.join("repo/docs.real"), top.join("repo/docs")).unwrap();
         assert!(!memory.notice(&path).contains("DOCKER-SECRET"));
 
-        // A credential-named path the agent read, led elsewhere.
+        // A credential-named path is never remembered or quoted in notices.
         let env = top.join("repo/secrets/.env");
         memory.remember(&env, b"MINE=1\n");
-        assert_eq!(memory.text(&env), Some("MINE=1\n"));
+        assert_eq!(memory.text(&env), None);
         std::fs::rename(top.join("repo/secrets"), top.join("repo/secrets.real")).unwrap();
         symlink(top.join("other"), top.join("repo/secrets")).unwrap();
-        assert!(!memory.notice(&env).contains("OTHER-SECRET"));
+        let env_notice = memory.notice(&env);
+        assert!(!env_notice.contains("OTHER-SECRET") && env_notice.contains("credential-shaped"));
 
         // A second hard link.
         memory.remember(&path, b"public\n");

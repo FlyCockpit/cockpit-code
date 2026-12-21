@@ -1494,11 +1494,13 @@ async fn user_script_r4_security_regressions() {
     // 1. Agent reads .env, then user_script writes secret to .env under share: status ->
     //    ToolBox::context_observations MUST NOT emit a diff containing the secret!
     {
+        session.set_mode(PermissionMode::Yolo).unwrap();
         let st = session.state.lock().await;
         let r = call_tool(&st, "read", json!({"path": ".env"}))
             .await
             .unwrap();
         assert!(r.contains("old_value"));
+        session.set_mode(PermissionMode::Manual).unwrap();
     }
     const ENV_SECRET: &str = "CONTEXT_OBS_SECRET_778899";
     let env_code = r#"
@@ -1675,6 +1677,7 @@ forbid_ok = all(not any(t["name"] == name for t in tools.list()) for name in ["r
     let env2 = cwd.join(".env2");
     std::fs::write(&env2, "KEY=before\n").unwrap();
     {
+        session.set_mode(PermissionMode::Yolo).unwrap();
         let st = session.state.lock().await;
         assert!(
             call_tool(&st, "read", json!({"path": ".env2"}))
@@ -1682,6 +1685,7 @@ forbid_ok = all(not any(t["name"] == name for t in tools.list()) for name in ["r
                 .unwrap()
                 .contains("before")
         );
+        session.set_mode(PermissionMode::Manual).unwrap();
     }
     const SHELL_ENV_SECRET: &str = "SHELL_UNSUB_SECRET_332211";
     let r5_code = r#"

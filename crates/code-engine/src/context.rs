@@ -840,6 +840,12 @@ fn read_source(
                 path.display()
             )));
         }
+        if crate::sensitive_paths::credential_redirect(path) {
+            return Err(EngineError::bad(format!(
+                "context source {} resolves to a credential-shaped path; refusing to read it",
+                path.display()
+            )));
+        }
         tools::read_bytes(path)
             .map_err(|e| EngineError::bad(format!("context source {}: {e}", path.display())))?
     };

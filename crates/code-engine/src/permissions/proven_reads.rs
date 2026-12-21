@@ -1,8 +1,139 @@
 //! Reads the gate proves harmless, so they need no model call in auto and
 //! unattended modes. Everything not proven here is reviewed.
-use super::{classify, credential_path, plain_word, searched, static_simple, static_words};
+use super::{classify, credential_path, searched};
 use crate::{paths::Resolver, tools::PreparedOperation};
 use std::path::{Component, Path, PathBuf};
+
+/// Conservative allowlist. Complex syntax, substitutions, wrappers and unknown flags use the sidecar.
+pub fn static_read_only(command: &str, cwd: &Path, shell: &str) -> bool {
+    static_read_only_in(command, cwd, shell, None)
+}
+
+pub(super) fn static_read_only_in(
+    command: &str,
+    cwd: &Path,
+    shell: &str,
+    outputs: Option<&Path>,
+) -> bool {
+    let classify::Classification::Parsed {
+        simple_commands,
+        compound: false,
+    } = classify::classify_in(shell, command)
+    else {
+        return false;
+    };
+    if simple_commands.len() != 1 {
+        return false;
+    }
+    static_simple(&simple_commands[0], cwd, &|p| {
+        (p.starts_with(cwd) || outputs.is_some_and(|dir| p.starts_with(dir))) && !credential_path(p)
+    })
+}
+
+/// A bare program name with static words and no known way to run or write
+/// anything: the precondition of every static read-only rule.
+fn static_words(c: &classify::SimpleCommandInfo) -> bool {
+    !(c.wrapper
+        || c.execution_bearing_option
+        || c.dynamic_args
+        || c.risk.tier != classify::RiskTier::Ordinary
+        || c.normalized_program.contains('/'))
+}
+
+/// Whether an argv word is the path (or option) it looks like. Quoted shell
+/// or path syntax (`'~/x'`, `'$HOME'`, `' /etc/x'`) is literal to the program
+/// but could be read differently by it, so it fails closed.
+fn plain_word(arg: &str) -> bool {
+    !(arg.starts_with('~')
+        || arg.trim() != arg
+        || arg.contains([
+            '$', '`', '*', '?', '[', ']', '{', '}', '\\', '<', '>', '(', ')', '\'', '"',
+        ]))
+}
+
+/// One simple command of the read-only allowlist whose operands, resolved
+/// against `cwd`, are all `readable`.
+fn static_simple(
+    c: &classify::SimpleCommandInfo,
+    cwd: &Path,
+    readable: &dyn Fn(&Path) -> bool,
+) -> bool {
+    if !static_words(c)
+        || !searched::takes_no_options_from(&c.normalized_program, &|name| std::env::var_os(name))
+    {
+        return false;
+    }
+    let resolver = crate::paths::Resolver::new(cwd.into());
+    let (allowed, skip) = match c.normalized_program.as_str() {
+        "pwd" => (true, 0),
+        "ls" | "cat" | "head" | "tail" | "wc" | "rg" | "grep" => (true, 0),
+        "git" => {
+            let ok = match c.args.first().map(String::as_str) {
+                Some("status" | "log" | "rev-parse" | "ls-files") => true,
+                Some(sub @ ("diff" | "show")) => git_metadata_only(sub, &c.args[1..]),
+                _ => false,
+            };
+            (ok, 1)
+        }
+        _ => (false, 0),
+    };
+    if !allowed {
+        return false;
+    }
+    // `args` are the words the program receives.
+    let mut options = true;
+    for arg in c.args.iter().skip(skip) {
+        if !plain_word(arg) {
+            return false;
+        }
+        // Git reads `<rev>:<path>` from the object store, not the work tree.
+        if c.normalized_program == "git" && arg.contains(':') {
+            return false;
+        }
+        if options && arg == "--" {
+            // Every later word is an operand, even one starting with `-`.
+            options = false;
+        } else if options && arg.starts_with('-') {
+            if ![
+                "-l",
+                "-a",
+                "-la",
+                "-al",
+                "-n",
+                "-h",
+                "-i",
+                "-s",
+                "-S",
+                "-F",
+                "-c",
+                "-v",
+                "--count",
+                "--line-number",
+                "--short",
+                "--stat",
+                "--name-only",
+                "--cached",
+                "--staged",
+                "--oneline",
+                "--no-ext-diff",
+                "--no-textconv",
+            ]
+            .contains(&arg.as_str())
+                // `-E` is extended-regexp for grep, but `--encoding <ENCODING>`
+                // (taking the next word as a value) for rg.
+                && !(arg == "-E" && c.normalized_program != "rg")
+                && !plain_option(c, arg)
+            {
+                return false;
+            }
+        } else if credential_path(&cwd.join(arg))
+            || !resolver.resolve_literal(arg).is_ok_and(|p| readable(&p))
+        {
+            return false;
+        }
+    }
+    c.normalized_program != "rg" || search_is_clean(c, cwd)
+}
 
 /// More commands, or possible working directories, than this fails closed.
 const MAX_COMMANDS: usize = 32;
@@ -256,7 +387,6 @@ fn reads_only(
                     .all(|arg| BRANCH_LISTING.contains(&arg.as_str()));
             }
             static_simple(c, cwd, readable)
-                && (program != "rg" || search_is_clean(c, cwd, agent_cwd))
         }
     }
 }
@@ -410,8 +540,46 @@ fn plain_repository(
     })
 }
 
-/// What rg walks outside the agent's own cwd holds no credentials.
-fn search_is_clean(c: &classify::SimpleCommandInfo, cwd: &Path, agent_cwd: &Path) -> bool {
+/// Whether a `git diff` / `git show` invocation requests metadata-only output
+/// (`--stat`, `--name-only`, `--name-status`) before `--`, with no value-taking
+/// options that could consume that flag as an argument (e.g. `git diff -S --stat`)
+/// and, for `git show`, no operand that could name a blob OID (`git show --stat <oid>`).
+fn git_metadata_only(sub: &str, args: &[String]) -> bool {
+    let mut has_meta = false;
+    for arg in args {
+        if arg == "--" {
+            return sub != "show" && has_meta;
+        }
+        if matches!(arg.as_str(), "--stat" | "--name-only" | "--name-status") {
+            has_meta = true;
+        } else if arg.starts_with('-') {
+            let attached_n = arg
+                .strip_prefix("-n")
+                .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()));
+            if !attached_n
+                && !matches!(
+                    arg.as_str(),
+                    "--cached"
+                        | "--staged"
+                        | "--oneline"
+                        | "--no-color"
+                        | "--no-ext-diff"
+                        | "--no-textconv"
+                        | "--graph"
+                        | "--decorate"
+                )
+            {
+                return false;
+            }
+        } else if sub == "show" {
+            return false;
+        }
+    }
+    has_meta
+}
+
+/// Every directory rg walks holds no credentials.
+fn search_is_clean(c: &classify::SimpleCommandInfo, cwd: &Path) -> bool {
     let resolver = Resolver::new(cwd.to_owned());
     std::iter::once(cwd.to_owned())
         .chain(
@@ -419,10 +587,7 @@ fn search_is_clean(c: &classify::SimpleCommandInfo, cwd: &Path, agent_cwd: &Path
                 .iter()
                 .filter_map(|arg| resolver.resolve_literal(arg).ok()),
         )
-        .filter(|path| {
-            !path.starts_with(agent_cwd)
-                && crate::paths::metadata(path).is_ok_and(|meta| meta.is_dir())
-        })
+        .filter(|path| crate::paths::metadata(path).is_ok_and(|meta| meta.is_dir()))
         .all(|path| no_credentials_below(&path))
 }
 

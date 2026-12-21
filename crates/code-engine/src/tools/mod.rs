@@ -135,7 +135,11 @@ impl PreparedOperation {
             }
             .to_owned(),
             execution_cwd: (call.name == "shell").then(|| target.clone()).flatten(),
-            command: call.arguments["command"].as_str().map(str::to_owned),
+            // Only a shell call has a command; tools that show one (web,
+            // media) set it themselves.
+            command: (call.name == "shell")
+                .then(|| call.arguments["command"].as_str().map(str::to_owned))
+                .flatten(),
             requested: call,
             call: canonical,
             cwd,
@@ -885,9 +889,10 @@ impl ToolBox {
                     bail!("session output files are read-only; writes there are refused");
                 }
             }
-            // An outside-cwd edit needs a read decision before reading bytes to compute its diff.
+            // An outside-cwd or credential-shaped edit needs a read decision
+            // before reading bytes to compute its diff.
             // In a space, the stale check tells an agent nothing about bytes it has not read.
-            if prepared.outside()
+            if (prepared.outside() || crate::permissions::credential_operation(&prepared))
                 && matches!(prepared.call.name.as_str(), "write" | "edit")
                 && prepared.target.as_ref().is_some_and(|p| p.exists())
             {
@@ -913,7 +918,7 @@ impl ToolBox {
                         continue;
                     }
                     prepared = self.prepare(call, Some(&prepared), &shells)?;
-                    if prepared.outside()
+                    if (prepared.outside() || crate::permissions::credential_operation(&prepared))
                         && matches!(prepared.call.name.as_str(), "write" | "edit")
                         && prepared.target.as_ref().is_some_and(|p| p.exists())
                     {
@@ -1477,6 +1482,7 @@ impl ToolBox {
         )?;
         let mut errors = Vec::new();
         let mut hidden = 0;
+        let mut credentials = 0;
         for entry in walk.by_ref() {
             if cancel.is_cancelled() {
                 bail!("cancelled")
@@ -1496,6 +1502,10 @@ impl ToolBox {
             if filter.as_ref().is_some_and(|g| {
                 !g.is_match(rel) && !g.is_match(path.file_name().unwrap_or_default())
             }) {
+                continue;
+            }
+            if crate::sensitive_paths::credential_result(&root, path) {
+                credentials += 1;
                 continue;
             }
             if let Some(matcher) = &matcher {
@@ -1541,6 +1551,11 @@ impl ToolBox {
         }
         errors.extend(walk.skipped());
         let mut output = page.finish("[no matches in this range]");
+        if credentials > 0 {
+            output.push_str(&format!(
+                "\n[{credentials} credential-shaped files skipped; name one as path to ask for approval]"
+            ));
+        }
         output.push_str(&Hidden::note(hidden));
         output.push_str(&self.unreadable_note(&errors));
         Ok(output)

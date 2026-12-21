@@ -292,7 +292,10 @@ async fn parallel_agents_and_their_reviews_complete_under_any_limits() {
 
 #[tokio::test]
 async fn a_subagents_reads_inside_the_session_root_need_no_review() {
-    let s = Reviewed::new(Setup::default());
+    let s = Reviewed::new(Setup {
+        mode: "auto",
+        ..Default::default()
+    });
     let tools = s.agent("child", "a");
     let shared = s.root.join("shared.txt");
     for (name, arguments) in [
@@ -1020,7 +1023,10 @@ async fn a_review_waits_for_a_model_slot_only_so_long() {
 
 #[tokio::test]
 async fn a_safe_outside_read_covers_its_directory_and_tool_for_the_session() {
-    let s = Reviewed::new(Setup::default());
+    let s = Reviewed::new(Setup {
+        mode: "auto",
+        ..Default::default()
+    });
     let (tools, other) = (s.agent("child", "a"), s.agent("other", "a"));
     let outside = s.temp.path().canonicalize().unwrap().join("outside");
     std::fs::create_dir_all(outside.join("deep")).unwrap();
@@ -1240,7 +1246,10 @@ fn an_ignore_file_that_blocks_cannot_hang_a_search() {
 
 #[tokio::test]
 async fn a_write_is_not_pre_read_unreviewed_through_a_credential_name() {
-    let s = Reviewed::new(Setup::default());
+    let s = Reviewed::new(Setup {
+        mode: "auto",
+        ..Default::default()
+    });
     let tools = s.agent("child", "a");
     let outside = s.temp.path().canonicalize().unwrap().join("outside");
     std::fs::create_dir_all(&outside).unwrap();

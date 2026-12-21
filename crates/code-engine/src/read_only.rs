@@ -194,7 +194,7 @@ impl ReadOnly {
         {
             roots.push(root.to_owned());
         }
-        Self {
+        let mut this = Self {
             allowed: None,
             aliases: crate::tool_names::Names::default(),
             checks: None,
@@ -205,14 +205,16 @@ impl ReadOnly {
             files: Arc::default(),
             unreadable: Arc::default(),
             names: Arc::default(),
-            credentials: false,
+            credentials: true,
             receipts: Arc::default(),
-        }
+        };
+        this.scoped();
+        this
     }
     /// Read-only view strictly rooted at `cwd` (never widening to an enclosing `.git` root).
     pub(crate) fn new_scoped(cwd: PathBuf) -> Self {
         let roots = vec![cwd.clone()];
-        Self {
+        let mut this = Self {
             allowed: None,
             aliases: crate::tool_names::Names::default(),
             checks: None,
@@ -223,9 +225,11 @@ impl ReadOnly {
             files: Arc::default(),
             unreadable: Arc::default(),
             names: Arc::default(),
-            credentials: false,
+            credentials: true,
             receipts: Arc::default(),
-        }
+        };
+        this.scoped();
+        this
     }
     pub(crate) fn with_checks(mut self, checks: CheckAccess) -> Self {
         self.checks = Some(checks);
@@ -300,7 +304,7 @@ impl ReadOnly {
             return Err(EngineError::bad(ALLOWED));
         }
         let raw = call.arguments["path"].as_str().unwrap_or(".");
-        if self.credentials && call.name != "glob" && self.credential(raw) {
+        if self.credentials && self.credential(raw) {
             return Err(EngineError::bad(
                 "this path is a credential store: the safety review never reads it",
             ));

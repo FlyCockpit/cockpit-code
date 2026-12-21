@@ -49,6 +49,49 @@ pub(crate) fn credential_below_as(roots: &[PathBuf], path: &Path, holds_home: bo
 pub(crate) fn credential_path(path: &Path) -> bool {
     credential_names(path, true)
 }
+
+/// Whether a file a walk found under `root` (a search, the code index, a
+/// subscription) must be left out: it is credential-shaped and `root` is
+/// not. A credential-shaped root already needed approval for the walk.
+pub(crate) fn credential_result(root: &Path, path: &Path) -> bool {
+    !credential_path(root) && credential_path(path)
+}
+
+/// Whether a file is credential-shaped by its name, any intermediate symlink
+/// hop, or what its symlinks make it open.
+pub(crate) fn credential_file(path: &Path) -> bool {
+    links(path).iter().any(|p| credential_path(p))
+        || crate::paths::existing(path).is_ok_and(|real| credential_path(&real))
+}
+
+/// Whether a file the engine reads by itself (prompt sources, reviewer
+/// guidance) opens a credential-shaped file. A symlink counts by its whole
+/// target and any intermediate hop (`AGENTS.md -> .env`, `alias -> .ssh -> dir`,
+/// `AGENTS.md -> credentials` inside `~/.aws`); a plain file only by its own
+/// name, so a project that lives under a credential-shaped directory
+/// (`chromium/`) still reads its own AGENTS.md.
+pub(crate) fn credential_redirect(path: &Path) -> bool {
+    let (Some(name), Ok(real)) = (path.file_name(), crate::paths::existing(path)) else {
+        return false;
+    };
+    let hops = links(path);
+    // A symlink on any ancestor or the file itself entering or passing through
+    // a credential store.
+    if !credential_path(path)
+        && (credential_path(&real) || hops.iter().skip(1).any(|hop| credential_path(hop)))
+    {
+        return true;
+    }
+    let dir = path
+        .parent()
+        .map(|dir| crate::paths::existing(dir).unwrap_or_else(|_| dir.to_owned()))
+        .unwrap_or_default();
+    if real == dir.join(name) {
+        credential_path(Path::new(name))
+    } else {
+        credential_path(&real) || hops.iter().skip(1).any(|hop| credential_path(hop))
+    }
+}
 /// [`credential_path`], with browser profile directory names counted only if
 /// `profiles`: in a project those names are its own source directories.
 fn credential_names(path: &Path, profiles: bool) -> bool {

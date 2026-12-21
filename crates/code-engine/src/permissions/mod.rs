@@ -5,7 +5,9 @@ mod ledger;
 pub(crate) use ledger::WordsReader;
 mod credential_stores;
 pub(crate) use crate::sensitive_paths::{credential_below, credential_path};
-pub(crate) use credential_stores::advance_job_cwd;
+pub(crate) use credential_stores::{advance_job_cwd, credential_operation};
+pub use proven_reads::static_read_only;
+use proven_reads::static_read_only_in;
 mod ledger_requests;
 mod proven_reads;
 pub(crate) mod referenced;
@@ -64,7 +66,9 @@ impl PermissionGate for CustomGate {
         improve: bool,
         cancel: &CancellationToken,
     ) -> Result<Option<(ToolCall, String)>> {
-        if windows_shell_confirmation(operation) || self.policy.output_policy(operation)?.is_some()
+        if windows_shell_confirmation(operation)
+            || (self.policy.output_policy(operation)?.is_some()
+                && !self.policy.credential_op(operation))
         {
             return Ok(None);
         }
@@ -81,10 +85,15 @@ impl PermissionGate for CustomGate {
     ) -> Result<()> {
         #[cfg(windows)]
         self.policy.confirm_mode(operation)?;
-        if self.policy.output_policy(operation)?.is_some() {
+        if self.policy.output_policy(operation)?.is_some() && !self.policy.credential_op(operation)
+        {
             return Ok(());
         }
-        if let Some(reason) = self.policy.protected(operation) {
+        if self.policy.credential_op(operation) {
+            // The session's own mode rule first: ask, review or refuse (it
+            // also asks for protected writes and wsmp credential stores).
+            self.policy.authorize_operation(operation, cancel).await?;
+        } else if let Some(reason) = self.policy.protected(operation) {
             while let Decided::Again = self
                 .policy
                 .ask(operation, reason.into(), None, None, cancel)
@@ -158,15 +167,24 @@ impl SessionGate {
         }
         Ok(())
     }
-    fn credential_approval(&self, op: &PreparedOperation) -> bool {
-        let context = (op.call.name == "jobs" && op.call.arguments["action"] == "input")
+    fn job_context(&self, op: &PreparedOperation) -> Option<(PathBuf, bool, bool)> {
+        (op.call.name == "jobs" && op.call.arguments["action"] == "input")
             .then(|| {
                 op.call.arguments["jobId"]
                     .as_str()
                     .and_then(|id| self.control.job_execution_context(id))
             })
-            .flatten();
-        credential_stores::requires_approval_in_job(op, &self.control.data_dir, context)
+            .flatten()
+    }
+    fn credential_approval(&self, op: &PreparedOperation) -> bool {
+        credential_stores::requires_approval_in_job(
+            op,
+            &self.control.data_dir,
+            self.job_context(op),
+        )
+    }
+    fn credential_op(&self, op: &PreparedOperation) -> bool {
+        credential_stores::credential_operation_in_job(op, self.job_context(op))
     }
     /// Some means a proven artifact read. An artifact write always fails before mode/grants.
     pub(crate) fn output_policy(&self, op: &PreparedOperation) -> Result<Option<()>> {
@@ -582,6 +600,9 @@ fn web_tool(operation: &PreparedOperation) -> bool {
             && operation.call.arguments["url"].is_string())
 }
 fn grant(operation: &PreparedOperation) -> Option<Grant> {
+    if credential_operation(operation) {
+        return None;
+    }
     if web_tool(operation) {
         return web_key(operation).map(|key| Grant { key, scope: None });
     }
@@ -607,6 +628,9 @@ fn grant(operation: &PreparedOperation) -> Option<Grant> {
     })
 }
 fn granted(grants: &BTreeSet<Grant>, operation: &PreparedOperation) -> bool {
+    if credential_operation(operation) {
+        return false;
+    }
     if operation.call.name == "shell" {
         let Some(key) = command_key(operation) else {
             return false;
@@ -630,124 +654,8 @@ fn granted(grants: &BTreeSet<Grant>, operation: &PreparedOperation) -> bool {
             })
     })
 }
-/// Conservative allowlist. Complex syntax, substitutions, wrappers and unknown flags use the sidecar.
-pub fn static_read_only(command: &str, cwd: &Path, shell: &str) -> bool {
-    static_read_only_in(command, cwd, shell, None)
-}
-
-fn static_read_only_in(command: &str, cwd: &Path, shell: &str, outputs: Option<&Path>) -> bool {
-    let classify::Classification::Parsed {
-        simple_commands,
-        compound: false,
-    } = classify::classify_in(shell, command)
-    else {
-        return false;
-    };
-    if simple_commands.len() != 1 {
-        return false;
-    }
-    static_simple(&simple_commands[0], cwd, &|p| {
-        (p.starts_with(cwd) || outputs.is_some_and(|dir| p.starts_with(dir))) && !credential_path(p)
-    })
-}
-/// A bare program name with static words and no known way to run or write
-/// anything: the precondition of every static read-only rule.
-fn static_words(c: &classify::SimpleCommandInfo) -> bool {
-    !(c.wrapper
-        || c.execution_bearing_option
-        || c.dynamic_args
-        || c.risk.tier != classify::RiskTier::Ordinary
-        || c.normalized_program.contains('/'))
-}
-/// Whether an argv word is the path (or option) it looks like. Quoted shell
-/// or path syntax (`'~/x'`, `'$HOME'`, `' /etc/x'`) is literal to the program
-/// but could be read differently by it, so it fails closed.
-fn plain_word(arg: &str) -> bool {
-    !(arg.starts_with('~')
-        || arg.trim() != arg
-        || arg.contains([
-            '$', '`', '*', '?', '[', ']', '{', '}', '\\', '<', '>', '(', ')', '\'', '"',
-        ]))
-}
-/// One simple command of the read-only allowlist whose operands, resolved
-/// against `cwd`, are all `readable`.
-fn static_simple(
-    c: &classify::SimpleCommandInfo,
-    cwd: &Path,
-    readable: &dyn Fn(&Path) -> bool,
-) -> bool {
-    if !static_words(c)
-        || !searched::takes_no_options_from(&c.normalized_program, &|name| std::env::var_os(name))
-    {
-        return false;
-    }
-    let resolver = crate::paths::Resolver::new(cwd.into());
-    let (allowed, skip) = match c.normalized_program.as_str() {
-        "pwd" => (true, 0),
-        "ls" | "cat" | "head" | "tail" | "wc" | "rg" | "grep" => (true, 0),
-        "git" => (
-            c.args.first().is_some_and(|s| {
-                ["status", "diff", "log", "show", "rev-parse", "ls-files"].contains(&s.as_str())
-            }),
-            1,
-        ),
-        _ => (false, 0),
-    };
-    if !allowed {
-        return false;
-    }
-    // `args` are the words the program receives.
-    let mut options = true;
-    for arg in c.args.iter().skip(skip) {
-        if !plain_word(arg) {
-            return false;
-        }
-        // Git reads `<rev>:<path>` from the object store, not the work tree.
-        if c.normalized_program == "git" && arg.contains(':') {
-            return false;
-        }
-        if options && arg == "--" {
-            // Every later word is an operand, even one starting with `-`.
-            options = false;
-        } else if options && arg.starts_with('-') {
-            if ![
-                "-l",
-                "-a",
-                "-la",
-                "-al",
-                "-n",
-                "-h",
-                "-i",
-                "-s",
-                "-S",
-                "-F",
-                "-c",
-                "-E",
-                "-v",
-                "--count",
-                "--line-number",
-                "--short",
-                "--stat",
-                "--name-only",
-                "--cached",
-                "--staged",
-                "--oneline",
-                "--no-ext-diff",
-                "--no-textconv",
-            ]
-            .contains(&arg.as_str())
-                && !proven_reads::plain_option(c, arg)
-            {
-                return false;
-            }
-        } else if credential_path(&cwd.join(arg))
-            || !resolver.resolve_literal(arg).is_ok_and(|p| readable(&p))
-        {
-            return false;
-        }
-    }
-    true
-}
+/// Why a credential-shaped operation asks, in every mode but yolo.
+const CREDENTIAL_REASON: &str = "Reading or writing a credential-shaped path (.env, .ssh, keys, browser profiles) needs approval every time.";
 pub const TOOL_CALL_PROMPT: &str = include_str!("../builtin/safety-tool-call.md");
 pub const WRITE_EDIT_PROMPT: &str = include_str!("../builtin/safety-write-edit.md");
 
@@ -936,7 +844,7 @@ impl SessionGate {
     /// A read the gate can prove needs no review: inside the session root or
     /// the agent's cwd, and not credential-shaped.
     fn proven_read(&self, op: &PreparedOperation) -> bool {
-        if web_tool(op) || self.credential_approval(op) {
+        if web_tool(op) || self.credential_approval(op) || self.credential_op(op) {
             return false;
         }
         let root = self.control.journal.lock().unwrap().header.cwd.clone();
@@ -1670,6 +1578,8 @@ impl SessionGate {
             .mode
             .unwrap_or(snapshot.config().permissions.mode);
         if !matches!(mode, PermissionMode::Auto | PermissionMode::Unattended)
+            // Unattended refuses these in authorize; no reviewer sees them.
+            || (mode == PermissionMode::Unattended && self.credential_op(op))
             || !needs_review(op)
             || granted(&self.grants.lock().unwrap(), op)
             || self.proven_read(op)
@@ -1738,7 +1648,7 @@ impl SessionGate {
         self.control.check_owner()?;
         #[cfg(windows)]
         self.confirm_mode(op)?;
-        if self.output_policy(op)?.is_some() {
+        if self.output_policy(op)?.is_some() && !self.credential_op(op) {
             return Ok(());
         }
         self.control.commit(
@@ -1805,7 +1715,9 @@ impl SessionGate {
         crate::exclusive::check_mode(&self.control.journal.lock().unwrap().settings, mode)?;
         let key = call_key(op);
         let final_check = self.final_checks.lock().unwrap().contains_key(&key);
+        let credential = self.credential_op(op);
         let gated = final_check
+            || credential
             || op.call.name == "shell"
             || (op.call.name == "jobs" && op.call.arguments["action"] == "input")
             || op.outside()
@@ -1814,10 +1726,15 @@ impl SessionGate {
             || (matches!(mode, PermissionMode::Auto | PermissionMode::Unattended)
                 && (matches!(op.call.name.as_str(), "write" | "edit")
                     || (op.call.name == "generate" && op.target.is_some())));
+        if credential && mode == PermissionMode::Unattended {
+            bail!(
+                "permission denied: unattended mode refuses credential-shaped paths (.env, .ssh, keys, browser profiles); nobody is there to approve them"
+            );
+        }
         if let Some(reason) = self.protected(op) {
             return self.ask(op, reason.into(), None, None, cancel).await;
         }
-        let scratch = !final_check && op.in_scratch();
+        let scratch = !final_check && !credential && op.in_scratch();
         if !gated || scratch || mode == PermissionMode::Yolo {
             return Ok(Decided::Allowed);
         }
@@ -1825,9 +1742,12 @@ impl SessionGate {
             return Ok(Decided::Allowed);
         }
         if mode == PermissionMode::Manual {
-            return self
-                .ask(op, "manual permission mode".into(), None, None, cancel)
-                .await;
+            let reason = if credential {
+                CREDENTIAL_REASON
+            } else {
+                "manual permission mode"
+            };
+            return self.ask(op, reason.into(), None, None, cancel).await;
         }
         if !final_check && self.proven_read(op) {
             return Ok(Decided::Allowed);

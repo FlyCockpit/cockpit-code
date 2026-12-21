@@ -263,7 +263,7 @@ fn plain_read_only_commands_remain_auto_allowed() {
         "git status --short",
         "git diff --stat",
         "git log --oneline",
-        "git show",
+        "git show --name-only",
         "git rev-parse",
         "git ls-files",
         "'ls' -la",
@@ -850,7 +850,11 @@ fn operands_after_double_dash_and_git_object_paths_are_checked() {
     ] {
         assert!(!static_read_only(command, &cwd, "bash"), "{command}");
     }
-    for command in ["cat -- README.md", "git log -- README.md", "git show HEAD"] {
+    for command in [
+        "cat -- README.md",
+        "git log -- README.md",
+        "git show --stat",
+    ] {
         assert!(static_read_only(command, &cwd, "bash"), "{command}");
     }
 }

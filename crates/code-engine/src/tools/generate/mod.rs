@@ -126,14 +126,20 @@ async fn execute_with(mut ctx: Context<'_>, limits: Limits) -> Result<Generated>
     }
     let mut inputs = Vec::new();
     for raw in args["inputs"].as_array().into_iter().flatten() {
-        let path = resolver.resolve(raw.as_str().context("inputs must be paths")?)?;
-        if !path.starts_with(&ctx.op.cwd) {
-            // Reading a reference outside cwd follows `read` rules.
+        let raw = raw.as_str().context("inputs must be paths")?;
+        let named = resolver.named(raw)?;
+        let path = resolver.resolve(raw)?;
+        if !path.starts_with(&ctx.op.cwd)
+            || crate::sensitive_paths::credential_path(&path)
+            || crate::sensitive_paths::credential_file(&named)
+        {
+            // Reading a reference outside cwd or a credential-shaped one
+            // follows `read` rules.
             let mut read = ctx.op.clone();
             read.call.name = "read".into();
             read.requested.name = "read".into();
             read.call.arguments = json!({"path": path});
-            read.requested.arguments = json!({"path": raw});
+            read.requested.arguments = json!({"path": named});
             read.target = Some(path.clone());
             read.command = None;
             ctx.gate.authorize(&read, ctx.cancel).await?;

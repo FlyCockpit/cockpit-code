@@ -1,7 +1,11 @@
 //! Credential stores: the one denylist of them, and the gate around Cockpit
 //! Code's own wsmp credential files.
+#[cfg(all(test, unix))]
+mod path_tests;
+mod paths;
 use super::classify;
 use crate::{paths::Resolver, tools::PreparedOperation};
+pub(crate) use paths::{credential_operation, credential_operation_in_job};
 use std::path::{Path, PathBuf};
 
 /// Token files must never be exposed by a cached verdict or session grant.
