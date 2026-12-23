@@ -15,6 +15,112 @@
 
 Cockpit Code (`cockpit-code`) is a coding agent you can use in three ways. You can work with it interactively in a full-screen terminal UI, run it as a one-shot command in scripts and CI, or connect it to an editor over the [Agent Client Protocol](https://agentclientprotocol.com). All three share one engine. It talks to Anthropic, OpenAI-compatible (Chat Completions or Responses) and any other model you can wrap in a small command-line adapter. Configuration is plain JSON files. API keys stay in environment variables, and wsmp credentials use a separate credential store.
 
+## Installation
+
+### One-line installer (Linux, macOS, and Windows via WSL)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/FlyCockpit/cockpit-code/master/install.sh | sh
+```
+
+The installer detects your OS and CPU architecture (`x86_64` or `arm64`), downloads the latest release archive and `SHA256SUMS`, verifies the SHA-256 checksum (failing closed on mismatch), and installs `cockpit-code` into `~/.local/bin` without `sudo`. Make sure `~/.local/bin` is on your `PATH`.
+
+To pin a version or install to a different directory:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/FlyCockpit/cockpit-code/master/install.sh | sh -s -- --version 1.1.3 --dir ~/.local/bin
+```
+
+### Homebrew (macOS and Linux)
+
+```sh
+brew install FlyCockpit/tap/cockpit-code
+```
+
+To upgrade later:
+
+```sh
+brew upgrade FlyCockpit/tap/cockpit-code
+```
+
+### Windows
+
+Prebuilt native Windows binaries are not published yet because Cockpit Code relies on Unix PTYs, `flock`, and Unix permission enforcement (on native Windows, approval prompts and managed `wsmp` login are unavailable). On Windows, install and run Cockpit Code inside **WSL**:
+
+```powershell
+wsl --install
+```
+
+Then open your WSL terminal and run the Linux one-line installer above. For native Windows source checks and platform limitations, see [Windows portability checks](https://github.com/FlyCockpit/cockpit-code/blob/v1.1.3/CONTRIBUTING.md#checks).
+
+### Manual binary download & provenance verification
+
+Each [GitHub release](https://github.com/FlyCockpit/cockpit-code/releases) has `cockpit-code-<version>-<target>.tar.gz` archives for Linux (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`) and macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`), a `cockpit-code.rb` Homebrew formula, a `SHA256SUMS` file and the third-party license notices. The Linux binaries are statically linked with musl, so they run on any distribution, glibc or musl based. HTTPS uses the operating system's certificate store, and falls back to bundled Mozilla root certificates when none is available.
+
+```sh
+(
+set -eu
+VERSION=1.1.3
+TARGET=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl, aarch64-apple-darwin, x86_64-apple-darwin
+BASE=https://github.com/FlyCockpit/cockpit-code/releases/download/v$VERSION
+curl -fsSLO "$BASE/cockpit-code-$VERSION-$TARGET.tar.gz"
+curl -fsSLO "$BASE/SHA256SUMS"
+sha256sum --check --ignore-missing SHA256SUMS   # macOS: shasum -a 256 --check --ignore-missing SHA256SUMS
+tar -xzf "cockpit-code-$VERSION-$TARGET.tar.gz"
+mkdir -p ~/.local/bin
+install -m 0755 "cockpit-code-$VERSION-$TARGET/cockpit-code" ~/.local/bin/
+)
+```
+
+Every release asset, including `SHA256SUMS`, carries a signed GitHub build provenance attestation. With the [GitHub CLI](https://cli.github.com/) you can check that a file was built by this repository's release workflow:
+
+```sh
+VERSION=1.1.3
+TARGET=x86_64-unknown-linux-musl   # match the target you downloaded
+gh attestation verify "cockpit-code-$VERSION-$TARGET.tar.gz" --repo FlyCockpit/cockpit-code
+```
+
+The crates are not published to crates.io.
+
+### Build from source
+
+**Requirements:** Rust 1.99 or newer (2024 edition), installed with [rustup](https://rustup.rs), and a C compiler (for the tree-sitter grammars and the aws-lc and ring crypto libraries). Linux and macOS are the release platforms.
+
+```sh
+git clone https://github.com/FlyCockpit/cockpit-code.git
+cd cockpit-code
+
+# Install the `cockpit-code` binary into ~/.cargo/bin
+cargo install --locked --path apps/cockpit-code
+
+# ...or just build it (binary at target/release/cockpit-code)
+cargo build --release --locked
+```
+
+To build without the terminal UI (headless and ACP only), add `--no-default-features`, for example `cargo install --locked --path apps/cockpit-code --no-default-features`.
+
+## Quick start
+
+```sh
+# 1. Install (Linux, macOS, or WSL on Windows)
+curl -fsSL https://raw.githubusercontent.com/FlyCockpit/cockpit-code/master/install.sh | sh
+
+# 2. Scaffold config: the anthropic provider, which reads its key from $ANTHROPIC_API_KEY,
+#    with one model that also becomes the default
+cockpit-code init --provider anthropic --key-env ANTHROPIC_API_KEY \
+  --default-model anthropic/claude-opus-5-5
+
+# 3. Set the key, then check that the config loads
+export ANTHROPIC_API_KEY=...
+cockpit-code doctor
+
+# 4. Run
+cockpit-code                          # interactive TUI
+cockpit-code -p "fix the failing test" # headless, one task
+```
+
+`init` provider templates are `openrouter`, `openrouter-anthropic`, `openai`, `openai-chat`, `anthropic` and `command`. Repeat `--provider` to add several. Each template is written to `providers/<template>.json`, so the template name is also the provider id. `--default-model <provider>/<model>` adds the model to that provider's file and sets it as `defaultModel` in `config.json`; the provider must be one you pass with `--provider` in the same command (`init` refuses anything else). The model part is the provider's own model id and may itself contain a slash: `--default-model openrouter/anthropic/claude-haiku-5.5` adds the model key `anthropic/claude-haiku-5.5` to `providers/openrouter.json`. The model entry `init` writes is a starter (text only, 8192 output tokens); see [Providers and models](https://github.com/FlyCockpit/cockpit-code/blob/v1.1.3/crates/code-engine/skills/cockpit-code-config/references/providers.md) to fill in real limits and capabilities. Without `--key-env`, each HTTP template reads its usual variable: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `OPENROUTER_API_KEY` (the `command` template has no key). If the variable is not set, `init` warns and `doctor` reports the provider as skipped. Other useful flags are `--default-mode manual|auto|unattended|yolo` and `--safety-model provider/model`. Existing files are kept unless you pass `--force`. `init` never writes a secret. It only writes a `${VAR}` reference.
+
 ## Use your own wsmp instance
 
 Run `/login wsmp <host>` in the TUI, or
@@ -70,82 +176,6 @@ no project guidance and inherits no other agent's prompt.
 ## How it works
 
 Cockpit Code is a Rust workspace. One in-process agent engine (`code-engine`) handles sessions, tools, models, permissions, MCP, LSP and subagents, and three front ends share it: the terminal UI (`code-tui`), the ACP stdio server (`code-acp`) and the `cockpit-code` binary, which also runs headless tasks. `code-config` loads and validates the configuration. Model requests go directly to HTTP providers or, for command providers, to an executable you supply.
-
-## Quick start
-
-```sh
-# 0. Install the binary (see Installation)
-
-# 1. Scaffold config: the anthropic provider, which reads its key from $ANTHROPIC_API_KEY,
-#    with one model that also becomes the default
-cockpit-code init --provider anthropic --key-env ANTHROPIC_API_KEY \
-  --default-model anthropic/claude-opus-5-5
-
-# 2. Set the key, then check that the config loads
-export ANTHROPIC_API_KEY=...
-cockpit-code doctor
-
-# 3. Run
-cockpit-code                          # interactive TUI
-cockpit-code -p "fix the failing test" # headless, one task
-```
-
-`init` provider templates are `openrouter`, `openrouter-anthropic`, `openai`, `openai-chat`, `anthropic` and `command`. Repeat `--provider` to add several. Each template is written to `providers/<template>.json`, so the template name is also the provider id. `--default-model <provider>/<model>` adds the model to that provider's file and sets it as `defaultModel` in `config.json`; the provider must be one you pass with `--provider` in the same command (`init` refuses anything else). The model part is the provider's own model id and may itself contain a slash: `--default-model openrouter/anthropic/claude-haiku-5.5` adds the model key `anthropic/claude-haiku-5.5` to `providers/openrouter.json`. The model entry `init` writes is a starter (text only, 8192 output tokens); see [Providers and models](https://github.com/FlyCockpit/cockpit-code/blob/v1.1.3/crates/code-engine/skills/cockpit-code-config/references/providers.md) to fill in real limits and capabilities. Without `--key-env`, each HTTP template reads its usual variable: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `OPENROUTER_API_KEY` (the `command` template has no key). If the variable is not set, `init` warns and `doctor` reports the provider as skipped. Other useful flags are `--default-mode manual|auto|unattended|yolo` and `--safety-model provider/model`. Existing files are kept unless you pass `--force`. `init` never writes a secret. It only writes a `${VAR}` reference.
-
-## Installation
-
-### Homebrew (macOS and Linux)
-
-```sh
-brew install FlyCockpit/tap/cockpit-code
-```
-
-To upgrade later:
-
-```sh
-brew upgrade FlyCockpit/tap/cockpit-code
-```
-
-### Prebuilt binaries
-
-If you don't use Homebrew, each [GitHub release](https://github.com/FlyCockpit/cockpit-code/releases) has `cockpit-code-<version>-<target>.tar.gz` archives for Linux (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`) and macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`), a `cockpit-code.rb` Homebrew formula, a `SHA256SUMS` file and the third-party license notices. The Linux binaries are statically linked with musl, so they run on any distribution, glibc or musl based. HTTPS uses the operating system's certificate store, and falls back to bundled Mozilla root certificates when none is available. Download the archive for your platform, check it and put the binary on your `PATH`:
-
-```sh
-VERSION=1.1.3
-TARGET=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl, aarch64-apple-darwin, x86_64-apple-darwin
-BASE=https://github.com/FlyCockpit/cockpit-code/releases/download/v$VERSION
-curl -fsSLO "$BASE/cockpit-code-$VERSION-$TARGET.tar.gz"
-curl -fsSLO "$BASE/SHA256SUMS"
-sha256sum --check --ignore-missing SHA256SUMS   # macOS: shasum -a 256 --check --ignore-missing SHA256SUMS
-tar -xzf "cockpit-code-$VERSION-$TARGET.tar.gz"
-mkdir -p ~/.local/bin
-install -m 0755 "cockpit-code-$VERSION-$TARGET/cockpit-code" ~/.local/bin/
-```
-
-Every release asset, including `SHA256SUMS`, carries a signed GitHub build provenance attestation. With the [GitHub CLI](https://cli.github.com/) you can check that a file was built by this repository's release workflow:
-
-```sh
-gh attestation verify "cockpit-code-$VERSION-$TARGET.tar.gz" --repo FlyCockpit/cockpit-code
-```
-
-The crates are not published to crates.io.
-
-### Build from source
-
-**Requirements:** Rust 1.99 or newer (2024 edition), installed with [rustup](https://rustup.rs), and a C compiler (for the tree-sitter grammars and the aws-lc and ring crypto libraries). Linux and macOS are the release platforms. For source checks targeting `x86_64-pc-windows-gnu` and the platform limitations, see [Windows portability checks](https://github.com/FlyCockpit/cockpit-code/blob/v1.1.3/CONTRIBUTING.md#checks).
-
-```sh
-git clone https://github.com/FlyCockpit/cockpit-code.git
-cd cockpit-code
-
-# Install the `cockpit-code` binary into ~/.cargo/bin
-cargo install --locked --path apps/cockpit-code
-
-# ...or just build it (binary at target/release/cockpit-code)
-cargo build --release --locked
-```
-
-To build without the terminal UI (headless and ACP only), add `--no-default-features`, for example `cargo install --locked --path apps/cockpit-code --no-default-features`.
 
 ## Configuration
 
