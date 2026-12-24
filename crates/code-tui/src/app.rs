@@ -1451,7 +1451,9 @@ impl App {
             let warned = self
                 .discovery_warned
                 .insert(p.id.clone(), p.warning.clone());
-            if warned != Some(p.warning.clone()) {
+            // Not installed is not a failure to fix: stay quiet (the warning
+            // is recorded above, so a later change still warns).
+            if !p.not_installed && warned != Some(p.warning.clone()) {
                 self.transcript.notice(
                     Level::Warn,
                     format!(
@@ -6166,6 +6168,250 @@ mod tests {
             ),
             "{shown:?}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_not_installed_harness_stays_quiet_but_an_installed_failure_warns() {
+        let (_dir, mut app) = discovering(&listing(r#"{"one":{}}"#), serde_json::json!({}));
+        discovered(&mut app).await;
+        app.catalog.providers.push(ProviderView {
+            id: "harness:agy".into(),
+            label: "agy (harness)".into(),
+            enabled: true,
+            is_harness: true,
+            discovers: true,
+            models: 0,
+            warning: Some("not installed".into()),
+            warning_detail: None,
+            not_installed: true,
+        });
+        app.catalog.providers.push(ProviderView {
+            id: "harness:claude".into(),
+            label: "claude (harness)".into(),
+            enabled: true,
+            is_harness: true,
+            discovers: true,
+            models: 0,
+            warning: Some("timed out".into()),
+            warning_detail: None,
+            not_installed: false,
+        });
+        app.model_notices();
+        let shown = notices(&app);
+        assert!(
+            shown.iter().all(|n| !n.contains("agy")),
+            "not-installed harness warned: {shown:?}"
+        );
+        assert!(
+            shown
+                .iter()
+                .any(|n| n
+                    .starts_with("warn: model discovery for claude (harness) failed: timed out")),
+            "installed-but-failing harness not warned: {shown:?}"
+        );
+        // A second pass stays quiet for both, as before.
+        let before = notices(&app).len();
+        app.model_notices();
+        assert_eq!(notices(&app).len(), before);
+        // The missing harness detail is retained for /model.
+        let agy = app.catalog.provider("harness:agy").unwrap();
+        assert_eq!(agy.failure().as_deref(), Some("not installed"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn probed_missing_harness_stays_quiet_while_actionable_resolution_failures_warn() {
+        struct ClassifiedProbeHost;
+
+        #[async_trait::async_trait]
+        impl code_engine::harness_api::ExternalHarnessHost for ClassifiedProbeHost {
+            async fn spawn_harness(
+                &self,
+                _params: code_engine::harness_api::ExternalHarnessLaunchParams,
+                _callbacks: std::sync::Arc<dyn code_engine::harness_api::ExternalHarnessCallbacks>,
+                _cancel: &tokio_util::sync::CancellationToken,
+            ) -> Result<std::sync::Arc<dyn code_engine::harness_api::ExternalHarnessHandle>, String>
+            {
+                Err("unused in probe test".into())
+            }
+
+            async fn shutdown_session(&self, _session_id: &str) {}
+
+            async fn probe_harness(
+                &self,
+                resolved: code_config::ResolvedHarnessConfig,
+                _data_dir: std::path::PathBuf,
+                _cwd: std::path::PathBuf,
+                _timeout: std::time::Duration,
+                _cancel: &tokio_util::sync::CancellationToken,
+            ) -> code_engine::harness_api::ExternalHarnessCapability {
+                let name = resolved.name().to_owned();
+                let fp = self.config_fingerprint(&resolved);
+                match name.as_str() {
+                    "agy" => code_engine::harness_api::ExternalHarnessCapability {
+                        harness: name,
+                        checked_at_unix: 1,
+                        installed: false,
+                        logged_in: false,
+                        error: Some(
+                            "harness binary not found: 'agy' not found on PATH (or configured harnesses.agy.path)"
+                                .into(),
+                        ),
+                        config_fingerprint: fp,
+                        ..Default::default()
+                    },
+                    "claude" => code_engine::harness_api::ExternalHarnessCapability {
+                        harness: name,
+                        checked_at_unix: 1,
+                        installed: true,
+                        logged_in: false,
+                        error: Some(
+                            "adapter installation required: claude-agent-acp v0.115.0 not yet installed (will prompt on first use)"
+                                .into(),
+                        ),
+                        config_fingerprint: fp,
+                        ..Default::default()
+                    },
+                    "codex" => code_engine::harness_api::ExternalHarnessCapability {
+                        harness: name,
+                        checked_at_unix: 1,
+                        installed: true,
+                        logged_in: false,
+                        error: Some(
+                            "harness startup failed: configured harnesses.codex.path '/opt/codex' exists but is not executable"
+                                .into(),
+                        ),
+                        config_fingerprint: fp,
+                        ..Default::default()
+                    },
+                    "tampered-acp" => code_engine::harness_api::ExternalHarnessCapability {
+                        harness: name,
+                        checked_at_unix: 1,
+                        installed: true,
+                        logged_in: false,
+                        error: Some(
+                            "adapter verification failed: on-disk SHA-256 mismatch for '/data/harnesses/tampered-acp/pkg.tgz'"
+                                .into(),
+                        ),
+                        config_fingerprint: fp,
+                        ..Default::default()
+                    },
+                    _ => code_engine::harness_api::ExternalHarnessCapability {
+                        harness: name,
+                        checked_at_unix: 1,
+                        installed: false,
+                        logged_in: false,
+                        config_fingerprint: fp,
+                        ..Default::default()
+                    },
+                }
+            }
+        }
+
+        let (dir, engine, _) = crate::engine::test_support::engine();
+        drop(engine);
+        let dirs = code_config::Directories {
+            config: dir.0.join("config"),
+            data: dir.0.join("data"),
+            cache: dir.0.join("cache"),
+        };
+        std::fs::create_dir_all(dirs.config.join("providers")).unwrap();
+        std::fs::write(
+            dirs.config.join("providers/native.json"),
+            serde_json::json!({
+                "type": "command",
+                "command": { "argv": ["false"], "output": "jsonl" },
+                "models": {
+                    "one": {
+                        "capabilities": { "input": ["text"], "output": ["text"], "tools": true }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dirs.config.join("config.json"),
+            serde_json::json!({
+                "skills": { "suggest": false },
+                "harnesses": {
+                    "enabled": true,
+                    "agy": { "enabled": true },
+                    "claude": { "enabled": true },
+                    "codex": { "enabled": true },
+                    "copilot": { "enabled": false },
+                    "grok": { "enabled": false },
+                    "opencode": { "enabled": false },
+                    "tampered-acp": {
+                        "enabled": true,
+                        "protocol": "acp",
+                        "command": "npx"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (engine, events) = crate::engine::test_support::at_with_harness_host(
+            dirs,
+            dir.0.clone(),
+            std::sync::Arc::new(ClassifiedProbeHost),
+        );
+        let mut app = App::new(engine, events, None);
+
+        for _ in 0..100 {
+            while app.next_engine_event() {}
+            let statuses = app.engine.harness_statuses();
+            let all_probed = ["agy", "claude", "codex", "tampered-acp"]
+                .iter()
+                .all(|name| {
+                    statuses
+                        .iter()
+                        .find(|s| s.name == *name)
+                        .is_some_and(|s| !s.probing && s.installed.is_some())
+                });
+            if all_probed {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        app.catalog = app.engine.catalog();
+        app.model_notices();
+
+        let shown = notices(&app);
+        assert!(
+            shown.iter().all(|n| !n.contains("agy")),
+            "genuinely missing harness must stay quiet: {shown:?}"
+        );
+        assert!(
+            shown.iter().any(|n| n.starts_with(
+                "warn: model discovery for claude (harness) failed: adapter installation required: claude-agent-acp"
+            )),
+            "installed Claude with unavailable adapter must warn: {shown:?}"
+        );
+        assert!(
+            shown.iter().any(|n| n.starts_with(
+                "warn: model discovery for codex (harness) failed: harness startup failed: configured harnesses.codex.path"
+            )),
+            "non-executable explicit binary path must warn: {shown:?}"
+        );
+        assert!(
+            shown.iter().any(|n| n.starts_with(
+                "warn: model discovery for tampered-acp (custom harness) failed: adapter verification failed: on-disk SHA-256 mismatch"
+            )),
+            "managed custom harness checksum failure must warn: {shown:?}"
+        );
+
+        // /model still retains the missing-binary detail for agy.
+        let agy = app.catalog.provider("harness:agy").unwrap();
+        assert!(agy.not_installed);
+        assert_eq!(agy.failure().as_deref(), Some("not installed"));
+        for id in ["harness:claude", "harness:codex", "harness:tampered-acp"] {
+            assert!(
+                !app.catalog.provider(id).unwrap().not_installed,
+                "{id} must not be marked not_installed"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

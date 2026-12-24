@@ -39,7 +39,7 @@ use crate::{
     spec::{
         COPILOT_NPX_PACKAGE, HarnessTransport, LaunchPlan, apply_configured_env,
         build_claude_launch_plan, build_copilot_npx_launch_plan, build_custom_acp_launch_plan,
-        build_native_launch_plan, default_binary_name, find_executable,
+        build_native_launch_plan, default_binary_name, find_executable, resolve_explicit_binary,
     },
     types::{HarnessCapabilities, HarnessError, HarnessEventSink, HarnessLaunchRequest, Result},
 };
@@ -212,15 +212,14 @@ impl HarnessLauncher {
         };
 
         if kind == HarnessKind::Claude {
-            let claude_bin = find_executable(resolved_cfg.path(), default_binary_name(kind));
-            if let Some(explicit) = resolved_cfg.path()
-                && claude_bin.is_none()
-            {
-                return Err(HarnessError::BinaryNotFound(format!(
-                    "configured harnesses.claude.path '{}' does not exist or is not executable",
-                    explicit.display()
-                )));
-            }
+            let claude_bin = match resolved_cfg.path() {
+                Some(explicit) => Some(resolve_explicit_binary(
+                    explicit,
+                    default_binary_name(kind),
+                    "harnesses.claude.path",
+                )?),
+                None => find_executable(None, default_binary_name(kind)),
+            };
             let artifact = claude_adapter_for_host();
             let adapter = self
                 .adapters
@@ -242,23 +241,23 @@ impl HarnessLauncher {
         }
 
         if kind == HarnessKind::Copilot {
-            if let Some(bin) = find_executable(resolved_cfg.path(), default_binary_name(kind)) {
+            if let Some(explicit) = resolved_cfg.path() {
+                let bin = resolve_explicit_binary(
+                    explicit,
+                    default_binary_name(kind),
+                    "harnesses.copilot.path",
+                )?;
                 return Ok(build_native_launch_plan(resolved_cfg, bin));
             }
-            if let Some(explicit) = resolved_cfg.path() {
-                return Err(HarnessError::BinaryNotFound(format!(
-                    "configured harnesses.copilot.path '{}' does not exist or is not executable",
-                    explicit.display()
-                )));
+            if let Some(bin) = find_executable(None, default_binary_name(kind)) {
+                return Ok(build_native_launch_plan(resolved_cfg, bin));
             }
             if let Some(adapter_path) = resolved_cfg.adapter_path() {
-                let bin = find_executable(Some(adapter_path), default_binary_name(kind))
-                    .ok_or_else(|| {
-                        HarnessError::BinaryNotFound(format!(
-                            "configured harnesses.copilot.adapterPath '{}' does not exist or is not executable",
-                            adapter_path.display()
-                        ))
-                    })?;
+                let bin = resolve_explicit_binary(
+                    adapter_path,
+                    default_binary_name(kind),
+                    "harnesses.copilot.adapterPath",
+                )?;
                 return Ok(build_native_launch_plan(resolved_cfg, bin));
             }
             if resolved_cfg.npx_fallback()
@@ -293,14 +292,20 @@ impl HarnessLauncher {
             ));
         }
 
-        let bin =
-            find_executable(resolved_cfg.path(), default_binary_name(kind)).ok_or_else(|| {
+        let bin = match resolved_cfg.path() {
+            Some(explicit) => resolve_explicit_binary(
+                explicit,
+                default_binary_name(kind),
+                &format!("harnesses.{kind}.path"),
+            )?,
+            None => find_executable(None, default_binary_name(kind)).ok_or_else(|| {
                 HarnessError::BinaryNotFound(format!(
                     "'{}' not found on PATH (or configured harnesses.{}.path)",
                     default_binary_name(kind),
                     kind
                 ))
-            })?;
+            })?,
+        };
         Ok(build_native_launch_plan(resolved_cfg, bin))
     }
 
