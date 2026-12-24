@@ -128,6 +128,9 @@ impl Session {
     }
 
     pub(crate) fn watch_mail_turns(&self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
         // Hold only Control while waiting. SessionLifetime must remain droppable
         // when the last frontend clone disappears.
         let control = self.control.clone();
@@ -135,7 +138,7 @@ impl Session {
         let state = Arc::downgrade(&self.state);
         let gate = Arc::downgrade(&self.gate);
         let directories = self.directories.clone();
-        tokio::spawn(async move {
+        runtime.spawn(async move {
             loop {
                 let changed = control.changed.notified();
                 tokio::pin!(changed);

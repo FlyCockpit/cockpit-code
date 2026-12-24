@@ -193,6 +193,8 @@ impl Engine {
     /// falls back to a fresh session and is reported for the UI to show.
     pub fn start(launch: Launch) -> Result<(Self, EventRx, Option<OpenError>), String> {
         let directories = Directories::resolve().map_err(|e| e.to_string())?;
+        // Loaded once for every open below and the engine's own catalog view.
+        let store = ConfigStore::load(directories.clone()).map_err(|e| e.to_string())?;
         let cwd = std::fs::canonicalize(&launch.cwd).unwrap_or(launch.cwd.clone());
         let options = launch.session_options(launch.model.clone());
         // An existing conversation switches models through the UI's
@@ -228,7 +230,7 @@ impl Engine {
             })
         };
         let opened = match target {
-            Some(t) => match open(&directories, &cwd, t, target_options) {
+            Some(t) => match open(store.clone(), &cwd, t, target_options) {
                 Ok(s) => Some(s),
                 Err(e) => {
                     issue = Some(e);
@@ -239,7 +241,7 @@ impl Engine {
         };
         let session = match opened {
             Some(s) => s,
-            None => match open(&directories, &cwd, Target::New, options) {
+            None => match open(store, &cwd, Target::New, options) {
                 Ok(s) => s,
                 Err(OpenError::Other(e)) => return Err(e),
                 Err(OpenError::Locked(_)) => return Err("new session is locked".into()),
@@ -267,8 +269,10 @@ impl Engine {
                 .join("assets"),
         );
         // Loaded only now: a discovery that finished before the subscription
-        // is in its cache, a later one announces itself.
-        let mut store = ConfigStore::load(directories.clone()).map_err(|e| e.to_string())?;
+        // is in its cache, a later one announces itself. The session's own
+        // snapshot already holds anything its open picked up, so the files
+        // are not read a second time.
+        let mut store = session.configuration();
         store.adopt_failures(&session.configuration());
         // A failed open falls back to a new session, which already got the model.
         let deferred_model = deferred_model.filter(|_| issue.is_none());
@@ -312,7 +316,7 @@ impl Engine {
             .clone()
             .filter(|k| settings.model.as_ref() == Some(k));
         let session = open(
-            &self.directories,
+            ConfigStore::load(self.directories.clone()).map_err(|e| e.to_string())?,
             &self.cwd,
             target,
             if new {
@@ -1660,12 +1664,12 @@ fn drain(mut rx: mpsc::UnboundedReceiver<EngineEvent>) {
 }
 
 fn open(
-    directories: &Directories,
+    store: ConfigStore,
     cwd: &Path,
     target: Target,
     options: SessionOptions,
 ) -> Result<Session, OpenError> {
-    let store = ConfigStore::load(directories.clone()).map_err(|e| e.to_string())?;
+    let directories = store.directories();
     let (id, result) = match target {
         Target::New => (
             String::new(),
@@ -1691,7 +1695,7 @@ fn open(
         }
     };
     result.map_err(|e| match e.kind {
-        ErrorKind::LockConflict => match lock_info(directories, &id) {
+        ErrorKind::LockConflict => match lock_info(&directories, &id) {
             Some(info) => OpenError::Locked(info),
             None => OpenError::Other(e.message),
         },

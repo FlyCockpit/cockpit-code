@@ -40,7 +40,9 @@ pub(super) fn definition() -> ToolDefinition {
 pub struct Manager {
     model_overrides: Mutex<HashMap<String, code_config::lsp::LspOverrides>>,
     config: Option<Arc<Mutex<ConfigStore>>>,
-    servers: std::collections::BTreeMap<String, LspServer>,
+    /// Session-start resolution; empty for new sessions until background
+    /// detection settles, then adopted from `detect_lsp_servers`.
+    servers: Mutex<std::collections::BTreeMap<String, LspServer>>,
     state: AsyncMutex<State>,
     connected: AtomicBool,
 }
@@ -56,19 +58,33 @@ impl Manager {
     ) -> Self {
         Self {
             config: Some(config),
-            servers,
+            servers: Mutex::new(servers),
             ..Self::default()
         }
     }
     pub(crate) fn available(&self) -> bool {
-        !self.servers.is_empty()
+        !self.servers.lock().unwrap().is_empty()
+    }
+    /// Current resolution: the session-start set, plus anything background
+    /// detection has adopted since.
+    pub(crate) fn snapshot(&self) -> std::collections::BTreeMap<String, LspServer> {
+        self.servers.lock().unwrap().clone()
+    }
+    /// Adopt a later resolution. A frozen non-empty set wins: a turn already
+    /// started with those servers, and a session can only resolve once.
+    pub(crate) fn adopt(&self, servers: std::collections::BTreeMap<String, LspServer>) {
+        let mut current = self.servers.lock().unwrap();
+        if !current.is_empty() {
+            return;
+        }
+        *current = servers;
     }
     pub(crate) fn has_connections(&self) -> bool {
         self.connected.load(Ordering::Acquire)
     }
-    fn select(&self, args: &Value, file: &Path) -> Result<(String, LspServer)> {
+    pub(crate) fn select(&self, args: &Value, file: &Path) -> Result<(String, LspServer)> {
         let language = args["language"].as_str();
-        for (id, server) in &self.servers {
+        for (id, server) in &self.snapshot() {
             let matches = if let Some(language) = language {
                 language == id
             } else {

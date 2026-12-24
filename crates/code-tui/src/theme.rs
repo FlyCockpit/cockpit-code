@@ -2,7 +2,10 @@
 //! matching light variant. Truecolor RGB is used when `COLORTERM` advertises
 //! it; otherwise each token falls back to its paired 256-color index.
 use ratatui::style::{Color, Modifier, Style};
-use std::sync::OnceLock;
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
@@ -124,104 +127,125 @@ impl Theme {
     }
 }
 
-static THEME: OnceLock<Theme> = OnceLock::new();
+pub(crate) struct ThemeSlot {
+    dark: OnceLock<Theme>,
+    light: OnceLock<Theme>,
+    is_dark: AtomicBool,
+}
+
+impl ThemeSlot {
+    pub(crate) const fn new() -> Self {
+        Self {
+            dark: OnceLock::new(),
+            light: OnceLock::new(),
+            is_dark: AtomicBool::new(true),
+        }
+    }
+
+    /// Switch the active palette (dark vs light). Returns `true` if the value changed.
+    pub(crate) fn set_dark(&self, dark: bool) -> bool {
+        self.is_dark.swap(dark, Ordering::AcqRel) != dark
+    }
+
+    pub(crate) fn is_dark(&self) -> bool {
+        self.is_dark.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn current(&self) -> &Theme {
+        if self.is_dark() {
+            self.dark.get_or_init(|| Theme::new(true))
+        } else {
+            self.light.get_or_init(|| Theme::new(false))
+        }
+    }
+}
+
+static THEME: ThemeSlot = ThemeSlot::new();
 
 pub fn init(dark: bool) {
-    let _ = THEME.set(Theme::new(dark));
+    THEME.set_dark(dark);
+}
+
+/// Switch the active dark/light palette. Returns `true` if it actually changed.
+pub fn set_dark(dark: bool) -> bool {
+    THEME.set_dark(dark)
+}
+
+pub fn is_dark() -> bool {
+    THEME.is_dark()
 }
 
 pub fn theme() -> &'static Theme {
-    THEME.get_or_init(|| Theme::new(true))
+    THEME.current()
 }
 
-/// Resolve `auto|light|dark`. Auto uses `COLORFGBG`, then an OSC 11 background
-/// query to the terminal (raw mode must be on), then falls back to dark.
-/// Whether the theme is dark, plus any keystrokes the terminal query read
-/// ahead of its reply (typed before the UI was up; they go to the composer).
-pub fn detect_dark(setting: &str) -> (bool, Vec<u8>) {
+/// Whether the terminal looks able to answer escape queries at all.
+pub(crate) fn term_capable() -> bool {
+    match std::env::var("TERM") {
+        Ok(t) => !t.is_empty() && t != "dumb",
+        Err(_) => false,
+    }
+}
+
+/// Startup theme decision: either already resolved (explicit user override,
+/// `COLORFGBG`, Windows console palette, or non-queryable terminal) or needing
+/// an OSC 11 background query whose reply may arrive before or after initial paint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitialTheme {
+    Fixed(bool),
+    ProbeOsc11,
+}
+
+/// Resolve `auto|light|dark` without blocking on the terminal.
+pub fn initial_theme(setting: &str) -> InitialTheme {
     match setting {
-        "light" => return (false, vec![]),
-        "dark" => return (true, vec![]),
+        "light" => return InitialTheme::Fixed(false),
+        "dark" => return InitialTheme::Fixed(true),
         _ => {}
     }
     if let Ok(v) = std::env::var("COLORFGBG")
         && let Some(bg) = v.rsplit(';').next().and_then(|s| s.parse::<u8>().ok())
     {
-        return (!matches!(bg, 7 | 15), vec![]);
+        return InitialTheme::Fixed(!matches!(bg, 7 | 15));
     }
-    let (luma, typed) = query_background();
-    (luma.map(|l| l < 0.5).unwrap_or(true), typed)
+    #[cfg(windows)]
+    {
+        let dark = crate::windows::background_luma()
+            .map(luma_is_dark)
+            .unwrap_or(true);
+        return InitialTheme::Fixed(dark);
+    }
+    #[cfg(unix)]
+    {
+        if term_capable() {
+            InitialTheme::ProbeOsc11
+        } else {
+            InitialTheme::Fixed(true)
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        InitialTheme::Fixed(true)
+    }
 }
 
-/// Ask the terminal for its background color (OSC 11) and return its luminance.
-#[cfg(unix)]
-fn query_background() -> (Option<f32>, Vec<u8>) {
-    let mut typed = vec![];
-    let luma = query_background_into(&mut typed);
-    (luma, typed)
+/// Whether an OSC 11 background luminance counts as dark.
+pub(crate) fn luma_is_dark(luma: f32) -> bool {
+    luma < 0.5
 }
 
-/// The OSC 11 query; bytes before the reply (keystrokes) land in `typed`.
-#[cfg(unix)]
-fn query_background_into(typed: &mut Vec<u8>) -> Option<f32> {
-    use std::io::{Read, Write};
-    use std::os::unix::fs::OpenOptionsExt;
-    // Non-blocking reads with a short sleep loop: poll(2) does not support
-    // tty devices on macOS.
-    let mut tty = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open("/dev/tty")
-        .ok()?;
-    tty.write_all(b"\x1b]11;?\x1b\\").ok()?;
-    tty.flush().ok()?;
-    let mut buf = Vec::new();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
-    while std::time::Instant::now() < deadline {
-        let mut chunk = [0u8; 64];
-        match tty.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                buf.extend_from_slice(&chunk[..n]);
-                if buf.ends_with(b"\x07") || buf.ends_with(b"\x1b\\") {
-                    break;
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(_) => break,
-        }
-    }
-    // Everything outside the reply was typed by the user.
-    let reply = buf.windows(5).position(|w| w == b"\x1b]11;");
-    match reply {
-        Some(at) => {
-            typed.extend_from_slice(&buf[..at]);
-            let rest = &buf[at..];
-            let end = rest
-                .iter()
-                .position(|&b| b == 0x07)
-                .map(|i| i + 1)
-                .or_else(|| rest.windows(2).position(|w| w == b"\x1b\\").map(|i| i + 2))
-                .unwrap_or(rest.len());
-            typed.extend_from_slice(&rest[end..]);
-            buf.truncate(at + end);
-            buf.drain(..at);
-        }
-        None => {
-            typed.extend_from_slice(&buf);
-            return None;
-        }
-    }
-    let text = String::from_utf8_lossy(&buf);
+/// Luminance of an OSC 11 reply (`ESC ] 11 ; rgb:RR/GG/BB`), if it parses.
+pub(crate) fn parse_osc11_luma(reply: &[u8]) -> Option<f32> {
+    let text = String::from_utf8_lossy(reply);
     let rgb = text.split("rgb:").nth(1)?;
     let parts: Vec<f32> = rgb
         .split(['/', '\x07', '\x1b'])
         .take(3)
         .filter_map(|p| {
             let hex: String = p.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+            if hex.is_empty() {
+                return None;
+            }
             let max = 16f32.powi(hex.len() as i32) - 1.0;
             u32::from_str_radix(&hex, 16).ok().map(|v| v as f32 / max)
         })
@@ -232,12 +256,37 @@ fn query_background_into(typed: &mut Vec<u8>) -> Option<f32> {
     Some(0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2])
 }
 
-#[cfg(windows)]
-fn query_background() -> (Option<f32>, Vec<u8>) {
-    (crate::windows::background_luma(), vec![])
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[cfg(not(any(unix, windows)))]
-fn query_background() -> (Option<f32>, Vec<u8>) {
-    (None, vec![])
+    #[test]
+    fn osc11_reply_luminance() {
+        assert_eq!(
+            parse_osc11_luma(b"\x1b]11;rgb:0000/0000/0000\x07"),
+            Some(0.0)
+        );
+        assert!(parse_osc11_luma(b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\").is_some_and(|l| l > 0.99));
+        assert_eq!(parse_osc11_luma(b"hello"), None);
+        assert_eq!(parse_osc11_luma(b"\x1b]11;rgb:ff/ff\x07"), None);
+    }
+
+    #[test]
+    fn explicit_themes_never_query() {
+        assert_eq!(initial_theme("light"), InitialTheme::Fixed(false));
+        assert_eq!(initial_theme("dark"), InitialTheme::Fixed(true));
+    }
+
+    #[test]
+    fn theme_slot_updates_palette_on_late_switch() {
+        let slot = ThemeSlot::new();
+        assert!(slot.is_dark());
+        let dark_ink = slot.current().ink;
+        assert!(!slot.set_dark(true));
+        assert!(slot.set_dark(false));
+        assert!(!slot.is_dark());
+        assert_ne!(slot.current().ink, dark_ink);
+        assert!(slot.set_dark(true));
+        assert_eq!(slot.current().ink, dark_ink);
+    }
 }

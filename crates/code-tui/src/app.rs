@@ -1200,6 +1200,16 @@ impl App {
         std::mem::take(&mut self.mouse_changed).then_some(self.mouse)
     }
 
+    /// Update the active dark/light palette and mark the UI dirty if it changed.
+    pub fn apply_theme_dark(&mut self, dark: bool) -> bool {
+        if crate::theme::set_dark(dark) {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Draw a frame (and emit its links) when something changed; true
     /// when it drew.
     pub fn redraw(

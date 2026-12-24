@@ -15,6 +15,7 @@ mod forkchat;
 mod git;
 mod heartbeatview;
 mod highlight;
+mod input;
 mod ledgerview;
 mod links;
 mod list;
@@ -38,21 +39,24 @@ mod vim;
 mod windows;
 mod wrap;
 
-use futures_util::StreamExt;
 use ratatui::crossterm::{
     cursor::SetCursorStyle,
     event::{
         DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-        EnableFocusChange, EnableMouseCapture, EventStream, KeyboardEnhancementFlags,
+        EnableFocusChange, EnableMouseCapture, Event, KeyboardEnhancementFlags,
         PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
     terminal::{
         EnterAlternateScreen, LeaveAlternateScreen, SetTitle, disable_raw_mode, enable_raw_mode,
-        supports_keyboard_enhancement,
     },
 };
 use std::{io, path::PathBuf, time::Duration};
+
+/// How long startup waits for OSC 11 / kitty keyboard replies before painting
+/// the first frame. Replies that arrive later are still handled by the same
+/// persistent input decoder in `event_loop`.
+const INITIAL_PROBE_MS: u64 = 50;
 
 /// Startup options; the session flags match headless `-p`.
 pub struct Options {
@@ -100,8 +104,9 @@ fn restore() {
 }
 
 /// Take the terminal back after the external editor (the inverse of
-/// [`restore`]).
-fn reclaim(mouse: bool) -> io::Result<()> {
+/// [`restore`]). `enhance` re-pushes the keyboard flags; only true when
+/// support was confirmed at startup (or a prior session reclaimed one).
+fn reclaim(mouse: bool, enhance: bool) -> io::Result<()> {
     // Drop input the editor left unread (answers to its terminal queries),
     // so it is not parsed as keys.
     #[cfg(unix)]
@@ -122,7 +127,7 @@ fn reclaim(mouse: bool) -> io::Result<()> {
     if mouse {
         execute!(out, EnableMouseCapture)?;
     }
-    if supports_keyboard_enhancement().unwrap_or(false) {
+    if enhance {
         let _ = execute!(
             out,
             PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
@@ -148,18 +153,40 @@ fn repaint_all<B: ratatui::backend::Backend>(
     Ok(())
 }
 
+fn resolve_editor() -> Result<String, String> {
+    ["VISUAL", "EDITOR"]
+        .iter()
+        .find_map(|v| std::env::var(v).ok().filter(|e| !e.trim().is_empty()))
+        .ok_or_else(|| "set $VISUAL or $EDITOR to edit in an external editor".into())
+}
+
+fn write_startup_queries(out: &mut impl io::Write, osc11: bool, kitty: bool) {
+    if !osc11 && !kitty {
+        return;
+    }
+    if osc11 {
+        let _ = out.write_all(b"\x1b]11;?\x1b\\");
+    }
+    if kitty {
+        let _ = out.write_all(b"\x1b[?u\x1b[c");
+    }
+    let _ = out.flush();
+}
+
 /// Run `$VISUAL` (else `$EDITOR`) on `text` with the TUI suspended: input
 /// reading stopped, mouse capture, bracketed paste, keyboard flags, the
 /// alternate screen and raw mode all released, then restored. Ok(None)
 /// when the editor exited unsuccessfully (the text is left unchanged).
-async fn external_edit(mouse: bool, text: String, ext: &str) -> Result<Option<String>, String> {
+async fn external_edit(
+    editor: String,
+    mouse: bool,
+    enhance: bool,
+    text: String,
+    ext: &str,
+) -> Result<Option<String>, String> {
     use std::io::Write;
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
-    let editor = ["VISUAL", "EDITOR"]
-        .iter()
-        .find_map(|v| std::env::var(v).ok().filter(|e| !e.trim().is_empty()))
-        .ok_or("set $VISUAL or $EDITOR to edit in an external editor")?;
     let path = std::env::temp_dir().join(format!("cockpit-code-{}.{ext}", paste::fresh_id("")));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -182,7 +209,7 @@ async fn external_edit(mouse: bool, text: String, ext: &str) -> Result<Option<St
             .status()
     })
     .await;
-    let reclaimed = reclaim(mouse);
+    let reclaimed = reclaim(mouse, enhance);
     let result = match status {
         Ok(Ok(s)) if s.success() => std::fs::read_to_string(&path)
             .map(|t| Some(t.strip_suffix('\n').unwrap_or(&t).to_string()))
@@ -287,14 +314,16 @@ async fn run_inner(options: Options, drained: &mut bool) -> Result<(), String> {
         flat: options.flat,
         harness_host: options.harness_host,
     });
-    let mut typed = early.end();
+    let typed = early.end();
     let (engine, events, issue) = started?;
     let catalog = engine.catalog();
-    let theme_setting = catalog.theme;
+    let initial_theme = theme::initial_theme(&catalog.theme);
+    let allow_late_theme = matches!(initial_theme, theme::InitialTheme::ProbeOsc11);
+    theme::init(match initial_theme {
+        theme::InitialTheme::Fixed(dark) => dark,
+        theme::InitialTheme::ProbeOsc11 => true,
+    });
     enable_raw_mode().map_err(|e| e.to_string())?;
-    let (dark, more) = theme::detect_dark(&theme_setting);
-    typed.extend(more);
-    theme::init(dark);
     let mut stdout = io::stdout();
     let setup = execute!(
         stdout,
@@ -313,19 +342,81 @@ async fn run_inner(options: Options, drained: &mut bool) -> Result<(), String> {
         restore();
         return Err(e.to_string());
     }
-    if supports_keyboard_enhancement().unwrap_or(false) {
-        let _ = execute!(
-            stdout,
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-        );
-    }
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore();
         hook(info);
     }));
+    // One persistent input reader & incremental decoder owns raw terminal
+    // input from startup probing straight through the event loop, so split
+    // or delayed replies never leak fragments into user input and late OSC 11
+    // / kitty replies can still be applied cleanly after the first frame.
+    let probe_kitty = cfg!(unix) && theme::term_capable();
+    let mut input = match input::TerminalInput::start(allow_late_theme, probe_kitty) {
+        Ok(i) => i,
+        Err(e) => {
+            restore();
+            return Err(e.to_string());
+        }
+    };
+    write_startup_queries(&mut stdout, allow_late_theme, probe_kitty);
+    let probe_deadline = tokio::time::Instant::now() + Duration::from_millis(INITIAL_PROBE_MS);
     let mut app = app::App::new(engine, events, issue);
-    let result = event_loop(&mut app, &typed).await;
+    let mut waiting_osc11 = allow_late_theme;
+    let mut waiting_kitty = probe_kitty;
+    let mut enhance_confirmed = false;
+    let mut pending_events = Vec::new();
+    let mut startup_outcome: Option<Result<(), String>> = None;
+    while waiting_osc11 || waiting_kitty {
+        match tokio::time::timeout_at(probe_deadline, input.next()).await {
+            Ok(Some(Ok(item))) => match item {
+                input::TermInput::BackgroundDark(dark) => {
+                    if allow_late_theme {
+                        theme::set_dark(dark);
+                        waiting_osc11 = false;
+                    }
+                }
+                input::TermInput::KittySupported => {
+                    if !enhance_confirmed {
+                        let _ = execute!(
+                            stdout,
+                            PushKeyboardEnhancementFlags(
+                                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                            )
+                        );
+                        enhance_confirmed = true;
+                    }
+                }
+                input::TermInput::KittySettled => {
+                    waiting_kitty = false;
+                }
+                input::TermInput::Event(ev) => pending_events.push(ev),
+            },
+            Ok(Some(Err(e))) => {
+                startup_outcome = Some(Err(e.to_string()));
+                break;
+            }
+            Ok(None) => {
+                startup_outcome = Some(Ok(()));
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    let result = match startup_outcome {
+        Some(outcome) => outcome,
+        None => {
+            event_loop(
+                &mut app,
+                &typed,
+                pending_events,
+                input,
+                allow_late_theme,
+                enhance_confirmed,
+            )
+            .await
+        }
+    };
     restore();
     let hint = app.resume_hint();
     app.shutdown().await;
@@ -338,34 +429,59 @@ async fn run_inner(options: Options, drained: &mut bool) -> Result<(), String> {
     result
 }
 
-async fn event_loop(app: &mut app::App, typed: &[u8]) -> Result<(), String> {
+async fn event_loop(
+    app: &mut app::App,
+    typed: &[u8],
+    pending_events: Vec<Event>,
+    mut input: input::TerminalInput,
+    allow_late_theme: bool,
+    mut enhance_confirmed: bool,
+) -> Result<(), String> {
     let backend = ratatui::backend::CrosstermBackend::new(io::stdout());
     let mut terminal = ratatui::Terminal::new(backend).map_err(|e| e.to_string())?;
-    let mut input = Some(EventStream::new());
+    #[cfg(unix)]
+    let mut winch =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change()).ok();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     let mut cursor = SetCursorStyle::DefaultUserShape;
     let mut title = String::new();
     let mut early = Some(typed);
+    let mut pending_events = pending_events;
     loop {
         #[cfg(windows)]
         if let Some(error) = app.console_decision_error.take() {
             return Err(error);
         }
         if app.wants_editor() {
-            // The editor owns the terminal: stop reading input first.
-            drop(input.take());
+            let mut input_error: Option<String> = None;
             let mouse = app.mouse;
-            let (input, terminal, cursor) = (&mut input, &mut terminal, &mut cursor);
+            let enhance = enhance_confirmed;
+            let (input_ref, terminal, cursor, input_error_ref) =
+                (&mut input, &mut terminal, &mut cursor, &mut input_error);
             let ext = app.editor_ext();
-            // The terminal is restored before the result is applied.
+            // Resolve $VISUAL/$EDITOR before pausing input so an unset editor
+            // never disrupts queued keystrokes or pending probes; when resuming,
+            // keep buffered events and re-query any still-unresolved probes.
             app.run_editor(|text| async move {
-                let result = external_edit(mouse, text, ext).await;
-                *input = Some(EventStream::new());
+                let editor = resolve_editor()?;
+                input_ref.pause();
+                let result = external_edit(editor, mouse, enhance, text, ext).await;
                 let _ = repaint_all(terminal);
                 *cursor = SetCursorStyle::DefaultUserShape;
+                match input_ref.resume() {
+                    Ok(pending) => {
+                        write_startup_queries(&mut io::stdout(), pending.osc11(), pending.kitty());
+                    }
+                    Err(e) => {
+                        *input_error_ref = Some(format!("terminal input restore: {e}"));
+                    }
+                }
                 result
             })
             .await;
+            if let Some(err) = input_error {
+                return Err(err);
+            }
         }
         let want_title = app.window_title();
         if want_title != title {
@@ -388,19 +504,47 @@ async fn event_loop(app: &mut app::App, typed: &[u8]) -> Result<(), String> {
         }
         if let Some(typed) = early.take() {
             app.early_input(typed);
+            for ev in pending_events.drain(..) {
+                app.on_term(ev);
+            }
             continue;
         }
         let (engine_rx, term_rx) = app.channels();
         tokio::select! {
-            ev = async {
-                match input.as_mut() {
-                    Some(i) => i.next().await,
-                    None => std::future::pending().await,
+            ev = input.next() => match ev {
+                Some(Ok(input::TermInput::Event(ev))) => app.on_term(ev),
+                Some(Ok(input::TermInput::BackgroundDark(dark))) => {
+                    if allow_late_theme {
+                        app.apply_theme_dark(dark);
+                    }
                 }
-            } => match ev {
-                Some(Ok(ev)) => app.on_term(ev),
+                Some(Ok(input::TermInput::KittySupported)) => {
+                    if !enhance_confirmed {
+                        let _ = execute!(
+                            io::stdout(),
+                            PushKeyboardEnhancementFlags(
+                                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                            )
+                        );
+                        enhance_confirmed = true;
+                    }
+                }
+                Some(Ok(input::TermInput::KittySettled)) => {}
                 Some(Err(e)) => return Err(e.to_string()),
                 None => break,
+            },
+            _ = async {
+                #[cfg(unix)]
+                match winch.as_mut() {
+                    Some(sig) => sig.recv().await,
+                    None => std::future::pending().await,
+                }
+                #[cfg(not(unix))]
+                std::future::pending::<Option<()>>().await
+            } => {
+                if let Ok((cols, rows)) = ratatui::crossterm::terminal::size() {
+                    app.on_term(Event::Resize(cols, rows));
+                }
             },
             ev = app::recv(engine_rx) => {
                 app.on_engine(ev);

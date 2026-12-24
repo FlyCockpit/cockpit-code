@@ -859,6 +859,9 @@ impl Control {
         Ok(())
     }
     pub(crate) fn start_subscription_watch(self: &Arc<Self>) -> Result<(), EngineError> {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return Ok(());
+        };
         let weak = Arc::downgrade(self);
         let cancel = self.health_cancel.clone();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<(PathBuf, bool)>(PATHS);
@@ -895,7 +898,7 @@ impl Control {
             .map_err(|e| EngineError::bad(e.to_string()))?;
         self.subscription_watch.lock().unwrap().watcher = Some(watcher);
         self.refresh_subscription_watch()?;
-        tokio::spawn(async move {
+        runtime.spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(300));
             loop {
                 tokio::select! {_=cancel.cancelled()=>break,_=tick.tick()=>{}}
