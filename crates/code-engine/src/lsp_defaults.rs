@@ -76,7 +76,7 @@ fn matches(server: &LspServer, path: &Path) -> bool {
 /// Never downloads or starts a server. Only executable binaries and observed project languages qualify.
 pub fn resolve(config: &LspConfig, cwd: &Path) -> Detection {
     match stage_one(config) {
-        Some(partial) => finish(partial, cwd),
+        Some(partial) => finish(partial, cwd, &CancellationToken::new()),
         None => Detection::default(),
     }
 }
@@ -140,8 +140,63 @@ fn install_hint(id: &str) -> String {
         .unwrap_or("Install the configured language server and put its command on PATH")
         .to_string()
 }
+#[cfg(test)]
+type TestHook = std::sync::Arc<dyn Fn(&CancellationToken) + Send + Sync>;
+
+#[cfg(test)]
+fn test_hooks() -> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, TestHook>>
+{
+    static HOOKS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, TestHook>>,
+    > = std::sync::OnceLock::new();
+    HOOKS.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+pub(crate) struct TestHookGuard(std::path::PathBuf);
+
+#[cfg(test)]
+impl Drop for TestHookGuard {
+    fn drop(&mut self) {
+        test_hooks().lock().unwrap().remove(&self.0);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn install_test_hook(
+    cwd: &Path,
+    hook: impl Fn(&CancellationToken) + Send + Sync + 'static,
+) -> TestHookGuard {
+    let key = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    test_hooks()
+        .lock()
+        .unwrap()
+        .insert(key.clone(), std::sync::Arc::new(hook));
+    TestHookGuard(key)
+}
+
+#[cfg(test)]
+fn run_test_hook(cwd: &Path, cancel: &CancellationToken) {
+    let key = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let hook = test_hooks().lock().unwrap().get(&key).cloned();
+    if let Some(hook) = hook {
+        hook(cancel);
+    }
+}
+
 /// Walks the working tree once to see which languages are present.
-pub fn finish(partial: Partial, cwd: &Path) -> Detection {
+/// Stops promptly and returns an empty [`Detection`] when `cancel` is triggered.
+pub fn finish(partial: Partial, cwd: &Path, cancel: &CancellationToken) -> Detection {
+    if cancel.is_cancelled() {
+        return Detection::default();
+    }
+    #[cfg(test)]
+    {
+        run_test_hook(cwd, cancel);
+        if cancel.is_cancelled() {
+            return Detection::default();
+        }
+    }
     let Partial {
         candidates,
         mut hints,
@@ -150,16 +205,18 @@ pub fn finish(partial: Partial, cwd: &Path) -> Detection {
     let mut observed = std::collections::BTreeSet::new();
     let mut count = 0;
     let mut scan_truncated = false;
-    let cancel = CancellationToken::new();
     #[cfg(unix)]
     let mut walk = {
         let mut walk = ignore::WalkBuilder::new(cwd);
         walk.hidden(false).follow_links(false);
-        ignore_files::walk(walk, cwd, ignore_files::STALL, &cancel)
+        ignore_files::walk(walk, cwd, ignore_files::STALL, cancel)
     };
     #[cfg(windows)]
-    let mut walk = ignore_files::walk_local(cwd, ignore_files::STALL, &cancel, false, None);
+    let mut walk = ignore_files::walk_local(cwd, ignore_files::STALL, cancel, false, None);
     for entry in walk.iter_mut().flatten().flatten() {
+        if cancel.is_cancelled() {
+            return Detection::default();
+        }
         count += 1;
         if count > 100_000 {
             scan_truncated = true;
@@ -175,9 +232,15 @@ pub fn finish(partial: Partial, cwd: &Path) -> Detection {
             }
         }
     }
+    if cancel.is_cancelled() {
+        return Detection::default();
+    }
     scan_truncated |= walk.map_or(true, |walk| !walk.skipped().is_empty());
     let mut servers = BTreeMap::new();
     for (id, server) in candidates {
+        if cancel.is_cancelled() {
+            return Detection::default();
+        }
         if !observed.contains(&id) {
             continue;
         }
@@ -204,6 +267,14 @@ mod tests {
         serde_json::from_str::<LspConfig>(servers).expect("lsp config")
     }
 
+    fn test_exe() -> String {
+        std::env::current_exe()
+            .unwrap()
+            .to_str()
+            .expect("utf-8 test binary path")
+            .to_owned()
+    }
+
     #[test]
     fn stage_one_without_globs_needs_no_walk() {
         // Every builtin candidate disabled: no candidate carries file globs,
@@ -225,16 +296,33 @@ mod tests {
 
     #[test]
     fn stage_one_with_globs_defers_only_the_walk() {
-        let config = config_with(
-            r#"{"demo":{"command":"/bin/true","fileGlobs":["*.demo"],"rootMarkers":[]}}"#,
-        );
+        let config: LspConfig = serde_json::from_value(serde_json::json!({
+            "demo": {"command": test_exe(), "fileGlobs": ["*.demo"], "rootMarkers": []}
+        }))
+        .expect("lsp config");
         let partial = stage_one(&config).expect("walk needed");
         // The candidate survives the split and the walk still finds it.
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(temp.path().join("sample.demo"), "x").unwrap();
-        let detection = finish(partial, temp.path());
+        let detection = finish(partial, temp.path(), &CancellationToken::new());
         assert_eq!(detection.servers.len(), 1);
         assert!(detection.servers.contains_key("demo"));
+        assert!(detection.hints.is_empty());
+    }
+
+    #[test]
+    fn finish_aborts_immediately_when_cancelled() {
+        let config: LspConfig = serde_json::from_value(serde_json::json!({
+            "demo": {"command": test_exe(), "fileGlobs": ["*.demo"], "rootMarkers": []}
+        }))
+        .expect("lsp config");
+        let partial = stage_one(&config).expect("walk needed");
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("sample.demo"), "x").unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let detection = finish(partial, temp.path(), &cancel);
+        assert!(detection.servers.is_empty());
         assert!(detection.hints.is_empty());
     }
 
@@ -246,7 +334,7 @@ mod tests {
         let partial = stage_one(&config).expect("walk needed");
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(temp.path().join("sample.demo"), "x").unwrap();
-        let detection = finish(partial, temp.path());
+        let detection = finish(partial, temp.path(), &CancellationToken::new());
         assert!(detection.servers.is_empty());
         assert_eq!(detection.hints.len(), 1);
         assert!(detection.hints[0].starts_with("demo: /nonexistent-ls-xyz unavailable."));
@@ -265,12 +353,15 @@ mod tests {
     fn a_user_override_keeps_the_builtin_globs_so_the_walk_is_needed() {
         // Patching a builtin's command does not clear its file globs: the
         // split must still hand the candidates to the tree walk.
-        let config = config_with(r#"{"demo":{"command":"/bin/true"}}"#);
+        let config: LspConfig = serde_json::from_value(serde_json::json!({
+            "demo": {"command": test_exe()}
+        }))
+        .expect("lsp config");
         let partial = stage_one(&config).expect("walk needed");
         assert!(!partial.candidates.is_empty());
         // An empty tree observes nothing, so nothing qualifies.
         let temp = tempfile::tempdir().unwrap();
-        let detection = finish(partial, temp.path());
+        let detection = finish(partial, temp.path(), &CancellationToken::new());
         assert!(detection.servers.is_empty());
         assert!(detection.hints.is_empty());
         assert!(!detection.scan_truncated);

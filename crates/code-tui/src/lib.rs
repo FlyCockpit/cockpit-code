@@ -15,6 +15,7 @@ mod forkchat;
 mod git;
 mod heartbeatview;
 mod highlight;
+mod input;
 mod ledgerview;
 mod links;
 mod list;
@@ -38,12 +39,11 @@ mod vim;
 mod windows;
 mod wrap;
 
-use futures_util::StreamExt;
 use ratatui::crossterm::{
     cursor::SetCursorStyle,
     event::{
         DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-        EnableFocusChange, EnableMouseCapture, EventStream, KeyboardEnhancementFlags,
+        EnableFocusChange, EnableMouseCapture, Event, KeyboardEnhancementFlags,
         PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
@@ -51,157 +51,12 @@ use ratatui::crossterm::{
         EnterAlternateScreen, LeaveAlternateScreen, SetTitle, disable_raw_mode, enable_raw_mode,
     },
 };
-use std::{io, path::PathBuf, time::Duration, time::Instant};
+use std::{io, path::PathBuf, time::Duration};
 
-/// How long to wait for a keyboard-enhancement flags reply before treating
-/// the terminal as incapable. Only gates pushing the enhancement flags;
-/// the first frame never waits on it.
-const ENHANCE_DEADLINE_MS: u64 = 250;
-
-/// Scratch buffer for detecting terminal replies (keyboard flags, primary
-/// device attributes, OSC 11) in raw input that precedes the event loop.
-struct ReplyScan {
-    buf: Vec<u8>,
-}
-
-impl ReplyScan {
-    fn new() -> Self {
-        Self { buf: Vec::new() }
-    }
-    fn push(&mut self, bytes: &[u8]) {
-        self.buf.extend_from_slice(bytes);
-    }
-    /// True when a flags reply (`ESC [ ? <n> u`, n >= 1) has arrived.
-    fn saw_flags(&self) -> bool {
-        has_csi_reply(&self.buf, b'u', true)
-    }
-    /// True when a primary-device-attributes reply (`ESC [ ? … c`) arrived.
-    fn saw_pda(&self) -> bool {
-        has_csi_reply(&self.buf, b'c', false)
-    }
-    /// True when an OSC 11 background reply arrived.
-    fn saw_osc11(&self) -> bool {
-        self.buf.windows(5).any(|w| w == b"\x1b]11;")
-    }
-}
-
-/// Whether `buf` holds a `ESC [ ? <params> <fin>` CSI reply. With
-/// `nonzero` the first parameter digit must be 1-9 (a `?0u` flags reply
-/// means "no enhancement", so it must not count as support).
-fn has_csi_reply(buf: &[u8], fin: u8, nonzero: bool) -> bool {
-    let mut i = 0;
-    while i + 2 < buf.len() {
-        if buf[i] == 0x1b && buf[i + 1] == b'[' && buf[i + 2] == b'?' {
-            let mut j = i + 3;
-            let mut digits = 0;
-            let mut first_nonzero = false;
-            while j < buf.len() && (buf[j].is_ascii_digit() || buf[j] == b';') {
-                if digits == 0 && buf[j].is_ascii_digit() {
-                    first_nonzero = buf[j] != b'0';
-                }
-                if buf[j].is_ascii_digit() {
-                    digits += 1;
-                }
-                j += 1;
-            }
-            if j < buf.len() && buf[j] == fin && digits > 0 && (!nonzero || first_nonzero) {
-                return true;
-            }
-            i = j.max(i + 1);
-        } else {
-            i += 1;
-        }
-    }
-    false
-}
-
-/// Fill the scan from the terminal (non-blocking) and check for replies.
-/// Bytes that are not part of a reply stay queued for the composer;
-/// reply sequences are stripped. Returns true when the probe is settled
-/// (flags seen, PDA-only seen, OSC seen, or the deadline passed).
-#[cfg(unix)]
-fn drain_reply_probe(tty: &mut std::fs::File, scan: &mut ReplyScan, deadline: Instant) -> bool {
-    use std::io::Read;
-    let mut chunk = [0u8; 256];
-    loop {
-        match tty.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => scan.push(&chunk[..n]),
-            Err(_) => break,
-        }
-    }
-    settle_probe(scan, deadline)
-}
-
-/// Whether the enhancement/background probes can stop waiting.
-#[cfg(unix)]
-fn settle_probe(scan: &ReplyScan, deadline: Instant) -> bool {
-    scan.saw_flags() || scan.saw_pda() || scan.saw_osc11() || Instant::now() >= deadline
-}
-
-/// Strip terminal replies from `bytes`, keeping user keystrokes. Only the
-/// sequences our probes elicit are removed; anything else passes through.
-fn strip_replies(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == 0x1b && i + 1 < bytes.len() {
-            match bytes[i + 1] {
-                b'[' => {
-                    // CSI: ESC [ params/intermediates final(0x40..=0x7e)
-                    let mut j = i + 2;
-                    while j < bytes.len() && !(0x40..=0x7e).contains(&bytes[j]) {
-                        j += 1;
-                    }
-                    if j < bytes.len() {
-                        let params = &bytes[i + 2..j];
-                        let fin = bytes[j];
-                        let is_flags_reply = fin == b'u'
-                            && params.first() == Some(&b'?')
-                            && params.len() >= 2
-                            && params[1].is_ascii_digit();
-                        let is_pda_reply = fin == b'c'
-                            && params.first() == Some(&b'?')
-                            && params.iter().any(|b| b.is_ascii_digit());
-                        if !(is_flags_reply || is_pda_reply) {
-                            out.extend_from_slice(&bytes[i..=j]);
-                        }
-                        i = j + 1;
-                        continue;
-                    }
-                }
-                b']' => {
-                    // OSC: ESC ] … (BEL | ESC \)
-                    let mut j = i + 2;
-                    let mut end = None;
-                    while j < bytes.len() {
-                        if bytes[j] == 0x07 {
-                            end = Some(j + 1);
-                            break;
-                        }
-                        if bytes[j] == 0x1b && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
-                            end = Some(j + 2);
-                            break;
-                        }
-                        j += 1;
-                    }
-                    if let Some(e) = end {
-                        let body = &bytes[i + 2..e];
-                        if !(body.starts_with(b"11;") && body.windows(4).any(|w| w == b"rgb:")) {
-                            out.extend_from_slice(&bytes[i..e]);
-                        }
-                        i = e;
-                        continue;
-                    }
-                }
-                _ => {}
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    out
-}
+/// How long startup waits for OSC 11 / kitty keyboard replies before painting
+/// the first frame. Replies that arrive later are still handled by the same
+/// persistent input decoder in `event_loop`.
+const INITIAL_PROBE_MS: u64 = 50;
 
 /// Startup options; the session flags match headless `-p`.
 pub struct Options {
@@ -442,14 +297,16 @@ async fn run_inner(options: Options, drained: &mut bool) -> Result<(), String> {
         flat: options.flat,
         harness_host: options.harness_host,
     });
-    let mut typed = early.end();
+    let typed = early.end();
     let (engine, events, issue) = started?;
     let catalog = engine.catalog();
-    let theme_setting = catalog.theme;
+    let initial_theme = theme::initial_theme(&catalog.theme);
+    let allow_late_theme = matches!(initial_theme, theme::InitialTheme::ProbeOsc11);
+    theme::init(match initial_theme {
+        theme::InitialTheme::Fixed(dark) => dark,
+        theme::InitialTheme::ProbeOsc11 => true,
+    });
     enable_raw_mode().map_err(|e| e.to_string())?;
-    let (dark, more) = theme::detect_dark(&theme_setting);
-    typed.extend(more);
-    theme::init(dark);
     let mut stdout = io::stdout();
     let setup = execute!(
         stdout,
@@ -468,28 +325,76 @@ async fn run_inner(options: Options, drained: &mut bool) -> Result<(), String> {
         restore();
         return Err(e.to_string());
     }
-    // Ask for keyboard enhancement without waiting on it: crossterm's
-    // synchronous query polls up to 2s for a flags reply (measured first
-    // draw at ~2.2s vs ~0.22s answered). The probe runs on /dev/tty (the
-    // same device crossterm's own query uses) and is fully settled before
-    // the event loop starts, so there is never a second reader.
-    let mut enhance_probe = start_enhance_probe();
-    enhance_probe.settle();
-    typed.extend(enhance_probe.typed());
-    if enhance_probe.confirmed {
-        let _ = execute!(
-            stdout,
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-        );
-        enhance_probe.pushed = true;
-    }
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore();
         hook(info);
     }));
+    // One persistent input reader & incremental decoder owns raw terminal
+    // input from startup probing straight through the event loop, so split
+    // or delayed replies never leak fragments into user input and late OSC 11
+    // / kitty replies can still be applied cleanly after the first frame.
+    let probe_kitty = cfg!(unix) && theme::term_capable();
+    let mut input = match input::TerminalInput::start(allow_late_theme, probe_kitty) {
+        Ok(i) => i,
+        Err(e) => {
+            restore();
+            return Err(e.to_string());
+        }
+    };
+    if allow_late_theme || probe_kitty {
+        use std::io::Write;
+        if allow_late_theme {
+            let _ = stdout.write_all(b"\x1b]11;?\x1b\\");
+        }
+        if probe_kitty {
+            let _ = stdout.write_all(b"\x1b[?u\x1b[c");
+        }
+        let _ = stdout.flush();
+    }
+    let probe_deadline = tokio::time::Instant::now() + Duration::from_millis(INITIAL_PROBE_MS);
     let mut app = app::App::new(engine, events, issue);
-    let result = event_loop(&mut app, &typed, &mut enhance_probe).await;
+    let mut waiting_osc11 = allow_late_theme;
+    let mut waiting_kitty = probe_kitty;
+    let mut enhance_confirmed = false;
+    let mut pending_events = Vec::new();
+    while waiting_osc11 || waiting_kitty {
+        match tokio::time::timeout_at(probe_deadline, input.next()).await {
+            Ok(Some(Ok(item))) => match item {
+                input::TermInput::BackgroundDark(dark) => {
+                    if allow_late_theme {
+                        theme::set_dark(dark);
+                        waiting_osc11 = false;
+                    }
+                }
+                input::TermInput::KittySupported => {
+                    if !enhance_confirmed {
+                        let _ = execute!(
+                            stdout,
+                            PushKeyboardEnhancementFlags(
+                                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                            )
+                        );
+                        enhance_confirmed = true;
+                    }
+                }
+                input::TermInput::KittySettled => {
+                    waiting_kitty = false;
+                }
+                input::TermInput::Event(ev) => pending_events.push(ev),
+            },
+            Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
+        }
+    }
+    let result = event_loop(
+        &mut app,
+        &typed,
+        pending_events,
+        input,
+        allow_late_theme,
+        enhance_confirmed,
+    )
+    .await;
     restore();
     let hint = app.resume_hint();
     app.shutdown().await;
@@ -502,111 +407,25 @@ async fn run_inner(options: Options, drained: &mut bool) -> Result<(), String> {
     result
 }
 
-/// A pending keyboard-enhancement probe: the query was sent, replies are
-/// collected until they settle, then the loop stops reading raw input.
-struct EnhanceProbe {
-    #[cfg(unix)]
-    tty: Option<std::fs::File>,
-    scan: ReplyScan,
-    deadline: Instant,
-    /// Re-push the flags when reclaiming the terminal from the editor.
-    confirmed: bool,
-    /// The flags were already pushed (in run_inner); event_loop must not push again.
-    pushed: bool,
-    /// The probe has stopped reading; the event loop owns the terminal.
-    stopped: bool,
-}
-
-#[cfg(unix)]
-fn start_enhance_probe() -> EnhanceProbe {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut probe = EnhanceProbe {
-        tty: None,
-        scan: ReplyScan::new(),
-        deadline: Instant::now() + Duration::from_millis(ENHANCE_DEADLINE_MS),
-        confirmed: false,
-        pushed: false,
-        stopped: false,
-    };
-    if !theme::term_capable() {
-        probe.stopped = true;
-        return probe;
-    }
-    // ESC [ ? u (flags) ESC [ c (primary device attributes)
-    let Ok(mut tty) = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open("/dev/tty")
-    else {
-        probe.stopped = true;
-        return probe;
-    };
-    let _ = tty.write_all(b"\x1b[?u\x1b[c");
-    let _ = tty.flush();
-    probe.tty = Some(tty);
-    probe
-}
-
-#[cfg(not(unix))]
-fn start_enhance_probe() -> EnhanceProbe {
-    EnhanceProbe {
-        scan: ReplyScan::new(),
-        deadline: Instant::now() + Duration::from_millis(ENHANCE_DEADLINE_MS),
-        confirmed: false,
-        pushed: false,
-        stopped: true,
-    }
-}
-
-impl EnhanceProbe {
-    /// Block (in short non-blocking reads) until the probe settles: flags
-    /// confirmed, PDA-only, or the deadline passed. Called before the
-    /// event loop starts, so crossterm's reader never races this one.
-    /// The deadline bounds it; a flags reply settles in ~ms.
-    fn settle(&mut self) {
-        if self.stopped {
-            return;
-        }
-        #[cfg(unix)]
-        if let Some(mut tty) = self.tty.take() {
-            while !drain_reply_probe(&mut tty, &mut self.scan, self.deadline) {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            self.stopped = true;
-            self.confirmed = self.scan.saw_flags();
-            return;
-        }
-        self.stopped = true;
-    }
-
-    /// User keystrokes collected during the probe (replies stripped).
-    fn typed(&self) -> Vec<u8> {
-        strip_replies(&self.scan.buf)
-    }
-}
-
 async fn event_loop(
     app: &mut app::App,
     typed: &[u8],
-    probe: &mut EnhanceProbe,
+    pending_events: Vec<Event>,
+    input: input::TerminalInput,
+    allow_late_theme: bool,
+    mut enhance_confirmed: bool,
 ) -> Result<(), String> {
-    // The probe has already settled (see run_inner): push the flags now,
-    // before the first draw and before EventStream reads anything.
-    if probe.confirmed && !probe.pushed {
-        let _ = execute!(
-            io::stdout(),
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-        );
-    }
     let backend = ratatui::backend::CrosstermBackend::new(io::stdout());
     let mut terminal = ratatui::Terminal::new(backend).map_err(|e| e.to_string())?;
-    let mut input = Some(EventStream::new());
+    let mut input = Some(input);
+    #[cfg(unix)]
+    let mut winch =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change()).ok();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     let mut cursor = SetCursorStyle::DefaultUserShape;
     let mut title = String::new();
     let mut early = Some(typed);
+    let mut pending_events = pending_events;
     loop {
         #[cfg(windows)]
         if let Some(error) = app.console_decision_error.take() {
@@ -616,16 +435,22 @@ async fn event_loop(
             // The editor owns the terminal: stop reading input first.
             drop(input.take());
             let mouse = app.mouse;
-            let enhance = probe.confirmed;
+            let enhance = enhance_confirmed;
             let (input, terminal, cursor) = (&mut input, &mut terminal, &mut cursor);
             let ext = app.editor_ext();
             // The terminal is restored before the result is applied.
             app.run_editor(|text| async move {
                 let result = external_edit(mouse, enhance, text, ext).await;
-                *input = Some(EventStream::new());
+                let reopened = input::TerminalInput::start(false, false);
                 let _ = repaint_all(terminal);
                 *cursor = SetCursorStyle::DefaultUserShape;
-                result
+                match reopened {
+                    Ok(stream) => {
+                        *input = Some(stream);
+                        result
+                    }
+                    Err(e) => Err(format!("terminal input restore: {e}")),
+                }
             })
             .await;
         }
@@ -650,6 +475,9 @@ async fn event_loop(
         }
         if let Some(typed) = early.take() {
             app.early_input(typed);
+            for ev in pending_events.drain(..) {
+                app.on_term(ev);
+            }
             continue;
         }
         let (engine_rx, term_rx) = app.channels();
@@ -660,9 +488,39 @@ async fn event_loop(
                     None => std::future::pending().await,
                 }
             } => match ev {
-                Some(Ok(ev)) => app.on_term(ev),
+                Some(Ok(input::TermInput::Event(ev))) => app.on_term(ev),
+                Some(Ok(input::TermInput::BackgroundDark(dark))) => {
+                    if allow_late_theme {
+                        app.apply_theme_dark(dark);
+                    }
+                }
+                Some(Ok(input::TermInput::KittySupported)) => {
+                    if !enhance_confirmed {
+                        let _ = execute!(
+                            io::stdout(),
+                            PushKeyboardEnhancementFlags(
+                                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                            )
+                        );
+                        enhance_confirmed = true;
+                    }
+                }
+                Some(Ok(input::TermInput::KittySettled)) => {}
                 Some(Err(e)) => return Err(e.to_string()),
                 None => break,
+            },
+            _ = async {
+                #[cfg(unix)]
+                match winch.as_mut() {
+                    Some(sig) => sig.recv().await,
+                    None => std::future::pending().await,
+                }
+                #[cfg(not(unix))]
+                std::future::pending::<Option<()>>().await
+            } => {
+                if let Ok((cols, rows)) = ratatui::crossterm::terminal::size() {
+                    app.on_term(Event::Resize(cols, rows));
+                }
             },
             ev = app::recv(engine_rx) => {
                 app.on_engine(ev);
@@ -802,39 +660,5 @@ mod tests {
             false
         });
         assert_eq!(calls, 1);
-    }
-
-    #[test]
-    fn reply_scan_detects_flags_pda_and_osc11() {
-        let mut scan = ReplyScan::new();
-        assert!(!scan.saw_flags() && !scan.saw_pda() && !scan.saw_osc11());
-        scan.push(b"hello\x1b[?1u\x1b[?64;1c");
-        assert!(scan.saw_flags());
-        assert!(scan.saw_pda());
-        // A zero flags reply is not support.
-        let mut zero = ReplyScan::new();
-        zero.push(b"\x1b[?0u");
-        assert!(!zero.saw_flags());
-        // PDA-only does not imply flags.
-        let mut pda = ReplyScan::new();
-        pda.push(b"\x1b[?64c");
-        assert!(pda.saw_pda() && !pda.saw_flags());
-        let mut osc = ReplyScan::new();
-        osc.push(b"\x1b]11;rgb:0000/0000/0000\x07");
-        assert!(osc.saw_osc11());
-    }
-
-    #[test]
-    fn strip_replies_keeps_typed_bytes() {
-        assert_eq!(
-            strip_replies(b"ab\x1b[?1u\x1b[?64;1cxy\x1b]11;rgb:ffff/ffff/ffff\x07z"),
-            b"abxyz"
-        );
-        // Unrelated sequences pass through untouched.
-        assert_eq!(strip_replies(b"\x1b[Ac"), b"\x1b[Ac");
-        assert_eq!(
-            strip_replies(b"\x1b]8;;http://x\x07link"),
-            b"\x1b]8;;http://x\x07link"
-        );
     }
 }

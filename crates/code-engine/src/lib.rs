@@ -276,6 +276,7 @@ pub(crate) struct Control {
     lsp: Arc<tools::lsp::Manager>,
     last_root_request: Mutex<Option<(model::Model, model::PreparedRequest)>>,
     title_work: Mutex<TitleWork>,
+    lsp_work: Mutex<LspWork>,
     /// Who writes the user's messages into the approval ledger, and who waits.
     reading_words: Mutex<permissions::WordsReader>,
     /// The project and global approval ledgers.
@@ -334,6 +335,12 @@ struct TitleWork {
     cancel: CancellationToken,
     closing: bool,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+#[derive(Default)]
+struct LspWork {
+    cancel: CancellationToken,
+    closing: bool,
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 impl Control {
     /// The guidance scope of `cwd` when it is (or lies below) the directory a
@@ -1048,6 +1055,11 @@ impl Drop for SessionLifetime {
         if self.control.journal.lock().unwrap().is_closed() {
             return;
         }
+        {
+            let mut work = self.control.lsp_work.lock().unwrap();
+            work.closing = true;
+            work.cancel.cancel();
+        }
         let idle = self.coordinator.lock().unwrap().active.is_none()
             && self.control.terminals.user.lock().unwrap().is_empty()
             && !self.control.runtime.has_unfinished()
@@ -1064,6 +1076,9 @@ impl Drop for SessionLifetime {
                 .iter()
                 .any(|task| !task.is_finished());
         if idle {
+            if let Some(task) = self.control.lsp_work.lock().unwrap().task.take() {
+                task.abort();
+            }
             self.control.health_cancel.cancel();
             self.control.end_all_heartbeats("session ended");
             self.control.script_values.lock().unwrap().clear();
@@ -1151,15 +1166,23 @@ impl Session {
         let moved = (saved != cwd).then(|| (saved, cwd.clone()));
         freeze_strict_tools(&mut journal, &store)?;
         // Cheap defaults so a session is usable before detection completes:
-        // an empty server set now, the real walk on a background task.
+        // keep `journal.settings.lsp_servers` as `None` while the walk is
+        // pending so an early `ensure_persisted()` never freezes an empty map.
         let mut lsp_detection_pending: Option<lsp_defaults::Partial> = None;
-        if journal.settings.lsp_servers.is_none()
-            && let Some(partial) = lsp_defaults::stage_one(&store.config().lsp)
-        {
-            // Empty set, not persisted: a crash before the background walk
-            // finishes leaves the session unresolved, so the next open retries.
-            journal.settings.lsp_servers = Some(Default::default());
-            lsp_detection_pending = Some(partial);
+        if journal.settings.lsp_servers.is_none() {
+            if let Some(partial) = lsp_defaults::stage_one(&store.config().lsp) {
+                lsp_detection_pending = Some(partial);
+            } else {
+                let empty = std::collections::BTreeMap::new();
+                if journal.is_persisted() && !journal.read_only {
+                    journal.change_settings(
+                        vec![("lspServers".into(), serde_json::json!(empty))],
+                        |_, _| None,
+                    )?;
+                } else {
+                    journal.settings.lsp_servers = Some(empty);
+                }
+            }
         }
         if journal.settings.shells.is_none() {
             let resolved = tools::Shells::resolve();
@@ -1244,6 +1267,7 @@ impl Session {
             lsp: Arc::new(tools::lsp::Manager::new(config.clone(), lsp_servers)),
             last_root_request: Mutex::default(),
             title_work: Mutex::default(),
+            lsp_work: Mutex::default(),
             reading_words: Mutex::default(),
             ledger_store: approval_ledger::Store::new(&store.directories().data, &cwd),
             scheduler: Arc::new(scheduler::Scheduler::reporting(agent_status(weak.clone()))),
@@ -1359,55 +1383,45 @@ impl Session {
         Ok(session)
     }
 
-    /// Finish LSP detection off the startup path: the tree walk runs in the
-    /// background, then the servers persist exactly as a synchronous resolve
-    /// would have written them and frontends are told to re-read.
+    /// Finish LSP detection off the startup path when running inside Tokio, or
+    /// synchronously when opened outside a Tokio runtime. Persists the resolved
+    /// map only after successful completion while the journal remains open and owned.
     fn detect_lsp_servers(&self, partial: lsp_defaults::Partial) {
-        let Some(runtime) = tokio::runtime::Handle::try_current().ok() else {
-            // No runtime: leave `lspServers` unresolved so the next open
-            // retries detection instead of freezing an empty set.
-            self.control.journal.lock().unwrap().settings.lsp_servers = None;
+        let cwd = self.control.journal.lock().unwrap().header.cwd.clone();
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            let cancel = CancellationToken::new();
+            let detection = lsp_defaults::finish(partial, &cwd, &cancel);
+            self.control.apply_lsp_detection(detection, &cancel);
             return;
         };
+        let mut work = self.control.lsp_work.lock().unwrap();
+        if work.closing {
+            return;
+        }
+        let cancel = work.cancel.clone();
         let control = Arc::downgrade(&self.control);
-        let cwd = self.control.journal.lock().unwrap().header.cwd.clone();
-        runtime.spawn(async move {
-            let detection =
-                tokio::task::spawn_blocking(move || lsp_defaults::finish(partial, &cwd))
-                    .await
-                    .unwrap_or_else(|_| lsp_defaults::Detection::default());
+        let task_cancel = cancel.clone();
+        let handle = runtime.spawn(async move {
+            if task_cancel.is_cancelled() {
+                return;
+            }
+            let walk_cancel = task_cancel.clone();
+            let Ok(detection) = tokio::task::spawn_blocking(move || {
+                lsp_defaults::finish(partial, &cwd, &walk_cancel)
+            })
+            .await
+            else {
+                return;
+            };
+            if task_cancel.is_cancelled() {
+                return;
+            }
             let Some(control) = control.upgrade() else {
                 return;
             };
-            let mut journal = control.journal.lock().unwrap();
-            if journal
-                .settings
-                .lsp_servers
-                .as_ref()
-                .is_some_and(|s| !s.is_empty())
-            {
-                // A turn already started and froze its own servers: theirs win.
-                return;
-            }
-            let value = serde_json::json!(detection.servers);
-            if journal.is_persisted() && !journal.read_only {
-                // Same write a synchronous resolve made; failures only lose
-                // the freeze, the next open re-runs detection.
-                let _ = journal.change_settings(vec![("lspServers".into(), value)], |_, _| None);
-            } else {
-                journal.settings.lsp_servers = Some(detection.servers.clone());
-            }
-            drop(journal);
-            // The live manager holds the opening empty set: adopt the
-            // resolution so navigation, post-write diagnostics and the tool's
-            // availability (already broadcast by `DiscoveryUpdated`) work
-            // without a restart.
-            control.lsp.adopt(detection.servers.clone());
-            control.emit(EngineEvent::DiscoveryUpdated {
-                errors: detection.hints,
-            });
-            control.changed.notify_waiters();
+            control.apply_lsp_detection(detection, &task_cancel);
         });
+        work.task = Some(handle);
     }
     fn apply_options(&self, options: SessionOptions) -> Result<(), EngineError> {
         if let Some(host) = options.harness_host {
@@ -1883,6 +1897,14 @@ impl Session {
                 "running work requires Session::shutdown().await",
             ));
         }
+        {
+            let mut work = self.control.lsp_work.lock().unwrap();
+            work.closing = true;
+            work.cancel.cancel();
+            if let Some(task) = work.task.take() {
+                task.abort();
+            }
+        }
         self.control.health_cancel.cancel();
         self.control.end_all_heartbeats("session ended");
         self.control.spaces.close();
@@ -2179,6 +2201,15 @@ async fn shutdown_tree(
     for task in titles {
         let _ = task.await;
     }
+    let lsp_task = {
+        let mut work = control.lsp_work.lock().unwrap();
+        work.closing = true;
+        work.cancel.cancel();
+        work.task.take()
+    };
+    if let Some(task) = lsp_task {
+        let _ = task.await;
+    }
     // Discussion continuations may have registered a child while cancellation began.
     control.finish_owned("root").await;
     control.finish_owned(tree::MAIL_OWNER).await;
@@ -2197,6 +2228,41 @@ async fn shutdown_tree(
     control.journal.lock().unwrap().close()
 }
 impl Control {
+    /// Apply and persist resolved LSP defaults only while the session is open,
+    /// not closing/cancelled, and `lsp_servers` is still unresolved.
+    fn apply_lsp_detection(&self, detection: lsp_defaults::Detection, cancel: &CancellationToken) {
+        if cancel.is_cancelled() {
+            return;
+        }
+        {
+            let work = self.lsp_work.lock().unwrap();
+            if work.closing || work.cancel.is_cancelled() {
+                return;
+            }
+        }
+        let mut journal = self.journal.lock().unwrap();
+        if journal.is_closed() || cancel.is_cancelled() || journal.settings.lsp_servers.is_some() {
+            return;
+        }
+        let value = serde_json::json!(detection.servers);
+        if journal.is_persisted() && !journal.read_only {
+            if journal
+                .change_settings(vec![("lspServers".into(), value)], |_, _| None)
+                .is_err()
+            {
+                return;
+            }
+        } else {
+            journal.settings.lsp_servers = Some(detection.servers.clone());
+        }
+        drop(journal);
+        self.lsp.adopt(detection.servers);
+        self.emit(EngineEvent::DiscoveryUpdated {
+            errors: detection.hints,
+        });
+        self.changed.notify_waiters();
+    }
+
     pub(crate) fn harness_host(&self) -> Option<Arc<dyn harness_api::ExternalHarnessHost>> {
         self.harness_host.lock().unwrap().clone()
     }
@@ -5375,33 +5441,49 @@ mod test_support {
 mod tests {
     use super::*;
 
-    /// A new session never walks the tree on the opening path: the empty LSP
-    /// set is replaced in the background, and a persisted session then holds
-    /// the same resolution a synchronous one would have written.
+    #[cfg(unix)]
+    fn test_lsp_exe() -> String {
+        std::env::current_exe()
+            .unwrap()
+            .to_str()
+            .expect("utf-8 test binary path")
+            .to_owned()
+    }
+
+    #[cfg(unix)]
+    fn demo_lsp_store() -> (tempfile::TempDir, code_config::ConfigStore) {
+        crate::test_support::store(serde_json::json!({
+            "lsp": {"demo": {
+                "command": test_lsp_exe(),
+                "fileGlobs": ["*.demo"],
+                "rootMarkers": []
+            }}
+        }))
+    }
+
+    /// A new session never walks the tree on the opening path: `lsp_servers`
+    /// stays unresolved (`None`) until background detection finishes, then
+    /// adopts and matches a synchronous resolve.
     #[cfg(unix)]
     #[tokio::test]
     async fn lsp_detection_finishes_after_the_session_opens() {
+        use std::sync::atomic::Ordering;
         use std::time::Duration;
-        let (_temp, store) = crate::test_support::store(serde_json::json!({}));
+        let (_temp, store) = demo_lsp_store();
         let cwd = tempfile::tempdir().unwrap();
         std::fs::write(cwd.path().join("sample.demo"), "x").unwrap();
-        let store = {
-            let mut config = serde_json::to_value(store.config()).unwrap_or_default();
-            config["lsp"] = serde_json::json!({"demo": {
-                "command": "/bin/true", "fileGlobs": ["*.demo"], "rootMarkers": []
-            }});
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
-            code_config::ConfigStore::load(code_config::Directories {
-                config: dir.path().to_owned(),
-                data: dir.path().join("data"),
-                cache: dir.path().join("cache"),
-            })
-            .unwrap()
-        };
+        let release = Arc::new(AtomicBool::new(false));
+        let release_hook = Arc::clone(&release);
+        let _hook = lsp_defaults::install_test_hook(cwd.path(), move |cancel| {
+            while !release_hook.load(Ordering::Acquire) && !cancel.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
         let session = Session::create(store, cwd.path().to_owned(), Default::default()).unwrap();
-        // Immediately after the open, the walk has not run yet.
-        assert!(session.settings().lsp_servers.is_some_and(|s| s.is_empty()));
+        // While detection is pending, settings keep `lsp_servers == None` (never Some(empty)).
+        assert!(session.settings().lsp_servers.is_none());
+        assert!(!session.control.lsp.available());
+        release.store(true, Ordering::Release);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             let resolved = session
@@ -5417,13 +5499,11 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        // The resolution matches a synchronous resolve of the same config.
+        let expected_exe = test_lsp_exe();
         let servers = session.settings().lsp_servers.unwrap();
         let demo = &servers["demo"];
-        assert_eq!(demo.command, "/bin/true");
+        assert_eq!(demo.command, expected_exe);
         assert_eq!(demo.file_globs, vec!["*.demo".to_string()]);
-        // The live manager adopted it: the tool exists in definitions and the
-        // manager can route a matching file to the detected server.
         assert!(session.control.lsp.available());
         let (language, adopted) = session
             .control
@@ -5431,11 +5511,206 @@ mod tests {
             .select(&serde_json::json!({}), &cwd.path().join("sample.demo"))
             .expect("detected server must route");
         assert_eq!(language, "demo");
-        assert_eq!(adopted.command, "/bin/true");
+        assert_eq!(adopted.command, expected_exe);
         // Adopting again cannot replace a settled non-empty set.
         session.control.lsp.adopt(Default::default());
         assert!(session.control.lsp.available());
         session.shutdown().await.unwrap();
+    }
+
+    /// Persisting a session while background LSP detection is still pending
+    /// must keep `lspServers` unset on disk so resuming re-runs detection
+    /// instead of permanently locking in an empty server map.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn early_persistence_before_lsp_detection_finishes_reruns_on_resume() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        let (_temp, store) = demo_lsp_store();
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::write(cwd.path().join("sample.demo"), "x").unwrap();
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered_hook = Arc::clone(&entered);
+        let hook = lsp_defaults::install_test_hook(cwd.path(), move |cancel| {
+            entered_hook.store(true, Ordering::Release);
+            while !cancel.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let session =
+            Session::create(store.clone(), cwd.path().to_owned(), Default::default()).unwrap();
+        let id = session.id();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !entered.load(Ordering::Acquire) {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Trigger `ensure_persisted()` before detection finishes.
+        session.rename("early persist").unwrap();
+        assert!(session.settings().lsp_servers.is_none());
+        session.shutdown().await.unwrap();
+        // Verify disk state did NOT freeze an empty `lspServers` map.
+        let persisted_journal = Journal::load(&store, &id, false).unwrap();
+        assert!(
+            persisted_journal.settings.lsp_servers.is_none(),
+            "early persistence must leave lspServers unresolved"
+        );
+        drop(persisted_journal);
+        // Remove the blocking hook and resume: detection must now run and persist.
+        drop(hook);
+        let resumed = Session::resume(store.clone(), &id, Default::default()).unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if resumed
+                .settings()
+                .lsp_servers
+                .is_some_and(|s| s.contains_key("demo"))
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "resumed session did not re-run LSP detection"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        resumed.shutdown().await.unwrap();
+        // And the resolved map is now persisted on disk.
+        let reloaded = Journal::load(&store, &id, false).unwrap();
+        assert!(
+            reloaded
+                .settings
+                .lsp_servers
+                .as_ref()
+                .is_some_and(|s| s.contains_key("demo"))
+        );
+    }
+
+    /// Shutting down a session cancels in-flight LSP detection promptly without
+    /// publishing stale results or emitting DiscoveryUpdated.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_cancels_in_flight_lsp_detection_without_publishing() {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+        let (_temp, store) = demo_lsp_store();
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::write(cwd.path().join("sample.demo"), "x").unwrap();
+        let entered = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let entered_hook = Arc::clone(&entered);
+        let cancelled_hook = Arc::clone(&cancelled);
+        let _hook = lsp_defaults::install_test_hook(cwd.path(), move |cancel| {
+            entered_hook.store(true, Ordering::Release);
+            let limit = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < limit {
+                if cancel.is_cancelled() {
+                    cancelled_hook.store(true, Ordering::Release);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let session = Session::create(store, cwd.path().to_owned(), Default::default()).unwrap();
+        let mut events = session.subscribe();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !entered.load(Ordering::Acquire) {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let started = Instant::now();
+        session.shutdown().await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "shutdown waited too long for stalled LSP detection: {:?}",
+            started.elapsed()
+        );
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(session.settings().lsp_servers.is_none());
+        assert!(!session.control.lsp.available());
+        while let Ok(ev) = events.try_recv() {
+            assert!(
+                !matches!(ev, EngineEvent::DiscoveryUpdated { .. }),
+                "cancelled detection must not publish DiscoveryUpdated"
+            );
+        }
+    }
+
+    /// Dropping a session without calling `shutdown()` cancels an in-flight
+    /// stalled LSP walk so Tokio runtime teardown completes promptly instead of
+    /// hanging for the 10-second walk stall timeout.
+    #[cfg(unix)]
+    #[test]
+    fn dropping_session_cancels_stalled_lsp_detection_without_hanging_runtime() {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+        let (_temp, store) = demo_lsp_store();
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::write(cwd.path().join("sample.demo"), "x").unwrap();
+        let entered = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let entered_hook = Arc::clone(&entered);
+        let cancelled_hook = Arc::clone(&cancelled);
+        let _hook = lsp_defaults::install_test_hook(cwd.path(), move |cancel| {
+            entered_hook.store(true, Ordering::Release);
+            let limit = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < limit {
+                if cancel.is_cancelled() {
+                    cancelled_hook.store(true, Ordering::Release);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let session =
+                Session::create(store, cwd.path().to_owned(), Default::default()).unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while !entered.load(Ordering::Acquire) {
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            drop(session);
+        });
+        let drop_start = Instant::now();
+        drop(rt);
+        assert!(
+            drop_start.elapsed() < Duration::from_secs(2),
+            "runtime drop stalled on background LSP detection: {:?}",
+            drop_start.elapsed()
+        );
+        assert!(cancelled.load(Ordering::Acquire));
+    }
+
+    /// Opening a session outside a Tokio runtime resolves LSP defaults
+    /// synchronously instead of leaving `lsp_servers` permanently unset.
+    #[cfg(unix)]
+    #[test]
+    fn opening_session_outside_tokio_resolves_lsp_defaults_synchronously() {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let (_temp, store) = demo_lsp_store();
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::write(cwd.path().join("sample.demo"), "x").unwrap();
+        let session = Session::create(store, cwd.path().to_owned(), Default::default()).unwrap();
+        let servers = session
+            .settings()
+            .lsp_servers
+            .expect("LSP servers must be resolved synchronously outside Tokio");
+        assert!(servers.contains_key("demo"));
+        assert!(session.control.lsp.available());
+        let (language, adopted) = session
+            .control
+            .lsp
+            .select(&serde_json::json!({}), &cwd.path().join("sample.demo"))
+            .expect("synchronously resolved server must route");
+        assert_eq!(language, "demo");
+        assert_eq!(adopted.command, test_lsp_exe());
+        session.close().unwrap();
     }
 
     /// The deferral also keeps a tree whose ignore file blocks the walker
@@ -5445,9 +5720,7 @@ mod tests {
     async fn a_blocked_tree_does_not_stall_the_session_open() {
         use std::time::{Duration, Instant};
         let tree = crate::tools::ignore_files::tests::blocking_tree();
-        let (_temp, store) = crate::test_support::store(serde_json::json!({
-            "lsp": {"demo": {"command": "/bin/true", "fileGlobs": ["*.demo"], "rootMarkers": []}}
-        }));
+        let (_temp, store) = demo_lsp_store();
         let started = Instant::now();
         let session = Session::create(store, tree.path().to_owned(), Default::default()).unwrap();
         let elapsed = started.elapsed();
@@ -5455,8 +5728,6 @@ mod tests {
             elapsed < Duration::from_secs(3),
             "the open stalled on the tree walk: {elapsed:?}"
         );
-        // Usable at once: the empty set answers until detection settles.
-        assert!(session.settings().lsp_servers.is_some_and(|s| s.is_empty()));
         session.shutdown().await.unwrap();
     }
 

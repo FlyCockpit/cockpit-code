@@ -55,6 +55,7 @@ pub type PageKey = (String, u32, Option<usize>);
 struct Key {
     width: usize,
     rev: u64,
+    dark: bool,
     expanded: bool,
     done: bool,
     turn_last: bool,
@@ -133,6 +134,7 @@ impl Entry {
         Key {
             width,
             rev: self.rev,
+            dark: crate::theme::is_dark(),
             expanded: self.expanded,
             done: self.done,
             turn_last: self.turn_last,
