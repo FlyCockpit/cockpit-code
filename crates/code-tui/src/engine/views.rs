@@ -955,32 +955,6 @@ pub struct ResumeContext {
     pub unknown: bool,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn queued_status_uses_current_colon_number_format() {
-        for (n, suffix) in [
-            (1, "st"),
-            (2, "nd"),
-            (3, "rd"),
-            (4, "th"),
-            (11, "th"),
-            (12, "th"),
-            (13, "th"),
-            (21, "st"),
-        ] {
-            assert_eq!(
-                status_text(&format!("queued:{n}")),
-                format!("queued ({n}{suffix})")
-            );
-        }
-        assert_eq!(status_text("running"), "running");
-        assert_eq!(status_text("queued 2"), "queued 2");
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct LedgerRuleView {
     pub id: String,
@@ -1018,4 +992,30 @@ pub struct LedgerRequestView {
     pub lifts: Vec<LedgerLiftView>,
     /// Restrictions a rule to keep contradicts: they stay in force.
     pub stays: Vec<LedgerLiftView>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_status_uses_current_colon_number_format() {
+        for (n, suffix) in [
+            (1, "st"),
+            (2, "nd"),
+            (3, "rd"),
+            (4, "th"),
+            (11, "th"),
+            (12, "th"),
+            (13, "th"),
+            (21, "st"),
+        ] {
+            assert_eq!(
+                status_text(&format!("queued:{n}")),
+                format!("queued ({n}{suffix})")
+            );
+        }
+        assert_eq!(status_text("running"), "running");
+        assert_eq!(status_text("queued 2"), "queued 2");
+    }
 }
