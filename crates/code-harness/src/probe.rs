@@ -13,11 +13,12 @@ use crate::{
     codex_client::protocol::initialize_params,
     process::HarnessProcess,
     spec::{
-        HarnessTransport, LaunchPlan, apply_configured_env, build_claude_launch_plan,
-        build_custom_acp_launch_plan, build_native_launch_plan, default_binary_name,
-        find_executable, session_new_meta_with_options,
+        ExecutableLookupError, HarnessTransport, LaunchPlan, apply_configured_env,
+        build_claude_launch_plan, build_custom_acp_launch_plan, build_native_launch_plan,
+        default_binary_name, resolve_executable, resolve_explicit_binary,
+        session_new_meta_with_options,
     },
-    types::{HarnessError, MAX_UNTRUSTED_TEXT_BYTES, clip_untrusted_text},
+    types::{HarnessError, MAX_UNTRUSTED_TEXT_BYTES, Result, clip_untrusted_text},
 };
 use code_acp::codec::LineReader;
 use code_config::{HarnessKind, ResolvedHarnessConfig};
@@ -229,93 +230,116 @@ pub fn config_fingerprint(cfg: &ResolvedHarnessConfig) -> String {
 
 /// Resolve a non-interactive probe launch plan (never downloads adapters or
 /// runs `npx` silently).
-pub fn resolve_probe_plan(
-    cfg: &ResolvedHarnessConfig,
-    data_dir: &Path,
-) -> std::result::Result<LaunchPlan, String> {
+///
+/// Returns [`HarnessError::BinaryNotFound`] only when the harness binary itself
+/// is genuinely absent. Actionable launch-plan failures (artifact checksum
+/// mismatch, installed Claude CLI without an available adapter, non-executable
+/// explicit binary path, etc.) return non-`BinaryNotFound` error variants so
+/// callers still surface them as installed-harness failures.
+pub fn resolve_probe_plan(cfg: &ResolvedHarnessConfig, data_dir: &Path) -> Result<LaunchPlan> {
     match cfg.kind() {
         None => {
-            crate::verify_managed_custom_artifact(data_dir, cfg).map_err(|e| e.to_string())?;
-            build_custom_acp_launch_plan(cfg).map_err(|e| e.to_string())
+            crate::verify_managed_custom_artifact(data_dir, cfg)?;
+            build_custom_acp_launch_plan(cfg)
         }
         Some(HarnessKind::Copilot) => {
-            if let Some(bin) =
-                find_executable(cfg.path(), default_binary_name(HarnessKind::Copilot))
-            {
+            if let Some(explicit) = cfg.path() {
+                let bin = resolve_explicit_binary(
+                    explicit,
+                    default_binary_name(HarnessKind::Copilot),
+                    "harnesses.copilot.path",
+                )?;
                 return Ok(build_native_launch_plan(cfg, bin));
             }
-            if let Some(explicit) = cfg.path() {
-                return Err(format!(
-                    "configured harnesses.copilot.path '{}' not found or not executable",
-                    explicit.display()
-                ));
+            if let Ok(bin) = resolve_executable(None, default_binary_name(HarnessKind::Copilot)) {
+                return Ok(build_native_launch_plan(cfg, bin));
             }
             if let Some(adapter_path) = cfg.adapter_path() {
-                let bin = find_executable(
-                    Some(adapter_path),
+                let bin = resolve_explicit_binary(
+                    adapter_path,
                     default_binary_name(HarnessKind::Copilot),
-                )
-                .ok_or_else(|| {
-                    format!(
-                        "configured harnesses.copilot.adapterPath '{}' not found or not executable",
-                        adapter_path.display()
-                    )
-                })?;
+                    "harnesses.copilot.adapterPath",
+                )?;
                 return Ok(build_native_launch_plan(cfg, bin));
             }
-            Err(
+            Err(HarnessError::BinaryNotFound(
                 "'copilot' not found on PATH (or configured harnesses.copilot.path / adapterPath)"
                     .into(),
-            )
+            ))
         }
         Some(HarnessKind::Claude) => {
-            let claude_bin = find_executable(cfg.path(), default_binary_name(HarnessKind::Claude));
-            if let Some(explicit) = cfg.path()
-                && claude_bin.is_none()
-            {
-                return Err(format!(
-                    "configured harnesses.claude.path '{}' not found or not executable",
-                    explicit.display()
-                ));
-            }
-            if claude_bin.is_none() {
-                return Err("'claude' not found on PATH".into());
-            }
-            // Only use an already-installed adapter override or managed binary during background probe.
+            let claude_bin = if let Some(explicit) = cfg.path() {
+                resolve_explicit_binary(
+                    explicit,
+                    default_binary_name(HarnessKind::Claude),
+                    "harnesses.claude.path",
+                )?
+            } else {
+                resolve_executable(None, default_binary_name(HarnessKind::Claude)).map_err(
+                    |_| HarnessError::BinaryNotFound("'claude' not found on PATH".into()),
+                )?
+            };
+            // Claude CLI is installed (`claude_bin` resolved). Only use an already-installed
+            // adapter override or managed binary during background probe; any adapter failure
+            // below is an actionable installed-harness error, not "not installed".
             let adapter_bin = if let Some(explicit) = cfg.adapter_path() {
-                find_executable(Some(explicit), "claude-agent-acp").ok_or_else(|| {
-                    format!(
-                        "configured adapterPath '{}' not found or not executable",
-                        explicit.display()
-                    )
-                })?
+                match resolve_executable(Some(explicit), "claude-agent-acp") {
+                    Ok(bin) => bin,
+                    Err(ExecutableLookupError::NotFound) => {
+                        return Err(HarnessError::AdapterUnavailable(format!(
+                            "configured harnesses.claude.adapterPath '{}' not found",
+                            explicit.display()
+                        )));
+                    }
+                    Err(ExecutableLookupError::NotExecutable(detail)) => {
+                        return Err(HarnessError::Startup(format!(
+                            "configured harnesses.claude.adapterPath {detail}"
+                        )));
+                    }
+                }
             } else if let Some(artifact) = claude_adapter_for_host() {
-                let mgr = AdapterManager::new(data_dir.to_path_buf()).map_err(|e| e.to_string())?;
+                let mgr = AdapterManager::new(data_dir.to_path_buf())?;
                 let candidate = mgr.binary_path(&artifact);
-                if candidate.is_file() {
-                    candidate
-                } else {
-                    return Err(format!(
-                        "claude-agent-acp v{} not yet installed (will prompt on first use)",
-                        artifact.version()
-                    ));
+                match resolve_executable(Some(&candidate), artifact.binary_name()) {
+                    Ok(bin) => bin,
+                    Err(ExecutableLookupError::NotFound) => {
+                        return Err(HarnessError::AdapterUnavailable(format!(
+                            "claude-agent-acp v{} not yet installed (will prompt on first use)",
+                            artifact.version()
+                        )));
+                    }
+                    Err(ExecutableLookupError::NotExecutable(detail)) => {
+                        return Err(HarnessError::Startup(format!(
+                            "managed claude-agent-acp adapter {detail}"
+                        )));
+                    }
                 }
             } else {
-                return Err("no prebuilt claude-agent-acp adapter for this platform".into());
+                return Err(HarnessError::AdapterUnavailable(
+                    "no prebuilt claude-agent-acp adapter for this platform".into(),
+                ));
             };
             Ok(apply_configured_env(
-                build_claude_launch_plan(adapter_bin, Vec::new(), claude_bin.as_deref()),
+                build_claude_launch_plan(adapter_bin, Vec::new(), Some(claude_bin.as_path())),
                 cfg.env(),
             ))
         }
         Some(kind) => {
-            let bin = find_executable(cfg.path(), default_binary_name(kind)).ok_or_else(|| {
-                format!(
-                    "'{}' not found on PATH (or configured harnesses.{}.path)",
+            let bin = if let Some(explicit) = cfg.path() {
+                resolve_explicit_binary(
+                    explicit,
                     default_binary_name(kind),
-                    kind
-                )
-            })?;
+                    &format!("harnesses.{kind}.path"),
+                )?
+            } else {
+                resolve_executable(None, default_binary_name(kind)).map_err(|_| {
+                    HarnessError::BinaryNotFound(format!(
+                        "'{}' not found on PATH (or configured harnesses.{}.path)",
+                        default_binary_name(kind),
+                        kind
+                    ))
+                })?
+            };
             Ok(build_native_launch_plan(cfg, bin))
         }
     }
@@ -334,18 +358,18 @@ pub async fn probe_harness(
     let fp = config_fingerprint(cfg);
     let plan = match resolve_probe_plan(cfg, data_dir) {
         Ok(plan) => plan,
-        Err(reason) => {
+        Err(err) => {
             let mut rec = ExternalHarnessCapability {
                 harness: cfg.name().to_owned(),
                 checked_at_unix: now,
-                installed: false,
+                installed: !matches!(err, HarnessError::BinaryNotFound(_)),
                 logged_in: false,
                 models: Vec::new(),
                 default_model: None,
                 agent_name: None,
                 agent_version: None,
                 steer_mode: None,
-                error: Some(reason),
+                error: Some(err.to_string()),
                 config_fingerprint: fp,
             };
             merge_static_models(&mut rec, cfg.models());
@@ -1084,5 +1108,287 @@ mod tests {
         // Static model hints are preserved even on probe timeout.
         assert_eq!(rec_hang.models.len(), 1);
         assert_eq!(rec_hang.models[0].id, "fallback-model");
+    }
+
+    #[tokio::test]
+    async fn probe_harness_classifies_missing_binaries_vs_actionable_resolution_failures() {
+        use code_config::{HarnessOverride, HarnessRegistryMeta, HarnessesConfig};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let cancel = CancellationToken::new();
+
+        // 1. Genuinely missing built-in binary -> BinaryNotFound, installed = false.
+        let mut missing_cfg = HarnessesConfig::default();
+        missing_cfg.set_override(
+            "agy",
+            HarnessOverride {
+                path: Some(tmp.path().join("no-such-agy")),
+                ..Default::default()
+            },
+        );
+        let agy_resolved = missing_cfg.resolve(HarnessKind::Agy);
+        assert!(matches!(
+            resolve_probe_plan(&agy_resolved, &data_dir),
+            Err(HarnessError::BinaryNotFound(_))
+        ));
+        let agy_rec = probe_harness(
+            &agy_resolved,
+            &data_dir,
+            tmp.path(),
+            Duration::from_secs(2),
+            &cancel,
+        )
+        .await;
+        assert!(!agy_rec.installed);
+        assert!(!agy_rec.logged_in);
+
+        // 2. Genuinely missing custom binary (both bare PATH lookup and explicit path) -> installed = false.
+        let mut missing_custom = HarnessesConfig::default();
+        missing_custom.set_override(
+            "missing-custom",
+            HarnessOverride {
+                protocol: Some("acp".into()),
+                command: Some("definitely-nonexistent-cockpit-harness-bin-9f8e7d6c".into()),
+                ..Default::default()
+            },
+        );
+        let missing_custom_res = missing_custom.resolve_name("missing-custom").unwrap();
+        assert!(matches!(
+            resolve_probe_plan(&missing_custom_res, &data_dir),
+            Err(HarnessError::BinaryNotFound(_))
+        ));
+        let missing_custom_rec = probe_harness(
+            &missing_custom_res,
+            &data_dir,
+            tmp.path(),
+            Duration::from_secs(2),
+            &cancel,
+        )
+        .await;
+        assert!(!missing_custom_rec.installed);
+
+        // 3. Managed custom harness failing artifact SHA-256 verification -> AdapterVerification, installed = true.
+        let managed_dir = data_dir.join("harnesses").join("tampered-acp");
+        fs::create_dir_all(&managed_dir).unwrap();
+        let artifact_path = managed_dir.join("pkg.tgz");
+        fs::write(&artifact_path, b"corrupted payload").unwrap();
+        let mut checksum_cfg = HarnessesConfig::default();
+        checksum_cfg.set_override(
+            "tampered-acp",
+            HarnessOverride {
+                protocol: Some("acp".into()),
+                command: Some("npx".into()),
+                args: Some(vec![
+                    "-y".into(),
+                    "--package".into(),
+                    artifact_path.to_string_lossy().into_owned(),
+                    "--".into(),
+                    "tampered-acp".into(),
+                ]),
+                registry: Some(HarnessRegistryMeta {
+                    id: "tampered-acp".into(),
+                    version: "1.0.0".into(),
+                    distribution: "npx".into(),
+                    sha256: Some("0".repeat(64)),
+                    package: Some("tampered-acp@1.0.0".into()),
+                    url: None,
+                }),
+                ..Default::default()
+            },
+        );
+        let checksum_res = checksum_cfg.resolve_name("tampered-acp").unwrap();
+        assert!(matches!(
+            resolve_probe_plan(&checksum_res, &data_dir),
+            Err(HarnessError::AdapterVerification(_))
+        ));
+        let checksum_rec = probe_harness(
+            &checksum_res,
+            &data_dir,
+            tmp.path(),
+            Duration::from_secs(2),
+            &cancel,
+        )
+        .await;
+        assert!(
+            checksum_rec.installed,
+            "checksum verification failure must not be marked not installed: {checksum_rec:?}"
+        );
+        assert!(
+            checksum_rec
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("SHA-256 mismatch")),
+            "{:?}",
+            checksum_rec.error
+        );
+
+        // 4. Installed Claude CLI with unavailable managed adapter and missing adapterPath -> installed = true.
+        let fake_claude = tmp.path().join("fake-claude");
+        fs::write(&fake_claude, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut claude_cfg = HarnessesConfig::default();
+        claude_cfg.set_override(
+            "claude",
+            HarnessOverride {
+                path: Some(fake_claude.clone()),
+                ..Default::default()
+            },
+        );
+        let claude_res = claude_cfg.resolve(HarnessKind::Claude);
+        assert!(matches!(
+            resolve_probe_plan(&claude_res, &data_dir),
+            Err(HarnessError::AdapterUnavailable(_))
+        ));
+        let claude_rec = probe_harness(
+            &claude_res,
+            &data_dir,
+            tmp.path(),
+            Duration::from_secs(2),
+            &cancel,
+        )
+        .await;
+        assert!(
+            claude_rec.installed,
+            "installed Claude CLI with unavailable adapter must not be marked not installed: {claude_rec:?}"
+        );
+        assert!(
+            claude_rec
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("claude-agent-acp")),
+            "{:?}",
+            claude_rec.error
+        );
+
+        let mut claude_bad_adapter_cfg = HarnessesConfig::default();
+        claude_bad_adapter_cfg.set_override(
+            "claude",
+            HarnessOverride {
+                path: Some(fake_claude),
+                adapter_path: Some(tmp.path().join("missing-claude-adapter")),
+                ..Default::default()
+            },
+        );
+        let claude_bad_adapter_res = claude_bad_adapter_cfg.resolve(HarnessKind::Claude);
+        assert!(matches!(
+            resolve_probe_plan(&claude_bad_adapter_res, &data_dir),
+            Err(HarnessError::AdapterUnavailable(_))
+        ));
+        let claude_bad_adapter_rec = probe_harness(
+            &claude_bad_adapter_res,
+            &data_dir,
+            tmp.path(),
+            Duration::from_secs(2),
+            &cancel,
+        )
+        .await;
+        assert!(claude_bad_adapter_rec.installed);
+
+        // 5. Explicit Unix binary path whose executable permission was removed -> Startup, installed = true.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let non_exec_codex = tmp.path().join("codex-non-exec");
+            fs::write(&non_exec_codex, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&non_exec_codex, fs::Permissions::from_mode(0o644)).unwrap();
+
+            let mut codex_cfg = HarnessesConfig::default();
+            codex_cfg.set_override(
+                "codex",
+                HarnessOverride {
+                    path: Some(non_exec_codex.clone()),
+                    ..Default::default()
+                },
+            );
+            let codex_res = codex_cfg.resolve(HarnessKind::Codex);
+            assert!(matches!(
+                resolve_probe_plan(&codex_res, &data_dir),
+                Err(HarnessError::Startup(_))
+            ));
+            let codex_rec = probe_harness(
+                &codex_res,
+                &data_dir,
+                tmp.path(),
+                Duration::from_secs(2),
+                &cancel,
+            )
+            .await;
+            assert!(
+                codex_rec.installed,
+                "non-executable explicit binary path must not be marked not installed: {codex_rec:?}"
+            );
+            assert!(
+                codex_rec
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("not executable")),
+                "{:?}",
+                codex_rec.error
+            );
+
+            // Same for a custom ACP harness with explicit non-executable command path.
+            let mut custom_noexec = HarnessesConfig::default();
+            custom_noexec.set_override(
+                "custom-noexec",
+                HarnessOverride {
+                    protocol: Some("acp".into()),
+                    command: Some(non_exec_codex.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+            );
+            let custom_noexec_res = custom_noexec.resolve_name("custom-noexec").unwrap();
+            assert!(matches!(
+                resolve_probe_plan(&custom_noexec_res, &data_dir),
+                Err(HarnessError::Startup(_))
+            ));
+            let custom_noexec_rec = probe_harness(
+                &custom_noexec_res,
+                &data_dir,
+                tmp.path(),
+                Duration::from_secs(2),
+                &cancel,
+            )
+            .await;
+            assert!(custom_noexec_rec.installed);
+            assert!(
+                custom_noexec_rec
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("not executable")),
+                "{:?}",
+                custom_noexec_rec.error
+            );
+
+            // And for Copilot with a non-executable explicit path.
+            let mut copilot_noexec = HarnessesConfig::default();
+            copilot_noexec.set_override(
+                "copilot",
+                HarnessOverride {
+                    path: Some(non_exec_codex),
+                    ..Default::default()
+                },
+            );
+            let copilot_noexec_res = copilot_noexec.resolve(HarnessKind::Copilot);
+            assert!(matches!(
+                resolve_probe_plan(&copilot_noexec_res, &data_dir),
+                Err(HarnessError::Startup(_))
+            ));
+            let copilot_noexec_rec = probe_harness(
+                &copilot_noexec_res,
+                &data_dir,
+                tmp.path(),
+                Duration::from_secs(2),
+                &cancel,
+            )
+            .await;
+            assert!(copilot_noexec_rec.installed);
+        }
     }
 }

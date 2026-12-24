@@ -519,23 +519,32 @@ pub fn build_custom_acp_launch_plan(config: &ResolvedHarnessConfig) -> Result<La
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            HarnessError::BinaryNotFound(format!(
+            HarnessError::Startup(format!(
                 "custom harness '{}' is missing a configured command",
                 config.name()
             ))
         })?;
     let cmd_path = Path::new(raw_cmd);
-    let resolved_bin = if cmd_path.components().count() > 1 || cmd_path.is_absolute() {
-        find_executable(Some(cmd_path), raw_cmd)
+    let lookup = if cmd_path.components().count() > 1 || cmd_path.is_absolute() {
+        resolve_executable(Some(cmd_path), raw_cmd)
     } else {
-        find_executable(None, raw_cmd)
-    }
-    .ok_or_else(|| {
-        HarnessError::BinaryNotFound(format!(
-            "custom harness '{}' executable '{raw_cmd}' not found or not executable",
-            config.name()
-        ))
-    })?;
+        resolve_executable(None, raw_cmd)
+    };
+    let resolved_bin = match lookup {
+        Ok(bin) => bin,
+        Err(ExecutableLookupError::NotFound) => {
+            return Err(HarnessError::BinaryNotFound(format!(
+                "custom harness '{}' executable '{raw_cmd}' not found",
+                config.name()
+            )));
+        }
+        Err(ExecutableLookupError::NotExecutable(detail)) => {
+            return Err(HarnessError::Startup(format!(
+                "custom harness '{}' executable {detail}",
+                config.name()
+            )));
+        }
+    };
     let plan = LaunchPlan::new_custom(config.name(), resolved_bin, config.args().to_vec())
         .with_write_text_file(config.write_text_file())
         .with_mid_turn_steer_override(config.mid_turn_steer())
@@ -638,20 +647,142 @@ pub fn build_claude_launch_plan(
     plan
 }
 
+/// Failure reason from [`resolve_executable`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExecutableLookupError {
+    /// No file exists at the explicit path (or no matching executable on `PATH`).
+    NotFound,
+    /// An explicit path exists on disk but cannot be executed (for example,
+    /// missing execute permission on Unix, a directory, a broken symlink, or a
+    /// non-executable Windows file) or could not be inspected due to an OS error.
+    NotExecutable(String),
+}
+
+/// Resolve `PATH` (or an explicit path override) to an executable file,
+/// distinguishing a genuinely missing binary from an explicit path that exists
+/// on disk but is not executable.
+pub fn resolve_executable(
+    override_path: Option<&Path>,
+    binary_name: &str,
+) -> std::result::Result<PathBuf, ExecutableLookupError> {
+    if let Some(path) = override_path {
+        return resolve_explicit_candidate(path);
+    }
+    let Some(path_var) = env::var_os("PATH") else {
+        return Err(ExecutableLookupError::NotFound);
+    };
+    for dir in env::split_paths(&path_var) {
+        if let Some(path) = executable_candidate(&dir.join(binary_name)) {
+            return Ok(path);
+        }
+    }
+    Err(ExecutableLookupError::NotFound)
+}
+
+/// Resolve an explicit configured binary path (`harnesses.<kind>.path`,
+/// `adapterPath`, etc.) into [`HarnessError::BinaryNotFound`] when missing or
+/// [`HarnessError::Startup`] when the path exists but is not executable.
+pub(crate) fn resolve_explicit_binary(
+    explicit: &Path,
+    binary_name: &str,
+    config_key: &str,
+) -> Result<PathBuf> {
+    match resolve_executable(Some(explicit), binary_name) {
+        Ok(bin) => Ok(bin),
+        Err(ExecutableLookupError::NotFound) => Err(HarnessError::BinaryNotFound(format!(
+            "configured {config_key} '{}' not found",
+            explicit.display()
+        ))),
+        Err(ExecutableLookupError::NotExecutable(detail)) => Err(HarnessError::Startup(format!(
+            "configured {config_key} {detail}"
+        ))),
+    }
+}
+
 /// Search `PATH` (or an explicit path override) for an executable file and
 /// return its absolute path so changing directories before exec cannot select
 /// a different workspace file.
 pub fn find_executable(override_path: Option<&Path>, binary_name: &str) -> Option<PathBuf> {
-    if let Some(path) = override_path {
-        return executable_candidate(path);
+    resolve_executable(override_path, binary_name).ok()
+}
+
+fn resolve_explicit_candidate(path: &Path) -> std::result::Result<PathBuf, ExecutableLookupError> {
+    if path.as_os_str().is_empty() {
+        return Err(ExecutableLookupError::NotExecutable("path is empty".into()));
     }
-    let path_var = env::var_os("PATH")?;
-    for dir in env::split_paths(&path_var) {
-        if let Some(path) = executable_candidate(&dir.join(binary_name)) {
-            return Some(path);
+    let Some(abs) = absolutize_against_current_dir(path) else {
+        return Err(ExecutableLookupError::NotExecutable(format!(
+            "'{}' is not an executable file",
+            path.display()
+        )));
+    };
+    #[cfg(windows)]
+    {
+        if abs.extension().is_none() {
+            // Native executables and command shims, including npm's npx.cmd.
+            if let Some(found) = ["com", "exe", "bat", "cmd"]
+                .into_iter()
+                .map(|ext| abs.with_extension(ext))
+                .find(|candidate| is_executable_file(candidate))
+            {
+                return Ok(found);
+            }
+            return match std::fs::metadata(&abs) {
+                Ok(meta) => Err(non_executable_meta_error(path, &meta)),
+                Err(err) => Err(missing_or_unreadable_error(path, &abs, err)),
+            };
         }
     }
-    None
+    match std::fs::metadata(&abs) {
+        Ok(meta) if is_executable_file_meta(&abs, &meta) => Ok(abs),
+        Ok(meta) => Err(non_executable_meta_error(path, &meta)),
+        Err(err) => Err(missing_or_unreadable_error(path, &abs, err)),
+    }
+}
+
+fn non_executable_meta_error(path: &Path, meta: &std::fs::Metadata) -> ExecutableLookupError {
+    if meta.is_dir() {
+        ExecutableLookupError::NotExecutable(format!(
+            "'{}' is a directory, not an executable",
+            path.display()
+        ))
+    } else if !meta.is_file() {
+        ExecutableLookupError::NotExecutable(format!(
+            "'{}' is not a regular executable file",
+            path.display()
+        ))
+    } else {
+        ExecutableLookupError::NotExecutable(format!(
+            "'{}' exists but is not executable",
+            path.display()
+        ))
+    }
+}
+
+fn missing_or_unreadable_error(
+    display_path: &Path,
+    abs: &Path,
+    err: std::io::Error,
+) -> ExecutableLookupError {
+    if err.kind() != std::io::ErrorKind::NotFound {
+        return ExecutableLookupError::NotExecutable(format!(
+            "cannot inspect '{}': {err}",
+            display_path.display()
+        ));
+    }
+    match std::fs::symlink_metadata(abs) {
+        Ok(_) => ExecutableLookupError::NotExecutable(format!(
+            "'{}' is a broken symlink",
+            display_path.display()
+        )),
+        Err(sym_err) if sym_err.kind() == std::io::ErrorKind::NotFound => {
+            ExecutableLookupError::NotFound
+        }
+        Err(sym_err) => ExecutableLookupError::NotExecutable(format!(
+            "cannot inspect '{}': {sym_err}",
+            display_path.display()
+        )),
+    }
 }
 
 fn executable_candidate(path: &Path) -> Option<PathBuf> {
@@ -687,11 +818,16 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
+    is_executable_file_meta(path, &meta)
+}
+
+fn is_executable_file_meta(path: &Path, meta: &std::fs::Metadata) -> bool {
     if !meta.is_file() {
         return false;
     }
     #[cfg(unix)]
     {
+        let _ = path;
         use std::os::unix::fs::PermissionsExt;
         meta.permissions().mode() & 0o111 != 0
     }
@@ -707,6 +843,7 @@ fn is_executable_file(path: &Path) -> bool {
     }
     #[cfg(not(any(unix, windows)))]
     {
+        let _ = path;
         true
     }
 }
@@ -930,5 +1067,46 @@ mod tests {
             codex_rw_turn["sandboxPolicy"],
             json!({ "type": "workspaceWrite" })
         );
+    }
+
+    #[test]
+    fn resolve_executable_distinguishes_missing_from_non_executable_directory_and_broken_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let missing = dir.path().join("does-not-exist");
+        assert_eq!(
+            resolve_executable(Some(&missing), "codex"),
+            Err(ExecutableLookupError::NotFound)
+        );
+
+        let subdir = dir.path().join("a-dir");
+        std::fs::create_dir(&subdir).unwrap();
+        assert!(matches!(
+            resolve_executable(Some(&subdir), "codex"),
+            Err(ExecutableLookupError::NotExecutable(msg)) if msg.contains("directory")
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let non_exec = dir.path().join("codex-noexec");
+            std::fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(matches!(
+                resolve_executable(Some(&non_exec), "codex"),
+                Err(ExecutableLookupError::NotExecutable(msg)) if msg.contains("not executable")
+            ));
+
+            std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(resolve_executable(Some(&non_exec), "codex").is_ok());
+
+            let broken = dir.path().join("broken-link");
+            std::os::unix::fs::symlink(dir.path().join("missing-target"), &broken).unwrap();
+            assert!(matches!(
+                resolve_executable(Some(&broken), "codex"),
+                Err(ExecutableLookupError::NotExecutable(msg)) if msg.contains("broken symlink")
+            ));
+        }
     }
 }
