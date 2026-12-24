@@ -559,8 +559,20 @@ fn parse_mod_and_kind(part: Option<&str>) -> (KeyModifiers, KeyEventKind, KeyEve
 
 fn parse_csi_modified_key(params: &str, fin: u8) -> Option<Event> {
     let mut parts = params.split(';');
-    let _first = parts.next();
-    let (modifiers, kind, state) = parse_mod_and_kind(parts.next());
+    let first = parts.next();
+    // Handle both `CSI 1 ; <mod> <fin>` (and `CSI ; <mod> <fin>`) and
+    // single-parameter modified cursor keys like `CSI 5 D` (Ctrl+Left).
+    let mod_part = parts.next().or(first);
+    if let Some(p) = mod_part
+        && !p.is_empty()
+        && p.split(':')
+            .next()
+            .and_then(|v| v.parse::<u8>().ok())
+            .is_none()
+    {
+        return None;
+    }
+    let (modifiers, kind, state) = parse_mod_and_kind(mod_part);
     let code = match fin {
         b'A' => KeyCode::Up,
         b'B' => KeyCode::Down,
@@ -1142,9 +1154,18 @@ enum Ready {
 fn wait_readable(
     tty_fd: libc::c_int,
     wake_fd: libc::c_int,
-    timeout_ms: Option<i32>,
+    deadline: Option<std::time::Instant>,
 ) -> io::Result<Ready> {
     loop {
+        let timeout_ms = if let Some(d) = deadline {
+            let now = std::time::Instant::now();
+            if now >= d {
+                return Ok(Ready::Timeout);
+            }
+            remaining_escape_ms(Some(d), now)
+        } else {
+            None
+        };
         #[cfg(target_os = "macos")]
         let res = wait_macos(tty_fd, wake_fd, timeout_ms);
         #[cfg(not(target_os = "macos"))]
@@ -1307,7 +1328,8 @@ fn remaining_escape_ms(
 ) -> Option<i32> {
     let deadline = deadline?;
     let rem = deadline.saturating_duration_since(now);
-    Some(rem.as_millis().min(i32::MAX as u128) as i32)
+    let ms = rem.as_nanos().div_ceil(1_000_000);
+    Some(ms.min(i32::MAX as u128) as i32)
 }
 
 #[cfg(unix)]
@@ -1324,27 +1346,18 @@ fn run_unix_reader(
     let mut chunk = [0u8; 1024];
     let mut escape_deadline: Option<Instant> = None;
     loop {
-        // Preserve a single escape deadline across `WouldBlock` probes (e.g.
-        // macOS `POLLNVAL` fallback) so standalone `Esc` always expires cleanly.
-        let timeout = if decoder.has_ambiguous_escape() {
-            let now = Instant::now();
-            let deadline = *escape_deadline
-                .get_or_insert_with(|| now + Duration::from_millis(ESCAPE_FLUSH_MS as u64));
-            if now >= deadline {
-                escape_deadline = None;
-                for item in decoder.flush_escape_timeout() {
-                    if tx.send(Some(Ok(item))).is_err() {
-                        return decoder;
-                    }
-                }
-                continue;
-            }
-            remaining_escape_ms(Some(deadline), now)
+        // Preserve a single escape deadline across `EINTR` and `WouldBlock`
+        // probes (e.g. macOS `POLLNVAL` fallback) so standalone `Esc` expires.
+        let deadline = if decoder.has_ambiguous_escape() {
+            let d = *escape_deadline.get_or_insert_with(|| {
+                Instant::now() + Duration::from_millis(ESCAPE_FLUSH_MS as u64)
+            });
+            Some(d)
         } else {
             escape_deadline = None;
             None
         };
-        match wait_readable(tty_raw, wake_raw, timeout) {
+        match wait_readable(tty_raw, wake_raw, deadline) {
             Ok(Ready::Wake) => break,
             Ok(Ready::Timeout) => {
                 escape_deadline = None;
@@ -1554,6 +1567,39 @@ mod tests {
         assert_eq!(
             dec.flush_escape_timeout(),
             vec![TermInput::Event(Event::Key(KeyCode::Esc.into()))]
+        );
+    }
+
+    #[test]
+    fn single_and_two_param_modified_cursor_keys_decode_correctly() {
+        let mut dec = InputDecoder::new(false, false);
+        assert_eq!(
+            dec.push(b"\x1b[5D"),
+            vec![TermInput::Event(Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Left,
+                KeyModifiers::CONTROL,
+                KeyEventKind::Press,
+            )))]
+        );
+        assert_eq!(
+            dec.push(b"\x1b[2C"),
+            vec![TermInput::Event(Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Right,
+                KeyModifiers::SHIFT,
+                KeyEventKind::Press,
+            )))]
+        );
+        assert_eq!(
+            dec.push(b"\x1b[1;5D"),
+            vec![TermInput::Event(Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Left,
+                KeyModifiers::CONTROL,
+                KeyEventKind::Press,
+            )))]
+        );
+        assert_eq!(
+            dec.push(b"\x1b[D"),
+            vec![TermInput::Event(Event::Key(KeyCode::Left.into()))]
         );
     }
 
