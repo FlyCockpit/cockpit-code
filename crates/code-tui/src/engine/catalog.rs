@@ -68,6 +68,10 @@ pub struct ProviderView {
     pub warning: Option<String>,
     /// Its kind and the time a retry happens by itself: "timeout · retry 14:32".
     pub warning_detail: Option<String>,
+    /// The probe found no binary for this harness: the startup notice is
+    /// suppressed (the user simply has not installed it), but the warning
+    /// stays so /model still shows why it has no models.
+    pub not_installed: bool,
 }
 
 impl ProviderView {
@@ -394,6 +398,7 @@ pub(super) fn build_with_harnesses(
                     }
                     parts.join(" · ")
                 }),
+                not_installed: false,
             }
         })
         .collect();
@@ -446,6 +451,7 @@ pub(super) fn build_with_harnesses(
         } else {
             h.error.clone()
         };
+        let not_installed = !h.probing && h.installed == Some(false);
         providers.push(ProviderView {
             id: provider_key,
             label: provider_label,
@@ -455,6 +461,7 @@ pub(super) fn build_with_harnesses(
             models: added,
             warning,
             warning_detail: None,
+            not_installed,
         });
     }
     let mut errors = vec![];
@@ -532,5 +539,85 @@ mod tests {
         assert!(
             build_with_harnesses(&store, Some("p/eyes"), &dirs.config, &[]).takes("image", &[])
         );
+    }
+
+    fn harness(
+        name: &str,
+        probing: bool,
+        installed: Option<bool>,
+        logged_in: Option<bool>,
+        error: Option<&str>,
+    ) -> code_engine::HarnessStatusView {
+        code_engine::HarnessStatusView {
+            name: name.into(),
+            is_custom: false,
+            enabled: true,
+            per_harness_enabled: true,
+            probing,
+            installed,
+            logged_in,
+            models: vec![],
+            default_model: None,
+            agent_version: None,
+            error: error.map(str::to_owned),
+            active_children: 0,
+            draining_children: 0,
+            checked_at_unix: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_missing_harness_binary_is_marked_not_installed() {
+        let (dir, engine, _) = crate::engine::test_support::engine();
+        drop(engine);
+        let dirs = Directories {
+            config: dir.0.join("config"),
+            data: dir.0.join("data"),
+            cache: dir.0.join("cache"),
+        };
+        std::fs::write(dirs.config.join("config.json"), "{}").unwrap();
+        std::fs::create_dir_all(dirs.config.join("providers")).unwrap();
+        std::fs::write(
+            dirs.config.join("providers/native.json"),
+            r#"{"type":"command","command":{"argv":["false"]},"models":{"m":{}}}"#,
+        )
+        .unwrap();
+        let store = ConfigStore::load(dirs.clone()).unwrap();
+        let harnesses = vec![
+            harness("agy", false, Some(false), Some(false), Some("spawn failed")),
+            harness(
+                "claude",
+                false,
+                Some(true),
+                Some(false),
+                Some("login expired"),
+            ),
+            harness("codex", false, Some(true), Some(true), Some("timed out")),
+            harness("grok", true, Some(false), None, Some("spawn failed")),
+            harness("opencode", false, None, None, None),
+        ];
+        let catalog = build_with_harnesses(&store, None, &dirs.config, &harnesses);
+        let missing = catalog.provider("harness:agy").unwrap();
+        assert!(missing.not_installed);
+        assert_eq!(missing.warning.as_deref(), Some("not installed"));
+        // The detail stays on the view, for /model and the zero-models text.
+        assert_eq!(missing.failure().as_deref(), Some("not installed"));
+        for (id, warning) in [
+            ("harness:claude", Some("login expired")),
+            ("harness:codex", Some("timed out")),
+        ] {
+            let p = catalog.provider(id).unwrap_or_else(|| panic!("no {id}"));
+            assert!(!p.not_installed, "{id}");
+            assert_eq!(p.warning.as_deref(), warning, "{id}");
+        }
+        // Still probing, or never probed: not judged yet, so not suppressed.
+        for id in ["harness:grok", "harness:opencode"] {
+            let p = catalog.provider(id).unwrap();
+            assert!(!p.not_installed, "{id}");
+            assert_eq!(p.warning, None, "{id}");
+        }
+        let native = catalog.provider("native").unwrap();
+        assert!(!native.not_installed);
+        assert_eq!(native.warning, None);
     }
 }
