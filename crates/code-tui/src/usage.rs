@@ -22,7 +22,7 @@ pub struct Limit {
 impl Limit {
     /// Used share in percent, from `usedPercent` or `used / limit`.
     pub fn percent(&self) -> Option<f64> {
-        self.used_percent.or_else(|| match (self.used, self.limit) {
+        self.used_percent.or(match (self.used, self.limit) {
             (Some(u), Some(l)) if l > 0.0 => Some(u / l * 100.0),
             _ => None,
         })
