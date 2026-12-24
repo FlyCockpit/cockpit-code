@@ -82,19 +82,24 @@ impl InputDecoder {
         }
     }
 
+    pub(crate) fn kitty_pending(&self) -> bool {
+        self.kitty == KittyState::Pending
+    }
+
+    pub(crate) fn osc11_pending(&self) -> bool {
+        self.osc11 == Osc11State::Pending
+    }
+
     #[cfg(test)]
     pub(crate) fn kitty_supported(&self) -> bool {
         self.kitty == KittyState::Supported
     }
 
-    #[cfg(test)]
-    pub(crate) fn kitty_pending(&self) -> bool {
-        self.kitty == KittyState::Pending
-    }
-
-    #[cfg(test)]
-    pub(crate) fn osc11_pending(&self) -> bool {
-        self.osc11 == Osc11State::Pending
+    /// Discard any incomplete wire bytes (e.g. after returning from an external
+    /// editor where `tcflush` ran) while preserving unresolved probe states.
+    pub(crate) fn reset_wire_buffer(&mut self) {
+        self.buf.clear();
+        self.paste = None;
     }
 
     /// True only when the buffer holds a 1- or 2-byte escape prefix that could
@@ -816,95 +821,292 @@ fn parse_sgr_mouse(params: &[u8], released: bool) -> Option<Event> {
     }))
 }
 
+/// Unresolved startup probes that should be re-queried after resuming from an
+/// external editor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PendingProbes {
+    osc11: bool,
+    kitty: bool,
+}
+
+impl PendingProbes {
+    pub(crate) fn osc11(self) -> bool {
+        self.osc11
+    }
+
+    pub(crate) fn kitty(self) -> bool {
+        self.kitty
+    }
+}
+
 /// Persistent terminal input stream.
 ///
-/// On Unix, a dedicated thread reads the tty through a single [`InputDecoder`]
-/// and shuts down cleanly on drop (joining before an external editor starts).
+/// On Unix, a dedicated thread reads a `FD_CLOEXEC`, `O_NONBLOCK` tty
+/// descriptor through a single [`InputDecoder`]. [`TerminalInput::pause`] stops
+/// tty reads and joins the thread while retaining both queued events and the
+/// decoder's probe state; [`TerminalInput::resume`] restarts reading without
+/// losing buffered events.
 #[cfg(unix)]
 pub(crate) struct TerminalInput {
-    rx: tokio::sync::mpsc::UnboundedReceiver<io::Result<TermInput>>,
-    wake_write: libc::c_int,
-    thread: Option<std::thread::JoinHandle<()>>,
+    tx: tokio::sync::mpsc::UnboundedSender<Option<io::Result<TermInput>>>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<Option<io::Result<TermInput>>>,
+    state: UnixInputState,
+}
+
+#[cfg(unix)]
+enum UnixInputState {
+    Running {
+        wake_write: std::os::fd::OwnedFd,
+        thread: std::thread::JoinHandle<InputDecoder>,
+    },
+    Paused(Option<InputDecoder>),
 }
 
 #[cfg(unix)]
 impl TerminalInput {
     pub(crate) fn start(probe_osc11: bool, probe_kitty: bool) -> io::Result<Self> {
-        let tty_fd = open_tty_read_fd()?;
-        let mut pipe = [0 as libc::c_int; 2];
-        if unsafe { libc::pipe(pipe.as_mut_ptr()) } != 0 {
-            let err = io::Error::last_os_error();
-            unsafe { libc::close(tty_fd) };
-            return Err(err);
-        }
-        let (wake_read, wake_write) = (pipe[0], pipe[1]);
-        set_nonblocking(wake_read);
-        set_nonblocking(wake_write);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let thread = std::thread::Builder::new()
-            .name("tui-input".into())
-            .spawn(move || {
-                run_unix_reader(
-                    tty_fd,
-                    wake_read,
-                    InputDecoder::new(probe_osc11, probe_kitty),
-                    tx,
-                );
-                unsafe {
-                    libc::close(tty_fd);
-                    libc::close(wake_read);
-                }
-            })?;
-        Ok(Self {
-            rx,
-            wake_write,
-            thread: Some(thread),
-        })
+        let tty_fd = open_tty_read_fd()?;
+        let state = spawn_unix_reader(
+            tty_fd,
+            InputDecoder::new(probe_osc11, probe_kitty),
+            tx.clone(),
+        )?;
+        Ok(Self { tx, rx, state })
+    }
+
+    #[cfg(test)]
+    fn start_with_fd(
+        tty_fd: std::os::fd::OwnedFd,
+        probe_osc11: bool,
+        probe_kitty: bool,
+    ) -> io::Result<Self> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let state = spawn_unix_reader(
+            tty_fd,
+            InputDecoder::new(probe_osc11, probe_kitty),
+            tx.clone(),
+        )?;
+        Ok(Self { tx, rx, state })
     }
 
     pub(crate) async fn next(&mut self) -> Option<io::Result<TermInput>> {
-        self.rx.recv().await
+        self.rx.recv().await?
+    }
+
+    /// Stop reading the tty and join the reader thread while preserving all
+    /// queued events and the decoder's unresolved probe state.
+    pub(crate) fn pause(&mut self) {
+        let prev = std::mem::replace(&mut self.state, UnixInputState::Paused(None));
+        let UnixInputState::Running { wake_write, thread } = prev else {
+            self.state = prev;
+            return;
+        };
+        signal_wake(&wake_write);
+        drop(wake_write);
+        let decoder = thread.join().ok();
+        self.state = UnixInputState::Paused(decoder);
+    }
+
+    /// Resume reading from the tty with the preserved decoder and event queue.
+    /// Returns any startup probes that are still unresolved so the caller can
+    /// re-issue their queries.
+    pub(crate) fn resume(&mut self) -> io::Result<PendingProbes> {
+        self.resume_with_fd(open_tty_read_fd()?)
+    }
+
+    fn resume_with_fd(&mut self, tty_fd: std::os::fd::OwnedFd) -> io::Result<PendingProbes> {
+        if matches!(self.state, UnixInputState::Running { .. }) {
+            return Ok(PendingProbes::default());
+        }
+        let mut decoder = match &mut self.state {
+            UnixInputState::Paused(slot) => slot
+                .take()
+                .unwrap_or_else(|| InputDecoder::new(false, false)),
+            UnixInputState::Running { .. } => unreachable!(),
+        };
+        decoder.reset_wire_buffer();
+        let pending = PendingProbes {
+            osc11: decoder.osc11_pending(),
+            kitty: decoder.kitty_pending(),
+        };
+        self.state = spawn_unix_reader(tty_fd, decoder, self.tx.clone())?;
+        Ok(pending)
     }
 }
 
 #[cfg(unix)]
 impl Drop for TerminalInput {
     fn drop(&mut self) {
-        let byte = 1u8;
-        unsafe {
-            let _ = libc::write(self.wake_write, (&byte as *const u8).cast(), 1);
-            libc::close(self.wake_write);
-        }
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
-        }
+        self.pause();
     }
 }
 
 #[cfg(unix)]
-fn open_tty_read_fd() -> io::Result<libc::c_int> {
-    use std::os::unix::io::IntoRawFd;
-    if unsafe { libc::isatty(libc::STDIN_FILENO) } == 1 {
-        let fd = unsafe { libc::dup(libc::STDIN_FILENO) };
-        if fd < 0 {
+fn spawn_unix_reader(
+    tty_fd: std::os::fd::OwnedFd,
+    decoder: InputDecoder,
+    tx: tokio::sync::mpsc::UnboundedSender<Option<io::Result<TermInput>>>,
+) -> io::Result<UnixInputState> {
+    let (wake_read, wake_write) = make_wake_pipe()?;
+    let thread = std::thread::Builder::new()
+        .name("tui-input".into())
+        .spawn(move || run_unix_reader(tty_fd, wake_read, decoder, tx))?;
+    Ok(UnixInputState::Running { wake_write, thread })
+}
+
+#[cfg(unix)]
+fn signal_wake(wake_write: &std::os::fd::OwnedFd) {
+    use std::os::fd::AsRawFd;
+    let byte = 1u8;
+    unsafe {
+        let _ = libc::write(wake_write.as_raw_fd(), (&byte as *const u8).cast(), 1);
+    }
+}
+
+#[cfg(unix)]
+fn make_wake_pipe() -> io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    use std::os::fd::FromRawFd;
+    let mut fds = [0 as libc::c_int; 2];
+    #[cfg(target_os = "linux")]
+    {
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        return Ok(fd);
+        // SAFETY: pipe2 returned 0 with two fresh owned descriptors.
+        let read = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[0]) };
+        let write = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[1]) };
+        Ok((read, write))
     }
-    Ok(std::fs::OpenOptions::new()
-        .read(true)
-        .open("/dev/tty")?
-        .into_raw_fd())
+    #[cfg(not(target_os = "linux"))]
+    {
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: pipe returned 0 with two fresh owned descriptors; OwnedFd
+        // guarantees closure on any subsequent error.
+        let read = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[0]) };
+        let write = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[1]) };
+        set_cloexec(&read)?;
+        set_cloexec(&write)?;
+        set_nonblocking(&read)?;
+        set_nonblocking(&write)?;
+        Ok((read, write))
+    }
 }
 
 #[cfg(unix)]
-fn set_nonblocking(fd: libc::c_int) {
-    unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFL);
-        if flags >= 0 {
-            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+fn set_cloexec(fd: &std::os::fd::OwnedFd) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let raw = fd.as_raw_fd();
+    let flags = unsafe { libc::fcntl(raw, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(raw, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn set_nonblocking(fd: &std::os::fd::OwnedFd) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let raw = fd.as_raw_fd();
+    let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn dup_cloexec(raw_fd: libc::c_int) -> io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    let fd = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if fd >= 0 {
+        // SAFETY: F_DUPFD_CLOEXEC returned a fresh owned descriptor.
+        return Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() != Some(libc::EINVAL) {
+        return Err(err);
+    }
+    let fd = unsafe { libc::dup(raw_fd) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    set_cloexec(&owned)?;
+    Ok(owned)
+}
+
+#[cfg(unix)]
+fn open_nonblocking_cloexec(path: &std::path::Path) -> io::Result<std::os::fd::OwnedFd> {
+    use std::os::unix::fs::OpenOptionsExt;
+    Ok(std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?
+        .into())
+}
+
+/// Open a `FD_CLOEXEC`, independently `O_NONBLOCK` tty descriptor so reads can
+/// never hang if a panic hook restores canonical mode, and setting `O_NONBLOCK`
+/// never mutates the shared `STDIN_FILENO` / `STDOUT_FILENO` file description.
+#[cfg(unix)]
+fn open_tty_read_fd() -> io::Result<std::os::fd::OwnedFd> {
+    use std::os::unix::fs::MetadataExt;
+    let stdin_is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) } == 1;
+    if stdin_is_tty {
+        // Prefer reopening the exact tty device behind stdin (works for both
+        // real terminals and PTY test harnesses without a controlling /dev/tty).
+        if let Some(path) = stdin_tty_path()
+            && let Ok(stdin_stat) = fstat_raw(libc::STDIN_FILENO)
+            && let Ok(path_meta) = std::fs::metadata(&path)
+            && stdin_stat.st_dev == path_meta.dev() as libc::dev_t
+            && stdin_stat.st_rdev == path_meta.rdev() as libc::dev_t
+            && let Ok(fd) = open_nonblocking_cloexec(&path)
+        {
+            return Ok(fd);
         }
     }
+    if let Ok(fd) = open_nonblocking_cloexec(std::path::Path::new("/dev/tty")) {
+        return Ok(fd);
+    }
+    if stdin_is_tty {
+        return dup_cloexec(libc::STDIN_FILENO);
+    }
+    open_nonblocking_cloexec(std::path::Path::new("/dev/tty"))
+}
+
+#[cfg(unix)]
+fn stdin_tty_path() -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut buf = [0u8; 256];
+    let rc = unsafe { libc::ttyname_r(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&b| b == 0)?;
+    if len == 0 {
+        return None;
+    }
+    Some(std::path::PathBuf::from(std::ffi::OsString::from_vec(
+        buf[..len].to_vec(),
+    )))
+}
+
+#[cfg(unix)]
+fn fstat_raw(fd: libc::c_int) -> io::Result<libc::stat> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(st)
 }
 
 #[cfg(unix)]
@@ -922,7 +1124,7 @@ fn wait_readable(
 ) -> io::Result<Ready> {
     loop {
         #[cfg(target_os = "macos")]
-        let res = wait_select(tty_fd, wake_fd, timeout_ms);
+        let res = wait_macos(tty_fd, wake_fd, timeout_ms);
         #[cfg(not(target_os = "macos"))]
         let res = wait_poll(tty_fd, wake_fd, timeout_ms);
         match res {
@@ -967,11 +1169,73 @@ fn wait_poll(
 }
 
 #[cfg(target_os = "macos")]
+fn wait_macos(
+    tty_fd: libc::c_int,
+    wake_fd: libc::c_int,
+    timeout_ms: Option<i32>,
+) -> io::Result<Ready> {
+    if tty_fd >= 0
+        && wake_fd >= 0
+        && (tty_fd as usize) < libc::FD_SETSIZE
+        && (wake_fd as usize) < libc::FD_SETSIZE
+    {
+        return wait_select(tty_fd, wake_fd, timeout_ms);
+    }
+    // Avoid FD_SET panics when descriptors reach FD_SETSIZE (1024).
+    let mut fds = [
+        libc::pollfd {
+            fd: tty_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms.unwrap_or(-1)) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if rc == 0 {
+        return Ok(Ready::Timeout);
+    }
+    if fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+        return Ok(Ready::Wake);
+    }
+    if fds[0].revents & libc::POLLNVAL != 0 {
+        // /dev/tty does not support poll(2) on macOS: wait briefly on wake_fd
+        // and let the O_NONBLOCK read probe the tty without blocking.
+        let slice = timeout_ms.map_or(10, |ms| ms.min(10));
+        let mut wake = [libc::pollfd {
+            fd: wake_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        let wrc = unsafe { libc::poll(wake.as_mut_ptr(), 1, slice) };
+        if wrc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if wrc > 0 && wake[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            return Ok(Ready::Wake);
+        }
+        return Ok(Ready::Tty);
+    }
+    if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+        return Ok(Ready::Tty);
+    }
+    Ok(Ready::Timeout)
+}
+
+#[cfg(target_os = "macos")]
 fn wait_select(
     tty_fd: libc::c_int,
     wake_fd: libc::c_int,
     timeout_ms: Option<i32>,
 ) -> io::Result<Ready> {
+    debug_assert!(tty_fd >= 0 && (tty_fd as usize) < libc::FD_SETSIZE);
+    debug_assert!(wake_fd >= 0 && (wake_fd as usize) < libc::FD_SETSIZE);
     let mut readfds: libc::fd_set = unsafe { std::mem::zeroed() };
     unsafe {
         libc::FD_ZERO(&mut readfds);
@@ -1012,25 +1276,28 @@ fn wait_select(
 
 #[cfg(unix)]
 fn run_unix_reader(
-    tty_fd: libc::c_int,
-    wake_fd: libc::c_int,
+    tty_fd: std::os::fd::OwnedFd,
+    wake_fd: std::os::fd::OwnedFd,
     mut decoder: InputDecoder,
-    tx: tokio::sync::mpsc::UnboundedSender<io::Result<TermInput>>,
-) {
+    tx: tokio::sync::mpsc::UnboundedSender<Option<io::Result<TermInput>>>,
+) -> InputDecoder {
+    use std::os::fd::AsRawFd;
+    let tty_raw = tty_fd.as_raw_fd();
+    let wake_raw = wake_fd.as_raw_fd();
     let mut chunk = [0u8; 1024];
     loop {
         let timeout = decoder.has_ambiguous_escape().then_some(ESCAPE_FLUSH_MS);
-        match wait_readable(tty_fd, wake_fd, timeout) {
+        match wait_readable(tty_raw, wake_raw, timeout) {
             Ok(Ready::Wake) => break,
             Ok(Ready::Timeout) => {
                 for item in decoder.flush_escape_timeout() {
-                    if tx.send(Ok(item)).is_err() {
-                        return;
+                    if tx.send(Some(Ok(item))).is_err() {
+                        return decoder;
                     }
                 }
             }
             Ok(Ready::Tty) => {
-                let n = unsafe { libc::read(tty_fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+                let n = unsafe { libc::read(tty_raw, chunk.as_mut_ptr().cast(), chunk.len()) };
                 if n < 0 {
                     let err = io::Error::last_os_error();
                     if err.kind() == io::ErrorKind::Interrupted
@@ -1038,48 +1305,61 @@ fn run_unix_reader(
                     {
                         continue;
                     }
-                    let _ = tx.send(Err(err));
+                    let _ = tx.send(Some(Err(err)));
                     break;
                 }
                 if n == 0 {
                     for item in decoder.flush_escape_timeout() {
-                        let _ = tx.send(Ok(item));
+                        let _ = tx.send(Some(Ok(item)));
                     }
+                    let _ = tx.send(None);
                     break;
                 }
                 for item in decoder.push(&chunk[..n as usize]) {
-                    if tx.send(Ok(item)).is_err() {
-                        return;
+                    if tx.send(Some(Ok(item))).is_err() {
+                        return decoder;
                     }
                 }
             }
             Err(err) => {
-                let _ = tx.send(Err(err));
+                let _ = tx.send(Some(Err(err)));
                 break;
             }
         }
     }
+    decoder
 }
 
 #[cfg(not(unix))]
 pub(crate) struct TerminalInput {
-    stream: ratatui::crossterm::event::EventStream,
+    stream: Option<ratatui::crossterm::event::EventStream>,
 }
 
 #[cfg(not(unix))]
 impl TerminalInput {
     pub(crate) fn start(_probe_osc11: bool, _probe_kitty: bool) -> io::Result<Self> {
         Ok(Self {
-            stream: ratatui::crossterm::event::EventStream::new(),
+            stream: Some(ratatui::crossterm::event::EventStream::new()),
         })
     }
 
     pub(crate) async fn next(&mut self) -> Option<io::Result<TermInput>> {
         use futures_util::StreamExt;
-        self.stream
-            .next()
-            .await
-            .map(|res| res.map(TermInput::Event))
+        match self.stream.as_mut() {
+            Some(stream) => stream.next().await.map(|res| res.map(TermInput::Event)),
+            None => std::future::pending().await,
+        }
+    }
+
+    pub(crate) fn pause(&mut self) {
+        self.stream = None;
+    }
+
+    pub(crate) fn resume(&mut self) -> io::Result<PendingProbes> {
+        if self.stream.is_none() {
+            self.stream = Some(ratatui::crossterm::event::EventStream::new());
+        }
+        Ok(PendingProbes::default())
     }
 }
 
@@ -1250,5 +1530,83 @@ mod tests {
         let mut fixed = InputDecoder::new(false, true);
         assert!(fixed.push(b"\x1b]11;rgb:ffff/ffff/ffff\x07").is_empty());
         assert!(fixed.kitty_pending());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wake_pipe_and_dup_set_cloexec() {
+        use std::os::fd::AsRawFd;
+        let (r, w) = make_wake_pipe().unwrap();
+        for fd in [r.as_raw_fd(), w.as_raw_fd()] {
+            let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert_ne!(fd_flags & libc::FD_CLOEXEC, 0, "pipe fd missing FD_CLOEXEC");
+            let fl_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            assert_ne!(fl_flags & libc::O_NONBLOCK, 0, "pipe fd missing O_NONBLOCK");
+        }
+        let duped = dup_cloexec(r.as_raw_fd()).unwrap();
+        let dup_flags = unsafe { libc::fcntl(duped.as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(dup_flags & libc::FD_CLOEXEC, 0, "dup fd missing FD_CLOEXEC");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pause_and_resume_preserve_queued_events_and_pending_probes() {
+        use std::os::fd::AsRawFd;
+        let (r1, w1) = make_wake_pipe().unwrap();
+        let mut input = TerminalInput::start_with_fd(r1, true, true).unwrap();
+        // Queue two keystrokes before pausing; consume only the first.
+        unsafe {
+            assert_eq!(libc::write(w1.as_raw_fd(), b"xy".as_ptr().cast(), 2), 2);
+        }
+        assert_eq!(
+            input.next().await.unwrap().unwrap(),
+            TermInput::Event(Event::Key(KeyEvent::new(
+                KeyCode::Char('x'),
+                KeyModifiers::NONE
+            )))
+        );
+        // Pause before consuming 'y' and while both OSC 11 and kitty are unresolved.
+        input.pause();
+        drop(w1);
+        // Resume on a fresh descriptor: 'y' must still be queued and both probes still pending.
+        let (r2, w2) = make_wake_pipe().unwrap();
+        let pending = input.resume_with_fd(r2).unwrap();
+        assert_eq!(
+            pending,
+            PendingProbes {
+                osc11: true,
+                kitty: true
+            }
+        );
+        assert_eq!(
+            input.next().await.unwrap().unwrap(),
+            TermInput::Event(Event::Key(KeyEvent::new(
+                KeyCode::Char('y'),
+                KeyModifiers::NONE
+            )))
+        );
+        // Late replies on the resumed reader still resolve both probes cleanly.
+        let reply = b"\x1b]11;rgb:ffff/ffff/ffff\x07\x1b[?0u\x1b[?64;1c";
+        unsafe {
+            assert_eq!(
+                libc::write(w2.as_raw_fd(), reply.as_ptr().cast(), reply.len()),
+                reply.len() as isize
+            );
+        }
+        assert_eq!(
+            input.next().await.unwrap().unwrap(),
+            TermInput::BackgroundDark(false)
+        );
+        assert_eq!(
+            input.next().await.unwrap().unwrap(),
+            TermInput::KittySupported
+        );
+        assert_eq!(
+            input.next().await.unwrap().unwrap(),
+            TermInput::KittySettled
+        );
+        drop(w2);
+        assert!(input.next().await.is_none(), "EOF must terminate stream");
+        drop(input);
     }
 }

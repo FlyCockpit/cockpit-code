@@ -2229,19 +2229,20 @@ async fn shutdown_tree(
 }
 impl Control {
     /// Apply and persist resolved LSP defaults only while the session is open,
-    /// not closing/cancelled, and `lsp_servers` is still unresolved.
+    /// not closing/cancelled, and `lsp_servers` is still unresolved. Holds the
+    /// `lsp_work` lock across persistence, adoption, and `DiscoveryUpdated`
+    /// emission (strict lock order `lsp_work` -> `journal` -> leaf locks) so
+    /// neither adoption nor events can occur after `Session::close()` returns.
     fn apply_lsp_detection(&self, detection: lsp_defaults::Detection, cancel: &CancellationToken) {
         if cancel.is_cancelled() {
             return;
         }
-        {
-            let work = self.lsp_work.lock().unwrap();
-            if work.closing || work.cancel.is_cancelled() {
-                return;
-            }
+        let work = self.lsp_work.lock().unwrap();
+        if work.closing || work.cancel.is_cancelled() || cancel.is_cancelled() {
+            return;
         }
         let mut journal = self.journal.lock().unwrap();
-        if journal.is_closed() || cancel.is_cancelled() || journal.settings.lsp_servers.is_some() {
+        if journal.is_closed() || journal.settings.lsp_servers.is_some() {
             return;
         }
         let value = serde_json::json!(detection.servers);
@@ -2261,6 +2262,7 @@ impl Control {
             errors: detection.hints,
         });
         self.changed.notify_waiters();
+        drop(work);
     }
 
     pub(crate) fn harness_host(&self) -> Option<Arc<dyn harness_api::ExternalHarnessHost>> {
@@ -5632,6 +5634,65 @@ mod tests {
             assert!(
                 !matches!(ev, EngineEvent::DiscoveryUpdated { .. }),
                 "cancelled detection must not publish DiscoveryUpdated"
+            );
+        }
+    }
+
+    /// Synchronous `Session::close()` serializes with `apply_lsp_detection` so
+    /// neither LSP adoption nor `DiscoveryUpdated` can happen after `close()` returns.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn close_blocks_any_subsequent_lsp_adoption_or_event() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        let (_temp, store) = demo_lsp_store();
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::write(cwd.path().join("sample.demo"), "x").unwrap();
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let entered_hook = Arc::clone(&entered);
+        let release_hook = Arc::clone(&release);
+        let _hook = lsp_defaults::install_test_hook(cwd.path(), move |cancel| {
+            entered_hook.store(true, Ordering::Release);
+            while !release_hook.load(Ordering::Acquire) && !cancel.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let session = Session::create(store, cwd.path().to_owned(), Default::default()).unwrap();
+        let mut events = session.subscribe();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !entered.load(Ordering::Acquire) {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        session.close().unwrap();
+        release.store(true, Ordering::Release);
+        // Even a direct late publication call after close() must be a strict no-op.
+        let mut servers = std::collections::BTreeMap::new();
+        servers.insert(
+            "demo".into(),
+            code_config::lsp::LspServer {
+                command: test_lsp_exe(),
+                args: vec![],
+                file_globs: vec!["*.demo".into()],
+                root_markers: vec![],
+            },
+        );
+        session.control.apply_lsp_detection(
+            lsp_defaults::Detection {
+                servers,
+                hints: vec!["stale hint".into()],
+                scan_truncated: false,
+            },
+            &CancellationToken::new(),
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(session.settings().lsp_servers.is_none());
+        assert!(!session.control.lsp.available());
+        while let Ok(ev) = events.try_recv() {
+            assert!(
+                !matches!(ev, EngineEvent::DiscoveryUpdated { .. }),
+                "DiscoveryUpdated must never emit after Session::close()"
             );
         }
     }

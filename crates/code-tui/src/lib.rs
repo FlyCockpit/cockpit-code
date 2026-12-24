@@ -153,11 +153,32 @@ fn repaint_all<B: ratatui::backend::Backend>(
     Ok(())
 }
 
+fn resolve_editor() -> Result<String, String> {
+    ["VISUAL", "EDITOR"]
+        .iter()
+        .find_map(|v| std::env::var(v).ok().filter(|e| !e.trim().is_empty()))
+        .ok_or_else(|| "set $VISUAL or $EDITOR to edit in an external editor".into())
+}
+
+fn write_startup_queries(out: &mut impl io::Write, osc11: bool, kitty: bool) {
+    if !osc11 && !kitty {
+        return;
+    }
+    if osc11 {
+        let _ = out.write_all(b"\x1b]11;?\x1b\\");
+    }
+    if kitty {
+        let _ = out.write_all(b"\x1b[?u\x1b[c");
+    }
+    let _ = out.flush();
+}
+
 /// Run `$VISUAL` (else `$EDITOR`) on `text` with the TUI suspended: input
 /// reading stopped, mouse capture, bracketed paste, keyboard flags, the
 /// alternate screen and raw mode all released, then restored. Ok(None)
 /// when the editor exited unsuccessfully (the text is left unchanged).
 async fn external_edit(
+    editor: String,
     mouse: bool,
     enhance: bool,
     text: String,
@@ -166,10 +187,6 @@ async fn external_edit(
     use std::io::Write;
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
-    let editor = ["VISUAL", "EDITOR"]
-        .iter()
-        .find_map(|v| std::env::var(v).ok().filter(|e| !e.trim().is_empty()))
-        .ok_or("set $VISUAL or $EDITOR to edit in an external editor")?;
     let path = std::env::temp_dir().join(format!("cockpit-code-{}.{ext}", paste::fresh_id("")));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -342,16 +359,7 @@ async fn run_inner(options: Options, drained: &mut bool) -> Result<(), String> {
             return Err(e.to_string());
         }
     };
-    if allow_late_theme || probe_kitty {
-        use std::io::Write;
-        if allow_late_theme {
-            let _ = stdout.write_all(b"\x1b]11;?\x1b\\");
-        }
-        if probe_kitty {
-            let _ = stdout.write_all(b"\x1b[?u\x1b[c");
-        }
-        let _ = stdout.flush();
-    }
+    write_startup_queries(&mut stdout, allow_late_theme, probe_kitty);
     let probe_deadline = tokio::time::Instant::now() + Duration::from_millis(INITIAL_PROBE_MS);
     let mut app = app::App::new(engine, events, issue);
     let mut waiting_osc11 = allow_late_theme;
@@ -411,13 +419,12 @@ async fn event_loop(
     app: &mut app::App,
     typed: &[u8],
     pending_events: Vec<Event>,
-    input: input::TerminalInput,
+    mut input: input::TerminalInput,
     allow_late_theme: bool,
     mut enhance_confirmed: bool,
 ) -> Result<(), String> {
     let backend = ratatui::backend::CrosstermBackend::new(io::stdout());
     let mut terminal = ratatui::Terminal::new(backend).map_err(|e| e.to_string())?;
-    let mut input = Some(input);
     #[cfg(unix)]
     let mut winch =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change()).ok();
@@ -432,27 +439,35 @@ async fn event_loop(
             return Err(error);
         }
         if app.wants_editor() {
-            // The editor owns the terminal: stop reading input first.
-            drop(input.take());
+            let mut input_error: Option<String> = None;
             let mouse = app.mouse;
             let enhance = enhance_confirmed;
-            let (input, terminal, cursor) = (&mut input, &mut terminal, &mut cursor);
+            let (input_ref, terminal, cursor, input_error_ref) =
+                (&mut input, &mut terminal, &mut cursor, &mut input_error);
             let ext = app.editor_ext();
-            // The terminal is restored before the result is applied.
+            // Resolve $VISUAL/$EDITOR before pausing input so an unset editor
+            // never disrupts queued keystrokes or pending probes; when resuming,
+            // keep buffered events and re-query any still-unresolved probes.
             app.run_editor(|text| async move {
-                let result = external_edit(mouse, enhance, text, ext).await;
-                let reopened = input::TerminalInput::start(false, false);
+                let editor = resolve_editor()?;
+                input_ref.pause();
+                let result = external_edit(editor, mouse, enhance, text, ext).await;
                 let _ = repaint_all(terminal);
                 *cursor = SetCursorStyle::DefaultUserShape;
-                match reopened {
-                    Ok(stream) => {
-                        *input = Some(stream);
-                        result
+                match input_ref.resume() {
+                    Ok(pending) => {
+                        write_startup_queries(&mut io::stdout(), pending.osc11(), pending.kitty());
                     }
-                    Err(e) => Err(format!("terminal input restore: {e}")),
+                    Err(e) => {
+                        *input_error_ref = Some(format!("terminal input restore: {e}"));
+                    }
                 }
+                result
             })
             .await;
+            if let Some(err) = input_error {
+                return Err(err);
+            }
         }
         let want_title = app.window_title();
         if want_title != title {
@@ -482,12 +497,7 @@ async fn event_loop(
         }
         let (engine_rx, term_rx) = app.channels();
         tokio::select! {
-            ev = async {
-                match input.as_mut() {
-                    Some(i) => i.next().await,
-                    None => std::future::pending().await,
-                }
-            } => match ev {
+            ev = input.next() => match ev {
                 Some(Ok(input::TermInput::Event(ev))) => app.on_term(ev),
                 Some(Ok(input::TermInput::BackgroundDark(dark))) => {
                     if allow_late_theme {
