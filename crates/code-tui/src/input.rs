@@ -851,6 +851,7 @@ pub(crate) struct TerminalInput {
     tx: tokio::sync::mpsc::UnboundedSender<Option<io::Result<TermInput>>>,
     rx: tokio::sync::mpsc::UnboundedReceiver<Option<io::Result<TermInput>>>,
     state: UnixInputState,
+    closed: bool,
 }
 
 #[cfg(unix)]
@@ -872,7 +873,12 @@ impl TerminalInput {
             InputDecoder::new(probe_osc11, probe_kitty),
             tx.clone(),
         )?;
-        Ok(Self { tx, rx, state })
+        Ok(Self {
+            tx,
+            rx,
+            state,
+            closed: false,
+        })
     }
 
     #[cfg(test)]
@@ -887,11 +893,29 @@ impl TerminalInput {
             InputDecoder::new(probe_osc11, probe_kitty),
             tx.clone(),
         )?;
-        Ok(Self { tx, rx, state })
+        Ok(Self {
+            tx,
+            rx,
+            state,
+            closed: false,
+        })
     }
 
     pub(crate) async fn next(&mut self) -> Option<io::Result<TermInput>> {
-        self.rx.recv().await?
+        if self.closed {
+            return None;
+        }
+        match self.rx.recv().await {
+            Some(Some(Ok(item))) => Some(Ok(item)),
+            Some(Some(Err(err))) => {
+                self.closed = true;
+                Some(Err(err))
+            }
+            Some(None) | None => {
+                self.closed = true;
+                None
+            }
+        }
     }
 
     /// Stop reading the tty and join the reader thread while preserving all
@@ -931,6 +955,7 @@ impl TerminalInput {
             kitty: decoder.kitty_pending(),
         };
         self.state = spawn_unix_reader(tty_fd, decoder, self.tx.clone())?;
+        self.closed = false;
         Ok(pending)
     }
 }
@@ -995,7 +1020,7 @@ fn make_wake_pipe() -> io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> 
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn set_cloexec(fd: &std::os::fd::OwnedFd) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     let raw = fd.as_raw_fd();
@@ -1024,27 +1049,6 @@ fn set_nonblocking(fd: &std::os::fd::OwnedFd) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn dup_cloexec(raw_fd: libc::c_int) -> io::Result<std::os::fd::OwnedFd> {
-    use std::os::fd::FromRawFd;
-    let fd = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 0) };
-    if fd >= 0 {
-        // SAFETY: F_DUPFD_CLOEXEC returned a fresh owned descriptor.
-        return Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
-    }
-    let err = io::Error::last_os_error();
-    if err.raw_os_error() != Some(libc::EINVAL) {
-        return Err(err);
-    }
-    let fd = unsafe { libc::dup(raw_fd) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
-    set_cloexec(&owned)?;
-    Ok(owned)
-}
-
-#[cfg(unix)]
 fn open_nonblocking_cloexec(path: &std::path::Path) -> io::Result<std::os::fd::OwnedFd> {
     use std::os::unix::fs::OpenOptionsExt;
     Ok(std::fs::OpenOptions::new()
@@ -1054,33 +1058,51 @@ fn open_nonblocking_cloexec(path: &std::path::Path) -> io::Result<std::os::fd::O
         .into())
 }
 
-/// Open a `FD_CLOEXEC`, independently `O_NONBLOCK` tty descriptor so reads can
-/// never hang if a panic hook restores canonical mode, and setting `O_NONBLOCK`
-/// never mutates the shared `STDIN_FILENO` / `STDOUT_FILENO` file description.
 #[cfg(unix)]
-fn open_tty_read_fd() -> io::Result<std::os::fd::OwnedFd> {
-    use std::os::unix::fs::MetadataExt;
-    let stdin_is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) } == 1;
-    if stdin_is_tty {
-        // Prefer reopening the exact tty device behind stdin (works for both
-        // real terminals and PTY test harnesses without a controlling /dev/tty).
-        if let Some(path) = stdin_tty_path()
-            && let Ok(stdin_stat) = fstat_raw(libc::STDIN_FILENO)
-            && let Ok(path_meta) = std::fs::metadata(&path)
-            && stdin_stat.st_dev == path_meta.dev() as libc::dev_t
-            && stdin_stat.st_rdev == path_meta.rdev() as libc::dev_t
-            && let Ok(fd) = open_nonblocking_cloexec(&path)
-        {
-            return Ok(fd);
+fn open_verified_tty(
+    path: &std::path::Path,
+    expected: Option<&libc::stat>,
+) -> io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::AsRawFd;
+    let fd = open_nonblocking_cloexec(path)?;
+    if let Some(st) = expected {
+        let opened = fstat_raw(fd.as_raw_fd())?;
+        if opened.st_dev != st.st_dev || opened.st_rdev != st.st_rdev {
+            return Err(io::Error::other("terminal device does not match stdin"));
         }
     }
-    if let Ok(fd) = open_nonblocking_cloexec(std::path::Path::new("/dev/tty")) {
-        return Ok(fd);
+    Ok(fd)
+}
+
+/// Open an independent `FD_CLOEXEC`, `O_NONBLOCK` tty descriptor so reads can
+/// never hang if a panic hook restores canonical mode, and `O_NONBLOCK` never
+/// mutates the shared `STDIN_FILENO` / `STDOUT_FILENO` file description.
+/// Never falls back to duplicating a blocking shared `STDIN_FILENO`.
+#[cfg(unix)]
+fn open_tty_read_fd() -> io::Result<std::os::fd::OwnedFd> {
+    let stdin_is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) } == 1;
+    if !stdin_is_tty {
+        return open_nonblocking_cloexec(std::path::Path::new("/dev/tty"));
     }
-    if stdin_is_tty {
-        return dup_cloexec(libc::STDIN_FILENO);
+    let stdin_stat = fstat_raw(libc::STDIN_FILENO)?;
+    let mut first_err: Option<io::Error> = None;
+    if let Some(path) = stdin_tty_path() {
+        match open_verified_tty(&path, Some(&stdin_stat)) {
+            Ok(fd) => return Ok(fd),
+            Err(err) => first_err = Some(err),
+        }
     }
-    open_nonblocking_cloexec(std::path::Path::new("/dev/tty"))
+    #[cfg(target_os = "linux")]
+    match open_verified_tty(std::path::Path::new("/proc/self/fd/0"), Some(&stdin_stat)) {
+        Ok(fd) => return Ok(fd),
+        Err(err) => {
+            first_err.get_or_insert(err);
+        }
+    }
+    match open_verified_tty(std::path::Path::new("/dev/tty"), Some(&stdin_stat)) {
+        Ok(fd) => Ok(fd),
+        Err(err) => Err(first_err.unwrap_or(err)),
+    }
 }
 
 #[cfg(unix)]
@@ -1206,8 +1228,12 @@ fn wait_macos(
     }
     if fds[0].revents & libc::POLLNVAL != 0 {
         // /dev/tty does not support poll(2) on macOS: wait briefly on wake_fd
-        // and let the O_NONBLOCK read probe the tty without blocking.
-        let slice = timeout_ms.map_or(10, |ms| ms.min(10));
+        // (capped to the remaining escape deadline) and let the O_NONBLOCK read
+        // probe the tty without blocking.
+        if timeout_ms == Some(0) {
+            return Ok(Ready::Timeout);
+        }
+        let slice = timeout_ms.map_or(10, |ms| ms.clamp(1, 10));
         let mut wake = [libc::pollfd {
             fd: wake_fd,
             events: libc::POLLIN,
@@ -1275,6 +1301,16 @@ fn wait_select(
 }
 
 #[cfg(unix)]
+fn remaining_escape_ms(
+    deadline: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> Option<i32> {
+    let deadline = deadline?;
+    let rem = deadline.saturating_duration_since(now);
+    Some(rem.as_millis().min(i32::MAX as u128) as i32)
+}
+
+#[cfg(unix)]
 fn run_unix_reader(
     tty_fd: std::os::fd::OwnedFd,
     wake_fd: std::os::fd::OwnedFd,
@@ -1282,14 +1318,36 @@ fn run_unix_reader(
     tx: tokio::sync::mpsc::UnboundedSender<Option<io::Result<TermInput>>>,
 ) -> InputDecoder {
     use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
     let tty_raw = tty_fd.as_raw_fd();
     let wake_raw = wake_fd.as_raw_fd();
     let mut chunk = [0u8; 1024];
+    let mut escape_deadline: Option<Instant> = None;
     loop {
-        let timeout = decoder.has_ambiguous_escape().then_some(ESCAPE_FLUSH_MS);
+        // Preserve a single escape deadline across `WouldBlock` probes (e.g.
+        // macOS `POLLNVAL` fallback) so standalone `Esc` always expires cleanly.
+        let timeout = if decoder.has_ambiguous_escape() {
+            let now = Instant::now();
+            let deadline = *escape_deadline
+                .get_or_insert_with(|| now + Duration::from_millis(ESCAPE_FLUSH_MS as u64));
+            if now >= deadline {
+                escape_deadline = None;
+                for item in decoder.flush_escape_timeout() {
+                    if tx.send(Some(Ok(item))).is_err() {
+                        return decoder;
+                    }
+                }
+                continue;
+            }
+            remaining_escape_ms(Some(deadline), now)
+        } else {
+            escape_deadline = None;
+            None
+        };
         match wait_readable(tty_raw, wake_raw, timeout) {
             Ok(Ready::Wake) => break,
             Ok(Ready::Timeout) => {
+                escape_deadline = None;
                 for item in decoder.flush_escape_timeout() {
                     if tx.send(Some(Ok(item))).is_err() {
                         return decoder;
@@ -1315,6 +1373,7 @@ fn run_unix_reader(
                     let _ = tx.send(None);
                     break;
                 }
+                escape_deadline = None;
                 for item in decoder.push(&chunk[..n as usize]) {
                     if tx.send(Some(Ok(item))).is_err() {
                         return decoder;
@@ -1333,6 +1392,7 @@ fn run_unix_reader(
 #[cfg(not(unix))]
 pub(crate) struct TerminalInput {
     stream: Option<ratatui::crossterm::event::EventStream>,
+    closed: bool,
 }
 
 #[cfg(not(unix))]
@@ -1340,13 +1400,27 @@ impl TerminalInput {
     pub(crate) fn start(_probe_osc11: bool, _probe_kitty: bool) -> io::Result<Self> {
         Ok(Self {
             stream: Some(ratatui::crossterm::event::EventStream::new()),
+            closed: false,
         })
     }
 
     pub(crate) async fn next(&mut self) -> Option<io::Result<TermInput>> {
         use futures_util::StreamExt;
+        if self.closed {
+            return None;
+        }
         match self.stream.as_mut() {
-            Some(stream) => stream.next().await.map(|res| res.map(TermInput::Event)),
+            Some(stream) => match stream.next().await {
+                Some(Ok(ev)) => Some(Ok(TermInput::Event(ev))),
+                Some(Err(err)) => {
+                    self.closed = true;
+                    Some(Err(err))
+                }
+                None => {
+                    self.closed = true;
+                    None
+                }
+            },
             None => std::future::pending().await,
         }
     }
@@ -1358,6 +1432,7 @@ impl TerminalInput {
     pub(crate) fn resume(&mut self) -> io::Result<PendingProbes> {
         if self.stream.is_none() {
             self.stream = Some(ratatui::crossterm::event::EventStream::new());
+            self.closed = false;
         }
         Ok(PendingProbes::default())
     }
@@ -1534,18 +1609,94 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn wake_pipe_and_dup_set_cloexec() {
+    fn wake_pipe_and_nonblocking_open_set_cloexec() {
         use std::os::fd::AsRawFd;
         let (r, w) = make_wake_pipe().unwrap();
-        for fd in [r.as_raw_fd(), w.as_raw_fd()] {
+        let devnull = open_nonblocking_cloexec(std::path::Path::new("/dev/null")).unwrap();
+        for fd in [r.as_raw_fd(), w.as_raw_fd(), devnull.as_raw_fd()] {
             let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-            assert_ne!(fd_flags & libc::FD_CLOEXEC, 0, "pipe fd missing FD_CLOEXEC");
+            assert_ne!(fd_flags & libc::FD_CLOEXEC, 0, "fd missing FD_CLOEXEC");
             let fl_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-            assert_ne!(fl_flags & libc::O_NONBLOCK, 0, "pipe fd missing O_NONBLOCK");
+            assert_ne!(fl_flags & libc::O_NONBLOCK, 0, "fd missing O_NONBLOCK");
         }
-        let duped = dup_cloexec(r.as_raw_fd()).unwrap();
-        let dup_flags = unsafe { libc::fcntl(duped.as_raw_fd(), libc::F_GETFD) };
-        assert_ne!(dup_flags & libc::FD_CLOEXEC, 0, "dup fd missing FD_CLOEXEC");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn escape_deadline_remaining_shrinks_to_zero_without_resetting() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(25);
+        assert_eq!(remaining_escape_ms(None, start), None);
+        assert_eq!(remaining_escape_ms(Some(deadline), start), Some(25));
+        assert_eq!(
+            remaining_escape_ms(Some(deadline), start + Duration::from_millis(10)),
+            Some(15)
+        );
+        assert_eq!(
+            remaining_escape_ms(Some(deadline), start + Duration::from_millis(25)),
+            Some(0)
+        );
+        assert_eq!(
+            remaining_escape_ms(Some(deadline), start + Duration::from_millis(40)),
+            Some(0)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn eof_and_reader_error_latch_so_subsequent_next_never_blocks() {
+        use std::os::fd::AsRawFd;
+        use std::time::Duration;
+        // EOF latches across repeated calls to `next()`.
+        let (r, w) = make_wake_pipe().unwrap();
+        let mut input = TerminalInput::start_with_fd(r, false, false).unwrap();
+        drop(w);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), input.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), input.next())
+                .await
+                .unwrap()
+                .is_none(),
+            "second next() after EOF must return None immediately"
+        );
+        // Standalone Esc flushes via deadline on the real reader thread.
+        let (r2, w2) = make_wake_pipe().unwrap();
+        let mut esc_input = TerminalInput::start_with_fd(r2, false, false).unwrap();
+        unsafe {
+            assert_eq!(libc::write(w2.as_raw_fd(), b"\x1b".as_ptr().cast(), 1), 1);
+        }
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), esc_input.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            TermInput::Event(Event::Key(KeyCode::Esc.into()))
+        );
+        // Error latches across repeated calls to `next()`.
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let _ = tx.send(Some(Err(io::Error::other("injected read failure"))));
+        let mut err_input = TerminalInput {
+            tx,
+            rx,
+            state: UnixInputState::Paused(None),
+            closed: false,
+        };
+        assert!(err_input.next().await.unwrap().is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), err_input.next())
+                .await
+                .unwrap()
+                .is_none(),
+            "second next() after reader error must return None immediately"
+        );
+        drop(w2);
     }
 
     #[cfg(unix)]

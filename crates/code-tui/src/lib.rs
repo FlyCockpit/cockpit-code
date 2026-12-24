@@ -366,6 +366,7 @@ async fn run_inner(options: Options, drained: &mut bool) -> Result<(), String> {
     let mut waiting_kitty = probe_kitty;
     let mut enhance_confirmed = false;
     let mut pending_events = Vec::new();
+    let mut startup_outcome: Option<Result<(), String>> = None;
     while waiting_osc11 || waiting_kitty {
         match tokio::time::timeout_at(probe_deadline, input.next()).await {
             Ok(Some(Ok(item))) => match item {
@@ -391,18 +392,31 @@ async fn run_inner(options: Options, drained: &mut bool) -> Result<(), String> {
                 }
                 input::TermInput::Event(ev) => pending_events.push(ev),
             },
-            Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
+            Ok(Some(Err(e))) => {
+                startup_outcome = Some(Err(e.to_string()));
+                break;
+            }
+            Ok(None) => {
+                startup_outcome = Some(Ok(()));
+                break;
+            }
+            Err(_) => break,
         }
     }
-    let result = event_loop(
-        &mut app,
-        &typed,
-        pending_events,
-        input,
-        allow_late_theme,
-        enhance_confirmed,
-    )
-    .await;
+    let result = match startup_outcome {
+        Some(outcome) => outcome,
+        None => {
+            event_loop(
+                &mut app,
+                &typed,
+                pending_events,
+                input,
+                allow_late_theme,
+                enhance_confirmed,
+            )
+            .await
+        }
+    };
     restore();
     let hint = app.resume_hint();
     app.shutdown().await;
