@@ -922,7 +922,8 @@ async fn a_review_out_of_time_for_slots_stops_a_reading_as_late() {
     s.session.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+// On a paused clock, a busy machine cannot use up the review's own time.
+#[tokio::test(start_paused = true)]
 async fn a_review_polled_late_still_joins_the_readings_wait_for_a_slot() {
     use futures_util::FutureExt;
     let s = Reviewed::new(Setup {
@@ -968,7 +969,8 @@ async fn a_review_polled_late_still_joins_the_readings_wait_for_a_slot() {
     s.session.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+// On a paused clock, a busy machine cannot use up the review's own time.
+#[tokio::test(start_paused = true)]
 async fn a_slot_wait_that_ended_before_the_review_was_polled_still_counts() {
     use futures_util::FutureExt;
     let s = Reviewed::new(Setup {
