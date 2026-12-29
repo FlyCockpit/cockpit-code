@@ -120,7 +120,7 @@ pub(crate) fn files(
             }
             None => {
                 unpinnable = Some(format!(
-                    "where `{word}` is in PATH depends on the command's directory"
+                    "where `{word}` is in PATH depends on the command's directory or input"
                 ))
             }
         }

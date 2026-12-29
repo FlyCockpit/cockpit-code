@@ -436,18 +436,23 @@ fn named_files_are_regular_files_with_their_symlinks_resolved() {
     };
     let found = files("bash", "bash probe-in-path", &cwd, &readable, &untrusted);
     assert_eq!(lookup(&found), Some(first.join("probe-in-path")));
-    // Where it is stdin, bash reads the input as its script: nothing is named.
-    std::fs::remove_file(first.join("probe-in-path")).unwrap();
-    std::os::unix::fs::symlink("/dev/stdin", first.join("probe-in-path")).unwrap();
+    // Where it is a kernel view, what runs depends on the command's input:
+    // nothing is named and no approval rests on it, whatever this process's
+    // own standard input is.
     std::fs::write(cwd.join("data.txt"), "echo\n").unwrap();
-    let found = files(
-        "bash",
-        "bash probe-in-path < data.txt",
-        &cwd,
-        &readable,
-        &untrusted,
-    );
-    assert!(found.paths().is_empty(), "{found:?}");
+    for view in ["/dev/stdin", "/dev/null"] {
+        std::fs::remove_file(first.join("probe-in-path")).unwrap();
+        std::os::unix::fs::symlink(view, first.join("probe-in-path")).unwrap();
+        let found = files(
+            "bash",
+            "bash probe-in-path < data.txt",
+            &cwd,
+            &readable,
+            &untrusted,
+        );
+        assert!(found.paths().is_empty(), "{found:?}");
+        assert!(Pins::new(&found, []).broken(|| found.clone()).is_some());
+    }
     // Where it is depends on the command's directory: no approval rests on it.
     let search = format!("./bin:{}", std::env::var("PATH").unwrap());
     let relative = |name: &str| {
