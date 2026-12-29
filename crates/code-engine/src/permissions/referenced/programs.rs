@@ -69,21 +69,17 @@ pub(super) fn locate(name: &str, cwd: &Path, search: Option<&str>) -> Option<Pat
 /// not find in its directory: the first readable entry of that name in
 /// `search` (`PATH`) that is no directory, whatever else it is, symlinks
 /// resolved; `Some(None)` for none. None when an empty or relative entry
-/// makes it depend on the command's directory. Nothing is opened. An entry
-/// whose links reach a kernel view (`/dev/stdin` and the like) is returned
-/// unresolved at once: probing it with `access`/`metadata`/`canonicalize`
-/// would follow this process's own standard input instead of the command's,
-/// and bash stops at it rather than looking further down `PATH`.
+/// makes it depend on the command's directory, or an entry whose links reach
+/// a kernel view (`/dev/stdin` and the like) on its input: the probes below
+/// would follow this process's own instead. Nothing is opened.
 pub(super) fn locate_script(name: &str, search: Option<&str>) -> Option<Option<PathBuf>> {
     for dir in search.unwrap_or_default().split(':') {
         if !Path::new(dir).is_absolute() {
             return None;
         }
         let path = Path::new(dir).join(name);
-        // `links` reads the links themselves and never follows this
-        // process's standard input, unlike the probes below.
         if links(&path).iter().any(|hop| kernel(hop)) {
-            return Some(Some(path));
+            return None;
         }
         if accessible(&path, libc::R_OK)
             && std::fs::metadata(&path).is_ok_and(|meta| !meta.is_dir())

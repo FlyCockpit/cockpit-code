@@ -112,19 +112,15 @@ pub(crate) fn files(
     if let Some(word) = script.filter(|w| !w.contains('/') && !cwd.join(w).exists()) {
         match programs::locate_script(&word, search.as_deref()) {
             Some(found) => {
-                // A kernel view reached through links (`-> /dev/stdin`):
-                // `path` itself may spell an ordinary file, and following
-                // it lands on this process's standard input, not the
-                // command's. `links` only reads the links.
-                aside = found.as_deref().is_some_and(|path| {
-                    kernel(path) || !path.is_file() || links(path).iter().any(|hop| kernel(hop))
-                });
+                aside = found
+                    .as_deref()
+                    .is_some_and(|path| kernel(path) || !path.is_file());
                 named.retain(|w| *w != word);
                 lookup = Some((format!("PATH:{word}"), found));
             }
             None => {
                 unpinnable = Some(format!(
-                    "where `{word}` is in PATH depends on the command's directory"
+                    "where `{word}` is in PATH depends on the command's directory or input"
                 ))
             }
         }
