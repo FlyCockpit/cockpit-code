@@ -436,10 +436,28 @@ fn named_files_are_regular_files_with_their_symlinks_resolved() {
     };
     let found = files("bash", "bash probe-in-path", &cwd, &readable, &untrusted);
     assert_eq!(lookup(&found), Some(first.join("probe-in-path")));
-    // Where it is stdin, bash reads the input as its script: nothing is named.
+    // Where it is stdin, bash reads the input as its script: nothing is named,
+    // and the lookup stops there, never the probe further down PATH. This
+    // holds whatever this process's own standard input is.
     std::fs::remove_file(first.join("probe-in-path")).unwrap();
     std::os::unix::fs::symlink("/dev/stdin", first.join("probe-in-path")).unwrap();
     std::fs::write(cwd.join("data.txt"), "echo\n").unwrap();
+    let found = files(
+        "bash",
+        "bash probe-in-path < data.txt",
+        &cwd,
+        &readable,
+        &untrusted,
+    );
+    assert!(found.paths().is_empty(), "{found:?}");
+    assert!(
+        found.names.is_empty() && found.files.is_empty(),
+        "{found:?}"
+    );
+    assert_eq!(lookup(&found), Some(first.join("probe-in-path")));
+    // A kernel view that is no process's input either: nothing is named.
+    std::fs::remove_file(first.join("probe-in-path")).unwrap();
+    std::os::unix::fs::symlink("/dev/null", first.join("probe-in-path")).unwrap();
     let found = files(
         "bash",
         "bash probe-in-path < data.txt",
