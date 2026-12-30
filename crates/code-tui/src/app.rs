@@ -8616,8 +8616,11 @@ mod harnesses_ui_tests {
     }
 
     async fn wait_for_model_selection(app: &mut App) {
-        for _ in 0..100 {
-            if app.poll_background() {
+        // `poll_background` also reports unrelated work, so its result does not
+        // say that the selection is done.
+        for _ in 0..500 {
+            app.poll_background();
+            if !app.engine.selecting_model() {
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
