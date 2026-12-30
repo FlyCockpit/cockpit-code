@@ -826,6 +826,10 @@ impl Engine {
         self.model_selection = Some(rx);
         Ok(())
     }
+    #[cfg(test)]
+    pub fn selecting_model(&self) -> bool {
+        self.model_selection.is_some()
+    }
     pub fn poll_model_selection(&mut self) -> Option<Result<String, String>> {
         let rx = self.model_selection.as_ref()?;
         let result = match rx.try_recv() {
