@@ -187,10 +187,11 @@ async fn mail_removed_or_cancelled_after_flip_makes_no_empty_turn() {
         }
         pause.release.notify_one();
         let status = if cancel { "killed" } else { "done" };
-        until("empty mail startup finished", || {
-            (scene.child("KID-A").status == status).then_some(())
-        })
-        .await;
+        scene
+            .until("empty mail startup finished", || {
+                (scene.child("KID-A").status == status).then_some(())
+            })
+            .await;
         join(&scene, &id).await;
         assert!(!scene.dir("KID-A", 2).exists());
         assert!(words(&scene, &id).is_empty());

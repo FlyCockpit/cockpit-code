@@ -46,52 +46,48 @@ async fn child_only_cancellation_before_mail_delivery_stays_stopped() {
     scene.session.shutdown().await.unwrap();
 }
 
-#[test]
-fn cancel_all_releases_runtime_before_waiting_for_a_commit() {
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_all_releases_runtime_before_waiting_for_a_commit() {
     // Mutant: revoke while holding runtime.agents deadlocks the commit's runtime lookup.
     let runtime = Arc::new(Runtime::default());
-    let child = Arc::new(AgentRun {
-        parent: "root".into(),
-        cancel: CancellationToken::new(),
-        barrier: Arc::default(),
-        result: Mutex::new(None),
-        detached_for_question: AtomicBool::new(false),
-        done: tokio::sync::Notify::new(),
-        task: tokio::sync::Mutex::new(None),
-    });
-    runtime
-        .agents
-        .lock()
-        .unwrap()
-        .insert("child".into(), child.clone());
-    let mut canceller = None;
-    let mut probe = None;
-    let acquired = child
-        .barrier
-        .commit(|| {
-            let runtime_cancel = runtime.clone();
-            canceller = Some(std::thread::spawn(move || runtime_cancel.cancel_all()));
-            // A snapshot clone proves cancel_all reached the held barrier. No timing sleep.
-            let deadline = std::time::Instant::now() + LIMIT;
-            while Arc::strong_count(&child) == 2 && std::time::Instant::now() < deadline {
-                std::thread::yield_now();
-            }
-            let runtime_probe = runtime.clone();
+    for id in ["one", "two"] {
+        let child = AgentRun::new("root".into(), &CancellationToken::new());
+        runtime.agents.lock().unwrap().insert(id.into(), child);
+    }
+    // They are cancelled in the map's order. The end of the first proves that cancel_all
+    // is at its barriers, where the commit of the second holds it up.
+    let [first, committing] = {
+        let agents = runtime.agents.lock().unwrap();
+        <[_; 2]>::try_from(agents.values().cloned().collect::<Vec<_>>())
+            .unwrap_or_else(|_| panic!("two children"))
+    };
+    let acquired = tokio::task::block_in_place(|| {
+        let mut threads = vec![];
+        let acquired = committing.barrier.commit(|| {
+            let cancelling = runtime.clone();
+            threads.push(std::thread::spawn(move || cancelling.cancel_all()));
+            let first = tokio::time::timeout(LIMIT, first.cancel.cancelled());
+            tokio::runtime::Handle::current().block_on(first)?;
+            let looking = runtime.clone();
             let (tx, rx) = std::sync::mpsc::channel();
-            probe = Some(std::thread::spawn(move || {
-                let _agents = runtime_probe.agents.lock().unwrap();
-                tx.send(()).unwrap();
+            threads.push(std::thread::spawn(move || {
+                let _agents = looking.agents.lock().unwrap();
+                let _ = tx.send(());
             }));
-            Ok(rx.recv_timeout(LIMIT).is_ok())
-        })
-        .unwrap();
-    canceller.unwrap().join().unwrap();
-    probe.unwrap().join().unwrap();
+            let acquired = rx.recv_timeout(LIMIT).is_ok();
+            assert!(!committing.cancel.is_cancelled(), "it waits for the commit");
+            Ok(acquired)
+        });
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        acquired.unwrap()
+    });
     assert!(
         acquired,
         "commit could not acquire runtime.agents while cancel_all revoked its barrier"
     );
-    assert!(child.cancel.is_cancelled());
+    assert!(committing.cancel.is_cancelled());
 }
 
 #[tokio::test(flavor = "multi_thread")]

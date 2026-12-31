@@ -538,7 +538,7 @@ mod tests {
     use code_config::HarnessKind;
     #[cfg(unix)]
     use std::{
-        io::{BufRead, BufReader},
+        io::{BufRead, BufReader, Write},
         path::PathBuf,
     };
 
@@ -554,20 +554,35 @@ mod tests {
         );
         let (mut proc, io) = HarnessProcess::spawn(&plan, dir.path(), &[], None).unwrap();
         let (_stdin, stdout) = io.into_parts();
+        let mut stdout = BufReader::new(stdout);
         let mut line = String::new();
-        BufReader::new(stdout).read_line(&mut line).unwrap();
+        stdout.read_line(&mut line).unwrap();
         let grandchild_pid: i32 = line.trim().parse().expect("grandchild pid");
         assert_eq!(unsafe { libc::kill(grandchild_pid, 0) }, 0);
 
         proc.kill_now();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            if unsafe { libc::kill(grandchild_pid, 0) } != 0 {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        panic!("grandchild process {grandchild_pid} survived process-group kill");
+        // The grandchild inherited stdout and never closes it, so the pipe reaches
+        // EOF only once the kernel has torn that process down.
+        let (eof_tx, eof_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = eof_tx.send(stdout.read_to_end(&mut Vec::new()));
+        });
+        eof_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or_else(|_| {
+                panic!("grandchild process {grandchild_pid} survived process-group kill")
+            })
+            .unwrap();
+    }
+
+    /// The calling thread's entry in `/proc`, where the platform has one.
+    #[cfg(unix)]
+    fn current_thread_task() -> Option<PathBuf> {
+        #[cfg(target_os = "linux")]
+        // SAFETY: `gettid` has no preconditions.
+        return Some(format!("/proc/self/task/{}", unsafe { libc::gettid() }).into());
+        #[cfg(not(target_os = "linux"))]
+        None
     }
 
     #[cfg(unix)]
@@ -579,17 +594,31 @@ mod tests {
             HarnessKind::Agy,
             HarnessTransport::Acp,
             PathBuf::from("/bin/sh"),
-            vec!["-c".into(), "echo ready; sleep 10".into()],
+            vec!["-c".into(), "echo ready; exec cat".into()],
         );
-        let (mut proc, io) =
-            std::thread::spawn(move || HarnessProcess::spawn(&plan, &dir_path, &[], None).unwrap())
-                .join()
-                .unwrap();
-        let (_stdin, stdout) = io.into_parts();
+        let (spawner, (mut proc, io)) = std::thread::spawn(move || {
+            (
+                current_thread_task(),
+                HarnessProcess::spawn(&plan, &dir_path, &[], None).unwrap(),
+            )
+        })
+        .join()
+        .unwrap();
+        // `join` can return just before the kernel finishes the thread's exit. Its task
+        // entry goes away only after any parent-death signal has been sent.
+        while spawner.as_ref().is_some_and(|task| task.exists()) {
+            std::thread::yield_now();
+        }
+        let (mut stdin, stdout) = io.into_parts();
+        let mut stdout = BufReader::new(stdout);
         let mut line = String::new();
-        BufReader::new(stdout).read_line(&mut line).unwrap();
+        stdout.read_line(&mut line).unwrap();
         assert_eq!(line.trim(), "ready");
-        std::thread::sleep(Duration::from_millis(150));
+        // A round trip proves the child still runs after its spawning thread is gone.
+        writeln!(stdin, "still alive").unwrap();
+        line.clear();
+        stdout.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "still alive");
         assert!(
             proc.try_wait().unwrap().is_none(),
             "child died after spawning thread exited"

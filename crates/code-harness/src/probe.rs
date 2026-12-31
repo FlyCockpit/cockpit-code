@@ -1085,17 +1085,19 @@ mod tests {
             fs::set_permissions(&stub_script, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let plan_hang = LaunchPlan::new_custom("hang-agent", stub_script, vec![]);
-        let start = std::time::Instant::now();
-        let rec_hang = probe_with_plan(
-            &plan_hang,
-            &["fallback-model".into()],
-            tmp.path(),
-            Duration::from_secs(1),
-            "fp3",
-            &cancel,
+        let rec_hang = tokio::time::timeout(
+            Duration::from_secs(6),
+            probe_with_plan(
+                &plan_hang,
+                &["fallback-model".into()],
+                tmp.path(),
+                Duration::from_secs(1),
+                "fp3",
+                &cancel,
+            ),
         )
-        .await;
-        assert!(start.elapsed() < Duration::from_secs(6));
+        .await
+        .expect("probe must return soon after its own deadline");
         assert!(!rec_hang.logged_in);
         assert!(
             rec_hang

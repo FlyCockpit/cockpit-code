@@ -275,6 +275,12 @@ pub(crate) fn skill_body(raw: &str) -> &str {
     raw
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many query words this thread expanded and how many postings it scored.
+    static WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 impl SkillIndex {
     #[cfg(test)]
     pub(crate) fn new(skills: &[Skill], cwd: &Path, home: Option<&Path>) -> Self {
@@ -413,6 +419,8 @@ impl SkillIndex {
     // lookups remain available even when a prefix has more than 64 completions.
     fn query_terms(&self, query: &BTreeSet<String>) -> Vec<Vec<(&str, f64)>> {
         use std::ops::Bound::{Excluded, Unbounded};
+        #[cfg(test)]
+        WORK.set((WORK.get().0 + query.len(), WORK.get().1));
         query
             .iter()
             .map(|term| {
@@ -447,6 +455,8 @@ impl SkillIndex {
             term_best.clear();
             for (word, weight) in words {
                 if let Some(docs) = self.postings.get(*word) {
+                    #[cfg(test)]
+                    WORK.set((WORK.get().0, WORK.get().1 + docs.len()));
                     for &(doc_id, tf) in docs {
                         let score = tf as f64 * weight;
                         let entry = term_best.entry(doc_id).or_insert(0.0);
@@ -656,9 +666,11 @@ mod tests {
         assert_eq!(expanded.iter().map(Vec::len).sum::<usize>(), 12 * 64);
         assert!(expanded.iter().all(|words| words.len() <= 65));
         assert!(index.query_terms(&tokens("ca")).iter().all(Vec::is_empty));
-        let start = std::time::Instant::now();
+        // The search expands each word once, not once per skill, and scores only what was
+        // found: each of those words is in one skill.
+        WORK.set((0, 0));
         assert_eq!(index.search(&query, 30).len(), 30);
-        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(WORK.get(), (query_tokens.len(), 12 * 64));
         // A short substring still finds catalog entries past the expansion cap.
         assert_eq!(index.search("catalog", 2000).len(), 2000);
     }

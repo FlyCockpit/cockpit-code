@@ -197,8 +197,13 @@ impl Cache {
         }
         cache
     }
-    pub fn update_config(&self, snapshot: &ConfigStore) {
-        *self.config.lock().unwrap() = snapshot.clone();
+    /// Report by `current` from now on, unless it is the version already in use.
+    /// Results fetched with another usage command stay hidden by fingerprint.
+    pub fn update_config(&self, current: &ConfigStore) {
+        let mut config = self.config.lock().unwrap();
+        if !config.same_version(current) {
+            *config = current.clone();
+        }
     }
     pub fn observe(&self, ts: &str, usage: &UsageRecord) {
         let fingerprint = self
@@ -570,5 +575,60 @@ impl crate::Session {
     }
     pub fn refresh_usage(&self) {
         self.control.usage.request_refresh();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_configuration_shows_at_once_and_hides_another_commands_results() {
+        let (_temp, mut store) = crate::test_support::store(json!({}));
+        let providers = store.directories().config.join("providers");
+        std::fs::create_dir_all(&providers).unwrap();
+        // Labels differ in length, so every write changes the file's stamp.
+        let mut configure = |label: &str, reader: &str| {
+            let provider = json!({
+                "type": "openai-chat", "baseUrl": "http://127.0.0.1:9/v1", "label": label,
+                "usage": {"argv": [reader], "ttlSecs": 300},
+            });
+            std::fs::write(providers.join("p.json"), provider.to_string()).unwrap();
+            assert!(store.reload_if_changed().unwrap());
+            store.clone()
+        };
+        let shown = |cache: &Cache| {
+            let usage = cache.snapshot().pop().unwrap();
+            (usage.label.unwrap(), usage.document.is_some())
+        };
+
+        let first = configure("a", "reader-one");
+        let cache = Cache::start(&first);
+        cache.data.lock().unwrap().cached.insert(
+            "p".into(),
+            Cached {
+                document: Some(Document {
+                    protocol: PROTOCOL.into(),
+                    account: Value::Null,
+                    limits: vec![],
+                    credits: None,
+                    notes: None,
+                }),
+                fingerprint: fingerprint(first.provider("p").unwrap()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(shown(&cache), ("a".into(), true));
+
+        cache.update_config(&configure("bb", "reader-one"));
+        assert_eq!(shown(&cache), ("bb".into(), true));
+        cache.update_config(&configure("ccc", "reader-two"));
+        assert_eq!(shown(&cache), ("ccc".into(), false));
+
+        // An older version is still another version, and the same one changes nothing.
+        for _ in 0..2 {
+            cache.update_config(&first);
+            assert_eq!(shown(&cache), ("a".into(), true));
+        }
     }
 }

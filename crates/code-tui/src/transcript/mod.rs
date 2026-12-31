@@ -93,6 +93,28 @@ pub struct Tool {
 }
 
 impl Tool {
+    /// A call that starts now.
+    fn started(id: String, name: String, args: Value) -> Self {
+        Self {
+            id,
+            name,
+            args,
+            output: None,
+            is_error: false,
+            started: Instant::now(),
+            duration: None,
+            replayed: false,
+            child: None,
+            review: None,
+            inner: vec![],
+            edits: vec![],
+            variation_notes: vec![],
+            moved: None,
+            waited: Duration::ZERO,
+            wait_from: None,
+            local: false,
+        }
+    }
     /// Run time so far or in total, without approval waits.
     pub fn run_time(&self) -> Duration {
         let total = self.duration.unwrap_or_else(|| self.started.elapsed());
@@ -862,9 +884,12 @@ impl Transcript {
     }
     /// Drop abandoned pending rows after a moment; true when any went.
     pub fn prune_abandoned(&mut self) -> bool {
+        self.prune_abandoned_at(Instant::now())
+    }
+    fn prune_abandoned_at(&mut self, now: Instant) -> bool {
         self.retain_entries(|e| {
-            !e.pending()
-                .is_some_and(|p| p.abandoned.is_some_and(|t| t.elapsed() >= ABANDONED_FOR))
+            let since = e.pending().and_then(|p| p.abandoned);
+            since.is_none_or(|t| now.saturating_duration_since(t) < ABANDONED_FOR)
         })
     }
     /// Preserve the attempt boundary when rows on either side are removed.
@@ -926,25 +951,7 @@ impl Transcript {
             });
             return;
         }
-        let tool = Tool {
-            id: id.clone(),
-            name,
-            args,
-            output: None,
-            is_error: false,
-            started: Instant::now(),
-            duration: None,
-            replayed: false,
-            child: None,
-            review: None,
-            inner: vec![],
-            edits: vec![],
-            variation_notes: vec![],
-            moved: None,
-            waited: Duration::ZERO,
-            wait_from: None,
-            local: false,
-        };
+        let tool = Tool::started(id.clone(), name, args);
         // The pending row turns into the real row in place.
         let live = |e: &Entry, keep: &dyn Fn(&Pending) -> bool| {
             e.pending()
@@ -996,23 +1003,9 @@ impl Transcript {
             return;
         }
         self.push(Kind::Tool(Box::new(Tool {
-            id,
-            name,
-            args,
-            output: None,
-            is_error: false,
-            started: Instant::now(),
             duration: Some(Duration::ZERO),
             replayed: true,
-            child: None,
-            review: None,
-            inner: vec![],
-            edits: vec![],
-            variation_notes: vec![],
-            moved: None,
-            waited: Duration::ZERO,
-            wait_from: None,
-            local: false,
+            ..Tool::started(id, name, args)
         })));
     }
     /// The engine supplies the exact call awaiting approval and, for a
@@ -1485,14 +1478,20 @@ mod tests {
         tr.append_text("uncommitted retry");
         tr.tool_delta(1, None, Some("read".into()), "{");
         tr.abandon_pending();
-        for e in &mut tr.entries {
-            e.update_pending(|p| {
-                p.abandoned = Some(Instant::now() - ABANDONED_FOR);
-                true
-            });
-        }
+        let abandoned: Vec<Instant> = tr
+            .entries
+            .iter()
+            .filter_map(|e| e.pending()?.abandoned)
+            .collect();
+        assert_eq!(abandoned.len(), 2);
+        let first = *abandoned.iter().min().unwrap();
+        let last = *abandoned.iter().max().unwrap();
         let generation = tr.generation;
-        assert!(tr.prune_abandoned());
+        // They stay on screen until the very end of their time.
+        assert!(!tr.prune_abandoned_at(first + ABANDONED_FOR - Duration::from_nanos(1)));
+        assert_eq!(tr.generation, generation);
+        assert_eq!(tr.entries.len(), 5);
+        assert!(tr.prune_abandoned_at(last + ABANDONED_FOR));
         assert_eq!(tr.generation, generation + 1);
         assert_eq!(tr.attempt_start, 2);
         tr.append_reasoning("failed reasoning");

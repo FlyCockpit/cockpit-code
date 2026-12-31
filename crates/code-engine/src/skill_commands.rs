@@ -3,12 +3,10 @@ use crate::{
     Control, Session, State,
     context::{FrozenContext, Skill},
     hidden_fork::{ForkFunction, ForkTask, HiddenFork},
-    model::EventSender,
     schema::{EngineError, EngineEvent, ToolCall},
     schema::{HistoryEvent, SkillSuggestion},
     skill_search::SkillIndex,
     skill_selector::{SelectionSink, capped, frame, one_line, rows},
-    tools::CommitBarrier,
 };
 use serde_json::Value;
 #[cfg(all(test, unix))]
@@ -85,13 +83,9 @@ impl Session {
     }
 }
 pub(crate) use crate::skill_search::skill_body;
-pub(crate) async fn read(
-    state: &State,
-    args: &serde_json::Value,
-    cancel: &CancellationToken,
-    barrier: Arc<CommitBarrier>,
-    tx: &EventSender,
-) -> Result<String, EngineError> {
+/// The `read` call that loads the skill `args` names, if the model may use it.
+/// The dispatcher runs it, like any other call.
+pub(crate) fn read_call(state: &State, args: &serde_json::Value) -> Result<ToolCall, EngineError> {
     let name = args["name"]
         .as_str()
         .ok_or_else(|| EngineError::bad("skill name required"))?;
@@ -107,23 +101,12 @@ pub(crate) async fn read(
             "Skill {name} is user-only (disable-model-invocation); ask the user to invoke it."
         )));
     }
-    let output = crate::execute(
-        state,
-        ToolCall {
-            id: uuid::Uuid::new_v4().to_string(),
-            name: "read".into(),
-            arguments: serde_json::json!({"path":skill.path,"limit":10000}),
-            complete: true,
-        },
-        cancel.clone(),
-        barrier,
-        tx,
-    )
-    .await;
-    if output.is_error {
-        return Err(EngineError::bad(output.output));
-    }
-    Ok(output.output)
+    Ok(ToolCall {
+        id: uuid::Uuid::new_v4().to_string(),
+        name: "read".into(),
+        arguments: serde_json::json!({"path":skill.path,"limit":10000}),
+        complete: true,
+    })
 }
 
 pub(crate) fn model_allowed(skill: &Skill) -> Result<(), EngineError> {
@@ -632,6 +615,9 @@ impl Session {
 #[path = "skill_selector_tests.rs"]
 mod tests;
 
+/// Runs on the thread of each cached index build, before it.
+#[cfg(test)]
+pub(crate) type IndexHook = Arc<dyn Fn() + Send + Sync>;
 pub(crate) type SkillIndexCell = Arc<tokio::sync::OnceCell<Arc<SkillIndex>>>;
 
 impl Control {
@@ -643,7 +629,7 @@ impl Control {
         let watch = self.subscription_watch.clone();
         let has_secret_activity = watch.lock().unwrap().has_secret_activity();
         #[cfg(test)]
-        let delay = self.skill_index_delay_ms.load(Ordering::Relaxed);
+        let hook = self.skill_index_hook.lock().unwrap().clone();
         #[cfg(test)]
         let panic_index = self.skill_index_panic.load(Ordering::Relaxed);
         let skills_vec = skills.to_vec();
@@ -654,8 +640,6 @@ impl Control {
                   cwd: std::path::PathBuf,
                   home: Option<std::path::PathBuf>,
                   watch: Arc<std::sync::Mutex<crate::subscriptions::WatchState>>| {
-                #[cfg(test)]
-                std::thread::sleep(std::time::Duration::from_millis(delay));
                 #[cfg(test)]
                 assert!(!panic_index, "index test panic");
                 SkillIndex::new_guarded(&skills, &cwd, home.as_deref(), |path, read| {
@@ -707,6 +691,10 @@ impl Control {
         let res = tokio::spawn(async move {
             cell.get_or_try_init(|| async {
                 let (index, skipped) = tokio::task::spawn_blocking(move || {
+                    #[cfg(test)]
+                    if let Some(hook) = hook {
+                        hook();
+                    }
                     build_for_task(skills_for_task, cwd_for_task, home_for_task, watch_for_task)
                 })
                 .await

@@ -191,7 +191,9 @@ async fn never_waits_switch_decides_every_open_approval() {
         };
         // The second waits behind the first and has not asked yet.
         let asked = [ask("first"), ask("second")];
-        until("the approval", || (approvals().len() == 2).then_some(())).await;
+        scene
+            .until("the approval", || (approvals().len() == 2).then_some(()))
+            .await;
         session.set_mode(mode).unwrap();
         assert!(approvals().is_empty());
         let yolo = mode == PermissionMode::Yolo;
@@ -231,11 +233,12 @@ async fn never_waits_switch_releases_blocking_questions() {
                 control.wait_question("root", &id, &cancel).await
             }
         });
-        until("the parked agent", || {
-            let journal = control.journal.lock().unwrap();
-            (journal.agents["root"].status == "waiting").then_some(())
-        })
-        .await;
+        scene
+            .until("the parked agent", || {
+                let journal = control.journal.lock().unwrap();
+                (journal.agents["root"].status == "waiting").then_some(())
+            })
+            .await;
         assert!(blocking(&id));
         scene.session.set_mode(mode).unwrap();
         assert!(!blocking(&id), "{mode:?}");
@@ -296,13 +299,14 @@ fn request(scene: &Scene, escalated: bool) -> (String, PathBuf) {
     (id, path)
 }
 async fn answered(scene: &Scene, id: &str) -> ScopeRequest {
-    until("the answered request", || {
-        let journal = scene.session.control.journal.lock().unwrap();
-        let request = &journal.scope_requests[id];
-        let open = matches!(&*request.status, "pending" | "applying");
-        (!open).then(|| request.clone())
-    })
-    .await
+    scene
+        .until("the answered request", || {
+            let journal = scene.session.control.journal.lock().unwrap();
+            let request = &journal.scope_requests[id];
+            let open = matches!(&*request.status, "pending" | "applying");
+            (!open).then(|| request.clone())
+        })
+        .await
 }
 
 #[tokio::test(flavor = "multi_thread")]

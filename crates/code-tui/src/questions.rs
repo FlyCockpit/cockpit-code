@@ -919,9 +919,10 @@ mod tests {
     fn code(c: KeyCode) -> KeyEvent {
         KeyEvent::new(c, KeyModifiers::NONE)
     }
-    fn opened(mut d: QDialog, open: std::time::Instant) -> QDialog {
-        d.typeahead = crate::dialog::TypeAhead::opened_at(open);
-        d
+    /// A new dialog, and when it opened: tests time their keys from there.
+    fn opened(d: QDialog) -> (QDialog, std::time::Instant) {
+        let open = crate::dialog::tests::opening(&d.typeahead);
+        (d, open)
     }
     fn submitted(o: Outcome) -> bool {
         matches!(o, Outcome::Submit(_))
@@ -969,9 +970,7 @@ mod tests {
         use crate::dialog::tests::{Rng, gap, prose_key};
         for seed in 0..3000 {
             let mut rng = Rng::new(seed);
-            let mut d = mixed(&mut rng);
-            let mut now = std::time::Instant::now();
-            d.typeahead = crate::dialog::TypeAhead::opened_at(now);
+            let (mut d, mut now) = opened(mixed(&mut rng));
             let mut typed = String::new();
             for _ in 0..80 {
                 now += gap(&mut rng);
@@ -992,8 +991,7 @@ mod tests {
 
     #[test]
     fn so_and_enter_after_answering_do_not_submit() {
-        let open = std::time::Instant::now();
-        let mut d = opened(dialog(QKind::Choice), open);
+        let (mut d, open) = opened(dialog(QKind::Choice));
         // "so " then Enter: s skips, o opens Other, the rest is its text.
         for (i, c) in "so \n".chars().enumerate() {
             let key = if c == '\n' {
@@ -1004,7 +1002,7 @@ mod tests {
             assert!(!submitted(d.key_at(key, at(open, 1000 + 50 * i as u64))));
         }
         // 1 then Enter Enter: answered, the focus stays on the option.
-        let mut d = opened(dialog(QKind::Choice), open);
+        let (mut d, open) = opened(dialog(QKind::Choice));
         assert!(!submitted(d.key_at(qk('1'), at(open, 1000))));
         assert!(!submitted(d.key_at(code(KeyCode::Enter), at(open, 1100))));
         assert!(!submitted(d.key_at(code(KeyCode::Enter), at(open, 1200))));
@@ -1014,8 +1012,7 @@ mod tests {
 
     #[test]
     fn submit_takes_alt_s_ctrl_s_or_a_move_and_enter() {
-        let open = std::time::Instant::now();
-        let mut d = opened(dialog(QKind::Boolean), open);
+        let (mut d, open) = opened(dialog(QKind::Boolean));
         d.key_at(qk('y'), at(open, 1000));
         // ↓ to the Submit chip (after Yes, No, the note and Skip).
         for _ in 0..4 {
@@ -1026,7 +1023,7 @@ mod tests {
         assert!(!submitted(d.key_at(qk(' '), at(open, 1200))));
         assert!(submitted(d.key_at(code(KeyCode::Enter), at(open, 1300))));
         for m in [KeyModifiers::ALT, KeyModifiers::CONTROL] {
-            let mut d = opened(dialog(QKind::Text), open);
+            let (mut d, open) = opened(dialog(QKind::Text));
             // Also from the answer field and within the opening grace.
             assert!(d.in_field());
             assert!(submitted(
@@ -1034,22 +1031,21 @@ mod tests {
             ));
         }
         // Tab on the last question goes to Submit.
-        let mut d = opened(dialog(QKind::Text), open);
+        let (mut d, open) = opened(dialog(QKind::Text));
         d.key_at(code(KeyCode::Tab), at(open, 1000));
         assert!(submitted(d.key_at(code(KeyCode::Enter), at(open, 1100))));
     }
 
     #[test]
     fn an_arrow_ends_the_opening_grace() {
-        let open = std::time::Instant::now();
-        let mut d = opened(dialog(QKind::Boolean), open);
+        let (mut d, open) = opened(dialog(QKind::Boolean));
         for i in 0..4 {
             d.key_at(code(KeyCode::Down), at(open, 10 + i));
         }
         assert_eq!(d.focus, d.rows().len());
         assert!(submitted(d.key_at(code(KeyCode::Enter), at(open, 20))));
         // ↓ onto the note field, then type at once.
-        let mut d = opened(dialog(QKind::Boolean), open);
+        let (mut d, open) = opened(dialog(QKind::Boolean));
         d.key_at(code(KeyCode::Down), at(open, 10));
         d.key_at(code(KeyCode::Down), at(open, 20));
         assert!(d.in_field());
@@ -1059,16 +1055,32 @@ mod tests {
     }
 
     #[test]
+    fn the_grace_ends_exactly_at_its_deadline_and_a_dropped_key_extends_it() {
+        let tick = std::time::Duration::from_nanos(1);
+        let (mut d, open) = opened(dialog(QKind::Text));
+        let deadline = at(open, 400);
+        d.key_at(qk('a'), deadline - tick);
+        let extended = at(deadline - tick, 400);
+        d.key_at(qk('b'), extended - tick);
+        assert_eq!(d.state[0].field.text(), "");
+        d.key_at(qk('c'), at(extended - tick, 400));
+        assert_eq!(d.state[0].field.text(), "c");
+        // Unextended, the grace is over at its first deadline.
+        let (mut d, open) = opened(dialog(QKind::Text));
+        d.key_at(qk('d'), at(open, 400));
+        assert_eq!(d.state[0].field.text(), "d");
+    }
+
+    #[test]
     fn the_opening_grace_drops_a_burst_and_a_click_ends_it() {
-        let open = std::time::Instant::now();
-        let mut d = opened(dialog(QKind::Text), open);
+        let (mut d, open) = opened(dialog(QKind::Text));
         for (i, c) in "typed ahead".chars().enumerate() {
             d.key_at(qk(c), at(open, 50 * i as u64));
         }
         assert!(d.state[0].field.text().is_empty());
         d.key_at(qk('x'), at(open, 2000));
         assert_eq!(d.state[0].field.text(), "x");
-        let mut d = opened(dialog(QKind::Choice), open);
+        let (mut d, open) = opened(dialog(QKind::Choice));
         d.click_row(1);
         d.key_at(qk('o'), at(open, 20));
         d.key_at(qk('k'), at(open, 40));

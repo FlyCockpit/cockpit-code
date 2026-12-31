@@ -237,7 +237,7 @@ pub(crate) struct Control {
     #[cfg(test)]
     skill_compaction_tail_start: Mutex<Option<usize>>,
     #[cfg(test)]
-    skill_index_delay_ms: std::sync::atomic::AtomicU64,
+    skill_index_hook: Mutex<Option<skill_commands::IndexHook>>,
     #[cfg(test)]
     skill_selection_panic: AtomicBool,
     #[cfg(test)]
@@ -1278,7 +1278,7 @@ impl Session {
             #[cfg(test)]
             skill_compaction_tail_start: Mutex::new(None),
             #[cfg(test)]
-            skill_index_delay_ms: Default::default(),
+            skill_index_hook: Default::default(),
             #[cfg(test)]
             skill_selection_panic: Default::default(),
             #[cfg(test)]
@@ -2457,10 +2457,14 @@ impl ModelSource {
             frozen: None,
         })
     }
+    /// `learned` is the ceiling this process learned from a provider rejection
+    /// of this model, if any. It is the observed effective maximum: every model
+    /// built from now on carries it, so display and compaction see it, not the
+    /// configured belief.
     fn build(
         &self,
         snapshot: &ConfigStore,
-        control: &Control,
+        learned: Option<u64>,
     ) -> Result<model::Model, EngineError> {
         let id = &self.id;
         let (p, m) = id
@@ -2491,10 +2495,7 @@ impl ModelSource {
         config.strict_tools = self.strict_tools.or(config.strict_tools);
         let mut model =
             model::Model::new(p.into(), m.into(), provider, config, self.effort.as_deref())?;
-        // A ceiling this process learned from a provider rejection is the
-        // observed effective maximum: every model built from now on carries
-        // it, so display and compaction see it, not the configured belief.
-        if let Some(limit) = control.learned_window(id) {
+        if let Some(limit) = learned {
             model.learn_ceiling(limit);
         }
         Ok(model)
@@ -2517,7 +2518,8 @@ fn build_model_with(
     settings: &SessionSettings,
     control: &Control,
 ) -> Result<model::Model, EngineError> {
-    ModelSource::selected(snapshot, settings)?.build(snapshot, control)
+    let source = ModelSource::selected(snapshot, settings)?;
+    source.build(snapshot, control.learned_window(&source.id))
 }
 impl State {
     fn reload(&mut self) -> Result<(), EngineError> {
@@ -2561,18 +2563,18 @@ impl State {
             .ok()
             .map(|handle| handle.id());
         let mut cache = self.model_cache.lock().unwrap();
+        let learned = self.control.learned_window(&source.id);
         if let Some(cached) = &*cache
             && cached.runtime == runtime
             && cached.config.same_version(&self.store)
             && cached.source == source
             // A ceiling learned since the build is part of what the
             // model was built from: rebuild so it carries it.
-            && cached.model.learned_ceiling()
-                == self.control.learned_window(&source.id)
+            && cached.model.learned_ceiling() == learned
         {
             return Ok(cached.model.clone());
         }
-        let model = source.build(&self.store, &self.control)?;
+        let model = source.build(&self.store, learned)?;
         *cache = Some(CachedModel {
             source,
             config: self.store.clone(),
@@ -5074,7 +5076,17 @@ fn execute_inner<'a>(
                 &cancel,
                 &barrier,
             ),
-            "skill" => skill_commands::read(state, &call.arguments, &cancel, barrier.clone(), tx).await,
+            "skill" => match skill_commands::read_call(state, &call.arguments) {
+                Ok(read) => {
+                    let read = execute(state, read, cancel.clone(), barrier.clone(), tx).await;
+                    if read.is_error {
+                        Err(EngineError::bad(read.output))
+                    } else {
+                        Ok(read.output)
+                    }
+                }
+                Err(error) => Err(error),
+            },
             "script" => script::execute(state, &call, &cancel, barrier.clone(), tx).await,
             "history"=>{
                 let target={let j=state.control.journal.lock().unwrap();call.arguments["session"].as_str().filter(|id|*id!="current"&&*id!=j.header.id).map(|id|j.dir.parent().unwrap().join(id))};
@@ -5459,6 +5471,160 @@ mod test_support {
             anyhow::bail!("refused")
         }
     }
+
+    /// A named pipe that a test's processes write to, so that the test waits for
+    /// what they did itself.
+    #[cfg(unix)]
+    pub(crate) struct Milestone {
+        path: std::path::PathBuf,
+        pipe: tokio::io::BufReader<tokio::net::unix::pipe::Receiver>,
+    }
+    #[cfg(unix)]
+    impl Milestone {
+        /// Made before the process that opens `path`: one that opens a pipe nobody
+        /// reads waits.
+        pub(crate) fn create(path: std::path::PathBuf) -> Self {
+            use std::os::unix::ffi::OsStrExt;
+            let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `name` is a NUL-terminated string that outlives the call.
+            let made = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
+            assert_eq!(made, 0, "mkfifo: {}", std::io::Error::last_os_error());
+            let pipe = tokio::net::unix::pipe::OpenOptions::new()
+                .open_receiver(&path)
+                .unwrap();
+            Self {
+                path,
+                pipe: tokio::io::BufReader::new(pipe),
+            }
+        }
+        /// The next line a process wrote; none once every process that had the pipe
+        /// open is gone.
+        pub(crate) async fn line(&mut self) -> Option<String> {
+            use tokio::io::AsyncBufReadExt;
+            let mut line = String::new();
+            let read = self.pipe.read_line(&mut line);
+            let read = tokio::time::timeout(std::time::Duration::from_secs(30), read)
+                .await
+                .unwrap_or_else(|_| panic!("nothing happened at {}", self.path.display()))
+                .unwrap();
+            (read > 0).then(|| line.trim_end().to_owned())
+        }
+    }
+
+    /// What `found` finds, at most 30 s from now: it is asked again whenever the engine
+    /// tells of a change.
+    pub(crate) async fn until<T>(
+        session: &crate::Session,
+        what: &str,
+        found: impl FnMut() -> Option<T>,
+    ) -> T {
+        let nothing = tokio::sync::Notify::new();
+        found_after(session, &nothing, found)
+            .await
+            .unwrap_or_else(|| panic!("{what}"))
+    }
+    /// What `found` finds, asked again after each change or event of the engine and
+    /// whenever `told`. `None` if that takes over 30 s: a stuck test, never a result.
+    async fn found_after<T>(
+        session: &crate::Session,
+        told: &tokio::sync::Notify,
+        mut found: impl FnMut() -> Option<T>,
+    ) -> Option<T> {
+        let mut events = session.subscribe();
+        let wait = async {
+            loop {
+                let (changed, told) = (session.control.changed.notified(), told.notified());
+                tokio::pin!(changed, told);
+                changed.as_mut().enable();
+                told.as_mut().enable();
+                if let Some(found) = found() {
+                    return found;
+                }
+                tokio::select! {
+                    _ = changed => {}
+                    _ = told => {}
+                    Some(_) = events.recv() => {}
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), wait)
+            .await
+            .ok()
+    }
+
+    /// A file that scripts append to after they left something in another one that a test
+    /// waits for: a named pipe, or where there is none a file in a watched directory.
+    pub(crate) struct Logged {
+        told: std::sync::Arc<tokio::sync::Notify>,
+        #[cfg(not(unix))]
+        _watcher: notify::RecommendedWatcher,
+    }
+    impl Logged {
+        #[cfg(unix)]
+        pub(crate) fn create(path: std::path::PathBuf) -> Self {
+            let mut pipe = Milestone::create(path.clone());
+            // Kept open here too, the pipe does not end with a script.
+            let kept = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap();
+            let told = std::sync::Arc::new(tokio::sync::Notify::new());
+            let tell = told.clone();
+            tokio::spawn(async move {
+                use tokio::io::AsyncBufReadExt;
+                let _kept = kept;
+                while pipe.pipe.read_line(&mut String::new()).await.is_ok() {
+                    tell.notify_waiters();
+                }
+            });
+            Self { told }
+        }
+        #[cfg(not(unix))]
+        pub(crate) fn create(path: std::path::PathBuf) -> Self {
+            use notify::Watcher;
+            let told = std::sync::Arc::new(tokio::sync::Notify::new());
+            let tell = told.clone();
+            let mut watcher =
+                notify::recommended_watcher(move |_: notify::Result<notify::Event>| {
+                    tell.notify_waiters();
+                })
+                .unwrap();
+            let dir = path.parent().unwrap();
+            watcher
+                .watch(dir, notify::RecursiveMode::NonRecursive)
+                .unwrap();
+            Self {
+                told,
+                _watcher: watcher,
+            }
+        }
+        /// What `found` finds, asked again after each change the engine tells of and
+        /// each write to the file.
+        pub(crate) async fn until<T>(
+            &self,
+            session: &crate::Session,
+            what: impl FnOnce() -> String,
+            found: impl FnMut() -> Option<T>,
+        ) -> T {
+            found_after(session, &self.told, found)
+                .await
+                .unwrap_or_else(|| panic!("timed out: {}", what()))
+        }
+    }
+
+    /// Holds a paused clock still while what it returns lives, so that only the test
+    /// moves the time: tokio also moves a paused clock whenever all tasks wait, even
+    /// if they wait for a process, but not while a blocking task runs. A stuck test
+    /// gets its clock, and with it its timeouts, back after a minute.
+    #[cfg(unix)]
+    pub(crate) fn hold_clock() -> std::sync::mpsc::Sender<()> {
+        let (held, released) = std::sync::mpsc::channel();
+        tokio::task::spawn_blocking(move || {
+            let _ = released.recv_timeout(std::time::Duration::from_secs(60));
+        });
+        held
+    }
 }
 
 #[cfg(test)]
@@ -5485,44 +5651,92 @@ mod tests {
         }))
     }
 
+    /// Holds every LSP scan of a tree, in place of a walk that is stuck, and tells
+    /// how each went: `started`, then `cancelled` or `released`.
+    #[cfg(unix)]
+    struct HeldScan {
+        steps: mpsc::UnboundedReceiver<&'static str>,
+        release: CancellationToken,
+        // A test that failed leaves no scan behind for its runtime to wait for.
+        _release_on_drop: tokio_util::sync::DropGuard,
+        _hook: lsp_defaults::TestHookGuard,
+    }
+    #[cfg(unix)]
+    impl HeldScan {
+        /// `heeds_cancel`: a cancellation ends a scan too, not just the release.
+        fn install(cwd: &std::path::Path, heeds_cancel: bool) -> Self {
+            let (step, steps) = mpsc::unbounded_channel();
+            let release = CancellationToken::new();
+            let released = release.clone();
+            let hook = lsp_defaults::install_test_hook(cwd, move |cancel| {
+                let _ = step.send("started");
+                let end = tokio::runtime::Handle::current().block_on(async {
+                    tokio::select! {
+                        _ = cancel.cancelled(), if heeds_cancel => "cancelled",
+                        _ = released.cancelled() => "released",
+                    }
+                });
+                let _ = step.send(end);
+            });
+            Self {
+                steps,
+                _release_on_drop: release.clone().drop_guard(),
+                release,
+                _hook: hook,
+            }
+        }
+        async fn step(&mut self) -> &'static str {
+            within("the scan's next step", self.steps.recv())
+                .await
+                .unwrap()
+        }
+    }
+
+    /// What `work` gives; if it is stuck, the test fails.
+    #[cfg(unix)]
+    async fn within<T>(what: &str, work: impl Future<Output = T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(10), work)
+            .await
+            .unwrap_or_else(|_| panic!("{what} hung"))
+    }
+
+    #[cfg(unix)]
+    async fn demo_server_detected(session: &Session) {
+        crate::test_support::until(session, "LSP detection never finished", || {
+            let servers = session.settings().lsp_servers?;
+            servers.contains_key("demo").then_some(())
+        })
+        .await;
+    }
+
+    #[cfg(unix)]
+    fn assert_not_published(events: &mut mpsc::UnboundedReceiver<EngineEvent>) {
+        while let Ok(event) = events.try_recv() {
+            assert!(
+                !matches!(event, EngineEvent::DiscoveryUpdated { .. }),
+                "an ended session must not publish DiscoveryUpdated"
+            );
+        }
+    }
+
     /// A new session never walks the tree on the opening path: `lsp_servers`
     /// stays unresolved (`None`) until background detection finishes, then
     /// adopts and matches a synchronous resolve.
     #[cfg(unix)]
     #[tokio::test]
     async fn lsp_detection_finishes_after_the_session_opens() {
-        use std::sync::atomic::Ordering;
-        use std::time::Duration;
         let (_temp, store) = demo_lsp_store();
         let cwd = tempfile::tempdir().unwrap();
         std::fs::write(cwd.path().join("sample.demo"), "x").unwrap();
-        let release = Arc::new(AtomicBool::new(false));
-        let release_hook = Arc::clone(&release);
-        let _hook = lsp_defaults::install_test_hook(cwd.path(), move |cancel| {
-            while !release_hook.load(Ordering::Acquire) && !cancel.is_cancelled() {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        });
+        let mut scan = HeldScan::install(cwd.path(), true);
         let session = Session::create(store, cwd.path().to_owned(), Default::default()).unwrap();
+        assert_eq!(scan.step().await, "started");
         // While detection is pending, settings keep `lsp_servers == None` (never Some(empty)).
         assert!(session.settings().lsp_servers.is_none());
         assert!(!session.control.lsp.available());
-        release.store(true, Ordering::Release);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let resolved = session
-                .settings()
-                .lsp_servers
-                .is_some_and(|s| s.contains_key("demo"));
-            if resolved {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "background LSP detection never finished"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        scan.release.cancel();
+        assert_eq!(scan.step().await, "released");
+        demo_server_detected(&session).await;
         let expected_exe = test_lsp_exe();
         let servers = session.settings().lsp_servers.unwrap();
         let demo = &servers["demo"];
@@ -5548,31 +5762,19 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn early_persistence_before_lsp_detection_finishes_reruns_on_resume() {
-        use std::sync::atomic::Ordering;
-        use std::time::Duration;
         let (_temp, store) = demo_lsp_store();
         let cwd = tempfile::tempdir().unwrap();
         std::fs::write(cwd.path().join("sample.demo"), "x").unwrap();
-        let entered = Arc::new(AtomicBool::new(false));
-        let entered_hook = Arc::clone(&entered);
-        let hook = lsp_defaults::install_test_hook(cwd.path(), move |cancel| {
-            entered_hook.store(true, Ordering::Release);
-            while !cancel.is_cancelled() {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        });
+        let mut scan = HeldScan::install(cwd.path(), true);
         let session =
             Session::create(store.clone(), cwd.path().to_owned(), Default::default()).unwrap();
         let id = session.id();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while !entered.load(Ordering::Acquire) {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        assert_eq!(scan.step().await, "started");
         // Trigger `ensure_persisted()` before detection finishes.
         session.rename("early persist").unwrap();
         assert!(session.settings().lsp_servers.is_none());
         session.shutdown().await.unwrap();
+        assert_eq!(scan.step().await, "cancelled");
         // Verify disk state did NOT freeze an empty `lspServers` map.
         let persisted_journal = Journal::load(&store, &id, false).unwrap();
         assert!(
@@ -5581,23 +5783,9 @@ mod tests {
         );
         drop(persisted_journal);
         // Remove the blocking hook and resume: detection must now run and persist.
-        drop(hook);
+        drop(scan);
         let resumed = Session::resume(store.clone(), &id, Default::default()).unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            if resumed
-                .settings()
-                .lsp_servers
-                .is_some_and(|s| s.contains_key("demo"))
-            {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "resumed session did not re-run LSP detection"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        demo_server_detected(&resumed).await;
         resumed.shutdown().await.unwrap();
         // And the resolved map is now persisted on disk.
         let reloaded = Journal::load(&store, &id, false).unwrap();
@@ -5615,49 +5803,19 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn shutdown_cancels_in_flight_lsp_detection_without_publishing() {
-        use std::sync::atomic::Ordering;
-        use std::time::{Duration, Instant};
         let (_temp, store) = demo_lsp_store();
         let cwd = tempfile::tempdir().unwrap();
         std::fs::write(cwd.path().join("sample.demo"), "x").unwrap();
-        let entered = Arc::new(AtomicBool::new(false));
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let entered_hook = Arc::clone(&entered);
-        let cancelled_hook = Arc::clone(&cancelled);
-        let _hook = lsp_defaults::install_test_hook(cwd.path(), move |cancel| {
-            entered_hook.store(true, Ordering::Release);
-            let limit = Instant::now() + Duration::from_secs(10);
-            while Instant::now() < limit {
-                if cancel.is_cancelled() {
-                    cancelled_hook.store(true, Ordering::Release);
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        });
+        let mut scan = HeldScan::install(cwd.path(), true);
         let session = Session::create(store, cwd.path().to_owned(), Default::default()).unwrap();
         let mut events = session.subscribe();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while !entered.load(Ordering::Acquire) {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        let started = Instant::now();
-        session.shutdown().await.unwrap();
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "shutdown waited too long for stalled LSP detection: {:?}",
-            started.elapsed()
-        );
-        assert!(cancelled.load(Ordering::Acquire));
+        assert_eq!(scan.step().await, "started");
+        // Only its cancellation ends the scan, and the shutdown waits for that.
+        within("the shutdown", session.shutdown()).await.unwrap();
+        assert_eq!(scan.steps.try_recv(), Ok("cancelled"));
         assert!(session.settings().lsp_servers.is_none());
         assert!(!session.control.lsp.available());
-        while let Ok(ev) = events.try_recv() {
-            assert!(
-                !matches!(ev, EngineEvent::DiscoveryUpdated { .. }),
-                "cancelled detection must not publish DiscoveryUpdated"
-            );
-        }
+        assert_not_published(&mut events);
     }
 
     /// Synchronous `Session::close()` serializes with `apply_lsp_detection` so
@@ -5665,30 +5823,20 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn close_blocks_any_subsequent_lsp_adoption_or_event() {
-        use std::sync::atomic::Ordering;
-        use std::time::Duration;
         let (_temp, store) = demo_lsp_store();
         let cwd = tempfile::tempdir().unwrap();
         std::fs::write(cwd.path().join("sample.demo"), "x").unwrap();
-        let entered = Arc::new(AtomicBool::new(false));
-        let release = Arc::new(AtomicBool::new(false));
-        let entered_hook = Arc::clone(&entered);
-        let release_hook = Arc::clone(&release);
-        let _hook = lsp_defaults::install_test_hook(cwd.path(), move |cancel| {
-            entered_hook.store(true, Ordering::Release);
-            while !release_hook.load(Ordering::Acquire) && !cancel.is_cancelled() {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        });
+        let mut scan = HeldScan::install(cwd.path(), false);
         let session = Session::create(store, cwd.path().to_owned(), Default::default()).unwrap();
         let mut events = session.subscribe();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while !entered.load(Ordering::Acquire) {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        assert_eq!(scan.step().await, "started");
+        // Kept from close(), which aborts it: as if it were already past its last await.
+        let detection = session.control.lsp_work.lock().unwrap().task.take();
         session.close().unwrap();
-        release.store(true, Ordering::Release);
+        scan.release.cancel();
+        assert_eq!(scan.step().await, "released");
+        within("the detection", detection.unwrap()).await.unwrap();
+        assert!(session.settings().lsp_servers.is_none());
         // Even a direct late publication call after close() must be a strict no-op.
         let mut servers = std::collections::BTreeMap::new();
         servers.insert(
@@ -5708,43 +5856,20 @@ mod tests {
             },
             &CancellationToken::new(),
         );
-        tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(session.settings().lsp_servers.is_none());
         assert!(!session.control.lsp.available());
-        while let Ok(ev) = events.try_recv() {
-            assert!(
-                !matches!(ev, EngineEvent::DiscoveryUpdated { .. }),
-                "DiscoveryUpdated must never emit after Session::close()"
-            );
-        }
+        assert_not_published(&mut events);
     }
 
     /// Dropping a session without calling `shutdown()` cancels an in-flight
-    /// stalled LSP walk so Tokio runtime teardown completes promptly instead of
-    /// hanging for the 10-second walk stall timeout.
+    /// stalled LSP walk so Tokio runtime teardown completes instead of hanging.
     #[cfg(unix)]
     #[test]
     fn dropping_session_cancels_stalled_lsp_detection_without_hanging_runtime() {
-        use std::sync::atomic::Ordering;
-        use std::time::{Duration, Instant};
         let (_temp, store) = demo_lsp_store();
         let cwd = tempfile::tempdir().unwrap();
         std::fs::write(cwd.path().join("sample.demo"), "x").unwrap();
-        let entered = Arc::new(AtomicBool::new(false));
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let entered_hook = Arc::clone(&entered);
-        let cancelled_hook = Arc::clone(&cancelled);
-        let _hook = lsp_defaults::install_test_hook(cwd.path(), move |cancel| {
-            entered_hook.store(true, Ordering::Release);
-            let limit = Instant::now() + Duration::from_secs(10);
-            while Instant::now() < limit {
-                if cancel.is_cancelled() {
-                    cancelled_hook.store(true, Ordering::Release);
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        });
+        let mut scan = HeldScan::install(cwd.path(), true);
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -5753,21 +5878,12 @@ mod tests {
         rt.block_on(async {
             let session =
                 Session::create(store, cwd.path().to_owned(), Default::default()).unwrap();
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-            while !entered.load(Ordering::Acquire) {
-                assert!(tokio::time::Instant::now() < deadline);
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            assert_eq!(scan.step().await, "started");
             drop(session);
         });
-        let drop_start = Instant::now();
-        drop(rt);
-        assert!(
-            drop_start.elapsed() < Duration::from_secs(2),
-            "runtime drop stalled on background LSP detection: {:?}",
-            drop_start.elapsed()
-        );
-        assert!(cancelled.load(Ordering::Acquire));
+        // Only its cancellation ends the scan, and the runtime waits for that.
+        crate::tools::ignore_files::tests::in_time("the runtime's drop", move || drop(rt));
+        assert_eq!(scan.steps.try_recv(), Ok("cancelled"));
     }
 
     /// Opening a session outside a Tokio runtime resolves LSP defaults
@@ -5801,16 +5917,22 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_blocked_tree_does_not_stall_the_session_open() {
-        use std::time::{Duration, Instant};
         let tree = crate::tools::ignore_files::tests::blocking_tree();
         let (_temp, store) = demo_lsp_store();
-        let started = Instant::now();
-        let session = Session::create(store, tree.path().to_owned(), Default::default()).unwrap();
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_secs(3),
-            "the open stalled on the tree walk: {elapsed:?}"
-        );
+        // The walk waits here for longer than any open may take.
+        let mut scan = HeldScan::install(tree.path(), true);
+        let cwd = tree.path().to_owned();
+        let open =
+            tokio::task::spawn_blocking(move || Session::create(store, cwd, Default::default()));
+        let session = within("the open", open).await.unwrap().unwrap();
+        assert_eq!(scan.step().await, "started");
+        assert!(session.settings().lsp_servers.is_none());
+        // The walk itself gets past the ignore file.
+        scan.release.cancel();
+        crate::test_support::until(&session, "the walk never finished", || {
+            session.settings().lsp_servers
+        })
+        .await;
         session.shutdown().await.unwrap();
     }
 
@@ -5818,46 +5940,26 @@ mod tests {
     #[tokio::test]
     async fn compaction_git_status_is_killed_when_output_is_dropped() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::Duration;
-
         let temp = tempfile::tempdir().unwrap();
         let git = temp.path().join("git");
-        let pid_file = temp.path().join("pid");
+        // The stub holds this open, so it ends with the stub, which outlasts the wait.
+        let pipe = temp.path().join("alive");
+        let mut alive = crate::test_support::Milestone::create(pipe.clone());
         std::fs::write(
             &git,
-            "#!/bin/sh\nprintf '%s' \"$$\" > \"$COCKPIT_TEST_PID\"\nexec /bin/sleep 30\n",
+            "#!/bin/sh\nexec 3> \"$COCKPIT_TEST_PIPE\"\necho ready >&3\nexec /bin/sleep 120\n",
         )
         .unwrap();
         std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut command = compaction::compaction_git_status(temp.path());
         command
             .env("PATH", temp.path())
-            .env("COCKPIT_TEST_PID", &pid_file);
+            .env("COCKPIT_TEST_PIPE", &pipe);
         let task = tokio::spawn(command.output());
-        let pid: i32 = tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                if let Ok(raw) = std::fs::read_to_string(&pid_file)
-                    && let Ok(pid) = raw.parse()
-                {
-                    break pid;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("git stub did not start");
+        assert_eq!(alive.line().await.as_deref(), Some("ready"));
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        let exited = tokio::time::timeout(Duration::from_secs(3), async {
-            while unsafe { libc::kill(pid, 0) } == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await;
-        if exited.is_err() {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-        }
-        exited.expect("dropping git output left the child running");
+        assert_eq!(alive.line().await, None, "the child still runs");
     }
 
     /// A model call's end reaches the frontend behind all of its text, on

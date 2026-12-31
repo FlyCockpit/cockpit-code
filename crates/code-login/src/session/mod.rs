@@ -348,13 +348,13 @@ pub(crate) async fn cleanup(
     for (index, backend) in stores.into_iter().enumerate() {
         if let Ok(credentials) = backend.load_all().await {
             for credential in credentials {
-                if credential
-                    .recovery_backend(
-                        reference.provider_id(),
-                        reference.data_dir(),
-                        code_config::CredentialStoreKind::File,
-                    )
-                    .is_ok()
+                if store::recovery_backend(
+                    &credential,
+                    reference.provider_id(),
+                    reference.data_dir(),
+                    code_config::CredentialStoreKind::File,
+                )
+                .is_ok()
                 {
                     let success = credential.revoke(client).await;
                     revoked |= success;
@@ -503,7 +503,7 @@ async fn previous(
             let elsewhere = source != new.store()
                 || (source == code_config::CredentialStoreKind::Keychain
                     && credential.validate(new).is_err());
-            match credential.recovery_backend(new.provider_id(), data, source) {
+            match store::recovery_backend(&credential, new.provider_id(), data, source) {
                 Ok(scoped) => found.push((credential, scoped, elsewhere)),
                 Err(_) => incomplete = true,
             }
@@ -535,5 +535,4 @@ fn hostname() -> String {
 }
 
 #[cfg(test)]
-#[path = "session_recovery_tests.rs"]
 mod recovery_tests;

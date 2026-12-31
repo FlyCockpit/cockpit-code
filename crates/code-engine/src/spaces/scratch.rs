@@ -37,6 +37,14 @@ impl Scratch {
         Self::with_short_root(cache, session, Some(Path::new("/tmp")))
     }
     pub(super) fn with_short_root(cache: &Path, session: &str, short_root: Option<&Path>) -> Self {
+        Self::sweeping(cache, session, short_root).0
+    }
+    /// Also the thread that deletes what crashed sessions left.
+    fn sweeping(
+        cache: &Path,
+        session: &str,
+        short_root: Option<&Path>,
+    ) -> (Self, std::thread::JoinHandle<()>) {
         let base = choose_base(cache, short_root);
         let scratch = Self {
             path: base.join(short_session(session)),
@@ -49,8 +57,8 @@ impl Scratch {
         }
         let stale = scratch.base.clone();
         // Deleting what a crashed session left can take long.
-        std::thread::spawn(move || sweep(&stale));
-        scratch
+        let sweep = std::thread::spawn(move || sweep(&stale));
+        (scratch, sweep)
     }
     pub(super) fn path(&self) -> &Path {
         &self.path
@@ -236,32 +244,24 @@ mod tests {
     #[test]
     fn only_unused_directories_are_swept_and_no_symlink_is_followed() {
         let temp = private_temp();
-        let live = Scratch::with_short_root(temp.path(), "live", None);
+        let (live, swept) = Scratch::sweeping(temp.path(), "live", None);
+        swept.join().unwrap();
         live.create().unwrap();
         fs::write(live.path().join("kept"), "").unwrap();
         let outside = temp.path().join("outside");
         fs::create_dir(&outside).unwrap();
         fs::write(outside.join("kept"), "").unwrap();
-        // Built aside and moved in whole: the sweep that `new` started may run at any time.
-        let staging = temp.path().join("staging");
-        fs::create_dir(&staging).unwrap();
-        symlink(&outside, staging.join("link")).unwrap();
         let stale = live.base.join("stale");
-        fs::rename(&staging, &stale).unwrap();
+        fs::create_dir(&stale).unwrap();
+        symlink(&outside, stale.join("link")).unwrap();
         symlink(&outside, live.base.join("linked")).unwrap();
-        // A sweep that a new session started may be deleting it already.
-        for _ in 0..100 {
-            sweep(&live.base);
-            if !stale.exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        // The next session sweeps. As a second holder (a claimed session) it also
+        // keeps the live directory from the first's close.
+        let (claimed, swept) = Scratch::sweeping(temp.path(), "live", None);
+        swept.join().unwrap();
         assert!(!stale.exists());
         assert!(live.path().join("kept").exists());
         assert!(outside.join("kept").exists());
-        // A second holder (a claimed session) keeps it from the first's close.
-        let claimed = Scratch::with_short_root(temp.path(), "live", None);
         live.close();
         assert!(claimed.path().join("kept").exists());
         claimed.close();

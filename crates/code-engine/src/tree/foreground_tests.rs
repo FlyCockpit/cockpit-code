@@ -1,6 +1,7 @@
 //! Real turns over scripted agents: each model call blocks until the test answers it, so
 //! the test alone decides the order in which parallel children act.
 use super::*;
+use crate::test_support::Logged;
 use code_config::QueueClass;
 use std::{io::Write, path::PathBuf};
 
@@ -16,29 +17,10 @@ const ADAPTER: &str = r#"cat > /dev/null
 for a in ROOT-START KID-A KID-B KID-C; do grep -q $a "$1" && break; done
 n=1; while ! mkdir "$0/$a.$n" 2> /dev/null; do n=$((n + 1)); done
 cp "$1" "$0/$a.$n/request.tmp" && mv "$0/$a.$n/request.tmp" "$0/$a.$n/request"
+echo >> "$0/logged"
 while [ ! -f "$0/$a.$n/reply" ]; do sleep 0.01; done
 cat "$0/$a.$n/reply""#;
 
-/// Waits for a state another task publishes.
-async fn until<T>(what: &str, ready: impl FnMut() -> Option<T>) -> T {
-    until_or(what, String::new, ready).await
-}
-async fn until_or<T>(
-    what: &str,
-    context: impl FnOnce() -> String,
-    mut ready: impl FnMut() -> Option<T>,
-) -> T {
-    tokio::time::timeout(LIMIT, async {
-        loop {
-            if let Some(value) = ready() {
-                return value;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("timed out: {what} {}", context()))
-}
 /// One blocked model call of an agent.
 struct Call {
     request: Vec<Value>,
@@ -97,8 +79,16 @@ impl Call {
 struct Scene {
     temp: tempfile::TempDir,
     session: Session,
+    /// Told of each model call that blocked, and by the scripts of the tests.
+    logged: Logged,
 }
 impl Scene {
+    /// Waits for a state another task publishes.
+    async fn until<T>(&self, what: &str, ready: impl FnMut() -> Option<T>) -> T {
+        self.logged
+            .until(&self.session, || what.into(), ready)
+            .await
+    }
     fn new(config: Value) -> Self {
         Self::limited(config, usize::MAX)
     }
@@ -108,7 +98,11 @@ impl Scene {
     }
     /// A scene whose default model has `extra` settings.
     fn on_model(mut config: Value, contexts: usize, extra: Value) -> Self {
-        let mut model = json!({"capabilities":{"output":["text"],"tools":true}});
+        // A compaction keeps at most a quarter of the window word for word. That is well
+        // below the prompt here: near it, the length of random ids would decide.
+        let window = 40_000;
+        let mut model =
+            json!({"contextWindow":window,"capabilities":{"output":["text"],"tools":true}});
         for (key, value) in extra.as_object().unwrap() {
             model[key] = value.clone();
         }
@@ -124,6 +118,7 @@ impl Scene {
         let (temp, store) = crate::test_support::store(config);
         let calls = temp.path().join("calls");
         std::fs::create_dir(&calls).unwrap();
+        let logged = Logged::create(calls.join("logged"));
         let providers = store.directories().config.join("providers");
         std::fs::create_dir_all(&providers).unwrap();
         std::fs::write(
@@ -131,13 +126,17 @@ impl Scene {
             json!({"type":"command","maxConcurrentContexts":contexts,
                 "command":{"argv":["sh","-c",ADAPTER,calls,"{messagesFile}"],"output":"jsonl"},
                 "models":{"m":model,
-                    "n":{"capabilities":{"output":["text"],"tools":true}}}})
+                    "n":{"contextWindow":window,"capabilities":{"output":["text"],"tools":true}}}})
             .to_string(),
         )
         .unwrap();
         let store = ConfigStore::load(store.directories()).unwrap();
         let session = Session::create(store, temp.path().to_owned(), Default::default()).unwrap();
-        Self { temp, session }
+        Self {
+            temp,
+            session,
+            logged,
+        }
     }
     fn dir(&self, agent: &str, n: usize) -> PathBuf {
         self.temp.path().join("calls").join(format!("{agent}.{n}"))
@@ -162,12 +161,11 @@ impl Scene {
     async fn call(&self, agent: &str, n: usize) -> Call {
         let dir = self.dir(agent, n);
         let request_path = dir.join("request");
-        let request = until_or(
-            &format!("{agent} call {n}"),
-            || self.seen(),
-            || std::fs::read(&request_path).ok(),
-        )
-        .await;
+        let what = || format!("{agent} call {n} {}", self.seen());
+        let request = self
+            .logged
+            .until(&self.session, what, || std::fs::read(&request_path).ok())
+            .await;
         let request: Vec<Value> = serde_json::from_slice(&request).unwrap();
         // Like a provider without prefill, behind a wrapper that sends only these two
         // kinds as input.
@@ -198,7 +196,7 @@ impl Scene {
             .unwrap()
     }
     async fn finished(&self, marker: &str, status: &str) {
-        until(&format!("{marker} {status}"), || {
+        self.until(&format!("{marker} {status}"), || {
             (self.child(marker).status == status).then_some(())
         })
         .await;
@@ -282,19 +280,20 @@ async fn parallel_children_keep_their_own_questions_answers_and_reports() {
     a.text("report-of-A");
     scene.finished("KID-A", "done").await;
     scene.finished("KID-B", "done").await;
-    until("reports", || {
-        scene
-            .session
-            .control
-            .runtime
-            .agents
-            .lock()
-            .unwrap()
-            .values()
-            .all(|run| run.result.lock().unwrap().is_some())
-            .then_some(())
-    })
-    .await;
+    scene
+        .until("reports", || {
+            scene
+                .session
+                .control
+                .runtime
+                .agents
+                .lock()
+                .unwrap()
+                .values()
+                .all(|run| run.result.lock().unwrap().is_some())
+                .then_some(())
+        })
+        .await;
     root.text("waiting for the reports");
     let root = scene.call("ROOT-START", 4).await;
     assert_eq!(root.count("report-of-A"), 1);
@@ -483,11 +482,12 @@ async fn a_message_reaches_a_root_waiting_on_parallel_children() {
     assert_eq!(a.count("NUDGE"), 1);
     a.text("report-of-A");
     scene.finished("KID-A", "done").await;
-    until("jobs", || {
-        let j = scene.session.control.journal.lock().unwrap();
-        j.jobs.values().all(|job| !job.running()).then_some(())
-    })
-    .await;
+    scene
+        .until("jobs", || {
+            let j = scene.session.control.journal.lock().unwrap();
+            j.jobs.values().all(|job| !job.running()).then_some(())
+        })
+        .await;
     call.text("chatting");
     let call = scene.call("ROOT-START", 4).await;
     assert_eq!(call.count("CHAT"), 1);
@@ -504,22 +504,24 @@ async fn a_message_goes_ahead_of_children_sharing_one_context_slot() {
         .call("ROOT-START", 1)
         .await
         .tools(&[task("a", "KID-A"), task("b", "KID-B")]);
-    let first = until("a child's call", || {
-        ["KID-A", "KID-B"]
-            .into_iter()
-            .find(|kid| scene.dir(kid, 1).join("request").exists())
-    })
-    .await;
+    let first = scene
+        .until("a child's call", || {
+            ["KID-A", "KID-B"]
+                .into_iter()
+                .find(|kid| scene.dir(kid, 1).join("request").exists())
+        })
+        .await;
     let child = scene.call(first, 1).await;
     scene
         .session
         .queue_message("root", "CHAT", QueueClass::Steer)
         .unwrap();
-    until("root at its boundary", || {
-        let j = scene.session.control.journal.lock().unwrap();
-        j.agents["root"].status.starts_with("queued").then_some(())
-    })
-    .await;
+    scene
+        .until("root at its boundary", || {
+            let j = scene.session.control.journal.lock().unwrap();
+            j.agents["root"].status.starts_with("queued").then_some(())
+        })
+        .await;
     // The call in flight keeps the slot; then the message goes before both children.
     child.tools(&[("look", "read", json!({"path":"missing"}))]);
     let root = scene.call("ROOT-START", 2).await;
@@ -553,7 +555,7 @@ async fn a_message_ends_roots_job_wait_and_the_job_is_collected_later() {
     let job = root.value("a")["jobId"].as_str().unwrap().to_owned();
     let wait = |id| [(id, "jobs", json!({"action":"wait","jobId":job}))];
     root.tools(&wait("first"));
-    let waiting = until("job wait", || scene.session.job_wait()).await;
+    let waiting = scene.until("job wait", || scene.session.job_wait()).await;
     assert_eq!((&waiting.id, waiting.up_to.as_secs()), (&job, 30));
     let class = scene.session.queue_class("root", QueueClass::NextTurn);
     assert_eq!(class, QueueClass::Steer);
@@ -569,13 +571,15 @@ async fn a_message_ends_roots_job_wait_and_the_job_is_collected_later() {
         QueueClass::NextTurn
     );
     root.tools(&wait("second"));
-    until("job wait", || scene.session.job_wait()).await;
+    scene.until("job wait", || scene.session.job_wait()).await;
     child.text("report-of-A");
     let root = scene.call("ROOT-START", 4).await;
     assert_eq!(root.value("second")["status"], "done");
     assert_eq!(root.value("second")["report"], "report-of-A");
     root.text("chatting");
-    until("turn end", || (!scene.session.is_active()).then_some(())).await;
+    scene
+        .until("turn end", || (!scene.session.is_active()).then_some(()))
+        .await;
     // The finished job's notice was delivered once, beside the collected result.
     let notice = format!("Job {job} done");
     let notices = scene.session.control.journal.lock().unwrap().histories["root"]
@@ -602,7 +606,7 @@ async fn a_job_that_finishes_while_root_is_idle_wakes_it_with_user_input() {
     let root = scene.call("ROOT-START", 2).await;
     root.text("we can keep talking meanwhile");
     let idle = || (!scene.session.is_active()).then_some(());
-    until("turn end", idle).await;
+    scene.until("turn end", idle).await;
     child.text("report-of-A");
     let mut woken = scene.call("ROOT-START", 3).await;
     let job = woken.value("a")["jobId"].as_str().unwrap().to_owned();
@@ -612,7 +616,7 @@ async fn a_job_that_finishes_while_root_is_idle_wakes_it_with_user_input() {
     let error = json!({"type":"error","message":"no prefill","kind":"bad_request"});
     writeln!(woken.reply, "{error}").unwrap();
     drop(woken);
-    until("failed turn end", idle).await;
+    scene.until("failed turn end", idle).await;
     let id = scene.session.id();
     let store = scene.session.config.lock().unwrap().clone();
     scene.session.shutdown().await.unwrap();
@@ -624,7 +628,7 @@ async fn a_job_that_finishes_while_root_is_idle_wakes_it_with_user_input() {
     let root = scene.call("ROOT-START", 4).await;
     assert_eq!((root.count(&notice), root.count("AND-NOW")), (1, 1));
     root.text("done");
-    until("turn end", idle).await;
+    scene.until("turn end", idle).await;
     assert!(!scene.dir("ROOT-START", 5).exists());
     scene.session.shutdown().await.unwrap();
 }
@@ -645,11 +649,12 @@ async fn a_background_scripts_job_wait_leaves_root_its_turns() {
     let code = format!("jobs.wait(jobId='{job}', timeoutSecs=3600)");
     root.tools(&[("s", "script", json!({"code":code,"background":true}))]);
     let root = scene.call("ROOT-START", 3).await;
-    until("the script's wait", || {
-        let j = scene.session.control.journal.lock().unwrap();
-        (!j.wait_edges.is_empty()).then_some(())
-    })
-    .await;
+    scene
+        .until("the script's wait", || {
+            let j = scene.session.control.journal.lock().unwrap();
+            (!j.wait_edges.is_empty()).then_some(())
+        })
+        .await;
     assert!(scene.session.job_wait().is_none());
     root.tools(&[("look", "read", json!({"path":"missing"}))]);
     scene.call("ROOT-START", 4).await.text("still here");
@@ -841,10 +846,11 @@ async fn a_queued_compaction_is_dropped_on_request_and_by_a_cancel() {
     scene.session.queue_compaction(None, None).unwrap();
     scene.session.cancel();
     drop(root);
-    until("drop", || {
-        (!scene.session.control.compaction_queued()).then_some(())
-    })
-    .await;
+    scene
+        .until("drop", || {
+            (!scene.session.control.compaction_queued()).then_some(())
+        })
+        .await;
     assert_eq!(
         queue_events(&mut events),
         ["queued ", "end cancelled", "dropped"]
@@ -933,11 +939,12 @@ async fn a_compaction_does_not_wait_for_the_child_a_finished_goal_waits_for() {
     ]);
     let child = scene.call("KID-A", 1).await;
     scene.call("ROOT-START", 4).await.text("done");
-    until("a complete contract", || {
-        let goal = scene.session.goal_status().unwrap();
-        (goal.contract.complete() && goal.disposition == "running").then_some(())
-    })
-    .await;
+    scene
+        .until("a complete contract", || {
+            let goal = scene.session.goal_status().unwrap();
+            (goal.contract.complete() && goal.disposition == "running").then_some(())
+        })
+        .await;
     scene.session.queue_compaction(None, None).unwrap();
     let compaction = scene.call("ROOT-START", 5).await;
     assert!(compaction.count("TRANSCRIPT DATA") > 0);
@@ -959,12 +966,15 @@ async fn root_answers_the_mail_a_compaction_takes() {
         .tools(&[(call, name, background)]);
     let child = scene.call("KID-A", 1).await;
     scene.call("ROOT-START", 2).await.text("waiting");
-    until("turn end", || (!scene.session.is_active()).then_some(())).await;
+    scene
+        .until("turn end", || (!scene.session.is_active()).then_some(()))
+        .await;
     child.tools(&[("msg", "message", json!({"to":"root","text":"NEWS"}))]);
-    until("mail", || {
-        scene.session.control.root_mail_pending().then_some(())
-    })
-    .await;
+    scene
+        .until("mail", || {
+            scene.session.control.root_mail_pending().then_some(())
+        })
+        .await;
     scene.session.queue_compaction(None, None).unwrap();
     // The compaction starts before the mail's own turn, or right after it.
     let mut compacted = false;

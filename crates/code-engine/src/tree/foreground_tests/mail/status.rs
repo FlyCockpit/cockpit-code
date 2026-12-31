@@ -61,18 +61,19 @@ echo '{"type":"done","stopReason":"end_turn"}'"#,"safety","{messagesFile}"],"out
     scene.call("ROOT-START", 1).await.tools(&[explore]);
     scene.call("KID-A", 1).await.text("first report");
     let root = scene.call("ROOT-START", 2).await;
-    until("initial ledger read", || {
-        scene
-            .session
-            .control
-            .journal
-            .lock()
-            .unwrap()
-            .unread_words()
-            .is_none()
-            .then_some(())
-    })
-    .await;
+    scene
+        .until("initial ledger read", || {
+            scene
+                .session
+                .control
+                .journal
+                .lock()
+                .unwrap()
+                .unread_words()
+                .is_none()
+                .then_some(())
+        })
+        .await;
     root.text("root done");
     end_turn(&mut turn).await;
     let id = scene.child("KID-A").agent_id;
@@ -91,19 +92,20 @@ echo '{"type":"done","stopReason":"end_turn"}'"#,"safety","{messagesFile}"],"out
     assert_eq!(reply.count("never push again"), 1);
     reply.text("private answer");
     join(&scene, &id).await;
-    until("child restriction read", || {
-        scene
-            .session
-            .approval_ledger()
-            .iter()
-            .any(|e| {
-                e.source.agent == id
-                    && e.kind == crate::LedgerKind::Restriction
-                    && e.summary == "never push again"
-            })
-            .then_some(())
-    })
-    .await;
+    scene
+        .until("child restriction read", || {
+            scene
+                .session
+                .approval_ledger()
+                .iter()
+                .any(|e| {
+                    e.source.agent == id
+                        && e.kind == crate::LedgerKind::Restriction
+                        && e.summary == "never push again"
+                })
+                .then_some(())
+        })
+        .await;
     let after_status = scene.session.control.journal.lock().unwrap().agents["root"]
         .status
         .clone();
@@ -160,12 +162,13 @@ async fn detached_mail_preserves_terminal_parent_reservation() {
     let parent_status = scene.child("KID-A").status;
     let parent_during = states(&scene, &p);
     started.release.notify_one();
-    let queued = until("mail waits for provider capacity", || {
-        let status = scene.child("KID-B").status;
-        (status.starts_with("queued") || scene.dir("KID-B", 2).join("request").exists())
-            .then_some(status.starts_with("queued"))
-    })
-    .await;
+    let queued = scene
+        .until("mail waits for provider capacity", || {
+            let status = scene.child("KID-B").status;
+            (status.starts_with("queued") || scene.dir("KID-B", 2).join("request").exists())
+                .then_some(status.starts_with("queued"))
+        })
+        .await;
     finish.release.notify_one();
     let reply = scene.call("KID-B", 2).await;
     assert_eq!(reply.count("child private follow-up"), 1);
@@ -218,14 +221,15 @@ async fn detached_mail_does_not_block_a_running_root() {
         // Real foreground tools keep both runs alive without holding model slots.
         let gate = |name: &str| {
             json!({"command":format!(
-                "touch {name}-ready; while [ ! -e {name}-go ]; do sleep 0.02; done; echo {name}-released"
+                "touch {name}-ready; echo >> calls/logged; while [ ! -e {name}-go ]; do sleep 0.02; done; echo {name}-released"
             ),"yieldMs":600000})
         };
         root.tools(&[("root-gate", "shell", gate("root"))]);
-        until("root tool started", || {
-            scene.temp.path().join("root-ready").exists().then_some(())
-        })
-        .await;
+        scene
+            .until("root tool started", || {
+                scene.temp.path().join("root-ready").exists().then_some(())
+            })
+            .await;
         let before = states(&scene, "root");
         assert_eq!(
             scene.session.control.journal.lock().unwrap().agents["root"].status,
@@ -249,18 +253,20 @@ async fn detached_mail_does_not_block_a_running_root() {
             // This queue notification is legitimate capacity contention: root has
             // finished its tool while the mail's current model call is in flight.
             std::fs::write(scene.temp.path().join("root-go"), "").unwrap();
-            until("root waits for current mail model call", || {
-                let j = scene.session.control.journal.lock().unwrap();
-                j.agents["root"].status.starts_with("queued:").then_some(())
-            })
-            .await;
+            scene
+                .until("root waits for current mail model call", || {
+                    let j = scene.session.control.journal.lock().unwrap();
+                    j.agents["root"].status.starts_with("queued:").then_some(())
+                })
+                .await;
             assert!(!scene.dir("ROOT-START", 3).exists());
         }
         mail.tools(&[("mail-gate", "shell", gate("mail"))]);
-        until("mail tool started", || {
-            scene.temp.path().join("mail-ready").exists().then_some(())
-        })
-        .await;
+        scene
+            .until("mail tool started", || {
+                scene.temp.path().join("mail-ready").exists().then_some(())
+            })
+            .await;
         if !overlap_stream {
             assert_eq!(states(&scene, "root"), before);
             no_status_events(&mut events, &["root"]);

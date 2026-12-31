@@ -5933,12 +5933,37 @@ fn fork_approval(a: &ApprovalView) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dialog::tests::shown_at;
     use crate::engine::test_support::{self, TestDir};
     use crate::engine::{AgentView, QAnswer, QItem, QKind, QueueClass, Queued, SummaryAt};
 
     fn app() -> (TestDir, App) {
         let (dir, engine, rx) = test_support::engine();
         (dir, App::new(engine, rx, None))
+    }
+
+    /// Handles engine events until `found` finds something. It looks after all
+    /// events that are there and again after every new one, which waits in the
+    /// channel if it comes in between; so what it looks for must come before an
+    /// event. None when it did not come in 30 s or the engine is gone.
+    pub(super) async fn until<T>(
+        app: &mut App,
+        mut found: impl FnMut(&mut App) -> Option<T>,
+    ) -> Option<T> {
+        let wait = async {
+            loop {
+                while app.next_engine_event() {}
+                if let Some(found) = found(app) {
+                    return Some(found);
+                }
+                let event = app.events.as_mut()?.recv().await;
+                app.on_engine(event);
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), wait)
+            .await
+            .ok()
+            .flatten()
     }
 
     /// The status line's context segment for the current meter state.
@@ -6206,8 +6231,8 @@ mod tests {
         }
     }
 
-    /// A UI whose one command provider discovers with `script`, its provider
-    /// file merged with `extra`.
+    /// A UI whose one command provider discovers with `script` (`$1` is the test's
+    /// directory), its provider file merged with `extra`.
     fn discovering(script: &str, extra: serde_json::Value) -> (TestDir, App) {
         let (dir, engine, _) = test_support::engine();
         drop(engine);
@@ -6218,13 +6243,21 @@ mod tests {
         };
         std::fs::create_dir_all(dirs.config.join("providers")).unwrap();
         let mut file = serde_json::json!({"type":"command","label":"Copilot","command":{
-            "argv":["false"],"discover":{"argv":["sh","-c",script]}}});
+            "argv":["false"],"discover":{"argv":["sh","-c",script,"sh",dir.0]}}});
         for (key, value) in extra.as_object().unwrap() {
             file[key] = value.clone();
         }
         std::fs::write(dirs.config.join("providers/copilot.json"), file.to_string()).unwrap();
         let (engine, rx) = test_support::at(dirs, dir.0.clone());
         (dir, App::new(engine, rx, None))
+    }
+    /// `script`, once the test calls [`release`]: until then discovery runs. One
+    /// that a dropped app leaves behind ends with the test's directory.
+    fn held(script: &str) -> String {
+        format!(r#"while [ -d "$1" ] && [ ! -e "$1/release" ]; do sleep 0.02; done; {script}"#)
+    }
+    fn release(dir: &TestDir) {
+        std::fs::write(dir.0.join("release"), "").unwrap();
     }
     fn listing(models: &str) -> String {
         format!("printf '%s' '{{\"protocol\":\"cockpit-code.provider/1\",\"models\":{models}}}'")
@@ -6242,26 +6275,22 @@ mod tests {
             })
             .collect()
     }
-    /// Feed engine events until no provider is discovering.
+    /// Handles engine events until the discovery that runs has ended: its event
+    /// follows the end of the run.
     async fn discovered(app: &mut App) {
-        let mut events = app.events.take().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            while let Ok(event) = events.try_recv() {
-                app.on_engine_event(Some(event));
+        let ended = async {
+            loop {
+                let event = app.events.as_mut().unwrap().recv().await;
+                let one_ended = matches!(event, Some(UiEvent::DiscoveryUpdated));
+                app.on_engine(event);
+                if one_ended && app.engine.discovering().is_empty() {
+                    break;
+                }
             }
-            if app.engine.discovering().is_empty() {
-                break;
-            }
-            assert!(Instant::now() < deadline, "discovery did not finish");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        // Its event follows the end of the run.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        while let Ok(event) = events.try_recv() {
-            app.on_engine_event(Some(event));
-        }
-        app.events = Some(events);
+        };
+        tokio::time::timeout(Duration::from_secs(60), ended)
+            .await
+            .expect("discovery did not finish");
     }
 
     #[test]
@@ -6279,10 +6308,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_slow_first_discovery_is_no_error_and_fills_the_open_picker() {
-        let (_dir, mut app) = discovering(
-            &format!("sleep 2; {}", listing(r#"{"one":{}}"#)),
-            serde_json::json!({}),
-        );
+        let (dir, mut app) = discovering(&held(&listing(r#"{"one":{}}"#)), serde_json::json!({}));
         let shown = notices(&app);
         assert!(
             shown[0].starts_with("discovering models from Copilot…"),
@@ -6290,6 +6316,7 @@ mod tests {
         );
         app.command("model", "");
         assert!(matches!(app.overlay, Overlay::Picker(_)));
+        release(&dir);
         discovered(&mut app).await;
         let Overlay::Picker(picker) = &mut app.overlay else {
             panic!("the picker closed")
@@ -6308,8 +6335,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_failed_first_discovery_is_explained_once_it_ended() {
-        let (_dir, mut app) = discovering("sleep 1; exit 3", serde_json::json!({}));
+        let (dir, mut app) = discovering(&held("exit 3"), serde_json::json!({}));
         assert!(notices(&app).iter().all(|n| !n.starts_with("error")));
+        release(&dir);
         discovered(&mut app).await;
         app.discovery_updated();
         let errors: Vec<_> = notices(&app)
@@ -6342,7 +6370,8 @@ mod tests {
             data: dir.0.join("data"),
             cache: dir.0.join("cache"),
         };
-        // The same command now fails, and its cached list has expired.
+        // The same command now fails, and its cached list has long expired: the
+        // age of a list is that of its file, if the provider file is not newer.
         let path = dirs.config.join("providers/copilot.json");
         let mut file: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -6357,7 +6386,11 @@ mod tests {
         let mut store = code_config::ConfigStore::load(dirs.clone()).unwrap();
         store.refresh_discovery("copilot").unwrap();
         std::fs::remove_file(&state).unwrap();
-        tokio::time::sleep(Duration::from_millis(1100)).await;
+        for file in [&path, &cache] {
+            let file = std::fs::File::options().write(true).open(file).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(86_400))
+                .unwrap();
+        }
         let (engine, rx) = test_support::at(dirs, dir.0.clone());
         let mut app = App::new(engine, rx, None);
         assert!(app.catalog.get("copilot/one").is_some());
@@ -6566,22 +6599,20 @@ mod tests {
         );
         let mut app = App::new(engine, events, None);
 
-        for _ in 0..100 {
-            while app.next_engine_event() {}
+        until(&mut app, |app| {
             let statuses = app.engine.harness_statuses();
-            let all_probed = ["agy", "claude", "codex", "tampered-acp"]
+            ["agy", "claude", "codex", "tampered-acp"]
                 .iter()
                 .all(|name| {
                     statuses
                         .iter()
                         .find(|s| s.name == *name)
                         .is_some_and(|s| !s.probing && s.installed.is_some())
-                });
-            if all_probed {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+                })
+                .then_some(())
+        })
+        .await
+        .expect("the probes never ended");
         app.catalog = app.engine.catalog();
         app.model_notices();
 
@@ -6689,11 +6720,11 @@ mod tests {
         app.engine.set_default_model("copilot/n").unwrap();
         assert_eq!(app.engine.effort().as_deref(), Some("high"));
         app.engine.send("hello".into());
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while app.engine.fork_candidates().is_empty() {
-            assert!(Instant::now() < deadline, "the turn never started");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        until(&mut app, |app| {
+            (!app.engine.fork_candidates().is_empty()).then_some(())
+        })
+        .await
+        .expect("the turn never started");
         app.engine.set_default_model("copilot/m").unwrap();
         assert_eq!(app.engine.active_model().as_deref(), Some("copilot/n"));
         assert_eq!(app.engine.effort().as_deref(), Some("high"));
@@ -6703,10 +6734,9 @@ mod tests {
             "{config}"
         );
         // A new session takes the new default.
-        while app.engine.is_active() {
-            assert!(Instant::now() < deadline, "the turn never ended");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        until(&mut app, |app| (!app.engine.is_active()).then_some(()))
+            .await
+            .expect("the turn never ended");
         assert!(app.engine.switch(EngineTarget::New).is_ok());
         assert_eq!(app.engine.active_model().as_deref(), Some("copilot/m"));
     }
@@ -7013,7 +7043,7 @@ mod tests {
             panic!("no quit dialog");
         };
         assert_eq!(d.options[d.selected].id, "stay");
-        let open = Instant::now();
+        let open = shown_at(d);
         assert!(matches!(
             d.key_at(key(KeyCode::Enter), open + Duration::from_millis(1000)),
             crate::dialog::Outcome::Chosen { id, .. } if id == "stay"
@@ -7023,6 +7053,7 @@ mod tests {
         let Overlay::Dialog(d, _) = &mut app.overlay else {
             panic!("no quit dialog");
         };
+        let open = shown_at(d);
         assert!(matches!(
             d.key_at(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT), open),
             crate::dialog::Outcome::Chosen { id, .. } if id == "quit"
@@ -7043,7 +7074,7 @@ mod tests {
             panic!("no dialog open");
         };
         // After the opening grace.
-        let open = Instant::now();
+        let open = shown_at(d);
         for (i, c) in "job".chars().enumerate() {
             let at = open + Duration::from_millis(1000 + 50 * i as u64);
             assert!(matches!(
@@ -7065,7 +7096,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn an_unavailable_safety_model_offers_retry_another_model_and_manual() {
-        let (dir, app) = discovering("sleep 1; exit 3", serde_json::json!({}));
+        let (dir, app) = discovering(&held("exit 3"), serde_json::json!({}));
         drop(app);
         let dirs = code_config::Directories {
             config: dir.0.join("config"),
@@ -7077,6 +7108,7 @@ mod tests {
         let (engine, rx) = test_support::at(dirs, dir.0.clone());
         let mut app = App::new(engine, rx, None);
         assert_eq!(app.engine.safety_discovering(), Some(true));
+        release(&dir);
         discovered(&mut app).await;
         assert_eq!(app.engine.safety_discovering(), Some(false));
         app.prompts
@@ -7461,14 +7493,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_message_typed_while_foreground_tasks_run_shows_queued_as_steer() {
-        let (_dir, engine, rx) = test_support::engine_with(Some(
+        let (_dir, mut app) = live_app(
             r#"cat > /dev/null
 if grep -q ROOT-START "$1"; then
   echo '{"type":"tool_call","id":"t","name":"task","arguments":{"agent":"explore","title":"look","prompt":"look"}}'
   echo '{"type":"done","stopReason":"tool_use"}'
 else exec sleep 60; fi"#,
-        ));
-        let mut app = App::new(engine, rx, None);
+        );
         app.catalog.queue_default = QueueClass::NextTurn;
         app.engine.send("ROOT-START".into());
         app.running = true;
@@ -7477,10 +7508,10 @@ else exec sleep 60; fi"#,
             app.engine.queue_class("root", QueueClass::NextTurn),
             QueueClass::NextTurn
         );
-        tokio::time::timeout(Duration::from_secs(20), async {
-            while app.engine.queue_class("root", QueueClass::NextTurn) != QueueClass::Steer {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+        // The task counts as root's before its child starts, which is an event.
+        until(&mut app, |app| {
+            let class = app.engine.queue_class("root", QueueClass::NextTurn);
+            (class == QueueClass::Steer).then_some(())
         })
         .await
         .expect("the task never ran in the foreground");
@@ -7509,7 +7540,7 @@ else exec sleep 60; fi"#,
 
     #[tokio::test]
     async fn a_job_wait_shows_what_it_waits_for_and_that_typing_ends_it() {
-        let (_dir, engine, rx) = test_support::engine_with(Some(
+        let (_dir, mut app) = live_app(
             r#"cat > /dev/null
 id=$(sed -n 's/.*jobId[^0-9a-f]*\([0-9a-f-]\{36\}\).*/\1/p' "$1")
 if ! grep -q ROOT-START "$1"; then exec sleep 60
@@ -7517,17 +7548,14 @@ elif [ "$id" ]; then echo '{"type":"tool_call","id":"w","name":"jobs","arguments
 else echo '{"type":"tool_call","id":"t","name":"task","arguments":{"agent":"explore","title":"look","prompt":"look","background":true}}'
 fi
 echo '{"type":"done","stopReason":"tool_use"}'"#,
-        ));
-        let mut app = App::new(engine, rx, None);
+        );
         app.engine.send("ROOT-START".into());
         app.running = true;
-        tokio::time::timeout(Duration::from_secs(20), async {
-            while app.engine.job_wait().is_none() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("root never waited");
+        // Root's wait starts right after its status event, before the engine yields
+        // this test's only thread.
+        until(&mut app, |app| app.engine.job_wait())
+            .await
+            .expect("root never waited");
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
         term.draw(|frame| app.draw(frame)).unwrap();
         let screen = screen_text(&term);
@@ -7555,16 +7583,13 @@ echo '{"type":"done","stopReason":"tool_use"}'"#,
     async fn shows(app: &mut App, text: &str) {
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 30)).unwrap();
         let mut screen = String::new();
-        for _ in 0..4000 {
-            while app.next_engine_event() {}
+        until(app, |app| {
             term.draw(|frame| app.draw(frame)).unwrap();
             screen = screen_text(&term);
-            if screen.contains(text) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        panic!("{text}: {screen}");
+            screen.contains(text).then_some(())
+        })
+        .await
+        .unwrap_or_else(|| panic!("{text}: {screen}"));
     }
 
     #[tokio::test]
@@ -7600,14 +7625,9 @@ echo '{"type":"done","stopReason":"tool_use"}'"#,
 
     /// Handles engine events until root's turn has ended.
     async fn turn_ends(app: &mut App) {
-        for _ in 0..4000 {
-            while app.next_engine_event() {}
-            if !app.running {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        panic!("the turn did not end");
+        until(app, |app| (!app.running).then_some(()))
+            .await
+            .expect("the turn did not end");
     }
 
     #[tokio::test]
@@ -7966,7 +7986,9 @@ echo '{{"type":"done","stopReason":"end_turn"}}'"#,
             if !changed && app.older_job.is_none() && app.anchor_req.is_none() {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            if let Some((key, page)) = app.older_job.take() {
+                app.older_job = Some((key, test_support::answered(page).await));
+            }
         }
         panic!("page read did not settle");
     }
@@ -8528,6 +8550,7 @@ mod login_tests {
 
 #[cfg(test)]
 mod harnesses_ui_tests {
+    use super::tests::until;
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
 
@@ -8732,7 +8755,8 @@ mod harnesses_ui_tests {
     struct FakeProbeHarnessHost {
         copilot_gate: Option<std::sync::Arc<tokio::sync::Semaphore>>,
         copilot_models: Vec<code_engine::harness_api::ExternalHarnessModelInfo>,
-        probe_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        /// How many copilot probes have started.
+        probe_calls: tokio::sync::watch::Sender<usize>,
     }
 
     #[async_trait::async_trait]
@@ -8759,8 +8783,7 @@ mod harnesses_ui_tests {
         ) -> code_engine::harness_api::ExternalHarnessCapability {
             let name = resolved.name().to_owned();
             if name == "copilot" {
-                self.probe_calls
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.probe_calls.send_modify(|calls| *calls += 1);
                 if let Some(gate) = &self.copilot_gate {
                     let _permit = gate.acquire().await.unwrap();
                 }
@@ -8828,16 +8851,20 @@ mod harnesses_ui_tests {
     }
 
     async fn wait_for_model_selection(app: &mut App) {
-        // `poll_background` also reports unrelated work, so its result does not
-        // say that the selection is done.
-        for _ in 0..500 {
-            app.poll_background();
-            if !app.engine.selecting_model() {
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        panic!("timed out waiting for async model selection");
+        crate::engine::test_support::model_selection_answered(&mut app.engine).await;
+        app.poll_background();
+        assert!(!app.engine.selecting_model());
+    }
+
+    /// Waits until `count` copilot probes have started.
+    async fn probes_started(calls: &mut tokio::sync::watch::Receiver<usize>, count: usize) {
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            calls.wait_for(|calls| *calls >= count),
+        )
+        .await
+        .expect("the probe never started")
+        .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -8871,25 +8898,19 @@ mod harnesses_ui_tests {
                     is_default: false,
                 },
             ],
-            probe_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            probe_calls: tokio::sync::watch::Sender::new(0),
         });
         let (engine, events) =
             crate::engine::test_support::at_with_harness_host(dirs, dir.0.clone(), host);
         let mut app = App::new(engine, events, None);
 
         // Wait until the immediate probe completes.
-        for _ in 0..100 {
-            drain_events(&mut app);
-            if app
-                .engine
-                .catalog()
-                .get("harness:copilot/claude-sonnet-4.5")
-                .is_some()
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        until(&mut app, |app| {
+            let catalog = app.engine.catalog();
+            catalog.get("harness:copilot/claude-sonnet-4.5").map(|_| ())
+        })
+        .await
+        .expect("the probe never ended");
         app.catalog = app.engine.catalog();
 
         // Open /model and verify BOTH native provider and harness sections render distinctly,
@@ -8981,7 +9002,7 @@ mod harnesses_ui_tests {
         };
         write_copilot_provider_and_config(&dirs);
         let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
-        let probe_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (probe_calls, mut probes) = tokio::sync::watch::channel(0);
         let host = std::sync::Arc::new(FakeProbeHarnessHost {
             copilot_gate: Some(std::sync::Arc::clone(&gate)),
             copilot_models: vec![
@@ -9002,19 +9023,14 @@ mod harnesses_ui_tests {
                     is_default: false,
                 },
             ],
-            probe_calls: std::sync::Arc::clone(&probe_calls),
+            probe_calls,
         });
         let (engine, events) =
             crate::engine::test_support::at_with_harness_host(dirs, dir.0.clone(), host);
         let mut app = App::new(engine, events, None);
 
         // Wait until the gated probe has started.
-        for _ in 0..100 {
-            if probe_calls.load(std::sync::atomic::Ordering::SeqCst) >= 1 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        probes_started(&mut probes, 1).await;
         assert!(app.engine.discovering().contains("harness:copilot"));
         assert!(!app.engine.discovering().contains("copilot"));
 
@@ -9035,13 +9051,12 @@ mod harnesses_ui_tests {
 
         // Release the probe and drain HarnessesUpdated into the open `/model` picker.
         gate.add_permits(1);
-        for _ in 0..100 {
-            drain_events(&mut app);
-            if app.catalog.get("harness:copilot/late-ready").is_some() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        until(&mut app, |app| {
+            let model = app.catalog.get("harness:copilot/late-ready");
+            model.map(|_| ())
+        })
+        .await
+        .expect("the released probe never reached the catalog");
         let after = render_text(&mut app, &mut term);
         assert!(
             after.contains("Late Ready Model") && after.contains("Late Disabled Model"),
@@ -9058,17 +9073,12 @@ mod harnesses_ui_tests {
         );
 
         // Ctrl+R in `/model` re-probes enabled harnesses cleanly.
-        let calls_before = probe_calls.load(std::sync::atomic::Ordering::SeqCst);
+        let calls_before = *probes.borrow();
         let ctrl_r = Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
         app.on_term(ctrl_r);
-        for _ in 0..100 {
-            if probe_calls.load(std::sync::atomic::Ordering::SeqCst) > calls_before {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        probes_started(&mut probes, calls_before + 1).await;
         assert!(
-            probe_calls.load(std::sync::atomic::Ordering::SeqCst) > calls_before,
+            *probes.borrow() > calls_before,
             "Ctrl+R in /model must re-probe enabled external harnesses"
         );
         gate.add_permits(1);

@@ -4,17 +4,20 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, Mutex},
-    time::Instant,
+    time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
+    sync::{mpsc, oneshot, watch},
 };
+
+/// Bounds a wait for something that must happen; no test passes by reaching it.
+const BOUND: Duration = Duration::from_secs(30);
 
 struct Recorded {
     path: String,
     form: HashMap<String, String>,
-    at: Instant,
 }
 struct State {
     origin: String,
@@ -25,7 +28,9 @@ struct State {
     expected: HashMap<String, String>,
     requests: Vec<Recorded>,
     rotation: usize,
-    last_refresh: Option<Instant>,
+    /// The time on the server's own clock, which only `advance` moves.
+    now: Duration,
+    last_refresh: Option<Duration>,
     invalid_refresh: bool,
     missing_refresh: bool,
     failure_status: Option<u16>,
@@ -33,10 +38,30 @@ struct State {
     device_error: Option<(u16, &'static str)>,
     models: Option<Value>,
     revoke_failure: bool,
-    delays: HashMap<String, std::time::Duration>,
+    holds: HashMap<String, mpsc::UnboundedSender<Answer>>,
+}
+/// A request that arrived and is answered once this is dropped.
+pub(crate) struct Answer {
+    _held: oneshot::Sender<()>,
+}
+impl Answer {
+    pub(crate) fn release(self) {}
+}
+/// The requests to one path, answered only as the test lets them. Dropping it
+/// answers all of them.
+pub(crate) struct Held(mpsc::UnboundedReceiver<Answer>);
+impl Held {
+    pub(crate) async fn arrival(&mut self) -> Answer {
+        tokio::time::timeout(BOUND, self.0.recv())
+            .await
+            .expect("local request did not arrive")
+            .expect("the server stopped")
+    }
 }
 pub(crate) struct Server {
     state: Arc<Mutex<State>>,
+    /// Tells of every recorded request.
+    recorded: watch::Sender<()>,
     task: tokio::task::JoinHandle<()>,
 }
 impl Drop for Server {
@@ -56,6 +81,7 @@ impl Server {
             expected: HashMap::new(),
             requests: vec![],
             rotation: 0,
+            now: Duration::ZERO,
             last_refresh: None,
             invalid_refresh: false,
             missing_refresh: false,
@@ -64,13 +90,16 @@ impl Server {
             device_error: None,
             models: None,
             revoke_failure: false,
-            delays: HashMap::new(),
+            holds: HashMap::new(),
         }));
         let shared = state.clone();
+        let recorded = watch::Sender::new(());
+        let record = recorded.clone();
         let task = tokio::spawn(async move {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let state = shared.clone();
+                let recorded = record.clone();
                 tokio::spawn(async move {
                     let mut request = Vec::new();
                     let mut buffer = [0; 4096];
@@ -116,9 +145,13 @@ impl Server {
                     }
                     let (status, value, retry_after) =
                         route(&mut state.lock().unwrap(), &path, form, &headers);
-                    let delay = state.lock().unwrap().delays.get(&path).copied();
-                    if let Some(delay) = delay {
-                        tokio::time::sleep(delay).await;
+                    recorded.send_replace(());
+                    let hold = state.lock().unwrap().holds.get(&path).cloned();
+                    if let Some(hold) = hold {
+                        let (held, released) = oneshot::channel();
+                        // Either error means that the test let the answer go.
+                        let _ = hold.send(Answer { _held: held });
+                        let _ = released.await;
                     }
                     if status == 0 {
                         return;
@@ -138,23 +171,29 @@ impl Server {
                 });
             }
         });
-        Self { state, task }
+        Self {
+            state,
+            recorded,
+            task,
+        }
     }
-    pub(crate) fn delay(&self, path: &str, duration: std::time::Duration) {
-        self.state
-            .lock()
-            .unwrap()
-            .delays
-            .insert(path.into(), duration);
+    /// Holds the answer to every later request to `path` until the test lets it go.
+    pub(crate) fn hold(&self, path: &str) -> Held {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        self.state.lock().unwrap().holds.insert(path.into(), sender);
+        Held(receiver)
+    }
+    /// Moves the server's own clock, by which a rotated refresh token expires.
+    pub(crate) fn advance(&self, by: Duration) {
+        self.state.lock().unwrap().now += by;
     }
     pub(crate) async fn wait_for(&self, path: &str, count: usize) {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while self.count(path) < count {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("local request did not arrive");
+        let mut recorded = self.recorded.subscribe();
+        let arrived = recorded.wait_for(|()| self.count(path) >= count);
+        tokio::time::timeout(BOUND, arrived)
+            .await
+            .expect("local request did not arrive")
+            .expect("the server stopped");
     }
     pub(crate) fn origin(&self) -> String {
         self.state.lock().unwrap().origin.clone()
@@ -212,22 +251,6 @@ impl Server {
                     .is_some_and(|v| v == "refresh_token")
             })
             .count()
-    }
-    pub(crate) fn poll_gaps(&self) -> Vec<std::time::Duration> {
-        let state = self.state.lock().unwrap();
-        let polls: Vec<_> = state
-            .requests
-            .iter()
-            .filter(|r| {
-                r.form
-                    .get("grant_type")
-                    .is_some_and(|v| v == crate::contract::DEVICE_GRANT)
-            })
-            .collect();
-        polls
-            .windows(2)
-            .map(|pair| pair[1].at.duration_since(pair[0].at))
-            .collect()
     }
     pub(crate) fn invalid_refresh(&self) {
         self.state.lock().unwrap().invalid_refresh = true;
@@ -297,7 +320,6 @@ fn route(
     state.requests.push(Recorded {
         path: path.into(),
         form: form.clone(),
-        at: Instant::now(),
     });
     let origin = &state.origin;
     let response = match path {
@@ -382,7 +404,7 @@ fn route(
                     let grace_retry = state.rotation > 0
                         && state
                             .last_refresh
-                            .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(30))
+                            .is_some_and(|at| state.now - at < Duration::from_secs(30))
                         && form.get("refresh_token").is_some_and(|s| {
                             s == &format!("refresh-secret-{}", state.rotation - 1)
                         });
@@ -395,7 +417,7 @@ fn route(
                     }
                     if current {
                         state.rotation += 1;
-                        state.last_refresh = Some(Instant::now());
+                        state.last_refresh = Some(state.now);
                     }
                 }
                 Some(crate::contract::DEVICE_GRANT) => {

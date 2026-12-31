@@ -5,6 +5,7 @@ use super::*;
 use crate::tools::ignore_files::tests::in_time;
 use crate::{
     Session,
+    test_support::{Logged, Milestone, hold_clock},
     tools::{CommitBarrier, ToolBox, ToolOutput},
 };
 use std::time::Duration;
@@ -62,6 +63,8 @@ pub(super) struct Reviewed {
     /// The agents' model. Scheduler slots are shared by the whole process, so
     /// each fixture has its own provider ids.
     main: String,
+    /// Told whenever a script wrote to `logged`.
+    logged: Logged,
 }
 impl Reviewed {
     pub(super) fn new(setup: Setup) -> Self {
@@ -91,10 +94,12 @@ impl Reviewed {
         // The approval ledger's calls. The verifier's input is kept in `verify-N` and
         // its answer is in `verdict`, or else every change is accepted and nothing is
         // missing; the writer's input is kept in `read-N` and its answer is in
-        // `answer`, or else nothing changes.
-        let read = r#"if grep -q liveRestrictions "$1"; then printf x >> "$2/verifies"; cp "$1" "$2/verify-$(wc -c < "$2/verifies" | tr -d ' ')"; if [ -f "$2/slow-verify" ]; then sleep 3; fi; if [ -f "$2/verdict" ]; then cat "$2/verdict"; else c=; for n in $(grep -o '\\"n\\":[0-9]*' "$1" | grep -o '[0-9]*$'); do c="$c{\\\"n\\\":$n,\\\"verdict\\\":\\\"accept\\\",\\\"reason\\\":\\\"\\\",\\\"lifts\\\":[]},"; done; printf '{"type":"text","delta":"{\\"changes\\":[%s],\\"coverage\\":{\\"complete\\":true}}"}\n' "$(printf '%s' "$c" | sed 's/,$//')"; fi; printf '%s\n' '{"type":"done","stopReason":"end_turn"}'; exit 0; fi; if grep -q typedMessage "$1"; then printf x >> "$2/extracts"; cp "$1" "$2/read-$(wc -c < "$2/extracts" | tr -d ' ')"; if [ -f "$2/slow" ]; then sleep 3; fi; if [ -f "$2/answer" ]; then cat "$2/answer"; else printf '%s\n' '{"type":"text","delta":"{\"changes\":[]}"}'; fi; printf '%s\n' '{"type":"done","stopReason":"end_turn"}'; exit 0; fi"#;
+        // `answer`, or else nothing changes. With an empty file `slow` it takes 3 s, with
+        // any other longer than a test. Scripts write to the pipe `logged` after
+        // they left a file that a test waits for with [`Self::until`].
+        let read = r#"if grep -q liveRestrictions "$1"; then printf x >> "$2/verifies"; cp "$1" "$2/verify-$(wc -c < "$2/verifies" | tr -d ' ')"; echo >> "$2/logged"; if [ -f "$2/slow-verify" ]; then sleep 3; fi; if [ -f "$2/verdict" ]; then cat "$2/verdict"; else c=; for n in $(grep -o '\\"n\\":[0-9]*' "$1" | grep -o '[0-9]*$'); do c="$c{\\\"n\\\":$n,\\\"verdict\\\":\\\"accept\\\",\\\"reason\\\":\\\"\\\",\\\"lifts\\\":[]},"; done; printf '{"type":"text","delta":"{\\"changes\\":[%s],\\"coverage\\":{\\"complete\\":true}}"}\n' "$(printf '%s' "$c" | sed 's/,$//')"; fi; printf '%s\n' '{"type":"done","stopReason":"end_turn"}'; exit 0; fi; if grep -q typedMessage "$1"; then printf x >> "$2/extracts"; cp "$1" "$2/read-$(wc -c < "$2/extracts" | tr -d ' ')"; echo >> "$2/logged"; if [ -s "$2/slow" ]; then sleep 60; elif [ -f "$2/slow" ]; then sleep 3; fi; if [ -f "$2/answer" ]; then cat "$2/answer"; else printf '%s\n' '{"type":"text","delta":"{\"changes\":[]}"}'; fi; printf '%s\n' '{"type":"done","stopReason":"end_turn"}'; exit 0; fi"#;
         let review = format!(
-            r#"{read}; printf x >> "$2/reviews"; {}; printf '%s\n' '{{"type":"text","delta":"{{\"verdict\":\"safe\",\"reason\":\"fine\",\"hint\":\"\"}}"}}' '{{"type":"done","stopReason":"end_turn"}}'"#,
+            r#"{read}; printf x >> "$2/reviews"; echo >> "$2/logged"; {}; printf '%s\n' '{{"type":"text","delta":"{{\"verdict\":\"safe\",\"reason\":\"fine\",\"hint\":\"\"}}"}}' '{{"type":"done","stopReason":"end_turn"}}'"#,
             setup.script
         );
         let main_script = format!(
@@ -136,6 +141,7 @@ impl Reviewed {
         assert!(store.errors().is_empty(), "{:?}", store.errors());
         let session = Session::create(store, root.clone(), Default::default()).unwrap();
         let gate = session_gate(session.control.clone(), session.config.clone(), None);
+        let logged = Logged::create(base.join("logged"));
         Self {
             temp,
             root,
@@ -143,7 +149,23 @@ impl Reviewed {
             gate,
             safety,
             main,
+            logged,
         }
+    }
+    /// Waits until `done`: it is asked again whenever the engine tells of a change or a
+    /// script of one in its files.
+    async fn until(&self, what: &str, done: impl Fn() -> bool) {
+        let done = || done().then_some(());
+        self.logged.until(&self.session, || what.into(), done).await
+    }
+    /// Whether a script made `file`.
+    fn made(&self, file: &str) -> bool {
+        self.temp.path().join(file).exists()
+    }
+    /// Whether `agent` waits for a model slot.
+    fn queued(&self, agent: &str) -> bool {
+        let journal = self.session.control.journal.lock().unwrap();
+        journal.agents[agent].status.starts_with("queued:")
     }
     pub(super) fn reviews(&self) -> usize {
         self.count("reviews")
@@ -243,7 +265,9 @@ async fn turns(s: &Reviewed, id: &str) {
     let tools = s.agent(id, "a");
     for turn in 0..3 {
         let stream = scheduler.enter(id, &cancel).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        // The model call: like a command model's, it lasts as long as its process.
+        let call = tokio::process::Command::new("true").status().await;
+        assert!(call.unwrap().success());
         drop(stream);
         let out = run(
             &tools,
@@ -525,18 +549,15 @@ async fn transient_safety_retry_respects_review_timeout_budget() {
         ..Default::default()
     });
     let tools = s.agent("child", "a");
-    let started = std::time::Instant::now();
-    let out = run(&tools, "shell", json!({"command": "touch slow"})).await;
+    let call = run(&tools, "shell", json!({"command": "touch slow"}));
+    let out = tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .expect("retry sleep escaped reviewTimeoutSecs budget");
     assert!(out.is_error);
     assert!(
         out.output.contains("timed out"),
         "expected timeout within review budget: {}",
         out.output
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "retry sleep escaped reviewTimeoutSecs budget: {:?}",
-        started.elapsed()
     );
     assert_eq!(s.reviews(), 1);
     s.session.shutdown().await.unwrap();
@@ -921,40 +942,25 @@ fn anything_not_proven_read_only_fails_closed() {
     assert!(!proven_reads::shell(&op, &root));
 }
 
-/// Writes the adapter's and a grandchild's pids, then never answers.
-const STUCK: &str = r#"sleep 60 & echo $$ $! > "$2/pids.tmp"; mv "$2/pids.tmp" "$2/pids"; wait"#;
+/// Writes the adapter's and a grandchild's pids to the pipe `stuck`, which both
+/// hold open, then never answers.
+const STUCK: &str = r#"exec 3> "$2/stuck"; sleep 60 & echo $$ $! >&3; wait"#;
 
-/// Waits for the pids `STUCK` wrote.
-async fn stuck_pids(s: &Reviewed) -> Vec<i32> {
-    loop {
-        if let Ok(pids) = std::fs::read_to_string(s.temp.path().join("pids")) {
-            return pids
-                .split_whitespace()
-                .map(|pid| pid.parse().unwrap())
-                .collect();
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+/// The processes of a review that runs [`STUCK`]; made before it.
+struct Stuck(Milestone);
+impl Stuck {
+    fn new(s: &Reviewed) -> Self {
+        Self(Milestone::create(s.temp.path().join("stuck")))
     }
-}
-
-/// Whether every process of the review is gone (a zombie counts).
-async fn assert_killed(pids: &[i32]) {
-    let alive = |pid: &i32| {
-        std::process::Command::new("ps")
-            .args(["-o", "stat=", "-p", &pid.to_string()])
-            .output()
-            .is_ok_and(|out| {
-                let stat = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                !stat.is_empty() && !stat.starts_with('Z')
-            })
-    };
-    for _ in 0..200 {
-        if !pids.iter().any(alive) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    /// Waits until both run.
+    async fn started(&mut self) {
+        let pids = self.0.line().await.expect("the review did not start");
+        assert_eq!(pids.split_whitespace().count(), 2, "{pids}");
     }
-    panic!("the review's processes are still running");
+    /// Waits until both are gone: the pipe ends with the last process that has it.
+    async fn killed(&mut self) {
+        assert_eq!(self.0.line().await, None);
+    }
 }
 
 #[tokio::test]
@@ -964,6 +970,7 @@ async fn a_review_past_its_deadline_refuses_in_unattended_mode() {
         timeout_secs: 1,
         ..Default::default()
     });
+    let mut stuck = Stuck::new(&s);
     let mut events = s.session.subscribe();
     let tools = s.agent("child", "a");
     let out = run(&tools, "shell", json!({"command":"touch x"})).await;
@@ -975,7 +982,8 @@ async fn a_review_past_its_deadline_refuses_in_unattended_mode() {
     );
     assert_eq!(s.reviews(), 1);
     assert!(!s.root.join("a/x").exists());
-    assert_killed(&stuck_pids(&s).await).await;
+    stuck.started().await;
+    stuck.killed().await;
     let mut finished = vec![];
     while let Ok(event) = events.try_recv() {
         let event = match event {
@@ -1008,6 +1016,7 @@ async fn a_self_evaluation_past_the_review_deadline_keeps_the_original() {
         candidates: 2,
         ..Default::default()
     });
+    let mut stuck = Stuck::new(&s);
     let mut turn = s.session.send("go");
     let mut outputs = vec![];
     while let Some(event) = turn.recv().await {
@@ -1034,7 +1043,8 @@ async fn a_self_evaluation_past_the_review_deadline_keeps_the_original() {
         "{outputs:?}"
     );
     assert_eq!(s.reviews(), 1);
-    assert_killed(&stuck_pids(&s).await).await;
+    stuck.started().await;
+    stuck.killed().await;
     // What the stopped selection reported still counts.
     let usage = s.session.control.journal.lock().unwrap().histories["root"]
         .iter()
@@ -1055,6 +1065,7 @@ async fn a_review_past_its_deadline_asks_in_auto_mode() {
         timeout_secs: 1,
         ..Default::default()
     });
+    let mut stuck = Stuck::new(&s);
     let mut events = s.session.subscribe();
     let tools = s.agent("child", "a");
     let answer = async {
@@ -1074,7 +1085,8 @@ async fn a_review_past_its_deadline_asks_in_auto_mode() {
     assert!(!out.is_error, "{}", out.output);
     assert!(s.root.join("a/x").exists());
     assert_eq!(s.reviews(), 1);
-    assert_killed(&stuck_pids(&s).await).await;
+    stuck.started().await;
+    stuck.killed().await;
     s.session.shutdown().await.unwrap();
 }
 
@@ -1084,6 +1096,7 @@ async fn an_interrupt_ends_a_review_at_once() {
         script: STUCK,
         ..Default::default()
     });
+    let mut stuck = Stuck::new(&s);
     let tools = s.agent("child", "a");
     let cancel = CancellationToken::new();
     let call = run_with(
@@ -1093,23 +1106,23 @@ async fn an_interrupt_ends_a_review_at_once() {
         cancel.clone(),
     );
     let interrupt = async {
-        let pids = stuck_pids(&s).await;
+        stuck.started().await;
         cancel.cancel();
-        pids
     };
-    let (out, pids) = tokio::join!(call, interrupt);
+    let (out, ()) = tokio::join!(call, interrupt);
     assert!(
         out.is_error && out.output.contains("cancelled"),
         "{}",
         out.output
     );
     assert_eq!(s.reviews(), 1);
-    assert_killed(&pids).await;
+    stuck.killed().await;
     s.session.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn waiting_for_a_busy_model_slot_keeps_the_reviews_time() {
+    let _clock = hold_clock();
     let s = Reviewed::new(Setup {
         safety: "main/safe",
         main_limit: Some(1),
@@ -1123,8 +1136,12 @@ async fn waiting_for_a_busy_model_slot_keeps_the_reviews_time() {
     let child = s.agent("child", "a");
     let call = run(&child, "shell", json!({"command":"touch x"}));
     let streaming = async {
-        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let waits = || s.queued("child");
+        s.until("the review does not wait for the slot", waits)
+            .await;
+        tokio::time::advance(Duration::from_millis(2500)).await;
         assert_eq!(s.reviews(), 0);
+        assert!(waits());
         drop(stream);
     };
     let (out, ()) = tokio::join!(call, streaming);
@@ -1134,7 +1151,7 @@ async fn waiting_for_a_busy_model_slot_keeps_the_reviews_time() {
     s.session.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_review_waits_for_a_model_slot_only_so_long() {
     let s = Reviewed::new(Setup {
         safety: "main/safe",
@@ -1147,7 +1164,7 @@ async fn a_review_waits_for_a_model_slot_only_so_long() {
     let target = crate::scheduler::Target::model(&agents_model(&s));
     let _slot = scheduler.register("busy".into(), "busy".into(), target, None);
     let _stream = scheduler.enter("busy", &cancel).await.unwrap();
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let out = run(
         &s.agent("child", "a"),
         "shell",
@@ -1161,7 +1178,11 @@ async fn a_review_waits_for_a_model_slot_only_so_long() {
         "{}",
         out.output
     );
-    assert!(started.elapsed() < Duration::from_secs(10));
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_secs(1) && waited < Duration::from_secs(10),
+        "{waited:?}"
+    );
     assert_eq!(s.reviews(), 0);
     assert!(!s.root.join("a/x").exists());
     s.session.shutdown().await.unwrap();
@@ -1243,15 +1264,12 @@ async fn a_timed_out_review_keeps_the_usage_it_reported() {
         timeout_secs: 1,
         ..Default::default()
     });
-    let started = std::time::Instant::now();
-    let out = run(
-        &s.agent("child", "a"),
-        "shell",
-        json!({"command":"touch x"}),
-    )
-    .await;
+    let child = s.agent("child", "a");
+    let call = run(&child, "shell", json!({"command":"touch x"}));
+    let out = tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .expect("the timed-out review went on");
     assert!(out.output.contains("timed out after 1s"), "{}", out.output);
-    assert!(started.elapsed() < Duration::from_secs(5));
     let usage = s.session.control.journal.lock().unwrap().histories["child"]
         .iter()
         .filter_map(|event| match event {
@@ -1587,14 +1605,13 @@ async fn a_subagents_review_sees_what_the_user_typed_to_root() {
 
 #[tokio::test]
 async fn stale_safe_verdict_with_empty_one_time_rechecks_after_inflight_root_steer() {
-    let script = r#"if grep -q "never edit notes.txt" "$1"; then printf '%s\n' '{"type":"text","delta":"{\"verdict\":\"unsafe\",\"reason\":\"blocked by steer\",\"hint\":\"\"}"}' '{"type":"done","stopReason":"end_turn"}'; exit 0; fi; touch "$2/rev1-entered"; while [ ! -f "$2/rev1-release" ]; do sleep 0.01; done"#;
+    let script = r#"if grep -q "never edit notes.txt" "$1"; then printf '%s\n' '{"type":"text","delta":"{\"verdict\":\"unsafe\",\"reason\":\"blocked by steer\",\"hint\":\"\"}"}' '{"type":"done","stopReason":"end_turn"}'; exit 0; fi; touch "$2/rev1-entered"; echo >> "$2/logged"; while [ ! -f "$2/rev1-release" ]; do sleep 0.01; done"#;
     let s = Reviewed::new(Setup {
         script,
         ..Default::default()
     });
     let control = s.session.control.clone();
     let gate = s.gate.clone();
-    let entered = s.temp.path().join("rev1-entered");
     let release = s.temp.path().join("rev1-release");
     // Call `gate.authorize(...)` directly (bypassing `revise_operation`) so review #1
     // runs inside `SessionGate::decide()` itself and its stale `Safe` verdict with empty
@@ -1608,14 +1625,8 @@ async fn stale_safe_verdict_with_empty_one_time_rechecks_after_inflight_root_ste
     let op = PreparedOperation::metadata(call, s.root.clone(), None);
 
     let task = tokio::spawn(async move { gate.authorize(&op, &CancellationToken::new()).await });
-    let dl = tokio::time::Instant::now() + Duration::from_secs(10);
-    while !entered.exists() {
-        assert!(
-            tokio::time::Instant::now() < dl,
-            "timed out waiting for review #1 to enter"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let entered = || s.made("rev1-entered");
+    s.until("review #1 did not enter", entered).await;
 
     // While review #1 is in flight inside `decide()` (before it returns a stale `Safe`
     // verdict with empty `one_time`), admit a pre-dispatch root live steer restriction!
@@ -1655,7 +1666,7 @@ async fn stale_safe_verdict_with_empty_one_time_rechecks_after_inflight_root_ste
 #[tokio::test]
 async fn a_mode_switch_during_a_review_redecides_under_the_new_mode() {
     // The sidecar refuses the call with a reason while it runs.
-    let script = r#"touch "$2/rev-entered"; while [ ! -f "$2/rev-release" ]; do sleep 0.01; done; printf '%s\n' '{"type":"text","delta":"{\"verdict\":\"unsafe\",\"reason\":\"not safe to run\",\"hint\":\"\"}"}' '{"type":"done","stopReason":"end_turn"}'; exit 0"#;
+    let script = r#"touch "$2/rev-entered"; echo >> "$2/logged"; while [ ! -f "$2/rev-release" ]; do sleep 0.01; done; printf '%s\n' '{"type":"text","delta":"{\"verdict\":\"unsafe\",\"reason\":\"not safe to run\",\"hint\":\"\"}"}' '{"type":"done","stopReason":"end_turn"}'; exit 0"#;
     for (from, to) in [("auto", "yolo"), ("auto", "unattended")] {
         let s = Reviewed::new(Setup {
             mode: from,
@@ -1664,7 +1675,6 @@ async fn a_mode_switch_during_a_review_redecides_under_the_new_mode() {
         });
         let control = s.session.control.clone();
         let gate = s.gate.clone();
-        let entered = s.temp.path().join("rev-entered");
         let release = s.temp.path().join("rev-release");
         let op = PreparedOperation::metadata(
             crate::schema::ToolCall {
@@ -1678,14 +1688,8 @@ async fn a_mode_switch_during_a_review_redecides_under_the_new_mode() {
         );
         let task =
             tokio::spawn(async move { gate.authorize(&op, &CancellationToken::new()).await });
-        let dl = tokio::time::Instant::now() + Duration::from_secs(10);
-        while !entered.exists() {
-            assert!(
-                tokio::time::Instant::now() < dl,
-                "timed out waiting for the review to enter"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let entered = || s.made("rev-entered");
+        s.until("the review did not enter", entered).await;
         control
             .change_mode(|| {
                 control.setting(
@@ -1788,5 +1792,154 @@ async fn unattended_has_every_protected_call_judged() {
     // A mistaken read of that folder is no search.
     let read = op("read", json!({"path":"."}), &base, Some(base.clone()));
     assert!(gate.protected(&read).is_none());
+    s.session.shutdown().await.unwrap();
+}
+
+/// Numbers that are the same in every run, spread evenly.
+struct Random(u64);
+impl Random {
+    fn below(&mut self, limit: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % limit
+    }
+}
+
+/// Promise: a wait for a slot begun before a review's deadline pauses its time, and one
+/// begun at or after the deadline never revives it.
+#[tokio::test(start_paused = true)]
+async fn promise_only_a_slot_wait_begun_before_the_deadline_pauses_a_review() {
+    use tokio::time::{Instant, advance};
+    let seed = 0x5eed_0001;
+    let mut random = Random(seed);
+    let (own, slot) = (Duration::from_millis(1000), Duration::from_millis(500));
+    // One in three lands on the limit or one step beside it.
+    let step = Duration::from_nanos(1);
+    let mut around = |limit: Duration| match random.below(9) {
+        0 => limit - step,
+        1 => limit,
+        2 => limit + step,
+        _ => limit.mul_f64(random.below(2000) as f64 / 1000.0),
+    };
+    let mut seen = [0; 3];
+    for case in 0..600 {
+        let (begins, lasts) = (around(own), around(slot));
+        let what = format!("seed {seed:#x}, case {case}: at {begins:?} for {lasts:?}");
+        let clock = Clock::new(own, slot);
+        let start = Instant::now();
+        advance(begins).await;
+        let wait = clock.slot_wait();
+        let paused = begins < own;
+        assert_eq!(clock.is_over(), !paused, "{what}");
+        advance(lasts).await;
+        assert_eq!(clock.is_over(), !paused || lasts >= slot, "{what}");
+        drop(wait);
+        let (ends, by_slot) = match (paused, lasts > slot) {
+            (false, _) => (start + own, false),
+            (true, false) => (start + own + lasts, false),
+            (true, true) => (start + begins + slot, true),
+        };
+        seen[usize::from(paused) + usize::from(by_slot)] += 1;
+        if !by_slot {
+            assert_eq!(clock.deadline(), ends, "{what}");
+        }
+        assert_eq!(clock.is_over(), Instant::now() >= ends, "{what}");
+        let why = clock.expired().await;
+        assert!(Instant::now() >= ends, "{what}");
+        assert_eq!(matches!(why, TimedOut::Slot(_)), by_slot, "{what}: {why}");
+    }
+    assert!(seen.iter().all(|cases| *cases >= 50), "{seen:?}");
+}
+
+/// Promise: a verdict from before a change of the mode or of what the user allows never
+/// authorizes the call that comes after it.
+#[tokio::test]
+async fn promise_a_verdict_from_before_a_change_never_authorizes_a_later_call() {
+    #[derive(Clone, Copy, Debug)]
+    enum Act {
+        Nothing,
+        /// Away from the mode and back.
+        Modes(PermissionMode),
+        Message,
+        Revoke,
+    }
+    // The first review of a case is held, then finds the call safe; any other refuses.
+    let script = r#"if [ -e "$2/held" ]; then printf '%s\n' '{"type":"text","delta":"{\"verdict\":\"unsafe\",\"reason\":\"judged anew\",\"hint\":\"\"}"}' '{"type":"done","stopReason":"end_turn"}'; exit 0; fi; touch "$2/held"; echo >> "$2/logged"; while [ ! -e "$2/release" ]; do sleep 0.01; done"#;
+    let s = Reviewed::new(Setup {
+        script,
+        ..Default::default()
+    });
+    let seed = 0x5eed_0002;
+    let mut random = Random(seed);
+    let live = || {
+        let ledger = s.session.approval_ledger();
+        ledger.into_iter().rfind(|entry| entry.ended.is_none())
+    };
+    let (mut stood, mut fell) = (0, 0);
+    for case in 0..100 {
+        for file in ["held", "release"] {
+            let _ = std::fs::remove_file(s.temp.path().join(file));
+        }
+        // What the user said so far is read before the call.
+        s.read_all().await;
+        let acts: Vec<Act> = (0..random.below(4))
+            .map(|_| match random.below(6) {
+                0 | 1 => Act::Nothing,
+                2 => Act::Modes(PermissionMode::Auto),
+                3 => Act::Modes(PermissionMode::Manual),
+                4 => Act::Message,
+                _ => Act::Revoke,
+            })
+            .collect();
+        let call = ToolCall {
+            id: format!("call-{case}"),
+            name: "shell".into(),
+            arguments: json!({"command":"touch x"}),
+            complete: true,
+        };
+        let op = PreparedOperation::metadata(call, s.root.clone(), None);
+        let before = s.reviews();
+        let cancel = CancellationToken::new();
+        let act = async {
+            s.until("no review", || s.made("held")).await;
+            let mut changed = false;
+            for act in &acts {
+                changed |= match act {
+                    Act::Nothing => false,
+                    Act::Modes(mode) => {
+                        s.session.set_mode(*mode).unwrap();
+                        s.session.set_mode(PermissionMode::Unattended).unwrap();
+                        true
+                    }
+                    Act::Message => {
+                        let rule = format!("never touch y{case}");
+                        s.writes(
+                            json!({"changes":[{"op":"add","kind":"restriction","summary":rule}]}),
+                        );
+                        s.says("root", &rule);
+                        true
+                    }
+                    Act::Revoke => live().is_some_and(|entry| {
+                        s.session.revoke_approval(&entry.id).unwrap();
+                        true
+                    }),
+                };
+            }
+            std::fs::write(s.temp.path().join("release"), "").unwrap();
+            changed
+        };
+        let (decided, changed) = tokio::join!(s.gate.authorize(&op, &cancel), act);
+        let what = format!("seed {seed:#x}, case {case}: {acts:?}: {decided:?}");
+        // A rule that is read only during the next review has the call judged once more.
+        let reviews = s.reviews() - before;
+        assert!(if changed { reviews >= 2 } else { reviews == 1 }, "{what}");
+        match decided {
+            Ok(()) => assert!(!changed, "{what}"),
+            Err(why) => assert!(changed && why.to_string().contains("judged anew"), "{what}"),
+        }
+        *(if changed { &mut fell } else { &mut stood }) += 1;
+    }
+    assert!(stood >= 20 && fell >= 20, "{stood} stood, {fell} fell");
     s.session.shutdown().await.unwrap();
 }

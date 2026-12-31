@@ -1668,10 +1668,11 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn escape_deadline_remaining_shrinks_to_zero_without_resetting() {
-        use std::time::{Duration, Instant};
-        let start = Instant::now();
+    #[tokio::test(start_paused = true)]
+    async fn escape_deadline_remaining_shrinks_to_zero_without_resetting() {
+        use std::time::Duration;
+        // The paused clock stands still: only the offsets below move the time.
+        let start = tokio::time::Instant::now().into_std();
         let deadline = start + Duration::from_millis(25);
         assert_eq!(remaining_escape_ms(None, start), None);
         assert_eq!(remaining_escape_ms(Some(deadline), start), Some(25));

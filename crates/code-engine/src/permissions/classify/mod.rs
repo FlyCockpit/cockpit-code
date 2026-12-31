@@ -466,8 +466,16 @@ pub fn path_words(command: &str) -> Vec<String> {
     analyze(command, true).path_words
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many commands and words this thread parsed: the work of an analysis.
+    pub(super) static PARSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Parses the POSIX (`sh_mode`) or the bash grammar.
 fn parse(command: &str, sh_mode: bool) -> Result<ast::Program, String> {
+    #[cfg(test)]
+    PARSED.set(PARSED.get() + 1);
     let opts = ParserOptions {
         sh_mode,
         ..ParserOptions::default()
@@ -1127,6 +1135,8 @@ fn command_substitutions(word: &str, heredoc: bool) -> Vec<String> {
             }
         }
     }
+    #[cfg(test)]
+    PARSED.set(PARSED.get() + 1);
     let options = ParserOptions {
         sh_mode: true,
         ..ParserOptions::default()

@@ -314,14 +314,10 @@ impl State {
 mod login_refresh_tests {
     use super::*;
     use crate::SessionOptions;
-    use tokio::sync::mpsc;
+    use crate::test_support::until;
 
     /// The credential file a real login stores (file store, not yet expired).
     fn credential_json(origin: &str) -> String {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
         serde_json::json!({
             "version": 1,
             "origin": origin,
@@ -329,15 +325,16 @@ mod login_refresh_tests {
             "tokenEndpoint": format!("{origin}/api/auth/oauth2/token"),
             "refreshToken": "refresh-secret-0",
             "accessToken": "access-secret-0",
-            "accessExpiresAt": now + 3600,
+            // The year 2100.
+            "accessExpiresAt": 4_102_444_800_u64,
             "scope": "models:invoke offline_access",
         })
         .to_string()
     }
 
-    /// A minimal wsmp instance: `POST /api/auth/oauth2/token` (never reached
-    /// while the stored token is fresh) and `GET /v1/models`, whose answer
-    /// the test may swap between refreshes.
+    /// A minimal wsmp instance: `GET /v1/models`, whose answer the test may
+    /// swap between refreshes. The stored token is fresh, so nothing asks for
+    /// another one.
     struct Server {
         addr: std::net::SocketAddr,
         next: Arc<std::sync::Mutex<serde_json::Value>>,
@@ -379,23 +376,6 @@ mod login_refresh_tests {
                             (
                                 "200 OK",
                                 serde_json::to_vec(&*next.lock().unwrap()).unwrap(),
-                            )
-                        } else if target == "/api/auth/oauth2/token" {
-                            let now = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap()
-                                .as_secs();
-                            (
-                                "200 OK",
-                                serde_json::to_vec(&serde_json::json!({
-                                    "access_token": "access-secret-1",
-                                    "refresh_token": "refresh-secret-1",
-                                    "token_type": "Bearer",
-                                    "expires_in": 3600,
-                                    "scope": "models:invoke offline_access",
-                                    "issued_at": now,
-                                }))
-                                .unwrap(),
                             )
                         } else {
                             ("404 Not Found", b"{}".to_vec())
@@ -475,24 +455,10 @@ mod login_refresh_tests {
     /// background work announces itself too, so no event stands for this.
     async fn refreshed(session: &Session) {
         session.refresh_login_models();
-        let landed = async {
-            while !session.refreshing_login().is_empty() {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(30), landed)
-            .await
-            .expect("the background refresh never ended");
-    }
-
-    async fn drained(mut receiver: mpsc::UnboundedReceiver<EngineEvent>) {
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        while let Ok(event) = receiver.try_recv() {
-            assert!(
-                !matches!(&event, EngineEvent::Error { .. }),
-                "an offline refresh surfaced {event:?}"
-            );
-        }
+        until(session, "the background refresh never ended", || {
+            session.refreshing_login().is_empty().then_some(())
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -574,11 +540,24 @@ mod login_refresh_tests {
         let before = store.model("wsmp/m").unwrap().1.clone();
         let session =
             Session::create(store, dirs.cache.clone(), SessionOptions::default()).unwrap();
-        let events = session.subscribe();
-        session.refresh_login_models();
+        let mut events = session.subscribe();
         // The provider stays pending only for the request's duration; the
-        // failure is swallowed. Nothing at all may arrive: no error event.
-        drained(events).await;
+        // failure is swallowed.
+        refreshed(&session).await;
+        // Every background task has ended: what it told is here, and no error is.
+        session.shutdown().await.unwrap();
+        let mut announced = false;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                EngineEvent::DiscoveryUpdated { errors } => {
+                    assert!(errors.is_empty(), "an offline refresh surfaced {errors:?}");
+                    announced = true;
+                }
+                EngineEvent::Error { error } => panic!("an offline refresh surfaced {error:?}"),
+                _ => {}
+            }
+        }
+        assert!(announced);
         let configuration = session.configuration();
         let (_, model) = configuration.model("wsmp/m").unwrap();
         assert_eq!(model.capabilities, before.capabilities);

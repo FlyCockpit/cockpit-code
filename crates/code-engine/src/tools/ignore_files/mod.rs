@@ -263,17 +263,23 @@ pub(crate) mod tests {
             .unwrap_or_else(|_| panic!("{what} hung"))
     }
 
-    fn stuck(root: &Path, stall: Duration, cancel: &CancellationToken) -> Walk {
-        let (held, never) = std::sync::mpsc::channel::<()>();
-        std::mem::forget(held);
-        let never = Mutex::new(never);
+    /// A walk that blocks until the sender is dropped, and what tells that it does.
+    fn stuck(
+        root: &Path,
+        stall: Duration,
+        cancel: &CancellationToken,
+    ) -> (Walk, Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (held, released) = std::sync::mpsc::channel();
+        let (block, blocked) = std::sync::mpsc::channel();
+        let released = Mutex::new(released);
         let mut builder = WalkBuilder::new(root);
         // Stands for an open that blocks.
         builder.sort_by_file_path(move |_, _| {
-            let _ = never.lock().unwrap().recv();
+            let _ = block.send(());
+            let _ = released.lock().unwrap().recv();
             std::cmp::Ordering::Equal
         });
-        walk(builder, root, stall, cancel).unwrap()
+        (walk(builder, root, stall, cancel).unwrap(), blocked, held)
     }
 
     #[test]
@@ -283,19 +289,26 @@ pub(crate) mod tests {
             std::fs::write(temp.path().join(name), "").unwrap();
         }
         let cancel = CancellationToken::new();
-        let mut blocked = stuck(temp.path(), Duration::from_millis(200), &cancel);
-        let began = Instant::now();
-        assert!(blocked.by_ref().flatten().count() <= 1);
-        assert!(began.elapsed() < Duration::from_secs(5));
-        assert!(blocked.skipped()[0].contains("stopped responding"));
+        let root = temp.path().to_owned();
+        // What a walk leaves out; it ends although its thread is still held.
+        let skipped = |mut walk: Walk| {
+            in_time("the walk", move || {
+                assert!(walk.by_ref().flatten().count() <= 1);
+                walk.skipped()
+            })
+        };
+        let (walk, blocked, held) = stuck(&root, Duration::from_millis(200), &cancel);
+        assert!(skipped(walk)[0].contains("stopped responding"));
+        blocked.recv().unwrap();
+        drop(held);
         // A cancellation ends the wait at once.
-        let mut blocked = stuck(temp.path(), Duration::from_secs(600), &cancel);
-        let canceller = cancel.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
-            canceller.cancel();
+        let (walk, blocked, held) = stuck(&root, Duration::from_secs(600), &cancel);
+        let canceller = std::thread::spawn(move || {
+            blocked.recv().unwrap();
+            cancel.cancel();
         });
-        assert!(blocked.by_ref().flatten().count() <= 1);
-        assert!(began.elapsed() < Duration::from_secs(10));
+        assert!(skipped(walk).is_empty());
+        canceller.join().unwrap();
+        drop(held);
     }
 }

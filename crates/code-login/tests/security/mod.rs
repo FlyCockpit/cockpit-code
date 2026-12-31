@@ -8,7 +8,7 @@ use crate::{
 };
 use code_config::{AuthKind, CredentialStoreKind, LoginRef, ProviderAuth};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{future::Future, sync::Arc, time::Duration};
 use support::{Server, Ui};
 use tokio_util::sync::CancellationToken;
 
@@ -55,6 +55,83 @@ async fn run_login(
         Some((CredentialStoreKind::File, Flow::Device)),
     )
     .await
+}
+
+/// A device login on a paused clock that only the test moves. Tokio by itself moves a
+/// paused clock past every wait for a socket, but not while a blocking task runs.
+struct DeviceLogin<'a> {
+    server: &'a Server,
+    task: tokio::task::JoinHandle<Result<flow::Grant, LoginError>>,
+    polls: support::Held,
+    /// How often the login has had to wait. Between two polls it waits twice: for the
+    /// answer, then for the interval.
+    waits: tokio::sync::watch::Receiver<usize>,
+    _clock: std::sync::mpsc::Sender<()>,
+}
+impl<'a> DeviceLogin<'a> {
+    /// Returns when the login waits to poll for the first time.
+    async fn start(server: &'a Server) -> Self {
+        let (clock, released) = std::sync::mpsc::channel();
+        // A stuck test gets its clock, and with it its timeouts, back.
+        tokio::task::spawn_blocking(move || {
+            let _ = released.recv_timeout(Duration::from_secs(20));
+        });
+        let polls = server.hold("/api/auth/oauth2/token");
+        let instance = instance(server).await;
+        let client = server.client();
+        let ui = Arc::new(Ui::new());
+        let shown = ui.clone();
+        let (waited, mut waits) = tokio::sync::watch::channel(0);
+        let task = tokio::spawn(async move {
+            let cancel = CancellationToken::new();
+            let login = flow::authorize(&client, &instance, Flow::Device, "machine", &*ui, &cancel);
+            tokio::pin!(login);
+            std::future::poll_fn(|cx| {
+                let poll = login.as_mut().poll(cx);
+                if poll.is_pending() {
+                    waited.send_modify(|waits| *waits += 1);
+                }
+                poll
+            })
+            .await
+        });
+        // The code is shown and the wait for the interval begins in one step.
+        waits
+            .wait_for(|_| !shown.notices().is_empty())
+            .await
+            .unwrap();
+        Self {
+            server,
+            task,
+            polls,
+            waits,
+            _clock: clock,
+        }
+    }
+    /// The next poll, which must come exactly `secs` after the login began to wait.
+    async fn poll_after(&mut self, secs: u64) -> support::Answer {
+        let seen = self.server.count("/api/auth/oauth2/token");
+        let start = tokio::time::Instant::now();
+        tokio::time::advance(Duration::from_secs(secs) - Duration::from_millis(1)).await;
+        // A whole exchange, so that a poll sent too early has arrived before it ends.
+        instance(self.server).await;
+        assert_eq!(self.server.count("/api/auth/oauth2/token"), seen);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let poll = self.polls.arrival().await;
+        // A late poll arrives only after the stuck test got its clock back.
+        assert_eq!(start.elapsed(), Duration::from_secs(secs));
+        poll
+    }
+    /// Answers a poll that does not end the login; returns when the next wait begins.
+    async fn keep_polling(&mut self, poll: support::Answer) {
+        let before = *self.waits.borrow();
+        poll.release();
+        self.waits.wait_for(|waits| *waits > before).await.unwrap();
+    }
+    async fn finish(self, poll: support::Answer) -> Result<flow::Grant, LoginError> {
+        poll.release();
+        self.task.await.unwrap()
+    }
 }
 
 #[cfg(windows)]
@@ -240,29 +317,15 @@ async fn device_pending_success_and_never_shows_complete_uri() {
     assert!(!format!("{notices:?}").contains("NEVER-SHOW"));
     assert_eq!(server.count("/api/auth/oauth2/token"), 2);
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn device_slow_down_increases_interval() {
     let server = Server::start().await;
     server.polls(&["slow_down"]);
-    let instance = instance(&server).await;
-    assert!(
-        flow::authorize(
-            &server.client(),
-            &instance,
-            Flow::Device,
-            "machine",
-            &Ui::new(),
-            &CancellationToken::new()
-        )
-        .await
-        .is_ok()
-    );
-    assert!(
-        server
-            .poll_gaps()
-            .iter()
-            .all(|gap| *gap >= std::time::Duration::from_secs(6))
-    );
+    let mut login = DeviceLogin::start(&server).await;
+    let slow_down = login.poll_after(1).await;
+    login.keep_polling(slow_down).await;
+    let granted = login.poll_after(6).await;
+    assert!(login.finish(granted).await.is_ok());
 }
 #[tokio::test]
 async fn device_denial_expiry_invalid_grant_and_cancel() {

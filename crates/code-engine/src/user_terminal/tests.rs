@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::until;
 use code_config::{ConfigStore, PermissionMode};
 use serde_json::Value;
 
@@ -29,6 +30,41 @@ fn session(store: &ConfigStore, temp: &tempfile::TempDir) -> Session {
     let session = Session::create(store.clone(), cwd, Default::default()).unwrap();
     session.enable_user_terminals().unwrap();
     session
+}
+/// Waits, at most 20 s, until `ready` for what an open terminal shows: it is asked
+/// again at all output, and when the shell ended.
+async fn shows(
+    session: &Session,
+    terminal: &UserTerminal,
+    what: &str,
+    ready: impl Fn(&PrivateState) -> bool,
+) {
+    let mut output = session.subscribe_terminals();
+    let wait = async {
+        loop {
+            let changed = terminal.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if ready(&terminal.state.lock().unwrap()) {
+                return;
+            }
+            tokio::select! {
+                _ = changed => {}
+                // Missed output is as good as any: the state has it all.
+                _ = output.recv() => {}
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), wait)
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
+}
+/// Whether `text` is on the screen, typed for the user or put out.
+fn on_screen(text: &str) -> impl Fn(&PrivateState) -> bool {
+    move |state| {
+        let bytes: Vec<u8> = state.output.iter().copied().collect();
+        plain_output(&bytes).contains(text)
+    }
 }
 /// One turn; its error, if any.
 async fn turn(session: &Session) -> Option<String> {
@@ -212,10 +248,14 @@ async fn a_switch_closes_open_terminals_and_shares_only_the_reason() {
         .to_owned();
     session.user_queue_open(&whenever_id).await.unwrap();
     let blocking = open("blocking");
-    while running() < 2 {
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    until(&session, "not both open", || (running() == 2).then_some(())).await;
+    // Both have something to share by now.
+    let terminals = session.control.terminals.user.lock().unwrap().clone();
+    assert_eq!(terminals.len(), 2);
+    for terminal in terminals.values() {
+        let secret = on_screen("echo secret");
+        shows(&session, terminal, "no command was typed", secret).await;
     }
-    tokio::time::sleep(Duration::from_millis(1700)).await;
     // The user's own close of one is under way: it must not share either.
     let closing = session.terminals()[0].id.clone();
     let user = session.clone();
@@ -235,9 +275,11 @@ async fn a_switch_closes_open_terminals_and_shares_only_the_reason() {
             && !result.contains("secret"),
         "{result}"
     );
-    while !session.control.terminals.user.lock().unwrap().is_empty() {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    until(&session, "a terminal stays open", || {
+        let open = session.control.terminals.user.lock().unwrap();
+        open.is_empty().then_some(())
+    })
+    .await;
     assert_eq!(running(), 0);
     let mail = session.control.journal.lock().unwrap().histories["root"]
         .iter()
@@ -292,9 +334,10 @@ async fn an_unattended_default_mode_closes_open_terminals() {
         } else {
             session.reload_configuration().unwrap();
         }
-        while open() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        until(&session, "the terminal stays open", || {
+            (!open()).then_some(())
+        })
+        .await;
         let ok = call(
             &state,
             "terminal",
@@ -325,27 +368,22 @@ async fn result_of(session: &Session, mut arguments: Value, input: &str, exits: 
             .await
             .unwrap()
     });
-    let terminal = loop {
-        let open = session.control.terminals.user.lock().unwrap().clone();
-        if let Some((id, terminal)) = open.into_iter().next() {
-            break (id, terminal);
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
-    let (id, terminal) = terminal;
-    let wait = async |ready: &dyn Fn(&PrivateState) -> bool| {
-        for _ in 0..500 {
-            if ready(&terminal.state.lock().unwrap()) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        panic!("the terminal never got there");
-    };
-    wait(&|state| state.proposal != Proposal::Pending).await;
+    let (id, terminal) = until(session, "no terminal opened", || {
+        let open = session.control.terminals.user.lock().unwrap();
+        open.iter().next().map(|(id, t)| (id.clone(), t.clone()))
+    })
+    .await;
+    // What was typed for the user is echoed only after this is set.
+    shows(session, &terminal, "nothing was typed", |state| {
+        state.proposal != Proposal::Pending
+    })
+    .await;
     session.terminal_input(&id, input).await.unwrap();
     if exits {
-        wait(&|state| state.exited).await;
+        shows(session, &terminal, "the shell goes on", |state| {
+            state.exited
+        })
+        .await;
     }
     session.terminal_close(&id, None, None).await.unwrap();
     serde_json::from_str(&blocking.await.unwrap()).unwrap()
@@ -403,8 +441,54 @@ async fn the_result_tells_how_the_terminal_ended() {
     session.shutdown().await.unwrap();
 }
 
-/// `input` typed into a shell, pausing at each `~`; its exit status, or None if it
-/// still ran a moment later, and what it reported. `old`: as a bash without PS0.
+/// A command whose output is not what was typed for it, and that output.
+const ANSWER: (&str, &str) = ("echo $((40+2))", "\n42\n");
+
+/// Reads on until the shell waits for more than what was `typed`, if anything; false
+/// if it ended instead. It asks with a prompt at the end of a line of its own: its
+/// first, or one after the line that was typed, and after the output of [`ANSWER`].
+/// Bash may show no prompt after a ^C, which is done once the shell reacts.
+async fn asks(reader: &mut crate::pty::Reader, typed: Option<&str>) -> bool {
+    static PROMPT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        // `bash-5.3$ `, `host% `, root's `# `, or for the rest of a command `> `
+        // and zsh's `then> `.
+        regex::Regex::new(r"^([^ %#$>]*[$#]|[^ %#$>]+%|[a-z ]*>)$").unwrap()
+    });
+    let (mut output, mut buf) = (vec![], [0; 4096]);
+    let read = async {
+        loop {
+            match reader.read(&mut buf).await {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => output.extend_from_slice(&buf[..n]),
+            }
+            // From a new line on.
+            let text = plain_output(&output);
+            let since = match typed {
+                None => Some(&*text),
+                Some(typed) if typed.ends_with('\x03') => {
+                    if output.contains(&b'\r') {
+                        return true;
+                    }
+                    None
+                }
+                Some(typed) if typed.contains(ANSWER.0) => {
+                    text.rsplit_once(ANSWER.1).map(|(_, since)| since)
+                }
+                Some(_) => text.split_once('\n').map(|(_, since)| since),
+            };
+            let line = since.and_then(|since| since.rsplit('\n').next());
+            if line.is_some_and(|line| PROMPT.is_match(line)) {
+                return true;
+            }
+        }
+    };
+    let asked = tokio::time::timeout(Duration::from_secs(20), read).await;
+    asked.unwrap_or_else(|_| panic!("no prompt: {:?}", String::from_utf8_lossy(&output)))
+}
+
+/// `input` typed into a shell, waiting at each `~` until it asks for more; its exit
+/// status, or None if it still ran a moment later, and what it reported. `old`: as a
+/// bash without PS0.
 async fn run_in(
     shell: &str,
     old: bool,
@@ -424,20 +508,22 @@ async fn run_in(
     let pty = crate::pty::Pty::open(&mut command).unwrap();
     let mut child = command.spawn().unwrap();
     let mut reader = crate::pty::Reader(pty.clone());
-    let mut seen = vec![0; 1];
-    reader.read_exact(&mut seen).await.unwrap();
-    let drain = tokio::spawn(async move {
-        let mut buf = [0; 4096];
-        while reader.read(&mut buf).await.is_ok_and(|n| n > 0) {}
-    });
-    for part in input.split('~') {
+    assert!(asks(&mut reader, None).await, "the shell did not start");
+    let mut parts = input.split('~').peekable();
+    while let Some(part) = parts.next() {
         // A shell that already exited takes no more input (EIO on macOS); the
         // status says whether it exited when it should have.
         if pty.write(part.as_bytes()).await.is_err() {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        if parts.peek().is_some() && !asks(&mut reader, Some(part)).await {
+            break;
+        }
     }
+    let drain = tokio::spawn(async move {
+        let mut buf = [0; 4096];
+        while reader.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+    });
     let exit = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
     drain.abort();
     let exit = exit.ok().and_then(|status| status.unwrap().code());
@@ -490,7 +576,7 @@ async fn a_run_once_shell_exits_with_its_first_commands_status() {
         for (input, status) in [
             ("(exit 7)\r", Some(7)),
             ("true\r", Some(0)),
-            ("read x; (exit $x)\r~6\r", Some(6)),
+            ("printf '> '; read x; (exit $x)\r~6\r", Some(6)),
             // Neither an empty line, a lone ^D nor an abandoned line runs anything.
             ("\r~\r~\x04~(exit 8)\r", Some(8)),
             ("(exit 5)\x15(exit 4)\r", Some(4)),
@@ -547,8 +633,8 @@ async fn an_interactive_shell_reports_each_commands_status() {
             proposed,
             "", // an empty line runs nothing
             "(exit 3)",
-            " abandoned\x03",
-            "for )", // does not parse
+            &format!(" abandoned\x03~\r{}", ANSWER.0), // after an empty line
+            "for )",                                   // does not parse
             "if true",
             "then false; fi",
             proposed,
@@ -572,6 +658,7 @@ async fn an_interactive_shell_reports_each_commands_status() {
         let expected = [
             (7, 1),
             (3, 0),
+            (0, 0),
             (1, 0),
             (7, 1),
             (0, 0),
@@ -778,13 +865,13 @@ async fn output_shared_with_a_script_is_mailed_past_its_files() {
             "r = terminal(prompt='log in', command='echo sec''ret', share='output')\nprint(r)\nr";
         call(&*state.lock().await, "script", json!({ "code": code })).await
     });
-    let id = loop {
-        if let Some(terminal) = session.terminals().first() {
-            break terminal.id.clone();
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
-    tokio::time::sleep(Duration::from_millis(1700)).await;
+    let (id, terminal) = until(&session, "no terminal opened", || {
+        let open = session.control.terminals.user.lock().unwrap();
+        open.iter().next().map(|(id, t)| (id.clone(), t.clone()))
+    })
+    .await;
+    let typed = on_screen("echo secret");
+    shows(&session, &terminal, "no command was typed", typed).await;
     session.terminal_close(&id, None, None).await.unwrap();
     let result = script.await.unwrap().unwrap();
     assert!(

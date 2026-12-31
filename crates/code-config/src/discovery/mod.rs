@@ -128,11 +128,12 @@ struct Cached {
     failure: Option<DiscoveryError>,
 }
 impl Cached {
-    fn read(of: &Provider, cache: &Path, source: &Path) -> Self {
+    fn read(of: &Provider, cache: &Path, source: &Path, at: SystemTime) -> Self {
         let ttl = of.discovery().and_then(|d| d.ttl_secs).unwrap_or(86400);
         // An edit of the provider file bypasses both TTLs.
         let newer_than_file = |path: &Path| {
-            modified(path).filter(|at| modified(source).is_none_or(|edited| edited <= *at))
+            modified(path)
+                .filter(|written| modified(source).is_none_or(|edited| edited <= *written))
         };
         let provider = parse::<serde_json::Value>(cache)
             .ok()
@@ -142,11 +143,11 @@ impl Cached {
         let path = failure_path(cache);
         let failed = newer_than_file(&path)
             .and_then(|_| parse::<Failure>(&path).ok())
-            .filter(|f| f.command_key == of.command_key() && f.failed_at <= now());
+            .filter(|f| f.command_key == of.command_key() && f.failed_at <= unix_secs(at));
         let fresh = provider.is_some()
             && failed.is_none()
             && newer_than_file(cache)
-                .and_then(|at| at.elapsed().ok())
+                .and_then(|written| at.duration_since(written).ok())
                 .is_some_and(|age| age.as_secs() < ttl);
         let failure = failed
             .map(|f| DiscoveryError {
@@ -154,7 +155,7 @@ impl Cached {
                 retry_at: f.failed_at.saturating_add(FAILURE_TTL_SECS),
                 ..DiscoveryError::new(f.kind)
             })
-            .filter(|error| now() < error.retry_at);
+            .filter(|error| unix_secs(at) < error.retry_at);
         Self {
             provider,
             fresh,
@@ -178,10 +179,10 @@ fn fingerprint(value: &impl Serialize) -> String {
 /// Field of a cached document holding the key of the command that wrote it.
 const COMMAND_KEY: &str = "commandKey";
 fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    unix_secs(SystemTime::now())
+}
+fn unix_secs(at: SystemTime) -> u64 {
+    at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 fn failure_path(cache: &Path) -> PathBuf {
     cache.with_extension("error.json")
@@ -504,7 +505,10 @@ impl ConfigStore {
             .iter()
             .filter(|(_, p)| p.enabled && p.discovery().is_some())
             .filter(|(id, _)| !self.discovery_waiting(id))
-            .filter(|(id, p)| Cached::read(p, &cache_path(dirs, id), &source_path(dirs, id)).due())
+            .filter(|(id, p)| {
+                let (cache, source) = (cache_path(dirs, id), source_path(dirs, id));
+                Cached::read(p, &cache, &source, SystemTime::now()).due()
+            })
             .map(|(id, _)| id.clone())
             .collect()
     }
@@ -580,7 +584,7 @@ pub(super) fn enrich_selected(
             continue;
         }
         let (cache, source) = (cache_path(dirs, id), source_path(dirs, id));
-        let cached = Cached::read(provider, &cache, &source);
+        let cached = Cached::read(provider, &cache, &source, SystemTime::now());
         let (next, error) = if execute && (refresh.contains(id) || cached.due()) {
             match provider.discover(&cache, &source, cancelled) {
                 Ok(next) => (Some(next), None),

@@ -67,7 +67,7 @@ async fn dropped_model_listing_revokes_new_and_preserves_old_login() {
         run_login(&old, &tmp, &Ui::new()).await.unwrap();
         let login = old.login_ref(&tmp.path().join("data"));
         let before = std::fs::read(store::credential_path(&login).unwrap()).unwrap();
-        new.delay("/v1/models", Duration::from_secs(2));
+        let mut listing = new.hold("/v1/models");
         let mut req = request(&new, &tmp);
         req.provider_id = Some("wsmp".into());
         let client = new.client();
@@ -83,7 +83,8 @@ async fn dropped_model_listing_revokes_new_and_preserves_old_login() {
             )
             .await
         });
-        new.wait_for("/v1/models", 1).await;
+        // Unanswered until the new grant is revoked: neither end waits for it.
+        let answer = listing.arrival().await;
         if drop_future {
             task.abort();
         } else {
@@ -91,6 +92,7 @@ async fn dropped_model_listing_revokes_new_and_preserves_old_login() {
         }
         let _ = task.await;
         wait_revoked(&new).await;
+        answer.release();
         assert!(std::fs::read(store::credential_path(&login).unwrap()).unwrap() == before);
         assert_eq!(old.count("/api/auth/oauth2/revoke"), 0);
         assert!(access_token(&old.client(), &login, None).await.is_ok());
@@ -103,7 +105,7 @@ async fn provider_created_or_changed_after_choice_aborts_install() {
     for existed in [false, true] {
         let server = Server::start().await;
         let tmp = tempfile::tempdir().unwrap();
-        server.delay("/v1/models", Duration::from_millis(100));
+        let mut listing = server.hold("/v1/models");
         let path = tmp.path().join("config/providers/wsmp.json");
         if existed {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -122,9 +124,10 @@ async fn provider_created_or_changed_after_choice_aborts_install() {
             )
             .await
         });
-        server.wait_for("/v1/models", 1).await;
+        let answer = listing.arrival().await;
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"another login's provider").unwrap();
+        answer.release();
         let error = task.await.unwrap().unwrap_err();
         assert_eq!(
             error.to_string(),
@@ -143,7 +146,7 @@ async fn dropped_install_completes_replaced_grant_revocation() {
     let new = Server::start().await;
     let tmp = tempfile::tempdir().unwrap();
     run_login(&old, &tmp, &Ui::new()).await.unwrap();
-    old.delay("/api/auth/oauth2/revoke", Duration::from_millis(100));
+    let mut revocations = old.hold("/api/auth/oauth2/revoke");
     let mut req = request(&new, &tmp);
     req.provider_id = Some("wsmp".into());
     let client = new.client();
@@ -157,9 +160,10 @@ async fn dropped_install_completes_replaced_grant_revocation() {
         )
         .await
     });
-    old.wait_for("/api/auth/oauth2/revoke", 1).await;
+    let answer = revocations.arrival().await;
     task.abort();
     let _ = task.await;
+    answer.release();
     // Waiting for the provider lock proves the detached transaction finished.
     let login = new.login_ref(&tmp.path().join("data"));
     let _guard = store::lock(&login).await.unwrap();
@@ -175,13 +179,14 @@ async fn dropped_refresh_saves_rotated_token() {
     let server = Server::start().await;
     let tmp = tempfile::tempdir().unwrap();
     let login = seed(&server, tmp.path(), 30).await;
-    server.delay("/api/auth/oauth2/token", Duration::from_millis(100));
+    let mut refreshes = server.hold("/api/auth/oauth2/token");
     let client = server.client();
     let reference = login.clone();
     let task = tokio::spawn(async move { access_token(&client, &reference, None).await });
-    server.wait_for("/api/auth/oauth2/token", 1).await;
+    let answer = refreshes.arrival().await;
     task.abort();
     let _ = task.await;
+    answer.release();
     let _guard = store::lock(&login).await.unwrap();
     let value: Value =
         serde_json::from_slice(&std::fs::read(store::credential_path(&login).unwrap()).unwrap())
@@ -414,7 +419,7 @@ async fn cancellation_ends_origin_and_replacement_questions() {
             replace,
         };
         let result = tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(30),
             session::login_inner(
                 &server.client(),
                 request(&server, &tmp),

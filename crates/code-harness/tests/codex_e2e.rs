@@ -6,7 +6,9 @@
 use async_trait::async_trait;
 use code_config::HarnessKind;
 use code_engine::harness_api::SharedMcpDescriptor;
-use code_engine::harness_api::{ExternalActionRequest, ExternalHarnessSteerResult};
+use code_engine::harness_api::{
+    ExternalActionRequest, ExternalHarnessEvent, ExternalHarnessSteerResult,
+};
 use code_harness::{
     HarnessLauncher,
     client_fs::{FsGate, FsOperation},
@@ -111,6 +113,22 @@ fn fake_codex_plan() -> LaunchPlan {
     )
 }
 
+/// Drain turn events until the harness has streamed `marker`.
+async fn wait_for_text(rx: &mut mpsc::Receiver<ExternalHarnessEvent>, marker: &str) {
+    let mut seen = String::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !seen.contains(marker) {
+            match rx.recv().await {
+                Some(ExternalHarnessEvent::TextDelta { text }) => seen.push_str(&text),
+                Some(_) => {}
+                None => panic!("event stream closed before {marker:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {marker:?}; seen={seen:?}"));
+}
+
 #[tokio::test]
 async fn codex_all_four_approvals_mcp_relay_ungated_and_token_expiry() {
     let dir = tempfile::tempdir().unwrap();
@@ -199,7 +217,7 @@ async fn codex_all_four_approvals_mcp_relay_ungated_and_token_expiry() {
 #[tokio::test]
 async fn codex_native_turn_steer_and_interrupt() {
     let dir = tempfile::tempdir().unwrap();
-    let (tx, _rx) = mpsc::channel(256);
+    let (tx, mut rx) = mpsc::channel(256);
     let session = Arc::new(
         HarnessLauncher::launch_with_plan_and_bridge(
             &fake_codex_plan(),
@@ -219,7 +237,7 @@ async fn codex_native_turn_steer_and_interrupt() {
     let s1 = Arc::clone(&session);
     let c1 = CancellationToken::new();
     let turn = tokio::spawn(async move { s1.prompt("STEER_WAIT", &c1).await });
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    wait_for_text(&mut rx, "waiting;").await;
     let res = session.steer("pivot-now").await.unwrap();
     assert_eq!(res, ExternalHarnessSteerResult::InjectedMidTurn);
     let out = turn.await.unwrap().unwrap();
@@ -229,7 +247,7 @@ async fn codex_native_turn_steer_and_interrupt() {
     let s2 = Arc::clone(&session);
     let c2 = CancellationToken::new();
     let turn2 = tokio::spawn(async move { s2.prompt("STEER_WAIT", &c2).await });
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    wait_for_text(&mut rx, "waiting;").await;
     let replaced = session
         .interrupt_and_send("after-interrupt", &CancellationToken::new())
         .await
@@ -246,7 +264,6 @@ async fn codex_native_turn_steer_and_interrupt() {
 /// and writes ZERO `turn/steer` frames on the wire.
 #[tokio::test]
 async fn codex_ready_turn_steer_live_after_clear_queued_steers_sends_zero_wire_bytes() {
-    use code_engine::harness_api::ExternalHarnessEvent;
     use code_engine::harness_api::{LiveSteerOutcome, LiveSteerReadiness};
 
     let dir = tempfile::tempdir().unwrap();
@@ -278,24 +295,7 @@ async fn codex_ready_turn_steer_live_after_clear_queued_steers_sends_zero_wire_b
     let turn = tokio::spawn(async move { s1.prompt("STEER_WAIT", &c1).await });
 
     // Wait deterministically for the `waiting;` text delta (proving turn_id is Ready).
-    let mut seen = String::new();
-    let dl = tokio::time::sleep(Duration::from_secs(10));
-    tokio::pin!(dl);
-    loop {
-        tokio::select! {
-            _ = &mut dl => panic!("timed out waiting for codex Ready turn; seen={seen:?}"),
-            ev = rx.recv() => match ev {
-                Some(ExternalHarnessEvent::TextDelta { text }) => {
-                    seen.push_str(&text);
-                    if seen.contains("waiting;") {
-                        break;
-                    }
-                }
-                None => panic!("events_rx closed before Ready"),
-                _ => {}
-            }
-        }
-    }
+    wait_for_text(&mut rx, "waiting;").await;
     assert_eq!(session.live_steer_readiness(), LiveSteerReadiness::Ready);
 
     // Drain while Ready, then invoke `steer_live` directly -> DefiniteRefusal + 0 wire bytes!

@@ -603,6 +603,8 @@ fn spill_writer<B: AsRef<[u8]> + Send + 'static>(
     temp: PathBuf,
     limits: Limits,
 ) -> tokio::task::JoinHandle<Result<Spilled>> {
+    #[cfg(test)]
+    let written = WRITTEN.try_with(Clone::clone).ok();
     tokio::task::spawn_blocking(move || {
         let mut spill = Spill::new(
             &temp,
@@ -612,9 +614,18 @@ fn spill_writer<B: AsRef<[u8]> + Send + 'static>(
         );
         while let Some(chunk) = rx.blocking_recv() {
             spill.write(chunk.as_ref())?;
+            #[cfg(test)]
+            if let Some(written) = &written {
+                let _ = written.send(());
+            }
         }
         spill.finish()
     })
+}
+#[cfg(test)]
+tokio::task_local! {
+    /// Told of each chunk that a response writer started by this task has written.
+    static WRITTEN: tokio::sync::mpsc::UnboundedSender<()>;
 }
 
 struct Decoder<'a> {
@@ -1487,12 +1498,8 @@ mod tests {
     }
 
     /// One HTTP exchange serving `body`; with `stall`, only the first
-    /// `stall` bytes are sent and the connection is held open.
-    async fn serve(
-        body: Vec<u8>,
-        stall: Option<usize>,
-        sent: Option<tokio::sync::oneshot::Sender<()>>,
-    ) -> (Value, tokio::task::JoinHandle<()>) {
+    /// `stall` bytes are sent and the connection is held until the client closes it.
+    async fn serve(body: Vec<u8>, stall: Option<usize>) -> (Value, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1527,11 +1534,8 @@ mod tests {
             let end = stall.unwrap_or(body.len());
             let _ = socket.write_all(&body[..end]).await;
             let _ = socket.flush().await;
-            if let Some(sent) = sent {
-                let _ = sent.send(());
-            }
             if stall.is_some() {
-                tokio::time::sleep(Duration::from_secs(30)).await;
+                let _ = socket.read(&mut [0]).await;
             }
         });
         (
@@ -1555,7 +1559,8 @@ mod tests {
         bytes
     }
 
-    /// Open descriptors (spill files included: they have no name) under `dir`.
+    /// Open files (spill files included: they have no name) in `dir`, which itself may be
+    /// open too: a session's language detection walks its working directory.
     /// Linux and macOS only, like the tests that use it.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn open_files_under(dir: &Path) -> usize {
@@ -1566,7 +1571,7 @@ mod tests {
             .join(dir.file_name().unwrap());
         open_file_paths()
             .iter()
-            .filter(|target| target.starts_with(&dir))
+            .filter(|target| target.starts_with(&dir) && **target != dir)
             .count()
     }
 
@@ -1615,7 +1620,7 @@ mod tests {
         let body = json!({"output":[{"type":"image_generation_call","result":encoded}]})
             .to_string()
             .into_bytes();
-        let (provider, server) = serve(body.clone(), None, None).await;
+        let (provider, server) = serve(body.clone(), None).await;
         let (dir, session) = generation_session(provider);
         let path = dir.path().join("under.png");
         // Exactly at both caps: nothing spills.
@@ -1653,7 +1658,7 @@ mod tests {
                     .to_string()
             }
             .into_bytes();
-            let (provider, server) = serve(body.clone(), None, None).await;
+            let (provider, server) = serve(body.clone(), None).await;
             let (dir, session) = generation_session(provider);
             let path = dir.path().join(format!("over-{index}.png"));
             let output = generate_with(
@@ -1700,7 +1705,7 @@ mod tests {
         let body = json!({"output":[{"type":"image_generation_call","result":encoded}]})
             .to_string()
             .into_bytes();
-        let (provider, server) = serve(body.clone(), None, None).await;
+        let (provider, server) = serve(body.clone(), None).await;
         let (dir, session) = generation_session(provider);
         let path = dir.path().join("ceiling.png");
         let error = generate_with(
@@ -1728,48 +1733,50 @@ mod tests {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[tokio::test]
-    async fn cancelled_generation_releases_its_spill_file() {
+    #[test]
+    fn cancelled_generation_releases_its_spill_file() {
         let image = noise(30_000);
         let encoded = base64::engine::general_purpose::STANDARD.encode(&image);
         let body = json!({"output":[{"type":"image_generation_call","result":encoded}]})
             .to_string()
             .into_bytes();
-        let (sent, sent_rx) = tokio::sync::oneshot::channel();
-        let (provider, server) = serve(body.clone(), Some(body.len() / 2), Some(sent)).await;
-        let (dir, session) = generation_session(provider);
-        let path = dir.path().join("cancelled.png");
-        let temp = session.cwd().join("tmp");
-        let cancel = CancellationToken::new();
-        let control = async {
-            sent_rx.await.unwrap();
-            // Wait until the partial body has spilled to an (unnamed) file.
-            for _ in 0..200 {
-                if open_files_under(&temp) == 1 {
-                    break;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let scene = async {
+            let (provider, server) = serve(body.clone(), Some(body.len() / 2)).await;
+            let (dir, session) = generation_session(provider);
+            let path = dir.path().join("cancelled.png");
+            let temp = session.cwd().join("tmp");
+            let cancel = CancellationToken::new();
+            let (written, mut writes) = tokio::sync::mpsc::unbounded_channel();
+            let control = async {
+                // Until the partial body has spilled to an (unnamed) file.
+                while open_files_under(&temp) == 0 {
+                    writes.recv().await.expect("the response never spilled");
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            assert_eq!(open_files_under(&temp), 1);
-            cancel.cancel();
+                assert_eq!(open_files_under(&temp), 1);
+                cancel.cancel();
+            };
+            let limits = limits(1024, 1024, u64::MAX);
+            let generation =
+                WRITTEN.scope(written, generate_with(&session, &cancel, &path, limits));
+            let (result, ()) = tokio::join!(generation, control);
+            assert_eq!(result.unwrap_err().to_string(), "cancelled");
+            // The request is over too: the provider saw its connection close.
+            server.await.unwrap();
+            assert!(!path.exists());
+            assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 0);
+            session.shutdown().await.unwrap();
+            (dir, temp)
         };
-        let (result, ()) = tokio::join!(
-            generate_with(&session, &cancel, &path, limits(1024, 1024, u64::MAX)),
-            control
-        );
-        server.abort();
-        assert_eq!(result.unwrap_err().to_string(), "cancelled");
-        assert!(!path.exists());
-        assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 0);
-        // The blocking writer closes the file once it sees the dropped sender.
-        for _ in 0..200 {
-            if open_files_under(&temp) == 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let scene = async { tokio::time::timeout(Duration::from_secs(30), scene).await };
+        let (_dir, temp) = runtime.block_on(scene).expect("the generation hung");
+        // The blocking writer closes the file once it sees the dropped sender: a runtime
+        // is gone only after its blocking tasks.
+        drop(runtime);
         assert_eq!(open_files_under(&temp), 0);
-        session.shutdown().await.unwrap();
     }
 
     #[cfg(unix)]
@@ -1885,7 +1892,7 @@ mod tests {
         })
         .to_string()
         .into_bytes();
-        let (provider, server) = serve(body, None, None).await;
+        let (provider, server) = serve(body, None).await;
         let (dir, session) = generation_session(provider);
         let path = dir.path().join("bad.png");
         let error = generate_with(
@@ -1915,7 +1922,7 @@ mod tests {
         let body = json!({"output":[{"type":"image_generation_call","result":encoded}]})
             .to_string()
             .into_bytes();
-        let (provider, server) = serve(body.clone(), Some(body.len() / 2), None).await;
+        let (provider, server) = serve(body.clone(), Some(body.len() / 2)).await;
         let (dir, session) = generation_session(provider);
         let path = dir.path().join("stalled.png");
         let error = tokio::time::timeout(
