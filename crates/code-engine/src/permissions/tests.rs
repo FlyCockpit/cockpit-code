@@ -1604,4 +1604,25 @@ mod description_identity {
         // The command itself still reaches the reviewer.
         assert!(rendered.contains("git status"));
     }
+
+    #[test]
+    fn a_description_that_is_real_content_is_reviewed_and_identifies_the_call() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().canonicalize().unwrap();
+        let issue = |description: &str| {
+            let mut op = with_description("", Some(description), &cwd);
+            op.call.name = "mcp__tracker__create_issue".into();
+            op
+        };
+        let op = issue("the customer list");
+        assert!(
+            super::reviewer_action(&op)
+                .to_string()
+                .contains("the customer list")
+        );
+        assert_ne!(
+            super::operation_key(&op),
+            super::operation_key(&issue("a typo"))
+        );
+    }
 }

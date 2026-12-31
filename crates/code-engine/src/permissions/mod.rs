@@ -867,8 +867,12 @@ fn operation_key(op: &PreparedOperation) -> String {
 }
 /// The agent's plain-words summary of a call is display-only: it never
 /// identifies what runs, so rewording it keeps the operation, grant and review
-/// identity of the same command.
+/// identity of the same command. Only `shell` and `script` have one: in any
+/// other tool, such as an MCP one, `description` is real content.
 fn strip_description(value: &mut serde_json::Value) {
+    if !matches!(value["call"]["name"].as_str(), Some("shell" | "script")) {
+        return;
+    }
     for field in ["call", "requested"] {
         if let Some(arguments) = value
             .get_mut(field)

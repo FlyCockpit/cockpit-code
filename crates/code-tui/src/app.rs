@@ -4735,15 +4735,18 @@ impl App {
                 } else {
                     crate::transcript::ViewMode::Verbose
                 };
-                let save = arg.trim() == "default";
-                if save {
+                let mut saved = false;
+                if arg.trim() == "default" {
                     match self.engine.set_tool_view(mode) {
-                        Ok(()) => self.catalog = self.engine.catalog(),
+                        Ok(()) => {
+                            self.catalog = self.engine.catalog();
+                            saved = true;
+                        }
                         Err(e) => self.transcript.notice(Level::Error, e),
                     }
                 }
                 let name = mode.as_str();
-                let shown = if save {
+                let shown = if saved {
                     format!("{name} (saved as the default)")
                 } else {
                     name.to_string()

@@ -180,11 +180,11 @@ pub struct BoxInfo {
 pub struct Rendered {
     pub lines: Vec<Line<'static>>,
     pub meta: Vec<Meta>,
+    pub boxinfo: Option<BoxInfo>,
     /// Which (entry, row) each drawn row belongs to; None means the
     /// entry the rows were rendered for, at that row. Block rows carry
     /// their real member entry, never the block head, so meta, buttons,
     /// boxes and selection always resolve against the row's own entry.
-    pub boxinfo: Option<BoxInfo>,
     pub owners: Vec<Option<(usize, usize)>>,
     /// Row indices that are block summary/head rows (click toggles).
     pub heads: Vec<usize>,
@@ -527,17 +527,11 @@ impl Transcript {
         if self.mode == ViewMode::Verbose {
             return None;
         }
-        blocks::compute_blocks(&self.entries)
-            .into_iter()
-            .find(|b| b.start == i || b.members.contains(&i))
-            .map(|b| {
-                let head = b.start == i;
-                (b, head)
-            })
+        blocks::block_at(&self.entries, i).map(|b| {
+            let head = b.start == i;
+            (b, head)
+        })
     }
-    /// Rows of entry `i` as the view draws them: for a block head, the block
-    /// (summary when closed, members verbatim when open); for a swallowed
-    /// member, none. Every row carries the (entry, row) it belongs to.
     /// Head of the block containing entry `i` (itself when not in one).
     pub fn head_of(&self, i: usize) -> usize {
         self.block_at(i).map_or(i, |(b, _)| b.start)
@@ -598,9 +592,11 @@ impl Transcript {
     /// Row count of entry `i` as drawn (see [`Self::rows_at`]).
     pub fn height_at(&mut self, i: usize, width: usize, tick: usize) -> usize {
         match self.block_at(i) {
-            // Blocks are computed rows; plain entries use the cached
-            // height without cloning their rows.
-            Some(_) => self.rows_at(i, width, tick).lines.len(),
+            Some((b, true)) => {
+                let open = self.block_open(&b.key);
+                blocks::block_height(&mut self.entries, &b, open, width, tick)
+            }
+            Some(_) => 0,
             None => self.entries[i].height(width, tick),
         }
     }
@@ -1293,10 +1289,7 @@ impl Transcript {
         if self.mode == ViewMode::Verbose {
             return false;
         }
-        let Some(b) = blocks::compute_blocks(&self.entries)
-            .into_iter()
-            .find(|b| b.members.contains(&i))
-        else {
+        let Some((b, _)) = self.block_at(i) else {
             return false;
         };
         if self.block_open(&b.key) {

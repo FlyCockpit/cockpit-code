@@ -107,6 +107,8 @@ pub struct Entry {
     rev: u64,
     unreadable: bool,
     cache: Option<(Key, Rendered)>,
+    /// Added and removed lines of an edit, at the revision they were counted.
+    edit_counts: Option<(u64, (usize, usize))>,
     /// The row count of a dropped cache: far off-screen entries keep
     /// only their height until they come back into view.
     height: Option<(Key, usize)>,
@@ -127,6 +129,7 @@ impl Entry {
             rev: 0,
             unreadable: false,
             cache: None,
+            edit_counts: None,
             height: None,
         }
     }
@@ -377,6 +380,31 @@ impl Entry {
             Kind::Tool(t) => Some(t),
             _ => None,
         }
+    }
+    /// Added and removed lines when this is a write or edit call.
+    pub(super) fn edit_counts(&mut self) -> (usize, usize) {
+        if let Some((rev, counts)) = self.edit_counts
+            && rev == self.rev
+        {
+            return counts;
+        }
+        let counts = self
+            .tool()
+            .and_then(super::calls::edit_diff)
+            .map_or((0, 0), |d| (d.added, d.removed));
+        self.edit_counts = Some((self.rev, counts));
+        counts
+    }
+    /// The row count [`Self::render_view`] would give, from the cache when
+    /// it can.
+    pub(super) fn height_view(&mut self, width: usize, tick: usize, expanded: bool) -> usize {
+        if self.expanded == expanded || !self.selectable() {
+            return self.height(width, tick);
+        }
+        self.expanded = expanded;
+        let height = self.height(width, tick);
+        self.expanded = !expanded;
+        height
     }
     /// Whether this entry is reasoning text.
     pub(super) fn kind_is_reasoning(&self) -> bool {

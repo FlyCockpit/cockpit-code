@@ -11,7 +11,6 @@
 use super::calls::{fmt_duration, key_arg, scope_result, tamper_flag};
 use super::entry::Entry;
 use super::{Rendered, SPINNER, Tool};
-use crate::diff;
 use crate::rows::{Meta, Row};
 use crate::theme::theme;
 use crate::wrap::truncate;
@@ -75,6 +74,23 @@ fn block_key(entries: &[Entry], start: usize) -> String {
         }
     }
     format!("#{start}")
+}
+
+/// The block entry `i` belongs to, looking only at its neighbours: every
+/// redraw asks this for each entry.
+pub fn block_at(entries: &[Entry], i: usize) -> Option<Block> {
+    let run = |e: &&Entry| is_block_entry(e);
+    let start = i + 1 - entries[..=i].iter().rev().take_while(run).count();
+    let len = entries[start..].iter().take_while(run).count();
+    let members = start..start + len;
+    let has_call = entries[members.clone()]
+        .iter()
+        .any(|e| !e.kind_is_reasoning());
+    (members.contains(&i) && has_call).then(|| Block {
+        start,
+        members: members.collect(),
+        key: block_key(entries, start),
+    })
 }
 /// All blocks in `entries`, oldest first.
 /// A block is a maximal run of call/reasoning
@@ -148,31 +164,9 @@ fn always_visible(tool: &Tool) -> bool {
     tool.name == "task" && tool.child.is_some()
 }
 
-/// Edit counts of a write/edit call, as `(added, removed)`.
-fn edit_counts(tool: &Tool) -> Option<(usize, usize)> {
-    let path = tool.args["path"].as_str().unwrap_or_default();
-    let d = match tool.name.as_str() {
-        "edit" | "write" if !tool.edits.is_empty() => diff::render_edits(path, &tool.edits),
-        "edit" => diff::render_file(
-            path,
-            tool.args["old_string"].as_str().unwrap_or_default(),
-            tool.args["new_string"].as_str().unwrap_or_default(),
-            None,
-        ),
-        "write" => diff::render_file(
-            path,
-            "",
-            tool.args["content"].as_str().unwrap_or_default(),
-            Some((1, 1)),
-        ),
-        _ => return None,
-    };
-    Some((d.added, d.removed))
-}
-
-/// The first errored member, if any.
-fn first_error<'a>(tools: &[&'a Tool]) -> Option<&'a Tool> {
-    tools.iter().copied().find(|t| t.is_error)
+/// The last errored member, if any.
+fn last_error<'a>(tools: &[&'a Tool]) -> Option<&'a Tool> {
+    tools.iter().copied().rfind(|t| t.is_error)
 }
 
 /// One-line head of an error output (first non-empty line).
@@ -240,12 +234,12 @@ fn total_time(tools: &[&Tool]) -> Duration {
 fn summary_rows(
     entries: &[Entry],
     block: &Block,
-    open: bool,
+    edits: (usize, usize),
     width: usize,
     tick: usize,
 ) -> Vec<Row> {
     let t = theme();
-    let marker = if open { "▾" } else { "▸" };
+    let marker = "▸";
     let tools: Vec<&Tool> = block
         .members
         .iter()
@@ -320,14 +314,20 @@ fn summary_rows(
         }
         return out;
     }
-    out.push(finished_head(&tools, marker, width, head_meta));
+    out.push(finished_head(&tools, edits, marker, width, head_meta));
     out
 }
 
 /// The one-line head of a finished block: call count, total time, the
-/// first failure, edit counts. Truncated to the width so a narrow view
+/// last failure, edit counts. Truncated to the width so a narrow view
 /// cuts the tail visibly instead of overflowing.
-fn finished_head(tools: &[&Tool], marker: &str, width: usize, head_meta: Meta) -> Row {
+fn finished_head(
+    tools: &[&Tool],
+    edits: (usize, usize),
+    marker: &str,
+    width: usize,
+    head_meta: Meta,
+) -> Row {
     let t = theme();
     let total = total_time(tools);
     let mut text = format!(
@@ -336,7 +336,7 @@ fn finished_head(tools: &[&Tool], marker: &str, width: usize, head_meta: Meta) -
         if tools.len() == 1 { "" } else { "s" },
         fmt_duration(total)
     );
-    if let Some(e) = first_error(tools) {
+    if let Some(e) = last_error(tools) {
         let n = tools.iter().filter(|x| x.is_error).count();
         let head_room = width.saturating_sub(2 + text.width() + 30).clamp(8, 60);
         text.push_str(&format!(
@@ -345,23 +345,54 @@ fn finished_head(tools: &[&Tool], marker: &str, width: usize, head_meta: Meta) -
             truncate(&error_head(e), head_room)
         ));
     }
-    let edits: (usize, usize) = tools
-        .iter()
-        .filter_map(|t| edit_counts(t))
-        .fold((0, 0), |(a, r), (da, dr)| (a + da, r + dr));
     if edits.0 > 0 {
         text.push_str(&format!(" · +{}", edits.0));
     }
     if edits.1 > 0 {
         text.push_str(&format!(" -{}", edits.1));
     }
-    let color = if first_error(tools).is_some() {
+    let color = if last_error(tools).is_some() {
         Style::default().fg(t.red)
     } else {
         t.faint()
     };
     let text = truncate(&text, width.saturating_sub(1));
     (Line::from(Span::styled(text, color)), head_meta)
+}
+
+/// Whether a closed block draws this member's own rows: a call that must stay
+/// visible, or one the model is still writing.
+fn stays_visible(entry: &Entry, no_calls: bool) -> bool {
+    match (entry.tool(), entry.pending()) {
+        (Some(tool), _) => tool.output.is_some() && always_visible(tool),
+        (_, Some(pending)) => no_calls || pending.abandoned.is_none(),
+        _ => false,
+    }
+}
+
+/// How many rows [`block_rows`] draws. Every redraw asks this for the whole
+/// transcript, so a finished block answers from its members' cached heights.
+pub fn block_height(
+    entries: &mut [Entry],
+    block: &Block,
+    open: bool,
+    width: usize,
+    tick: usize,
+) -> usize {
+    let finished = |e: &Entry| e.tool().is_none_or(|t| t.output.is_some());
+    let has_call = block.members.iter().any(|&i| entries[i].tool().is_some());
+    if !open && !(has_call && block.members.iter().all(|&i| finished(&entries[i]))) {
+        return block_rows(entries, block, open, width, tick).lines.len();
+    }
+    let mut rows = 1;
+    for &i in &block.members {
+        if open {
+            rows += entries[i].height_view(width, tick, true);
+        } else if stays_visible(&entries[i], false) {
+            rows += entries[i].height(width, tick);
+        }
+    }
+    rows
 }
 
 /// The rows of a block as drawn at the head entry: summary rows (in
@@ -376,6 +407,10 @@ pub fn block_rows(
     width: usize,
     tick: usize,
 ) -> Rendered {
+    let edits = block.members.iter().fold((0, 0), |(a, r), &i| {
+        let (added, removed) = entries[i].edit_counts();
+        (a + added, r + removed)
+    });
     let tools: Vec<&Tool> = block
         .members
         .iter()
@@ -384,7 +419,7 @@ pub fn block_rows(
     if open {
         let mut r = Rendered::default();
         // A ▾ head row keeps the block collapsible by mouse and keyboard.
-        let head = finished_head(&tools, "▾", width, Meta::header(2));
+        let head = finished_head(&tools, edits, "▾", width, Meta::header(2));
         r.owners.push(Some((block.start, 0)));
         r.heads.push(r.lines.len());
         r.lines.push(head.0);
@@ -402,8 +437,12 @@ pub fn block_rows(
         }
         return r;
     }
-    let pending_only = tools.is_empty();
-    let summary = summary_rows(entries, block, open, width, tick);
+    // Before the first call runs, only its pending row is drawn.
+    let summary = if tools.is_empty() {
+        vec![]
+    } else {
+        summary_rows(entries, block, edits, width, tick)
+    };
     let summary_len = summary.len();
     let mut r = Rendered::default();
     // Summary rows belong to the block head a click toggles.
@@ -413,35 +452,20 @@ pub fn block_rows(
         r.meta.push(meta);
     }
     r.heads = (0..summary_len).collect();
-    // Always-visible finished members stay drawn even while
-    // siblings are still running; a block with no calls yet shows
-    // its pending rows verbatim.
+    // What must stay visible is drawn even while siblings are still running.
     for &i in &block.members {
-        let Some(tool) = entries[i].tool() else {
-            if pending_only {
-                let m = entries[i].render(width, tick).clone();
-                if let Some(b) = m.boxinfo {
-                    r.boxes.push((i, b));
-                }
-                for j in 0..m.lines.len() {
-                    r.owners.push(Some((i, j)));
-                }
-                r.lines.extend(m.lines);
-                r.meta.extend(m.meta);
-            }
+        if !stays_visible(&entries[i], summary_len == 0) {
             continue;
-        };
-        if tool.output.is_some() && always_visible(tool) {
-            let m = entries[i].render(width, tick).clone();
-            if let Some(b) = m.boxinfo {
-                r.boxes.push((i, b));
-            }
-            for j in 0..m.lines.len() {
-                r.owners.push(Some((i, j)));
-            }
-            r.lines.extend(m.lines);
-            r.meta.extend(m.meta);
         }
+        let m = entries[i].render(width, tick).clone();
+        if let Some(b) = m.boxinfo {
+            r.boxes.push((i, b));
+        }
+        for j in 0..m.lines.len() {
+            r.owners.push(Some((i, j)));
+        }
+        r.lines.extend(m.lines);
+        r.meta.extend(m.meta);
     }
     r
 }
@@ -482,6 +506,45 @@ mod tests {
                     .collect::<String>()
             })
             .collect()
+    }
+
+    #[test]
+    fn a_block_answers_its_place_and_height_like_the_full_drawing() {
+        let mut tr = Transcript::default();
+        let edit = |id: &str| {
+            let mut t = shell(id, "");
+            t.name = "edit".into();
+            t.args = serde_json::json!({"path": "a.rs", "old_string": "x", "new_string": "y"});
+            t
+        };
+        let done = |mut t: Tool, is_error: bool| {
+            t.output = Some("Error: broken".into());
+            t.is_error = is_error;
+            t
+        };
+        tr.push(Kind::Reasoning("alone".into()));
+        tr.push(Kind::Assistant("first".into()));
+        tr.push(Kind::Reasoning("think".into()));
+        tr.push(Kind::Tool(done(shell("a", "ls"), false)));
+        tr.push(Kind::Tool(done(shell("b", "ls"), true)));
+        tr.push(Kind::Tool(done(edit("c"), false)));
+        tr.push(Kind::Assistant("second".into()));
+        tr.push(Kind::Tool(done(shell("d", "ls"), false)));
+        tr.push(Kind::Tool(shell("e", "sleep 9")));
+        let all = compute_blocks(&tr.entries);
+        assert_eq!(all.len(), 2);
+        for i in 0..tr.len() {
+            let found = block_at(&tr.entries, i).map(|b| (b.start, b.members, b.key));
+            let expected = all.iter().find(|b| b.members.contains(&i));
+            let expected = expected.map(|b| (b.start, b.members.clone(), b.key.clone()));
+            assert_eq!(found, expected, "entry {i}");
+        }
+        for b in &all {
+            for open in [false, true] {
+                let rows = block_rows(&mut tr.entries, b, open, 60, 0).lines.len();
+                assert_eq!(block_height(&mut tr.entries, b, open, 60, 0), rows);
+            }
+        }
     }
 
     fn flat(tr: &mut Transcript) -> Vec<String> {
