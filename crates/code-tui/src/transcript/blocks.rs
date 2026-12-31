@@ -517,20 +517,20 @@ mod tests {
             t.args = serde_json::json!({"path": "a.rs", "old_string": "x", "new_string": "y"});
             t
         };
-        let done = |mut t: Tool, is_error: bool| {
+        let boxed_done = |mut t: Tool, is_error: bool| {
             t.output = Some("Error: broken".into());
             t.is_error = is_error;
-            t
+            Box::new(t)
         };
         tr.push(Kind::Reasoning("alone".into()));
         tr.push(Kind::Assistant("first".into()));
         tr.push(Kind::Reasoning("think".into()));
-        tr.push(Kind::Tool(done(shell("a", "ls"), false)));
-        tr.push(Kind::Tool(done(shell("b", "ls"), true)));
-        tr.push(Kind::Tool(done(edit("c"), false)));
+        tr.push(Kind::Tool(boxed_done(shell("a", "ls"), false)));
+        tr.push(Kind::Tool(boxed_done(shell("b", "ls"), true)));
+        tr.push(Kind::Tool(boxed_done(edit("c"), false)));
         tr.push(Kind::Assistant("second".into()));
-        tr.push(Kind::Tool(done(shell("d", "ls"), false)));
-        tr.push(Kind::Tool(shell("e", "sleep 9")));
+        tr.push(Kind::Tool(boxed_done(shell("d", "ls"), false)));
+        tr.push(Kind::Tool(Box::new(shell("e", "sleep 9"))));
         let all = compute_blocks(&tr.entries);
         assert_eq!(all.len(), 2);
         for i in 0..tr.len() {
@@ -583,7 +583,7 @@ mod tests {
             "read".into(),
             serde_json::json!({ "path": "src/lib.rs" }),
         );
-        tr.tool_end("b".into(), "ok".into(), false, Default::default());
+        tr.tool_end("b", "ok".into(), false, Default::default());
         assert_eq!(tr.blocks().len(), 1);
         let lines = flat(&mut tr);
         let joined = lines.join("\n");
@@ -603,13 +603,13 @@ mod tests {
             "read".into(),
             serde_json::json!({ "path": "a.rs" }),
         );
-        tr.tool_end("a".into(), "contents".into(), false, Default::default());
+        tr.tool_end("a", "contents".into(), false, Default::default());
         tr.tool_start(
             "b".into(),
             "grep".into(),
             serde_json::json!({ "pattern": "x" }),
         );
-        tr.tool_end("b".into(), "match".into(), false, Default::default());
+        tr.tool_end("b", "match".into(), false, Default::default());
         let lines = flat(&mut tr);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains("2 tool calls"));
@@ -631,7 +631,7 @@ mod tests {
             serde_json::json!({ "command": "false" }),
         );
         tr.tool_end(
-            "a".into(),
+            "a",
             "Error: exit: 1\nstdout:\nboom".into(),
             true,
             Default::default(),
@@ -642,13 +642,13 @@ mod tests {
             serde_json::json!({ "command": "rm -rf /" }),
         );
         tr.review(
-            "b".into(),
+            "b",
             "safety".into(),
             None,
             Some((false, "refused".into(), "dangerous".into())),
             Some(Duration::from_secs(1)),
         );
-        tr.tool_end("b".into(), "no".into(), true, Default::default());
+        tr.tool_end("b", "no".into(), true, Default::default());
         let lines = flat(&mut tr);
         let joined = lines.join("\n");
         assert!(joined.contains("2 tool calls"), "{joined}");
@@ -671,7 +671,7 @@ mod tests {
                 "new_string": "new line\nnewer\n"
             }),
         );
-        tr.tool_end("a".into(), "applied".into(), false, Default::default());
+        tr.tool_end("a", "applied".into(), false, Default::default());
         let lines = flat(&mut tr);
         assert!(lines[0].contains("+2"), "{lines:?}");
         assert!(lines[0].contains("-1"), "{lines:?}");
@@ -717,7 +717,7 @@ mod tests {
             serde_json::json!({ "path": "/etc/hosts", "content": "x" }),
         );
         tr.tool_end(
-            "a".into(),
+            "a",
             "{\"requestId\":\"r1\",\"owner\":\"root\",\"status\":\"pending\",\"applied\":false}"
                 .into(),
             false,
@@ -737,7 +737,7 @@ mod tests {
             "shell".into(),
             serde_json::json!({ "command": "make" }),
         );
-        tr.tool_end("a".into(),
+        tr.tool_end("a",
             "ok [REVIEWER-GUIDANCE TAMPER: file changed without a user-approved write; reverted; approval asked]"
             .into(), false, Default::default());
         let lines = flat(&mut tr);
@@ -753,13 +753,13 @@ mod tests {
             "read".into(),
             serde_json::json!({ "path": "a.rs" }),
         );
-        tr.tool_end("a".into(), "A".into(), false, Default::default());
+        tr.tool_end("a", "A".into(), false, Default::default());
         tr.tool_start(
             "b".into(),
             "read".into(),
             serde_json::json!({ "path": "b.rs" }),
         );
-        tr.tool_end("b".into(), "B".into(), false, Default::default());
+        tr.tool_end("b", "B".into(), false, Default::default());
         tr.set_mode(ViewMode::Verbose);
         assert!(tr.blocks().is_empty());
         let lines = flat(&mut tr);
@@ -775,18 +775,13 @@ mod tests {
             "read".into(),
             serde_json::json!({ "path": "a.rs" }),
         );
-        tr.tool_end("a".into(), "ok".into(), false, Default::default());
+        tr.tool_end("a", "ok".into(), false, Default::default());
         tr.tool_start(
             "b".into(),
             "shell".into(),
             serde_json::json!({ "command": "false" }),
         );
-        tr.tool_end(
-            "b".into(),
-            "Error: exit: 1".into(),
-            true,
-            Default::default(),
-        );
+        tr.tool_end("b", "Error: exit: 1".into(), true, Default::default());
         for w in [40usize, 60, 100] {
             let r = tr.rows_at(0, w, 0);
             assert_eq!(r.lines.len(), r.meta.len());
@@ -808,13 +803,13 @@ mod tests {
             "read".into(),
             serde_json::json!({ "path": "needle.rs" }),
         );
-        tr.tool_end("a".into(), "text".into(), false, Default::default());
+        tr.tool_end("a", "text".into(), false, Default::default());
         tr.tool_start(
             "b".into(),
             "read".into(),
             serde_json::json!({ "path": "other.rs" }),
         );
-        tr.tool_end("b".into(), "text".into(), false, Default::default());
+        tr.tool_end("b", "text".into(), false, Default::default());
         // The match is inside the closed block: search finds it (the
         // member rows are rendered for matching) and opens the block.
         let matches = tr.search("needle", 100, 0);
@@ -833,7 +828,7 @@ mod tests {
             "read".into(),
             serde_json::json!({ "path": "a.rs" }),
         );
-        tr.tool_end("a".into(), "ok".into(), false, Default::default());
+        tr.tool_end("a", "ok".into(), false, Default::default());
         tr.append_text("Here is what I found.");
         tr.append_reasoning("thinking about it");
         assert_eq!(tr.blocks().len(), 1);
@@ -851,14 +846,14 @@ mod tests {
             "read".into(),
             serde_json::json!({ "path": "a.rs" }),
         );
-        tr.tool_end("a".into(), "ok".into(), false, Default::default());
+        tr.tool_end("a", "ok".into(), false, Default::default());
         tr.tool_start(
             "b".into(),
             "shell".into(),
             serde_json::json!({ "command": "false" }),
         );
         tr.tool_end(
-            "b".into(),
+            "b",
             "Error: exit 1\nstdout:\nboom".into(),
             true,
             Default::default(),
@@ -919,7 +914,7 @@ mod tests {
             "shell".into(),
             serde_json::json!({ "command": "false" }),
         );
-        tr.tool_end("a".into(), "Error: exit 1".into(), true, Default::default());
+        tr.tool_end("a", "Error: exit 1".into(), true, Default::default());
         tr.tool_start(
             "b".into(),
             "shell".into(),
@@ -944,12 +939,7 @@ mod tests {
             "read".into(),
             serde_json::json!({ "path": "a.rs" }),
         );
-        tr.tool_end(
-            "a".into(),
-            "secret-output".into(),
-            false,
-            Default::default(),
-        );
+        tr.tool_end("a", "secret-output".into(), false, Default::default());
         // Expanded block: the body shows.
         let key = tr.blocks()[0].key.clone();
         assert!(tr.toggle_block(&key));
@@ -982,13 +972,13 @@ mod tests {
             "read".into(),
             serde_json::json!({ "path": "needle.rs" }),
         );
-        tr.tool_end("a".into(), "text".into(), false, Default::default());
+        tr.tool_end("a", "text".into(), false, Default::default());
         tr.tool_start(
             "b".into(),
             "grep".into(),
             serde_json::json!({ "pattern": "x" }),
         );
-        tr.tool_end("b".into(), "match".into(), false, Default::default());
+        tr.tool_end("b", "match".into(), false, Default::default());
         // Search matches the member's opened-block rendering...
         let matches = tr.search("match", 100, 0);
         assert_eq!(matches, vec![(1, 1)]);
@@ -1014,13 +1004,13 @@ mod tests {
             "read".into(),
             serde_json::json!({ "path": "a.rs" }),
         );
-        tr.tool_end("a".into(), "ok".into(), false, Default::default());
+        tr.tool_end("a", "ok".into(), false, Default::default());
         tr.tool_start(
             "b".into(),
             "shell".into(),
             serde_json::json!({ "command": "false" }),
         );
-        tr.tool_end("b".into(), "Error: exit 1".into(), true, Default::default());
+        tr.tool_end("b", "Error: exit 1".into(), true, Default::default());
         // The drawn row that shows the error is owned by the shell entry.
         let r = tr.rows_at(0, 100, 0);
         let err_index = r
