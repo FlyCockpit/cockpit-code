@@ -256,7 +256,9 @@ async fn never_waits_switch_releases_blocking_questions() {
 /// A root's write to `path` that waits, escalated to the user if `escalated`.
 fn request(scene: &Scene, escalated: bool) -> (String, PathBuf) {
     let id = uuid::Uuid::new_v4().to_string();
-    let path = scene.temp.path().join(format!("{id}.txt"));
+    // Resolved, as in a real request: the temp folder of macOS is a link.
+    let folder = std::fs::canonicalize(scene.temp.path()).unwrap();
+    let path = folder.join(format!("{id}.txt"));
     std::fs::write(&path, "before").unwrap();
     let request = ScopeRequest {
         id: id.clone(),
@@ -322,6 +324,8 @@ async fn never_waits_escalated_scope_is_answered_by_the_mode() {
         let _turn = scene.session.send("ROOT-START");
         scene.call("ROOT-START", 1).await.text("ready");
         scene.session.wait_until_idle().await.unwrap();
+        // The answer is also mail: its turn would take the session from this test.
+        scene.session.coordinator.lock().unwrap().mail_suspended = true;
         // Open when the mode changes.
         let (id, path) = request(&scene, true);
         scene.session.set_mode(mode).unwrap();

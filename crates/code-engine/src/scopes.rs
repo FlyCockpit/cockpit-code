@@ -553,68 +553,45 @@ impl Control {
             PermissionMode::Manual | PermissionMode::Auto => None,
         }
     }
-    /// Answers every request already escalated to the user, where the mode does
-    /// not wait for one.
-    pub(crate) fn resolve_escalated_scopes(self: &Arc<Self>) {
-        if self.may_wait_for_person() {
-            return;
-        }
-        let (Some(gate), Ok(runtime)) = (
-            self.session_gate.get().and_then(std::sync::Weak::upgrade),
-            tokio::runtime::Handle::try_current(),
-        ) else {
-            return;
-        };
-        let escalated: Vec<String> = {
-            let journal = self.journal.lock().unwrap();
-            let requests = journal.scope_requests.values();
-            requests
-                .filter(|r| r.status == "pending" && r.escalation.is_some())
-                .map(|r| r.id.clone())
-                .collect()
-        };
-        let mut work = self.terminals.work.lock().unwrap();
-        if work.closing {
-            return;
-        }
-        for id in escalated {
-            let (control, gate) = (self.clone(), gate.clone());
-            let cancel = work.cancel.child_token();
-            work.tasks.push(runtime.spawn(async move {
-                control.answer_escalated(gate, &id, &cancel).await;
-            }));
-        }
+    /// The requests escalated to the user that the mode answers instead.
+    pub(crate) fn escalated_scope_waits(&self) -> bool {
+        !self.escalated_for_mode().is_empty()
     }
-    async fn answer_escalated(
-        self: Arc<Self>,
-        gate: Arc<dyn PermissionGate>,
-        id: &str,
-        cancel: &CancellationToken,
-    ) {
-        // The mode may have changed back: then the user answers after all.
-        let Some((decision, by)) = self.escalation_answer() else {
-            return;
-        };
-        let answer = |decision| {
-            let barrier = Arc::new(CommitBarrier::default());
-            resolve_as(
-                self.clone(),
-                gate.clone(),
-                None,
-                by,
-                id,
-                decision,
-                cancel,
-                barrier,
-            )
-        };
-        // One that cannot be applied would leave its requester waiting. This
-        // fails harmlessly if the request was answered meanwhile.
-        if let Err(error) = answer(decision).await
-            && !cancel.is_cancelled()
-        {
-            let reason = format!("could not be applied: {}", error.message);
-            let _ = answer(ScopeDecision::Reject { reason }).await;
+    fn escalated_for_mode(&self) -> Vec<String> {
+        if self.may_wait_for_person() {
+            return Vec::new();
+        }
+        let journal = self.journal.lock().unwrap();
+        let requests = journal.scope_requests.values();
+        requests
+            .filter(|r| r.status == "pending" && r.escalation.is_some())
+            .map(|r| r.id.clone())
+            .collect()
+    }
+}
+impl Session {
+    /// Answers every request escalated to the user, where the mode does not wait
+    /// for one: after a mode change, and those an earlier run left open.
+    pub(crate) async fn answer_escalated_scopes(&self) {
+        for id in self.control.escalated_for_mode() {
+            // The mode may have changed back: then the user answers after all.
+            let Some((decision, by)) = self.control.escalation_answer() else {
+                return;
+            };
+            let cancel = &self.control.health_cancel;
+            let answer = |decision| {
+                let (control, gate) = (self.control.clone(), self.gate.clone());
+                let barrier = Arc::new(CommitBarrier::default());
+                resolve_as(control, gate, None, by, &id, decision, cancel, barrier)
+            };
+            // One that cannot be applied would leave its requester waiting. This
+            // fails harmlessly if the request was answered meanwhile.
+            if let Err(error) = answer(decision).await
+                && !cancel.is_cancelled()
+            {
+                let reason = format!("could not be applied: {}", error.message);
+                let _ = answer(ScopeDecision::Reject { reason }).await;
+            }
         }
     }
 }
@@ -679,7 +656,7 @@ async fn resolve_as(
         let Some(answer) = control.escalation_answer() else {
             let request = control.save_scope_request(request)?;
             // The mode may have changed since it was read.
-            control.resolve_escalated_scopes();
+            control.changed.notify_waiters();
             return Ok(request);
         };
         (decision, by) = answer;

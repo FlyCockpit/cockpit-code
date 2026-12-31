@@ -290,9 +290,6 @@ pub(crate) struct Control {
     reading_words: Mutex<permissions::WordsReader>,
     /// The project and global approval ledgers.
     ledger_store: approval_ledger::Store,
-    /// The session's gate, which holds this in turn: what the mode answers for
-    /// the user passes it too.
-    session_gate: std::sync::OnceLock<std::sync::Weak<dyn tools::PermissionGate>>,
     scheduler: Arc<scheduler::Scheduler>,
     health_cancel: CancellationToken,
     /// Shared child-admission epoch inherited/linked by every newly admitted child
@@ -1311,7 +1308,6 @@ impl Session {
             title_work: Mutex::default(),
             lsp_work: Mutex::default(),
             reading_words: Mutex::default(),
-            session_gate: Default::default(),
             ledger_store: approval_ledger::Store::new(&store.directories().data, &cwd),
             scheduler: Arc::new(scheduler::Scheduler::reporting(agent_status(weak.clone()))),
             health_cancel: CancellationToken::new(),
@@ -1340,14 +1336,13 @@ impl Session {
         control.watch_reviewer_guidance(&cwd)?;
         control.restore_guidance_requests()?;
         control.refresh_ledger_levels();
-        let gate = permissions::session_gate(control.clone(), config.clone(), custom_gate);
-        let _ = control.session_gate.set(Arc::downgrade(&gate));
         control.restore_interrupted()?;
         control.restore_pending_root_steers();
         control.restore_scopes()?;
         // Requests left open by an attended run: nobody can answer them now.
         control.answer_for_person();
         control.start_subscription_watch()?;
+        let gate = permissions::session_gate(control.clone(), config.clone(), custom_gate);
         let tools = ToolBox::for_session(cwd.clone(), gate.clone(), &control, control.lsp.clone());
         let anchor = {
             let j = control.journal.lock().unwrap();

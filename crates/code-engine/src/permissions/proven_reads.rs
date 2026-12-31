@@ -1,8 +1,40 @@
 //! Reads the gate proves harmless, so they need no model call in auto and
 //! unattended modes. Everything not proven here is reviewed.
-use super::{classify, credential_path, searched};
+use super::{SessionGate, classify, credential_path, searched, web_tool};
 use crate::{paths::Resolver, tools::PreparedOperation};
 use std::path::{Component, Path, PathBuf};
+
+impl SessionGate {
+    /// A read the gate can prove needs no review: inside the session root or
+    /// the agent's cwd, and not credential-shaped.
+    pub(super) fn proven_read(&self, op: &PreparedOperation) -> bool {
+        if web_tool(op) || self.credential_approval(op) || self.credential_op(op) {
+            return false;
+        }
+        let root = self.control.journal.lock().unwrap().header.cwd.clone();
+        let root = crate::paths::existing(&root).unwrap_or(root);
+        file(op, &root)
+            || shell(op, &root)
+            || directory(op).is_some_and(|dir| self.safe_directory(&dir))
+    }
+    /// The cache of outside reads pauses while any entry of the approval ledger is
+    /// live: none is reused, each is reviewed anew. A verdict may rest on what the
+    /// user's words say about one agent, file or occasion, while the cache is shared
+    /// by all agents and covers whole directories.
+    fn safe_directory(&self, dir: &Directory) -> bool {
+        self.control.refresh_ledger_levels();
+        let stamp = {
+            let j = self.control.journal.lock().unwrap();
+            if j.unread_words().is_some() || j.approvals_speak() {
+                return false;
+            }
+            j.approval_stamp()
+        };
+        // Kept under what the user said and the ledger had, as verdicts are.
+        let reads = self.safe_reads.lock().unwrap();
+        reads.0 == stamp && reads.1.contains(dir)
+    }
+}
 
 /// Conservative allowlist. Complex syntax, substitutions, wrappers and unknown flags use the sidecar.
 pub fn static_read_only(command: &str, cwd: &Path, shell: &str) -> bool {

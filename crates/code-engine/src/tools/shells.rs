@@ -728,12 +728,13 @@ mod tests {
     #[tokio::test]
     async fn never_waits_shell_commands_cannot_prompt() {
         use code_config::PermissionMode;
-        // The session id is the shell's own pid only if it leads a session.
+        // The session id is the shell's own pid only if it leads a session. The
+        // `ps` of macOS cannot show it.
+        const SESSIONS: bool = cfg!(target_os = "linux");
         const PROBE: &str = "echo \"git=$GIT_TERMINAL_PROMPT ssh=$SSH_ASKPASS_REQUIRE:$SSH_ASKPASS sudo=$SUDO_ASKPASS helper=$GIT_ASKPASS\"; \
-            if [ \"$(ps -o sid= -p $$ | tr -d ' ')\" = $$ ]; then echo own-session; else echo shared-session; fi; \
+            if [ \"$(ps -o sid= -p $$ 2>/dev/null | tr -d ' ')\" = $$ ]; then echo own-session; else echo shared-session; fi; \
             if (: </dev/tty) 2>/dev/null; then echo terminal; else echo no-terminal; fi";
-        const REFUSED: &str =
-            "git=0 ssh=force:/bin/false sudo=/bin/false helper=/bin/false\nown-session\n";
+        const REFUSED: &str = "git=0 ssh=force:/bin/false sudo=/bin/false helper=/bin/false\n";
         for mode in [
             PermissionMode::Yolo,
             PermissionMode::Unattended,
@@ -787,9 +788,14 @@ mod tests {
                 if session.may_wait_for_person() {
                     assert!(!output.contains("helper=/bin/false"), "{mode:?}: {output}");
                     let own = output.contains("own-session");
-                    assert_eq!(own, extra["tty"] == true, "{mode:?} {extra}: {output}");
+                    assert_eq!(
+                        own,
+                        SESSIONS && extra["tty"] == true,
+                        "{mode:?} {extra}: {output}"
+                    );
                 } else {
-                    let expected = format!("{REFUSED}{terminal}\n");
+                    let session = if SESSIONS { "own" } else { "shared" };
+                    let expected = format!("{REFUSED}{session}-session\n{terminal}\n");
                     assert!(output.contains(&expected), "{mode:?} {extra}: {output}");
                 }
             }

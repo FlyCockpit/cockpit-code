@@ -57,7 +57,8 @@ impl Control {
         if self.unattended() {
             self.refuse_ledger_requests();
         }
-        self.resolve_escalated_scopes();
+        // The session's loop answers escalated scope requests.
+        self.changed.notify_waiters();
     }
     /// Share the configuration `read` returns, given the shared one. A default
     /// mode that changes the session's takes effect as in `change_mode`. Read

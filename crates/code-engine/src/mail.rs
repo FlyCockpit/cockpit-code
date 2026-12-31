@@ -2,9 +2,8 @@
 pub(crate) mod heartbeat;
 #[cfg(test)]
 mod heartbeat_tests;
-use crate::{Action, Control, Session, schema::*};
+use crate::{Action, Control, Session, schema::EngineError};
 use std::sync::{Arc, atomic::Ordering};
-use tokio::sync::mpsc;
 use tokio::time::{Duration, sleep};
 
 impl Control {
@@ -55,27 +54,24 @@ pub(crate) fn wants_turn(text: &str) -> bool {
 
 impl Session {
     pub(crate) fn mail_dialog_open(&self) -> bool {
-        // Yolo and unattended never hold background mail back for a person:
-        // subagent reports, heartbeats and mail wake the agent while a dialog
-        // would still be open. A later turn cannot stall on these either, so
-        // person-dialog conditions are simply ignored there.
+        // Yolo and unattended never hold mail back for a person: subagent reports,
+        // heartbeats and mail wake the agent while a request is still open.
         let waits_for_person = self.control.may_wait_for_person();
-        if waits_for_person
-            && (!self.control.approvals.lock().unwrap().is_empty()
-                || !self.pending_reviewer_guidance().is_empty())
+        // A running question chat, or a request the turn would stall on.
+        if !self.control.fork_busy.lock().unwrap().is_empty()
+            || (waits_for_person
+                && (!self.control.approvals.lock().unwrap().is_empty()
+                    || !self.pending_reviewer_guidance().is_empty()))
         {
             return true;
         }
-        if !waits_for_person && self.control.fork_busy.lock().unwrap().is_empty() {
-            let j = self.control.journal.lock().unwrap();
+        let j = self.control.journal.lock().unwrap();
+        if j.read_only || j.is_closed() || !waits_for_person {
             return j.read_only || j.is_closed();
         }
-        let j = self.control.journal.lock().unwrap();
-        j.read_only
-            || j.is_closed()
-            || j.questions
-                .values()
-                .any(|q| (q.answer.is_none() && q.recipient.is_none()) || q.discussing)
+        j.questions
+            .values()
+            .any(|q| (q.answer.is_none() && q.recipient.is_none()) || q.discussing)
             || j.contracts.iter().any(|(agent, c)| {
                 (agent == "root" && c.roadblock().is_some())
                     || c.proposals.iter().any(|p| {
@@ -96,9 +92,11 @@ impl Session {
         self.control.root_mail_pending()
     }
 
-    /// Start a root mail turn, honouring every launch guard. Test and host-API
-    /// surface for the same path `watch_mail_turns` drives.
-    pub fn launch_mail_turn(&self) -> mpsc::UnboundedReceiver<EngineEvent> {
+    /// Starts a mail turn as `watch_mail_turns` does.
+    #[cfg(test)]
+    pub(crate) fn launch_mail_turn(
+        &self,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<crate::schema::EngineEvent> {
         self.launch(Action::Mail)
     }
 
@@ -164,7 +162,8 @@ impl Session {
                 }
                 // A mode switch does not wait for the user's word on the goal.
                 let goal = control.goal_parked();
-                if goal || control.root_mail_pending() {
+                let scopes = control.escalated_scope_waits();
+                if goal || scopes || control.root_mail_pending() {
                     if !goal {
                         // A fixed window batches arrivals without starving delivery
                         // when one child keeps sending updates.
@@ -184,11 +183,16 @@ impl Session {
                         coordinator: lifetime.coordinator.clone(),
                         _lifetime: lifetime,
                     };
+                    if scopes {
+                        session.answer_escalated_scopes().await;
+                    }
                     if goal {
                         session.wake_queue_turn();
                     }
-                    let mut turn = session.launch(Action::Mail);
-                    tokio::spawn(async move { while turn.recv().await.is_some() {} });
+                    if goal || control.root_mail_pending() {
+                        let mut turn = session.launch(Action::Mail);
+                        tokio::spawn(async move { while turn.recv().await.is_some() {} });
+                    }
                 }
                 tokio::select! {
                     _ = &mut changed => {},

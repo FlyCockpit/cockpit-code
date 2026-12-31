@@ -1062,6 +1062,11 @@ printf '%s\n' '{"type":"done","stopReason":"end_turn"}'"#;
                 !session.mail_dialog_open(),
                 "{mode:?}: an open background question must not hold mail back"
             );
+            // A question chat that is being answered still does.
+            let busy = &session.control.fork_busy;
+            busy.lock().unwrap().insert("chat".into());
+            assert!(session.mail_dialog_open(), "{mode:?}");
+            busy.lock().unwrap().remove("chat");
             // A subagent report (mail) wakes the agent while the question is open:
             // the turn actually runs and ends.
             session

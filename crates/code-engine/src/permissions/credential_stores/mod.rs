@@ -17,15 +17,25 @@ use shell_vars::{
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-/// How certainly an operation reaches the wsmp credential files. `Clear`
-/// means a literal, non-dynamic path inside them (or a Secret Service
-/// program); `Possible` means the hit came only through an unknown or
-/// dynamic working directory or a search root above the credentials
-/// directory, so the safety sidecar judges it instead of a hard refusal.
+/// How certainly an operation reaches the wsmp credential files: by a literal
+/// path inside them or a Secret Service program, or only through an unknown or
+/// dynamic working directory or a search root above them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WsmpHit {
     Clear,
     Possible,
+}
+impl WsmpHit {
+    /// `hits`: whether a scan finds anything, or with `true` a clear hit.
+    fn of(hits: impl Fn(bool) -> bool) -> Option<Self> {
+        hits(false).then(|| {
+            if hits(true) {
+                Self::Clear
+            } else {
+                Self::Possible
+            }
+        })
+    }
 }
 
 /// Whether the wsmp scan matches `op` at all (`clear_only` false) or by a
@@ -88,19 +98,8 @@ pub(super) fn requires_approval(op: &PreparedOperation, data: &Path) -> bool {
     scan_of(op, data, false)
 }
 
-/// How certainly `op` reaches the wsmp credential files: `Clear` for a
-/// literal path inside them or a Secret Service program, `Possible` when
-/// only an unknown or dynamic working directory or a search root above
-/// the credentials directory dragged it in.
 pub(super) fn hit(op: &PreparedOperation, data: &Path) -> Option<WsmpHit> {
-    if !scan_of(op, data, false) {
-        return None;
-    }
-    if scan_of(op, data, true) {
-        Some(WsmpHit::Clear)
-    } else {
-        Some(WsmpHit::Possible)
-    }
+    WsmpHit::of(|clear_only| scan_of(op, data, clear_only))
 }
 
 pub(super) fn requires_approval_in_job(
@@ -126,9 +125,7 @@ pub(super) fn hit_in_job(
         .resolve_literal(&configured.to_string_lossy())
         .unwrap_or_else(|_| configured.clone());
     let credentials = [configured, resolved];
-    // The command scan with the job's tracked working directory and its
-    // unknown flag, at the requested certainty.
-    let scan = |clear_only: bool| {
+    let hits = |clear_only: bool| {
         let scan = Scan {
             data,
             credentials: &credentials,
@@ -139,30 +136,10 @@ pub(super) fn hit_in_job(
         let text = op.call.arguments["chars"].as_str().unwrap_or("");
         let mut state = ExecState::new(cwd.clone(), unknown);
         let mut steps = MAX_AST_STEPS;
-        scan.command(text, "bash", &mut state, 0, &mut steps)
+        (interpreter && scan.script(text, &state.cwd, state.unknown, &state.vars))
+            || scan.command(text, "bash", &mut state, 0, &mut steps)
     };
-    let script = |clear_only: bool| {
-        interpreter && {
-            let scan = Scan {
-                data,
-                credentials: &credentials,
-                jobs: true,
-                interactive: false,
-                clear_only,
-            };
-            let text = op.call.arguments["chars"].as_str().unwrap_or("");
-            let state = ExecState::new(cwd.clone(), unknown);
-            scan.script(text, &state.cwd, state.unknown, &state.vars)
-        }
-    };
-    if !scan(false) && !script(false) {
-        return None;
-    }
-    Some(if scan(true) || script(true) {
-        WsmpHit::Clear
-    } else {
-        WsmpHit::Possible
-    })
+    WsmpHit::of(hits)
 }
 
 #[derive(Clone)]
@@ -217,11 +194,7 @@ struct Scan<'a> {
     credentials: &'a [PathBuf],
     jobs: bool,
     interactive: bool,
-    /// Report only hits a literal, non-dynamic path or a Secret Service
-    /// program produced: everything an unknown or dynamic working
-    /// directory or a search root above the credentials directory could
-    /// have dragged in is left out. `hit` runs the scan twice to tell a
-    /// clear wsmp hit from a merely possible one.
+    /// Report only what is a `WsmpHit::Clear`.
     clear_only: bool,
 }
 
@@ -1323,7 +1296,7 @@ impl Scan<'_> {
                 // substitution (`$DIR/token` from a credentials cwd) is only
                 // possible: static-prefix resolution must not promote it.
                 && (!self.clear_only
-                    || (!word.has_unexpanded_var && literal_touch(&path, self.credentials)))
+                    || (!word.has_unexpanded_var && touches(&path, self.credentials, false)))
         })
     }
 
@@ -1875,12 +1848,6 @@ fn resolve_expanded(resolver: &Resolver, word: &ExpandedWord) -> Option<(PathBuf
         .resolve_literal(dir_prefix)
         .ok()
         .map(|path| (path, true))
-}
-
-/// A literal path inside the credentials directory: the clear half of a
-/// search hit.
-fn literal_touch(path: &Path, credentials: &[PathBuf]) -> bool {
-    touches(path, credentials, false)
 }
 
 /// Inside the credentials directory, or (for a search) above it.
