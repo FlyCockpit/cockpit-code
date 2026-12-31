@@ -34,7 +34,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
         ),
         def(
             "question",
-            "Open an answerable text/choice/boolean question set for your parent, or the user at root. Use message for ordinary mail; answer/escalate resolve incoming sets; scope.resolve handles scope escalation. Choice questions always allow Other; every question can be skipped. wait defaults to blocking in manual mode and whenever otherwise. Blocking returns the submitted answers as the tool result. Whenever returns callId/questionId immediately; continue useful work while answers arrive at a boundary. Parents answer or escalate whole sets.",
+            "Open an answerable text/choice/boolean question set for your parent, or the user at root. Use message for ordinary mail; answer/escalate resolve incoming sets; scope.resolve handles scope escalation. Choice questions always allow Other; every question can be skipped. wait defaults to blocking in manual mode and whenever otherwise. Blocking returns the submitted answers as the tool result. Whenever returns callId/questionId immediately; continue useful work while answers arrive at a boundary. Parents answer or escalate whole sets. In yolo and unattended mode a blocking wait is treated as whenever: the result says so, you continue with your best assumption and name that assumption in your report.",
             json!({"questions":crate::questions::schema(),"wait":{"type":"string","enum":["blocking","whenever"]}}),
             json!(["questions"]),
         ),

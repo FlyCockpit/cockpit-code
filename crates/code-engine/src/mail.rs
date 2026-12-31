@@ -2,8 +2,9 @@
 pub(crate) mod heartbeat;
 #[cfg(test)]
 mod heartbeat_tests;
-use crate::{Action, Control, Session, schema::EngineError};
+use crate::{Action, Control, Session, schema::*};
 use std::sync::{Arc, atomic::Ordering};
+use tokio::sync::mpsc;
 use tokio::time::{Duration, sleep};
 
 impl Control {
@@ -54,11 +55,20 @@ pub(crate) fn wants_turn(text: &str) -> bool {
 
 impl Session {
     pub(crate) fn mail_dialog_open(&self) -> bool {
-        if !self.control.approvals.lock().unwrap().is_empty()
-            || !self.control.fork_busy.lock().unwrap().is_empty()
-            || !self.pending_reviewer_guidance().is_empty()
+        // Yolo and unattended never hold background mail back for a person:
+        // subagent reports, heartbeats and mail wake the agent while a dialog
+        // would still be open. A later turn cannot stall on these either, so
+        // person-dialog conditions are simply ignored there.
+        let waits_for_person = self.control.may_wait_for_person();
+        if waits_for_person
+            && (!self.control.approvals.lock().unwrap().is_empty()
+                || !self.pending_reviewer_guidance().is_empty())
         {
             return true;
+        }
+        if !waits_for_person && self.control.fork_busy.lock().unwrap().is_empty() {
+            let j = self.control.journal.lock().unwrap();
+            return j.read_only || j.is_closed();
         }
         let j = self.control.journal.lock().unwrap();
         j.read_only
@@ -84,6 +94,12 @@ impl Session {
     /// Whether deliverable root mail or an unserviced root scope request remains.
     pub fn has_pending_mail(&self) -> bool {
         self.control.root_mail_pending()
+    }
+
+    /// Start a root mail turn, honouring every launch guard. Test and host-API
+    /// surface for the same path `watch_mail_turns` drives.
+    pub fn launch_mail_turn(&self) -> mpsc::UnboundedReceiver<EngineEvent> {
+        self.launch(Action::Mail)
     }
 
     /// Whether a user cancel suspended automatic root mail turns:
@@ -146,10 +162,14 @@ impl Session {
                 if control.health_cancel.is_cancelled() || lifetime.strong_count() == 0 {
                     break;
                 }
-                if control.root_mail_pending() {
-                    // A fixed window batches arrivals without starving delivery
-                    // when one child keeps sending updates.
-                    sleep(Duration::from_millis(75)).await;
+                // A mode switch does not wait for the user's word on the goal.
+                let goal = control.goal_parked();
+                if goal || control.root_mail_pending() {
+                    if !goal {
+                        // A fixed window batches arrivals without starving delivery
+                        // when one child keeps sending updates.
+                        sleep(Duration::from_millis(75)).await;
+                    }
                     let (Some(lifetime), Some(state), Some(gate)) =
                         (lifetime.upgrade(), state.upgrade(), gate.upgrade())
                     else {
@@ -164,6 +184,9 @@ impl Session {
                         coordinator: lifetime.coordinator.clone(),
                         _lifetime: lifetime,
                     };
+                    if goal {
+                        session.wake_queue_turn();
+                    }
                     let mut turn = session.launch(Action::Mail);
                     tokio::spawn(async move { while turn.recv().await.is_some() {} });
                 }

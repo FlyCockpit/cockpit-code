@@ -1983,14 +1983,19 @@ impl App {
         });
     }
 
-    /// Close an approval dialog whose request is no longer pending.
+    /// Close an approval or goal draft dialog whose request is no longer pending.
     fn drop_stale_dialog(&mut self) {
-        if let Overlay::Dialog(_, DialogPurpose::Approval(id)) = &self.overlay
-            && !self
-                .prompts
-                .iter()
-                .any(|p| matches!(p, Prompt::Approval(a) if a.id == *id))
-        {
+        let pending = |prompt: &dyn Fn(&Prompt) -> bool| self.prompts.iter().any(prompt);
+        let stale = match &self.overlay {
+            Overlay::Dialog(_, DialogPurpose::Approval(id)) => {
+                !pending(&|p| matches!(p, Prompt::Approval(a) if a.id == *id))
+            }
+            Overlay::Dialog(_, DialogPurpose::GoalDraft) => {
+                !pending(&|p| matches!(p, Prompt::Goal(GoalPrompt::Draft(_), _)))
+            }
+            _ => false,
+        };
+        if stale {
             self.overlay = Overlay::None;
         }
     }
@@ -2423,6 +2428,11 @@ impl App {
                 self.refresh_goal();
                 self.announce_goal();
                 self.refresh_panels();
+                // A switch to yolo or unattended starts the draft without an answer.
+                if !self.goal.as_ref().is_some_and(|g| g.awaiting_approval()) {
+                    self.remove_prompt("goal-draft");
+                    self.drop_stale_dialog();
+                }
             }
             ev @ (UiEvent::GoalDraft(_)
             | UiEvent::ProposalRequest { .. }
@@ -7098,6 +7108,21 @@ mod tests {
             app.overlay,
             Overlay::Dialog(_, DialogPurpose::Approval(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn a_goal_draft_that_started_by_itself_leaves_the_screen() {
+        let (_dir, mut app) = app();
+        let draft = GoalPrompt::Draft(crate::engine::ContractView::default());
+        app.prompts.push_back(Prompt::Goal(draft, false));
+        app.next_prompt();
+        assert!(matches!(
+            app.overlay,
+            Overlay::Dialog(_, DialogPurpose::GoalDraft)
+        ));
+        // The engine's goal no longer awaits approval.
+        app.on_engine(Some(UiEvent::GoalUpdate));
+        assert!(app.prompts.is_empty() && matches!(app.overlay, Overlay::None));
     }
 
     #[tokio::test]

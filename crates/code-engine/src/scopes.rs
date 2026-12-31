@@ -14,6 +14,15 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+impl ScopeRequest {
+    /// Whether an agent answered it, not the user or the session's mode.
+    pub(crate) fn resolved_by_agent(&self) -> bool {
+        let by = self.resolved_by.as_deref();
+        by.is_some_and(|by| !matches!(by, "user" | "yolo" | "unattended"))
+    }
+}
+/// Why an escalated write is refused where nobody can grant it.
+const UNATTENDED_SCOPE: &str = "nobody can grant this in unattended mode: write inside your own scope, or have the owner make the change, apply it or grant the scope";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentScope {
@@ -527,12 +536,109 @@ impl Session {
         .await
     }
 }
+impl Control {
+    /// How the session's mode answers a request escalated to the user, and in
+    /// whose name; none where a person answers it. An applied write still
+    /// passes the permission gate.
+    fn escalation_answer(&self) -> Option<(ScopeDecision, &'static str)> {
+        use code_config::PermissionMode;
+        match self.mode() {
+            PermissionMode::Yolo => Some((ScopeDecision::Apply, "yolo")),
+            PermissionMode::Unattended => Some((
+                ScopeDecision::Reject {
+                    reason: UNATTENDED_SCOPE.into(),
+                },
+                "unattended",
+            )),
+            PermissionMode::Manual | PermissionMode::Auto => None,
+        }
+    }
+    /// Answers every request already escalated to the user, where the mode does
+    /// not wait for one.
+    pub(crate) fn resolve_escalated_scopes(self: &Arc<Self>) {
+        if self.may_wait_for_person() {
+            return;
+        }
+        let (Some(gate), Ok(runtime)) = (
+            self.session_gate.get().and_then(std::sync::Weak::upgrade),
+            tokio::runtime::Handle::try_current(),
+        ) else {
+            return;
+        };
+        let escalated: Vec<String> = {
+            let journal = self.journal.lock().unwrap();
+            let requests = journal.scope_requests.values();
+            requests
+                .filter(|r| r.status == "pending" && r.escalation.is_some())
+                .map(|r| r.id.clone())
+                .collect()
+        };
+        let mut work = self.terminals.work.lock().unwrap();
+        if work.closing {
+            return;
+        }
+        for id in escalated {
+            let (control, gate) = (self.clone(), gate.clone());
+            let cancel = work.cancel.child_token();
+            work.tasks.push(runtime.spawn(async move {
+                control.answer_escalated(gate, &id, &cancel).await;
+            }));
+        }
+    }
+    async fn answer_escalated(
+        self: Arc<Self>,
+        gate: Arc<dyn PermissionGate>,
+        id: &str,
+        cancel: &CancellationToken,
+    ) {
+        // The mode may have changed back: then the user answers after all.
+        let Some((decision, by)) = self.escalation_answer() else {
+            return;
+        };
+        let answer = |decision| {
+            let barrier = Arc::new(CommitBarrier::default());
+            resolve_as(
+                self.clone(),
+                gate.clone(),
+                None,
+                by,
+                id,
+                decision,
+                cancel,
+                barrier,
+            )
+        };
+        // One that cannot be applied would leave its requester waiting. This
+        // fails harmlessly if the request was answered meanwhile.
+        if let Err(error) = answer(decision).await
+            && !cancel.is_cancelled()
+        {
+            let reason = format!("could not be applied: {}", error.message);
+            let _ = answer(ScopeDecision::Reject { reason }).await;
+        }
+    }
+}
 async fn resolve(
     control: Arc<Control>,
     gate: Arc<dyn PermissionGate>,
     actor: Option<&str>,
     id: &str,
     decision: ScopeDecision,
+    cancel: &CancellationToken,
+    barrier: Arc<CommitBarrier>,
+) -> Result<ScopeRequest, EngineError> {
+    let by = actor.unwrap_or("user");
+    resolve_as(control, gate, actor, by, id, decision, cancel, barrier).await
+}
+/// `by`: who is recorded as having decided.
+#[allow(clippy::too_many_arguments)]
+async fn resolve_as(
+    control: Arc<Control>,
+    gate: Arc<dyn PermissionGate>,
+    actor: Option<&str>,
+    mut by: &str,
+    id: &str,
+    mut decision: ScopeDecision,
     cancel: &CancellationToken,
     barrier: Arc<CommitBarrier>,
 ) -> Result<ScopeRequest, EngineError> {
@@ -570,9 +676,15 @@ async fn resolve(
             ));
         }
         request.escalation = Some(why.trim().into());
-        return control.save_scope_request(request);
+        let Some(answer) = control.escalation_answer() else {
+            let request = control.save_scope_request(request)?;
+            // The mode may have changed since it was read.
+            control.resolve_escalated_scopes();
+            return Ok(request);
+        };
+        (decision, by) = answer;
     }
-    request.resolved_by = Some(actor.unwrap_or("user").into());
+    request.resolved_by = Some(by.into());
     let mut applied = None;
     match decision {
         ScopeDecision::Escalate { .. } => unreachable!(),

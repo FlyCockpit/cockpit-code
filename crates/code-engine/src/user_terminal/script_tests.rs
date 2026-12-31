@@ -280,14 +280,23 @@ async fn user_script_availability_and_absent_from_normal_script() {
     session.set_mode(PermissionMode::Unattended).unwrap();
     {
         let st = session.state.lock().await;
-        let err = call_tool(
+        // Unattended never waits: a blocking user_script request queues as
+        // whenever instead of being refused.
+        let ok = call_tool(
             &st,
             "user_script",
             json!({"prompt": "block in unattended", "code": "1 + 1", "wait": "blocking"}),
         )
         .await
-        .unwrap_err();
-        assert!(err.contains("unattended"), "unexpected: {err}");
+        .unwrap();
+        assert!(ok.contains("queued"), "unexpected: {ok}");
+        let queued: Value = serde_json::from_str(&ok).unwrap();
+        let item = session
+            .user_queue()
+            .into_iter()
+            .find(|i| i.id == queued["userScriptId"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(item.wait, "whenever");
         let ok = call_tool(
             &st,
             "user_script",

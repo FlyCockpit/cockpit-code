@@ -1,5 +1,6 @@
 //! The gate around cockpit-code's own wsmp credential files.
 use super::*;
+use crate::permissions::credential_stores::{WsmpHit, hit, hit_in_job};
 
 #[test]
 fn wsmp_credentials_and_lock_are_never_proven_or_cached_safe() {
@@ -243,7 +244,7 @@ async fn wsmp_jobs_input_uses_the_protected_gate() {
 }
 
 #[tokio::test]
-async fn wsmp_yolo_still_asks_for_credentials_and_stateful_jobs_cd() {
+async fn wsmp_yolo_runs_every_credential_operation_without_asking() {
     let (temp, store) = crate::test_support::store(json!({"permissions":{"mode":"yolo"}}));
     let root = temp.path().canonicalize().unwrap();
     let session = crate::Session::create(store, root.clone(), Default::default()).unwrap();
@@ -397,35 +398,39 @@ async fn wsmp_yolo_still_asks_for_credentials_and_stateful_jobs_cd() {
     );
     jobs.shell = "sh".into();
     operations.push(jobs);
+    // Yolo runs the whole list: the protected scan still matches, but no
+    // approval is ever requested and every call is allowed.
+    let asks = Arc::new(Mutex::new(0usize));
+    let counter = asks.clone();
+    let mut events = session.subscribe();
+    tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            if let EngineEvent::ApprovalRequest { .. } = event {
+                *counter.lock().unwrap() += 1;
+            }
+        }
+    });
     for op in operations {
         assert!(gate.protected(&op).is_some(), "{:?}", op.call.arguments);
         let cancel = CancellationToken::new();
-        let mut events = session.subscribe();
-        let answer = async {
-            while let Some(event) = events.recv().await {
-                if let EngineEvent::ApprovalRequest { request } = event {
-                    assert!(request.reason.contains("wsmp login credentials"));
-                    assert!(request.grant_key.is_none());
-                    session
-                        .respond_approval(
-                            &request.id,
-                            ApprovalDecision::Deny {
-                                feedback: "test denial".into(),
-                            },
-                        )
-                        .unwrap();
-                    return;
-                }
-            }
-            panic!("approval event missing");
-        };
-        let (decision, answered) = tokio::join!(
-            gate.decide(&op, &cancel),
-            tokio::time::timeout(std::time::Duration::from_secs(5), answer)
+        let before = *asks.lock().unwrap();
+        let decision =
+            tokio::time::timeout(std::time::Duration::from_secs(5), gate.decide(&op, &cancel))
+                .await
+                .expect("yolo must not wait for a person");
+        assert!(
+            matches!(decision, Ok(Decided::Allowed)),
+            "Yolo must allow {:?}: {decision:?}",
+            op.call.arguments
         );
-        assert!(answered.is_ok(), "Yolo bypassed the credential approval");
-        assert!(decision.is_err());
+        assert_eq!(
+            *asks.lock().unwrap(),
+            before,
+            "Yolo asked for {:?}",
+            op.call.arguments
+        );
     }
+    assert_eq!(*asks.lock().unwrap(), 0, "Yolo asked");
     for command in [
         "rg 'secret-tool' crates",
         "rg 'cockpit-code.*credentials' docs",
@@ -480,6 +485,179 @@ async fn wsmp_yolo_still_asks_for_credentials_and_stateful_jobs_cd() {
         }
     }
     session.shutdown().await.unwrap();
+}
+
+/// The certainty levels in unattended mode: a hit reached only through a
+/// dynamic word or an ancestor-only path is merely possible (the safety
+/// sidecar judges it), while a literal path inside the credentials
+/// directory is clear (refused). A glob under a literal credentials prefix
+/// stays clear; a variable before the credentials segment does not.
+#[test]
+fn wsmp_hit_certainty_levels() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let data = root.join("custom-data");
+    let credentials = data.join("credentials");
+    std::fs::create_dir_all(&credentials).unwrap();
+    std::fs::write(credentials.join("wsmp.json"), "private").unwrap();
+    let level = |command: &str, cwd: &Path| hit(&shell(command, cwd, None), &data);
+    // Clear: literal paths inside the credentials directory.
+    for command in [
+        format!("cat {}", credentials.join("wsmp.json").display()),
+        format!("cat {}", credentials.display()),
+        format!("cat {}/*.json", credentials.display()),
+        format!("cat {}/credentials/wsmp.json", data.display()),
+        "secret-tool lookup service cockpit-code".to_owned(),
+    ] {
+        assert_eq!(level(&command, &root), Some(WsmpHit::Clear), "{command}");
+    }
+    let mut interactive = shell("bash", &root, Some(data.clone()));
+    interactive.call.arguments["tty"] = json!(true);
+    interactive.execution_cwd = Some(credentials.clone());
+    assert_eq!(
+        hit(&interactive, &data),
+        Some(WsmpHit::Clear),
+        "interactive shell inside credentials"
+    );
+    // Possible: reached only through a dynamic word, an unknown
+    // directory, or a search root above the credentials directory.
+    for command in [
+        "find / -name x".to_owned(),
+        "grep -r foo /".to_owned(),
+        "rg foo /".to_owned(),
+        "cd $DIR && grep foo *.rs".to_owned(),
+        "mkdir -p build && cd build && cp *.so /tmp/x".to_owned(),
+        "cd $(git rev-parse --show-toplevel) && ls *.toml".to_owned(),
+    ] {
+        assert_eq!(level(&command, &root), Some(WsmpHit::Possible), "{command}");
+    }
+    // A dynamic word from inside the credentials directory is only
+    // possible too: its static prefix may resolve there, but the word
+    // itself is unknown.
+    for command in [
+        "cat $DIR/token".to_owned(),
+        format!(
+            "cat $HOME/{}/credentials/$FILE",
+            data.file_name().unwrap().to_string_lossy()
+        ),
+    ] {
+        let mut op = shell(&command, &credentials, None);
+        op.execution_cwd = Some(credentials.clone());
+        assert_eq!(hit(&op, &data), Some(WsmpHit::Possible), "{command}");
+    }
+    // A jobs interpreter script clearly naming the credentials file is a
+    // clear hit in its job context, not merely possible.
+    let jobs = PreparedOperation::metadata(
+        ToolCall {
+            id: "job-hit".into(),
+            name: "jobs".into(),
+            complete: true,
+            arguments: json!({"action":"input","jobId":"test","chars":format!("python3 -c \"open('{}').read()\"\n", credentials.join("wsmp.json").display())}),
+        },
+        root.clone(),
+        None,
+    );
+    assert_eq!(
+        hit_in_job(&jobs, &data, Some((root.clone(), false, true))),
+        Some(WsmpHit::Clear),
+        "jobs interpreter script naming credentials directly"
+    );
+}
+
+/// Manual and auto keep today's rule for the whole operation list the yolo
+/// test runs: each protected call asks, with no session grant offered.
+#[tokio::test]
+async fn wsmp_manual_and_auto_still_ask_for_credentials_and_stateful_jobs_cd() {
+    for (mode, name) in [
+        (PermissionMode::Manual, "manual"),
+        (PermissionMode::Auto, "auto"),
+    ] {
+        let (temp, store) = crate::test_support::store(json!({"permissions":{"mode":name}}));
+        let root = temp.path().canonicalize().unwrap();
+        let session = crate::Session::create(store, root.clone(), Default::default()).unwrap();
+        let data = &session.control.data_dir;
+        std::fs::create_dir_all(data.join("credentials")).unwrap();
+        let project = root.join("project");
+        std::fs::create_dir(&project).unwrap();
+        let gate = SessionGate::new(session.control.clone(), session.config.clone());
+        let mut operations = vec![
+            shell("rg -n refreshToken", data, None),
+            shell(&format!("cat {}/*/wsmp.json", data.display()), &root, None),
+            shell("python3 -c 'import secretstorage'", &root, None),
+        ];
+        for command in [
+            "rg --sort modified refreshToken".to_owned(),
+            "grep -r --directories recurse refreshToken".to_owned(),
+        ] {
+            operations.push(shell(&command, data, None));
+        }
+        let credential = data.join("credentials/wsmp.json");
+        for command in [
+            format!("rg -f {} docs", credential.display()),
+            format!("grep --color refreshToken {}", credential.display()),
+            format!("'cat {}'", credential.display()),
+            format!("sudo -D {} cat credentials/wsmp.json", data.display()),
+            format!("command cd {} && cat credentials/wsmp.json", data.display()),
+        ] {
+            operations.push(shell(&command, &root, None));
+        }
+        let mut interactive = shell("bash", &root, Some(data.clone()));
+        interactive.call.arguments["tty"] = json!(true);
+        operations.push(interactive);
+        let mut jobs = PreparedOperation::metadata(
+            ToolCall {
+                id: "stateful-cd".into(),
+                name: "jobs".into(),
+                complete: true,
+                arguments: json!({"action":"input","jobId":"test","chars":format!("cd {}\n", data.display())}),
+            },
+            root.clone(),
+            None,
+        );
+        jobs.shell = "sh".into();
+        operations.push(jobs);
+        let asked_count = Arc::new(Mutex::new(0usize));
+        for op in &operations {
+            assert!(gate.protected(op).is_some(), "{:?}", op.call.arguments);
+            let cancel = CancellationToken::new();
+            let mut events = session.subscribe();
+            let answer = async {
+                while let Some(event) = events.recv().await {
+                    if let EngineEvent::ApprovalRequest { request } = event {
+                        assert!(request.reason.contains("wsmp login credentials"));
+                        assert!(request.grant_key.is_none());
+                        *asked_count.lock().unwrap() += 1;
+                        session
+                            .respond_approval(
+                                &request.id,
+                                ApprovalDecision::Deny {
+                                    feedback: "test denial".into(),
+                                },
+                            )
+                            .unwrap();
+                        return;
+                    }
+                }
+                panic!("approval event missing");
+            };
+            let (decision, answered) = tokio::join!(
+                tokio::time::timeout(std::time::Duration::from_secs(5), gate.decide(op, &cancel)),
+                tokio::time::timeout(std::time::Duration::from_secs(5), answer)
+            );
+            assert!(
+                answered.is_ok(),
+                "{mode:?} saw no approval request for {:?}",
+                op.call.arguments
+            );
+            assert!(
+                matches!(decision, Ok(Err(_))),
+                "{mode:?} did not refuse: {decision:?}"
+            );
+        }
+        let asked = *asked_count.lock().unwrap();
+        assert_eq!(asked, operations.len(), "{mode:?} ask count");
+        session.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]

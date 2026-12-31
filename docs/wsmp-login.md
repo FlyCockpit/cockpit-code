@@ -75,7 +75,9 @@ Forcing `keychain` on a system other than Linux fails before authorization.
 On Linux the forced store must be available; use `file` if it cannot be used. Treat a credential file as a secret and keep it out of source control and
 shared backups. Provider config files contain only a store reference. The agent's
 read and search tools require explicit approval to access login credentials,
-including lock files and temporary files in the credential directory.
+including lock files and temporary files in the credential directory. Two modes
+never ask: `yolo` allows the access; `unattended` refuses it, and lets the safety
+model judge a command that only might reach these files.
 
 Access tokens last at most ten minutes. Cockpit Code refreshes them shortly
 before expiry, or once after a request receives HTTP 401. Refreshes are locked

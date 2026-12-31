@@ -91,16 +91,19 @@ impl PermissionGate for CustomGate {
         {
             return Ok(());
         }
-        if self.policy.credential_op(operation) {
+        if self.policy.control.yolo() {
+            // Yolo runs everything: no protected ask, no credential gate.
+            // The custom gate still sees the call below.
+        } else if self.policy.credential_op(operation) {
             // The session's own mode rule first: ask, review or refuse (it
             // also asks for protected writes and wsmp credential stores).
             self.policy.authorize_operation(operation, cancel).await?;
         } else if let Some(reason) = self.policy.protected(operation) {
-            while let Decided::Again = self
-                .policy
-                .ask(operation, reason.into(), None, None, cancel)
-                .await?
-            {}
+            if self.policy.control.unattended() {
+                self.policy.authorize_operation(operation, cancel).await?;
+            } else {
+                self.policy.ask_protected(operation, reason, cancel).await?;
+            }
         }
         #[cfg(windows)]
         {
@@ -187,6 +190,13 @@ impl SessionGate {
     }
     fn credential_op(&self, op: &PreparedOperation) -> bool {
         credential_stores::credential_operation_in_job(op, self.job_context(op))
+    }
+    /// How certainly `op` reaches wsmp credentials: `Clear` for a literal
+    /// path inside and for Secret Service programs, `Possible` when the
+    /// hit came only through an unknown or dynamic working directory or a
+    /// search root above the credentials directory.
+    fn wsmp_hit(&self, op: &PreparedOperation) -> Option<credential_stores::WsmpHit> {
+        credential_stores::hit_in_job(op, &self.control.data_dir, self.job_context(op))
     }
     /// Some means a proven artifact read. An artifact write always fails before mode/grants.
     pub(crate) fn output_policy(&self, op: &PreparedOperation) -> Result<Option<()>> {
@@ -839,6 +849,7 @@ struct ReviewFailure {
 }
 /// What a decision leaves to do.
 #[must_use]
+#[derive(Debug)]
 enum Decided {
     Allowed,
     /// The user wants the call decided again.
@@ -1449,7 +1460,6 @@ impl SessionGate {
             guard = self.approval_queue.lock() => guard,
         };
         let force_once = self.protected(op).is_some();
-        let every_mode = force_once && !windows_shell_confirmation(op);
         // Every approval surface shows the reason; name a shell the call chose.
         let reason = match op.call.arguments["shell"].as_str() {
             Some(shell) if op.call.name == "shell" => format!("runs in {shell}: {reason}"),
@@ -1464,14 +1474,18 @@ impl SessionGate {
         {
             // Mode transitions hold this lock while changing mode and retiring tickets.
             let mut approvals = self.control.approvals.lock().unwrap();
-            if !every_mode && self.control.unattended() {
-                bail!("permission denied: {}", crate::UNATTENDED_DENIED);
+            // Neither yolo nor unattended ever inserts a pending approval:
+            // decided again, yolo runs the call; unattended refuses it.
+            if !self.control.may_wait_for_person() {
+                if self.control.unattended() {
+                    bail!("permission denied: {}", crate::UNATTENDED_DENIED);
+                }
+                return Ok(Decided::Again);
             }
             approvals.insert(
                 id.clone(),
                 crate::PendingApproval {
                     decision: tx,
-                    every_mode,
                     safety: unavailable.clone(),
                     agent: op.agent_id.clone(),
                 },
@@ -1591,6 +1605,18 @@ impl SessionGate {
     }
 }
 impl SessionGate {
+    /// Asks the user about a protected call, unless a switch to yolo allows it.
+    async fn ask_protected(
+        &self,
+        op: &PreparedOperation,
+        reason: &str,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        while !self.control.yolo()
+            && let Decided::Again = self.ask(op, reason.into(), None, None, cancel).await?
+        {}
+        Ok(())
+    }
     /// Self-evaluates writes, or (auto modes) asks the safety reviewer and may substitute an improved call.
     async fn revise_operation(
         &self,
@@ -1798,16 +1824,40 @@ impl SessionGate {
             || (matches!(mode, PermissionMode::Auto | PermissionMode::Unattended)
                 && (matches!(op.call.name.as_str(), "write" | "edit")
                     || (op.call.name == "generate" && op.target.is_some())));
+        // Yolo runs everything: no protected ask, no credential gate.
+        if mode == PermissionMode::Yolo {
+            return Ok(Decided::Allowed);
+        }
+        // Unattended never asks: a credential-shaped path is judged by how
+        // certainly the scan reached it. A clear read or write of the wsmp
+        // login files (and Secret Service programs) is refused with a reason
+        // the agent can act on; a merely possible one (unknown or dynamic
+        // working directory, a search root above the credentials directory)
+        // is judged by the safety sidecar like every other protected call.
         if credential && mode == PermissionMode::Unattended {
-            bail!(
-                "permission denied: unattended mode refuses credential-shaped paths (.env, .ssh, keys, browser profiles); nobody is there to approve them"
-            );
+            // A merely possible wsmp hit (unknown or dynamic cwd, a search
+            // root above the credentials directory) is judged by the safety
+            // sidecar instead; a clear one is refused outright.
+            if self.wsmp_hit(op) == Some(credential_stores::WsmpHit::Possible) {
+                // fall through to the sidecar below
+            } else {
+                bail!(
+                    "permission denied: unattended mode refuses credential-shaped paths (.env, .ssh, keys, browser profiles); nobody is there to approve them"
+                );
+            }
         }
-        if let Some(reason) = self.protected(op) {
-            return self.ask(op, reason.into(), None, None, cancel).await;
+        let protected = self.protected(op);
+        if let Some(reason) = protected {
+            if mode == PermissionMode::Unattended {
+                // Nobody is there to approve: the sidecar judges, or the
+                // call is refused with the reason below. A protected call
+                // is never treated as unreviewed scratch.
+            } else {
+                return self.ask(op, reason.into(), None, None, cancel).await;
+            }
         }
-        let scratch = !final_check && !credential && op.in_scratch();
-        if !gated || scratch || mode == PermissionMode::Yolo {
+        let scratch = !final_check && !credential && protected.is_none() && op.in_scratch();
+        if !gated || scratch {
             return Ok(Decided::Allowed);
         }
         if !final_check && granted(&self.grants.lock().unwrap(), op) {
@@ -1843,8 +1893,11 @@ impl SessionGate {
         if cancel.is_cancelled() {
             bail!("cancelled");
         }
-        // The user took the decision over while the review ran.
-        if self.control.mode() == PermissionMode::Manual {
+        // The user changed the mode while the review ran: decide again
+        // under the new mode instead of acting on a verdict taken under
+        // the old one (a switch to yolo must allow, to unattended must
+        // refuse or re-review, never ask under stale rules).
+        if self.control.mode() != mode {
             return Ok(Decided::Again);
         }
         let decided = match verdict {

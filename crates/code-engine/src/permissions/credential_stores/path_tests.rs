@@ -418,6 +418,137 @@ async fn unattended_refuses_credential_paths_for_every_tool() {
     h.session.shutdown().await.unwrap();
 }
 
+/// In unattended mode a merely possible wsmp hit (unknown or dynamic cwd,
+/// a search root above the credentials directory) is judged by the safety
+/// sidecar, not refused: with no safety model it fails over to asking --
+/// which unattended refuses with a reason. Here we assert the refusal is
+/// the sidecar's ("safety model unavailable"), not the mode's.
+#[tokio::test]
+async fn unattended_possible_wsmp_hits_go_to_the_safety_reviewer() {
+    let h = Harness::new(PermissionMode::Unattended).await;
+    // Search-root ancestors of the credentials directory, and dynamic words.
+    for command in [
+        "find / -name x",
+        "grep -r foo /",
+        "rg foo /",
+        "cd $DIR && grep foo *.rs",
+        "mkdir -p build && cd build && cp *.so /tmp/x",
+        "cd $(git rev-parse --show-toplevel) && ls *.toml",
+    ] {
+        let error = h
+            .authorize(&h.shell_op(command))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("safety model unavailable"),
+            "{command}: {error}"
+        );
+    }
+    assert_eq!(
+        (h.reviews(), h.asks()),
+        (0, 0),
+        "unattended never asks a person"
+    );
+    h.session.shutdown().await.unwrap();
+}
+
+/// A dynamic word from inside the credentials directory (`cat $DIR/token`)
+/// reaches a credential path only through a short-resolved static prefix;
+/// it is merely possible, so unattended sends it to the safety sidecar
+/// instead of refusing it outright. A literal read from the same directory
+/// is clear and refused.
+#[tokio::test]
+async fn unattended_dynamic_words_from_credentials_go_to_the_safety_reviewer() {
+    let h = Harness::new(PermissionMode::Unattended).await;
+    let data = h.session.control.data_dir.clone();
+    let credentials = data.join("credentials");
+    let mut dynamic = h.shell_op("cat $DIR/token");
+    dynamic.execution_cwd = Some(credentials.clone());
+    let error = h.authorize(&dynamic).await.unwrap_err().to_string();
+    assert!(
+        error.contains("safety model unavailable"),
+        "a dynamic word must be judged by the sidecar, not refused: {error}"
+    );
+    let mut literal = h.shell_op("cat wsmp.json");
+    literal.execution_cwd = Some(credentials.clone());
+    let error = h.authorize(&literal).await.unwrap_err().to_string();
+    assert!(
+        error.contains("unattended mode refuses"),
+        "a literal read inside credentials is refused: {error}"
+    );
+    assert_eq!(h.asks(), 0, "unattended never asks a person");
+    h.session.shutdown().await.unwrap();
+}
+
+/// A clear wsmp hit -- a literal path inside the credentials directory or a
+/// Secret Service program -- is refused outright in unattended mode.
+#[tokio::test]
+async fn unattended_refuses_clear_wsmp_hits_without_asking() {
+    let h = Harness::new(PermissionMode::Unattended).await;
+    let data = h.session.control.data_dir.clone();
+    let credential = data.join("credentials/wsmp.json");
+    for command in [
+        format!("cat {}", credential.display()),
+        format!("cat {}", data.join("credentials").display()),
+    ] {
+        let error = h
+            .authorize(&h.shell_op(&command))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("unattended mode refuses"),
+            "{command}: {error}"
+        );
+    }
+    // Secret Service programs are clear wsmp hits when they reach the
+    // session's own credentials; without a path that names them they are
+    // judged by the sidecar, which refuses with its reason.
+    for command in [
+        "secret-tool lookup service cockpit-code".to_owned(),
+        "python3 -c 'import secretstorage'".to_owned(),
+    ] {
+        let error = h
+            .authorize(&h.shell_op(&command))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("safety model unavailable"),
+            "{command}: {error}"
+        );
+    }
+    assert_eq!(
+        (h.reviews(), h.asks()),
+        (0, 0),
+        "a clear refusal never asks or reviews"
+    );
+    h.session.shutdown().await.unwrap();
+}
+
+/// Yolo runs the same clear hits: no refusal, no review, no ask.
+#[tokio::test]
+async fn yolo_runs_clear_and_possible_wsmp_hits_without_asking() {
+    let h = Harness::new(PermissionMode::Yolo).await;
+    let data = h.session.control.data_dir.clone();
+    let credential = data.join("credentials/wsmp.json");
+    for command in [
+        format!("cat {}", credential.display()),
+        "secret-tool lookup service cockpit-code".into(),
+        "find / -name x".into(),
+        "cd $DIR && grep foo *.rs".into(),
+    ] {
+        h.authorize(&h.shell_op(&command)).await.unwrap();
+    }
+    assert_eq!(
+        (h.reviews(), h.asks()),
+        (0, 0),
+        "yolo never asks or reviews"
+    );
+    h.session.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn yolo_still_skips_the_gate_for_credential_reads() {
     let h = Harness::new(PermissionMode::Yolo).await;

@@ -69,7 +69,38 @@ pub(crate) struct ProcessGroup {
     job: crate::windows_process::Job,
 }
 
+/// Makes password and login prompts of `command` (sudo, ssh, git) fail at once
+/// instead of waiting for a person. Without a PTY it also gets a session of its
+/// own, so nothing it starts can open Cockpit Code's terminal as `/dev/tty`.
+/// Returns whether [`ProcessGroup::spawn`] must still give it a new group.
+pub(crate) fn refuse_prompts(command: &mut tokio::process::Command, pty: bool) -> bool {
+    command.env("GIT_TERMINAL_PROMPT", "0");
+    #[cfg(unix)]
+    {
+        command.env("SSH_ASKPASS_REQUIRE", "force");
+        // An inherited helper could open a window and wait there. Where this
+        // path does not exist, starting it fails, which refuses as well.
+        for askpass in ["GIT_ASKPASS", "SSH_ASKPASS", "SUDO_ASKPASS"] {
+            command.env(askpass, "/bin/false");
+        }
+        if !pty {
+            // SAFETY: setsid is async-signal-safe.
+            unsafe {
+                command.pre_exec(|| match libc::setsid() {
+                    -1 => Err(io::Error::last_os_error()),
+                    _ => Ok(()),
+                });
+            }
+        }
+        // The new session leads its group; a leader cannot start a session.
+        false
+    }
+    #[cfg(windows)]
+    !pty
+}
+
 impl ProcessGroup {
+    /// Without `new_group` the command must make its own while starting.
     pub(crate) fn spawn(
         command: &mut tokio::process::Command,
         new_group: bool,

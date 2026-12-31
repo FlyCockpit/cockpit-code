@@ -1417,12 +1417,14 @@ impl Control {
         self.changed.notify_waiters();
         Ok(status)
     }
+    /// The answer, or none once the question no longer blocks: yolo and
+    /// unattended release it, and its answer then arrives in the background.
     pub(crate) async fn wait_question(
         &self,
         asker: &str,
         id: &str,
         cancel: &CancellationToken,
-    ) -> Result<String, EngineError> {
+    ) -> Result<Option<String>, EngineError> {
         self.scheduler.park(asker);
         self.set_agent_status(asker, "waiting", Some(id), None)?;
         self.goal_clock
@@ -1439,11 +1441,18 @@ impl Control {
                 if cancel.is_cancelled() {
                     return Err(EngineError::cancelled());
                 }
+                // Before the journal is locked: the mode is read from it.
+                if !self.may_wait_for_person() {
+                    self.release_question_wait(id)?;
+                }
                 {
                     let j = self.journal.lock().unwrap();
                     let question = j.questions.get(id);
                     if let Some(answer) = question.and_then(|q| q.answer.clone()) {
-                        return Ok(answer);
+                        return Ok(Some(answer));
+                    }
+                    if question.is_some_and(|q| !q.blocking) {
+                        return Ok(None);
                     }
                     // A finalizing recipient has no tools left to answer with, and
                     // waits for this asker before its own final turn.
@@ -1485,7 +1494,7 @@ impl Control {
                 .is_err_and(|e| e.kind == ErrorKind::Unavailable && e.message == "turn cancelled")
                 && let Ok(Some(answer)) = released
             {
-                result = Ok(answer);
+                result = Ok(Some(answer));
             }
         }
         self.scheduler.wake(asker);
@@ -1505,7 +1514,7 @@ impl Control {
         }
         result
     }
-    fn release_question_wait(&self, id: &str) -> Result<Option<String>, EngineError> {
+    pub(crate) fn release_question_wait(&self, id: &str) -> Result<Option<String>, EngineError> {
         let update = {
             let mut j = self.journal.lock().unwrap();
             let Some(mut q) = j.questions.get(id).cloned() else {

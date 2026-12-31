@@ -69,6 +69,13 @@ impl GoalRun {
         }
     }
 
+    /// Only the user's word is missing: on its draft, or on the roadblock it
+    /// stopped at. One they stopped there themselves stays stopped.
+    fn waits_for_person(&self) -> bool {
+        self.lifecycle() == Lifecycle::AwaitingApproval
+            || (self.disposition == "roadblocked" && self.pause_reason.is_none())
+    }
+
     pub(crate) fn transition(&mut self, disposition: &str, reason: Option<String>) {
         self.disposition = disposition.into();
         self.pause_reason = reason.clone();
@@ -170,8 +177,84 @@ impl Control {
         self.changed.notify_waiters();
         Ok(())
     }
+    /// Starts the goal `run` on its draft `contract`, which the user owns from here on.
+    fn execute_goal(
+        &self,
+        mut run: GoalRun,
+        mut contract: GoalContract,
+    ) -> Result<(), EngineError> {
+        if (contract.acceptance.is_empty() && contract.findings.is_empty())
+            || contract.objective.trim().is_empty()
+        {
+            return Err(EngineError::bad(
+                "approval requires an objective and acceptance or findings criteria",
+            ));
+        }
+        contract.own("user");
+        for c in contract.acceptance.iter_mut().chain(&mut contract.findings) {
+            c.status = "open".into();
+            c.evidence.clear();
+            c.findings.clear();
+            c.checked_clean = false;
+            c.verification = "self-reported".into();
+            c.override_note = None;
+        }
+        contract.validate()?;
+        self.save_contract("root", contract.clone())?;
+        run.contract = contract;
+        run.phase = "executing".into();
+        run.transition("running", None);
+        self.save_goal(run)
+    }
+    /// Whether the goal waits for a person though the session does not (any more).
+    pub(crate) fn goal_parked(&self) -> bool {
+        let parked = {
+            let journal = self.journal.lock().unwrap();
+            let goal = journal.header.goal.as_ref();
+            !journal.read_only
+                && !journal.is_closed()
+                && goal.is_some_and(GoalRun::waits_for_person)
+        };
+        parked && !self.may_wait_for_person()
+    }
+    /// Lets a parked goal go on without the user; whether it does.
+    pub(crate) fn unpark_goal(&self) -> bool {
+        if !self.goal_parked() {
+            return false;
+        }
+        let Some(mut run) = self.goal_state() else {
+            return false;
+        };
+        let contract = self.contract("root");
+        let result = if run.phase == "draft" {
+            self.execute_goal(run.clone(), contract)
+        } else {
+            run.phase = "executing".into();
+            run.transition("running", None);
+            self.save_goal(run.clone())
+        };
+        let Err(error) = result else {
+            return true;
+        };
+        self.emit(EngineEvent::Error { error });
+        // Not tried over and over: `/goal resume` does.
+        if run.phase == "draft" {
+            run.phase = "drafting".into();
+            run.transition("paused", Some("draft-failed".into()));
+            let _ = self.save_goal(run);
+        }
+        false
+    }
+    /// Whether an open roadblock stops `agent`. A child's parent answers its
+    /// roadblocks. Root's are the user's: where the session does not wait for a
+    /// person they stay open in the background, and root goes on.
+    pub(crate) fn roadblock_stops(&self, agent: &str) -> bool {
+        self.contract(agent).roadblock().is_some()
+            && (agent != "root" || self.may_wait_for_person())
+    }
     pub(crate) fn goal_roadblocked(&self) -> Result<(), EngineError> {
-        if let Some(mut run) = self.goal_state().filter(|g| g.disposition == "running") {
+        let running = self.goal_state().filter(|g| g.disposition == "running");
+        if let Some(mut run) = running.filter(|_| self.roadblock_stops("root")) {
             run.transition("roadblocked", None);
             self.save_goal(run)?;
         }
@@ -405,7 +488,7 @@ impl Session {
     }
     pub fn goal_approve(
         &self,
-        mut contract: GoalContract,
+        contract: GoalContract,
     ) -> Result<mpsc::UnboundedReceiver<EngineEvent>, EngineError> {
         if self.is_active() {
             return Err(EngineError::bad(
@@ -414,34 +497,13 @@ impl Session {
         }
         // The user answered: what they allowed root for one time ends first.
         self.control.user_prompted("root", "")?;
-        let mut run = self
+        let run = self
             .goal_status()
             .ok_or_else(|| EngineError::bad("no goal draft"))?;
         if run.lifecycle() != Lifecycle::AwaitingApproval {
             return Err(EngineError::bad("goal is not awaiting draft approval"));
         }
-        if (contract.acceptance.is_empty() && contract.findings.is_empty())
-            || contract.objective.trim().is_empty()
-        {
-            return Err(EngineError::bad(
-                "approval requires an objective and acceptance or findings criteria",
-            ));
-        }
-        contract.own("user");
-        for c in contract.acceptance.iter_mut().chain(&mut contract.findings) {
-            c.status = "open".into();
-            c.evidence.clear();
-            c.findings.clear();
-            c.checked_clean = false;
-            c.verification = "self-reported".into();
-            c.override_note = None;
-        }
-        contract.validate()?;
-        self.control.save_contract("root", contract.clone())?;
-        run.contract = contract;
-        run.phase = "executing".into();
-        run.transition("running", None);
-        self.control.save_goal(run)?;
+        self.control.execute_goal(run, contract)?;
         Ok(self.launch(Action::GoalContinue))
     }
     pub fn goal_cancel_draft(&self) -> Result<(), EngineError> {
@@ -614,7 +676,9 @@ impl Session {
         if let Some(text) = text.as_deref().filter(|_| typed) {
             self.control.user_prompted("root", text)?;
         }
-        if let Some(mut run) = self.goal_status() {
+        // A goal can complete past a roadblock where nobody was waited for.
+        let goal = self.goal_status();
+        if let Some(mut run) = goal.filter(|g| g.disposition != "complete") {
             run.contract = self.contract("root");
             if resolution == "stop" {
                 run.transition("roadblocked", Some("stop".into()));
@@ -709,6 +773,10 @@ pub(crate) async fn drive(
                 ));
             }
             let mut run = state.control.goal_state().unwrap();
+            if !state.control.may_wait_for_person() {
+                state.control.execute_goal(run, contract)?;
+                return Box::pin(drive(state, Action::GoalContinue, tx, cancel, barrier)).await;
+            }
             run.contract = contract.clone();
             run.phase = "draft".into();
             run.transition("paused", Some("approval".into()));
@@ -786,7 +854,9 @@ pub(crate) async fn drive(
             state.control.pause_goal("user")?;
             return Err(EngineError::cancelled());
         }
-        if g.disposition == "roadblocked" || state.control.contract("root").roadblock().is_some() {
+        if g.disposition == "roadblocked" || state.control.roadblock_stops("root") {
+            // Not recorded yet if it was raised before the mode came to wait.
+            state.control.goal_roadblocked()?;
             return Ok("roadblocked".into());
         }
         if let Err(error) = result {

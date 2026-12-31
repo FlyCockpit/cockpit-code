@@ -143,8 +143,10 @@ async fn a_mid_session_switch_refuses_the_frozen_terminal_until_switched_back() 
                     json!({"code":"terminal(prompt='log in', wait='blocking')"}),
                 ),
             ] {
-                let error = call(&state, name, arguments).await.unwrap_err();
-                assert!(error.contains(DISABLED), "{agent} {name}: {error}");
+                // Unattended never waits: a blocking request queues as
+                // whenever instead of being refused.
+                let queued = call(&state, name, arguments).await.unwrap();
+                assert!(queued.contains("queued"), "{agent} {name}: {queued}");
             }
             // Non-blocking wait:whenever succeeds and queues for the user.
             let queued = call(
@@ -293,13 +295,21 @@ async fn an_unattended_default_mode_closes_open_terminals() {
         while open() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let error = call(
+        let ok = call(
             &state,
             "terminal",
             json!({"prompt":"log in","wait":"blocking"}),
         )
-        .await;
-        assert!(error.unwrap_err().contains(DISABLED));
+        .await
+        .unwrap();
+        // Unattended never waits: the blocking request queues as whenever.
+        let queued = serde_json::from_str::<Value>(&ok).unwrap();
+        let item = session
+            .user_queue()
+            .into_iter()
+            .find(|i| i.id == queued["id"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(item.wait, "whenever");
     }
     drop(state);
     session.shutdown().await.unwrap();
@@ -605,6 +615,75 @@ async fn an_interactive_shell_reports_each_commands_status() {
     }
 }
 
+/// Yolo stops the agent's wait, not the user's work: the terminal stays open and
+/// its result arrives as mail.
+#[tokio::test]
+async fn never_waits_switch_to_yolo_releases_user_actions_and_keeps_terminals_open() {
+    // Terminals need a bash or zsh login shell.
+    if supported_shell().is_err() {
+        return;
+    }
+    let (temp, store) = store();
+    let session = session(&store, &temp);
+    assert_eq!(turn(&session).await, None);
+    for (name, arguments) in [
+        ("terminal", json!({"prompt":"log in","wait":"blocking"})),
+        (
+            "user_script",
+            json!({"prompt":"log in","code":"1","wait":"blocking"}),
+        ),
+    ] {
+        session.set_mode(PermissionMode::Manual).unwrap();
+        let state = session.state.clone();
+        let waiting = tokio::spawn(async move {
+            let state = state.lock().await;
+            call(&state, name, arguments).await
+        });
+        let id = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let changed = session.control.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                let mut queue = session.user_queue().into_iter();
+                let item = queue.find(|item| item.wait == "blocking");
+                let waiters = session
+                    .control
+                    .terminals
+                    .queue_waiters
+                    .lock()
+                    .unwrap()
+                    .len();
+                if let Some(item) = item.filter(|_| waiters == 1) {
+                    break item.id;
+                }
+                changed.await;
+            }
+        })
+        .await
+        .unwrap();
+        session.set_mode(PermissionMode::Yolo).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(20), waiting)
+            .await
+            .expect("the switch releases the agent")
+            .unwrap()
+            .unwrap();
+        assert!(result.contains("switched to yolo"), "{result}");
+        let items = session.user_queue();
+        let item = items.iter().find(|item| item.id == id).unwrap();
+        assert!(item.wait == "whenever" && !item.status.is_final());
+        if name == "terminal" {
+            assert_eq!(session.terminals()[0].status, "running");
+            session.terminal_close(&id, None, None).await.unwrap();
+            let journal = session.control.journal.lock().unwrap();
+            assert!(journal.histories["root"].iter().any(|event| matches!(
+                event,
+                HistoryEvent::Message { text, .. } if text.contains(&id)
+            )));
+        }
+    }
+    session.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn results_carry_the_commands_status_and_the_users_verdict() {
     let Ok((shell, _)) = supported_shell() else {
@@ -727,23 +806,22 @@ async fn a_session_started_unattended_offers_nonblocking_terminal_with_frontend(
     let frozen = native(&session).await;
     assert!(frozen.1);
     assert!(discovered(&*session.state.lock().await).await);
-    // Explicit blocking wait is refused while unattended; non-blocking queues cleanly.
-    let err = call(
+    // Explicit blocking wait never waits for a person in unattended mode: it is
+    // treated as whenever and queues cleanly; non-blocking queues cleanly.
+    let ok = call(
         &*session.state.lock().await,
         "terminal",
         json!({"prompt":"x","wait":"blocking"}),
     )
     .await
-    .unwrap_err();
-    assert!(err.contains(DISABLED), "{err}");
-    let ok = call(
-        &*session.state.lock().await,
-        "terminal",
-        json!({"prompt":"x","wait":"whenever"}),
-    )
-    .await
     .unwrap();
     assert!(ok.contains("queued"), "{ok}");
+    let item = session
+        .user_queue()
+        .into_iter()
+        .find(|i| i.id == serde_json::from_str::<serde_json::Value>(&ok).unwrap()["id"])
+        .unwrap();
+    assert_eq!(item.wait, "whenever", "blocking is coerced to whenever");
     // Switching between unattended and attended announces wait-mode changes once per transition.
     for (mode, count, text) in [
         (PermissionMode::Manual, 1, "blocking and non-blocking"),
