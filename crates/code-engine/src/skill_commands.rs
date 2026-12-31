@@ -333,7 +333,7 @@ impl State {
             let mut settings = settings.clone();
             settings.model = Some(model_id.clone());
             settings.effort = None;
-            let model = crate::build_model(&self.store, &settings)?;
+            let model = crate::build_model_with(&self.store, &settings, &self.control)?;
             if !crate::attachments::accepts(
                 model.capabilities(),
                 Some(&code_config::Modality::Text),
@@ -414,6 +414,7 @@ impl State {
                     let sink = Arc::new(Mutex::new(None));
                     let selected = Arc::new(AtomicBool::new(false));
                     let fork = HiddenFork {
+                        learned: None,
                         model,
                         author,
                         tail: format!(
@@ -431,7 +432,8 @@ impl State {
                         ),
                         agent_id: agent.clone(),
                         purpose: "skills".into(),
-                    };
+                    }
+                    .learned_from(&control);
                     control
                         .private_fork_for(
                             &fork,

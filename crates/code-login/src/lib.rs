@@ -17,6 +17,9 @@
 //!   provider across processes, `invalid_grant` means logged out.
 //! - [`login`] / [`logout`]: the whole command, driven through [`LoginUi`]
 //!   so the CLI and the TUI share it. Logout revokes (RFC 7009).
+//! - [`refresh`]: re-fetch the model list with the stored login and merge it
+//!   into the provider file (server values replace earlier server values;
+//!   hand-set values survive). Silent when the server is unreachable.
 //!
 //! No token is ever formatted into an error, a notice or a log line: secrets
 //! are [`Secret`]s, whose `Debug` and `Display` print `[redacted]`.
@@ -103,7 +106,7 @@ pub use discovery::{Instance, discover};
 pub use flow::choose_flow;
 pub use origin::{Origin, parse_instance};
 pub use owned::{SHUTDOWN_TIMEOUT, finish_work};
-pub use session::{login, logout};
+pub use session::{login, logout, refresh};
 pub use tokens::{access_token, describe, drain, reject};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -617,6 +617,7 @@ async fn provider_eexist_after_save_rolls_back_same_location_without_delete() {
         Some(&original),
         provider::write(
             &config,
+            tmp.path(),
             "wsmp",
             &instance,
             CredentialStoreKind::File,

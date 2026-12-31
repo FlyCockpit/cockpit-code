@@ -1,5 +1,5 @@
 //! Frontends call this tick while open; headless never opts in.
-use crate::{Action, Session, build_model, schema::EngineEvent};
+use crate::{Action, Session, build_model_with, schema::EngineEvent};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
@@ -46,7 +46,7 @@ impl Session {
             return None;
         }
         let snapshot = self.configuration();
-        let model = build_model(&snapshot, &self.settings()).ok()?;
+        let model = build_model_with(&snapshot, &self.settings(), &self.control).ok()?;
         let seconds = model.config.autocompact_at_idle?;
         let meter = self.context_meter();
         let minimum = model.config.autocompact_at_idle_min_percent.unwrap_or(30);

@@ -53,6 +53,13 @@ pub struct Model {
     pub provider_id: String,
     pub model_id: String,
     pub effort: Option<String>,
+    /// A context ceiling this very process learned from a provider's
+    /// too-long rejection (wsmp's `effectiveContextCeilingTokens`, vLLM's
+    /// "maximum context length is N tokens"). It is the observed effective
+    /// maximum, so wherever a window is needed it beats the configured
+    /// belief in `config.context_window`. Learned at build time from
+    /// `Control::learned_windows`; `None` until a rejection states one.
+    ceiling: Option<u64>,
 }
 #[derive(Default)]
 pub struct Completion {
@@ -418,6 +425,7 @@ impl Model {
             provider_id,
             model_id,
             effort,
+            ceiling: None,
         })
     }
     pub fn id(&self) -> String {
@@ -452,6 +460,22 @@ impl Model {
     pub fn context_window(&self) -> Option<u64> {
         self.config.context_window
     }
+    /// The ceiling this process learned from a provider rejection, if any.
+    pub fn learned_ceiling(&self) -> Option<u64> {
+        self.ceiling
+    }
+    /// Sets the learned ceiling: the smallest stated wins here too, so a
+    /// later larger (or earlier) statement never raises it in this model copy.
+    pub fn learn_ceiling(&mut self, limit: u64) {
+        if limit > 1 {
+            self.ceiling = Some(self.ceiling.map_or(limit, |known| known.min(limit)));
+        }
+    }
+    /// The effective window: a provider-stated rejection ceiling is the
+    /// observed maximum and beats the configured window, which beats nothing.
+    pub fn effective_window(&self) -> Option<u64> {
+        self.ceiling.or(self.config.context_window)
+    }
     /// Completion budget held back for output (`maxOutputTokens`, default 8192).
     pub fn output_reservation(&self) -> u64 {
         self.config.max_output_tokens.unwrap_or(8192)
@@ -467,9 +491,10 @@ impl Model {
     pub fn reserve_output(&mut self, tokens: u64) {
         self.config.max_output_tokens = Some(tokens);
     }
-    /// `used` input tokens plus the output reservation reach the context window.
+    /// `used` input tokens plus the output reservation reach the effective
+    /// window (learned ceiling first, then the configured window).
     pub fn budget_full(&self, used: u64) -> bool {
-        self.context_window()
+        self.effective_window()
             .is_some_and(|w| used.saturating_add(self.output_reservation()) >= w)
     }
     pub fn prepare(

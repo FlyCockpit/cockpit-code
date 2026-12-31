@@ -31,6 +31,7 @@ struct State {
     failure_status: Option<u16>,
     models_fail: bool,
     device_error: Option<(u16, &'static str)>,
+    models: Option<Value>,
     revoke_failure: bool,
     delays: HashMap<String, std::time::Duration>,
 }
@@ -61,6 +62,7 @@ impl Server {
             failure_status: None,
             models_fail: false,
             device_error: None,
+            models: None,
             revoke_failure: false,
             delays: HashMap::new(),
         }));
@@ -242,6 +244,18 @@ impl Server {
     pub(crate) fn revoke_failure(&self) {
         self.state.lock().unwrap().revoke_failure = true;
     }
+    /// The `/v1/models` answer the server would give right now.
+    pub(crate) fn models_value(&self) -> Value {
+        self.state
+            .lock()
+            .unwrap()
+            .models
+            .clone()
+            .unwrap_or_else(default_models)
+    }
+    pub(crate) fn set_models(&self, value: Value) {
+        self.state.lock().unwrap().models = Some(value);
+    }
     pub(crate) fn models_fail(&self) {
         self.state.lock().unwrap().models_fail = true;
     }
@@ -261,6 +275,12 @@ impl Server {
             },
         )
     }
+}
+fn default_models() -> Value {
+    json!({"data":[
+        {"id":"kapic/deepseek-v41-flash-uncensored","object":"model","created":0,"owned_by":"kapic","supports_vision":true,"supports_video_input":false,"supports_audio_input":false,"supports_tools":true,"supports_reasoning":true,"reasoning_levels":["none","low","high","max"],"default_reasoning_level":"high","capabilities":{"embeddings":false,"vision":true,"video_input":false,"audio_input":false,"tools":true,"reasoning":true,"reasoning_levels":["none","low","high","max"],"default_reasoning_level":"high"},"architecture":{"input_modalities":["text","image"],"output_modalities":["text"],"modality":"text+image->text"},"context_window":131072,"max_output_tokens":16384},
+        {"id":"minimal"}
+    ]})
 }
 fn marker(origin: &str) -> Value {
     json!({"service":"wsmp-model-api","version":1,"origin":origin,"modelApiBaseUrl":format!("{origin}/v1"),"oauth":{"issuer":format!("{origin}/api/auth"),"authorizationServerMetadataUrl":format!("{origin}/.well-known/oauth-authorization-server/api/auth"),"clientId":"cockpit-code","resource":format!("{origin}/v1"),"scopes":["models:invoke","offline_access"],"loopbackRedirectPath":"/callback","deviceAuthorization":true,"verificationUri":format!("{origin}/device")}})
@@ -422,7 +442,7 @@ fn route(
                 line.to_ascii_lowercase()
                     .starts_with("authorization: bearer access-secret-")
             }));
-            json!({"data":[{"id":"pool/text","context_window":32000,"maxOutputTokens":4096,"capabilities":{"input":["text","image"],"output":["text"],"tools":false}},{"id":"minimal"}]})
+            state.models.clone().unwrap_or_else(default_models)
         }
         _ => return (404, json!({}), false),
     };

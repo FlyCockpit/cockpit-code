@@ -18,7 +18,7 @@ impl State {
         exclusive::check_id(&settings, id)?;
         settings.model = Some(id.into());
         settings.effort = None;
-        let model = crate::build_model(&self.store, &settings)?;
+        let model = crate::build_model_with(&self.store, &settings, &self.control)?;
         if !attachments::accepts(model.capabilities(), kind) {
             return Err(EngineError::bad(
                 "its capabilities.input does not include this type",

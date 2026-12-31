@@ -121,6 +121,7 @@ pub(crate) async fn panel(
             serde_json::to_string(&claim).unwrap()
         ));
         let fork = HiddenFork {
+            learned: None,
             model: model.clone(),
             author: author.clone(),
             tail,
@@ -129,7 +130,8 @@ pub(crate) async fn panel(
             functions: vec![function],
             agent_id: review_id.clone(),
             purpose: "goal_review".into(),
-        };
+        }
+        .learned_from(&state.control);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let outcome = {
             let task = ForkTask::GoalReview {

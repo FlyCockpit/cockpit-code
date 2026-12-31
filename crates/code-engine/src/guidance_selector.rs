@@ -263,7 +263,7 @@ async fn select(
         let mut settings = state.model_settings();
         settings.model = Some(id.clone());
         settings.effort = None;
-        crate::build_model(&state.store, &settings)?
+        crate::build_model_with(&state.store, &settings, &state.control)?
     } else {
         state.model()?
     };
@@ -411,6 +411,7 @@ async fn select(
         library.warnings.join(" ")
     ));
     let fork = HiddenFork {
+        learned: None,
         model: model.clone(),
         author,
         tail,
@@ -419,7 +420,8 @@ async fn select(
         functions: vec![search, read, inject],
         agent_id: state.agent_id.clone(),
         purpose: "guidance".into(),
-    };
+    }
+    .learned_from(&state.control);
     state
         .control
         .private_fork_for(

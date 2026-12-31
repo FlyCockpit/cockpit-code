@@ -232,8 +232,9 @@ fn request(
     let max_output_tokens = checkpoint.config.max_output_tokens.unwrap_or(8192);
     let used = state.context_used(fork.input_estimate).0;
     let bytes = model.http_body(&fork).ok()?.len() as u64;
-    if model
-        .context_window()
+    if state
+        .control
+        .effective_window_for(model)
         .is_some_and(|window| used.saturating_add(max_output_tokens) >= window)
         || bytes > state.control.request_limits.get(&model.id())
     {

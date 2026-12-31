@@ -284,6 +284,7 @@ async fn lenient_chat_criteria_accepts_string_and_array_status() {
     let resumed = state.prepare(&model, &[old_criteria], &history).unwrap();
     let author = state.child_profile.as_ref().unwrap().request.clone();
     let fork = crate::hidden_fork::HiddenFork {
+        learned: None,
         model: model.clone(),
         author,
         tail: "Side chat".into(),

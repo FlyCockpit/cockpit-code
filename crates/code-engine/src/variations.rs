@@ -193,6 +193,7 @@ pub(crate) async fn select(
     let mut display_call = op.call.clone();
     display_call.name = names.configured(&display_call.name).into();
     let mut fork = HiddenFork {
+        learned: None,
         model,
         author: checkpoint.request,
         tail: crate::injection::notice(format!(
@@ -212,7 +213,8 @@ pub(crate) async fn select(
         functions,
         agent_id: op.agent_id.clone(),
         purpose: purpose.into(),
-    };
+    }
+    .learned_from(control);
     control
         .private_fork(
             &fork,

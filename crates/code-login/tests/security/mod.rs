@@ -6,7 +6,7 @@ use crate::{
     store::{self, Credential, CredentialStore},
     *,
 };
-use code_config::{CredentialStoreKind, LoginRef};
+use code_config::{AuthKind, CredentialStoreKind, LoginRef, ProviderAuth};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use support::{Server, Ui};
@@ -516,7 +516,10 @@ async fn login_refresh_logout_and_no_secret_in_config() {
         };
         let outcome = run_login(&server, &tmp, &ui).await.unwrap();
         assert_eq!(outcome.provider_id, "wsmp");
-        assert_eq!(outcome.models, vec!["minimal", "pool/text"]);
+        assert_eq!(
+            outcome.models,
+            vec!["kapic/deepseek-v41-flash-uncensored", "minimal"]
+        );
         let config = tmp.path().join("config");
         let data = tmp.path().join("data");
         let provider_path = config.join("providers/wsmp.json");
@@ -529,8 +532,22 @@ async fn login_refresh_logout_and_no_secret_in_config() {
             value["models"]["minimal"]["capabilities"],
             json!({"input":["text"],"output":["text"],"tools":true})
         );
-        assert_eq!(value["models"]["pool/text"]["contextWindow"], 32000);
-        assert_eq!(value["models"]["pool/text"]["maxOutputTokens"], 4096);
+        assert_eq!(
+            value["models"]["kapic/deepseek-v41-flash-uncensored"]["capabilities"],
+            json!({"input":["text","image"],"output":["text"],"tools":true})
+        );
+        assert_eq!(
+            value["models"]["kapic/deepseek-v41-flash-uncensored"]["contextWindow"],
+            131072
+        );
+        assert_eq!(
+            value["models"]["kapic/deepseek-v41-flash-uncensored"]["maxOutputTokens"],
+            16384
+        );
+        assert_eq!(
+            value["models"]["kapic/deepseek-v41-flash-uncensored"]["reasoning"],
+            json!({"efforts":["none","low","high","max"],"default":"high"})
+        );
         let login = server.login_ref(&data);
         assert!(describe(&login).await.ends_with(", present"));
         assert_no_secret(tmp.path(), &store::credential_path(&login).unwrap());
@@ -861,4 +878,242 @@ async fn existing_loose_file_and_directory_modes_are_tightened() {
 fn secret_debug_and_display_are_redacted() {
     let secret = Secret::new("NEVER-SHOW");
     assert_eq!(format!("{secret:?} {secret}"), "[redacted] [redacted]");
+}
+
+/// Rewrite the provider file's model entries the way an older login wrote
+/// them: the invented all-text capabilities and no server record at all.
+fn make_legacy(provider_path: &std::path::Path) {
+    let mut value: Value = serde_json::from_slice(&std::fs::read(provider_path).unwrap()).unwrap();
+    for model in value["models"].as_object_mut().unwrap().values_mut() {
+        model.as_object_mut().unwrap().insert(
+            "capabilities".into(),
+            json!({"input":["text"],"output":["text"],"tools":true}),
+        );
+        model.as_object_mut().unwrap().remove("reasoning");
+    }
+    std::fs::write(provider_path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+}
+
+#[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
+async fn refresh_repairs_login_written_capabilities_without_a_new_login() {
+    let server = Server::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("config");
+    let data = tmp.path().join("data");
+    run_login(&server, &tmp, &Ui::new()).await.unwrap();
+    let provider_path = config.join("providers/wsmp.json");
+    let id = "kapic/deepseek-v41-flash-uncensored";
+    // Today's state for everybody already logged in: all-text capabilities,
+    // no record of what the server last said.
+    make_legacy(&provider_path);
+    // Nobody has a record of what the server last said yet:
+    std::fs::remove_file(data.join("wsmp-models/wsmp.json")).unwrap();
+    let before: Value = serde_json::from_slice(&std::fs::read(&provider_path).unwrap()).unwrap();
+    assert_eq!(
+        before["models"][id]["capabilities"]["input"],
+        json!(["text"])
+    );
+
+    let token_requests = server.count("/api/auth/oauth2/token");
+    refresh(&server.client(), &config, &server.login_ref(&data))
+        .await
+        .unwrap();
+
+    let after: Value = serde_json::from_slice(&std::fs::read(&provider_path).unwrap()).unwrap();
+    assert_eq!(
+        after["models"][id]["capabilities"],
+        json!({"input":["text","image"],"output":["text"],"tools":true})
+    );
+    assert_eq!(
+        after["models"][id]["reasoning"],
+        json!({"efforts":["none","low","high","max"],"default":"high"})
+    );
+    // No new login ran: the token was never redeemed again.
+    assert_eq!(server.count("/api/auth/oauth2/token"), token_requests);
+}
+
+#[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
+async fn user_set_values_survive_refresh_and_a_new_login() {
+    let server = Server::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("config");
+    let data = tmp.path().join("data");
+    let provider_path = config.join("providers/wsmp.json");
+    let id = "kapic/deepseek-v41-flash-uncensored";
+    run_login(&server, &tmp, &Ui::new()).await.unwrap();
+    // The user edits the provider file by hand.
+    let mut value: Value = serde_json::from_slice(&std::fs::read(&provider_path).unwrap()).unwrap();
+    value["models"][id]["contextWindow"] = 777000.into();
+    value["models"][id]["capabilities"] =
+        json!({"input":["text","audio"],"output":["text"],"tools":true});
+    value["models"][id]["label"] = "mine".into();
+    value["models"]["hand/added"] = json!({"capabilities":{"input":["text"],"output":["text"],"tools":true},"contextWindow":4096});
+    std::fs::write(&provider_path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+
+    refresh(&server.client(), &config, &server.login_ref(&data))
+        .await
+        .unwrap();
+    let after: Value = serde_json::from_slice(&std::fs::read(&provider_path).unwrap()).unwrap();
+    assert_eq!(after["models"][id]["contextWindow"], 777000);
+    assert_eq!(
+        after["models"][id]["capabilities"]["input"],
+        json!(["text", "audio"])
+    );
+    assert_eq!(after["models"][id]["label"], "mine");
+    assert!(after["models"].get("hand/added").is_some());
+
+    run_login(&server, &tmp, &Ui::new()).await.unwrap();
+    let after: Value = serde_json::from_slice(&std::fs::read(&provider_path).unwrap()).unwrap();
+    assert_eq!(after["models"][id]["contextWindow"], 777000);
+    assert_eq!(
+        after["models"][id]["capabilities"]["input"],
+        json!(["text", "audio"])
+    );
+    assert_eq!(after["models"][id]["label"], "mine");
+    assert!(after["models"].get("hand/added").is_some());
+}
+
+#[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
+async fn refresh_takes_server_changed_values_and_new_models() {
+    let server = Server::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("config");
+    let data = tmp.path().join("data");
+    let provider_path = config.join("providers/wsmp.json");
+    let id = "kapic/deepseek-v41-flash-uncensored";
+    run_login(&server, &tmp, &Ui::new()).await.unwrap();
+    let first: Value = serde_json::from_slice(&std::fs::read(&provider_path).unwrap()).unwrap();
+    assert_eq!(first["models"][id]["contextWindow"], 131072);
+
+    // The server changes the context size and adds a model.
+    let mut changed = server.models_value();
+    changed["data"][0]["context_window"] = 262144.into();
+    changed["data"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"brand/new","context_length":4096}));
+    server.set_models(changed);
+
+    let token_requests = server.count("/api/auth/oauth2/token");
+    refresh(&server.client(), &config, &server.login_ref(&data))
+        .await
+        .unwrap();
+
+    let after: Value = serde_json::from_slice(&std::fs::read(&provider_path).unwrap()).unwrap();
+    assert_eq!(after["models"][id]["contextWindow"], 262144);
+    assert_eq!(after["models"]["brand/new"]["contextWindow"], 4096);
+    assert_eq!(server.count("/api/auth/oauth2/token"), token_requests);
+}
+
+#[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
+async fn refresh_offline_returns_ok_and_leaves_the_provider_file_alone() {
+    let server = Server::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("config");
+    let data = tmp.path().join("data");
+    let provider_path = config.join("providers/wsmp.json");
+    run_login(&server, &tmp, &Ui::new()).await.unwrap();
+    let before = std::fs::read(&provider_path).unwrap();
+    // An unreachable origin: port 1 on the loopback refuses immediately.
+    let offline = LoginRef::new(
+        "wsmp",
+        &data,
+        ProviderAuth {
+            kind: AuthKind::Wsmp,
+            origin: "http://127.0.0.1:1".into(),
+            store: CredentialStoreKind::File,
+        },
+    );
+    assert!(refresh(&server.client(), &config, &offline).await.is_ok());
+    assert_eq!(std::fs::read(&provider_path).unwrap(), before);
+    // A server error is equally silent.
+    server.models_fail();
+    assert!(
+        refresh(&server.client(), &config, &server.login_ref(&data))
+            .await
+            .is_ok()
+    );
+    assert_eq!(std::fs::read(&provider_path).unwrap(), before);
+}
+
+#[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
+async fn byte_identical_refresh_establishes_the_record_so_hand_edits_survive() {
+    let server = Server::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("config");
+    let data = tmp.path().join("data");
+    let provider_path = config.join("providers/wsmp.json");
+    let record_path = data.join("wsmp-models/wsmp.json");
+    let id = "kapic/deepseek-v41-flash-uncensored";
+    run_login(&server, &tmp, &Ui::new()).await.unwrap();
+    // Steady-state legacy state: the provider file already holds the
+    // server's values, but the record is gone (config kept, data directory
+    // reset).
+    assert!(record_path.exists());
+    std::fs::remove_file(&record_path).unwrap();
+    let before = std::fs::read(&provider_path).unwrap();
+
+    // A refresh whose merged result is byte-identical to the file must still
+    // establish the record, without rewriting the file.
+    refresh(&server.client(), &config, &server.login_ref(&data))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&provider_path).unwrap(), before);
+    let record: Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    assert_eq!(record[id]["contextWindow"], 131072);
+    assert_eq!(
+        record[id]["capabilities"],
+        json!({"input":["text","image"],"output":["text"],"tools":true})
+    );
+
+    // Hand-set after the establishing refresh, the value is the user's and
+    // survives the next refresh.
+    let mut object: Value = serde_json::from_slice(&before).unwrap();
+    object["models"][id]["contextWindow"] = 777000.into();
+    std::fs::write(&provider_path, serde_json::to_vec_pretty(&object).unwrap()).unwrap();
+
+    refresh(&server.client(), &config, &server.login_ref(&data))
+        .await
+        .unwrap();
+    let after: Value = serde_json::from_slice(&std::fs::read(&provider_path).unwrap()).unwrap();
+    assert_eq!(after["models"][id]["contextWindow"], 777000);
+}
+
+#[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
+async fn empty_server_models_leave_the_record_and_file_alone() {
+    let server = Server::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("config");
+    let data = tmp.path().join("data");
+    let provider_path = config.join("providers/wsmp.json");
+    let record_path = data.join("wsmp-models/wsmp.json");
+    let id = "kapic/deepseek-v41-flash-uncensored";
+    run_login(&server, &tmp, &Ui::new()).await.unwrap();
+    let before = std::fs::read(&provider_path).unwrap();
+    let record_before = std::fs::read(&record_path).unwrap();
+    let full = server.models_value();
+    // A degraded answer with no models at all must not demote the record to
+    // `{}`: the next real refresh then knows which values are the server's.
+    server.set_models(json!({"data":[]}));
+    refresh(&server.client(), &config, &server.login_ref(&data))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&provider_path).unwrap(), before);
+    assert_eq!(std::fs::read(&record_path).unwrap(), record_before);
+    // And the preserved record still protects a later hand edit.
+    let mut object: Value = serde_json::from_slice(&before).unwrap();
+    object["models"][id]["contextWindow"] = 777000.into();
+    std::fs::write(&provider_path, serde_json::to_vec_pretty(&object).unwrap()).unwrap();
+    server.set_models(full);
+    refresh(&server.client(), &config, &server.login_ref(&data))
+        .await
+        .unwrap();
+    let after: Value = serde_json::from_slice(&std::fs::read(&provider_path).unwrap()).unwrap();
+    assert_eq!(after["models"][id]["contextWindow"], 777000);
 }

@@ -7,6 +7,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) mod server_models;
+
 pub(crate) fn validate_id(id: &str) -> Result<(), LoginError> {
     if id.is_empty()
         || id.len() > 64
@@ -151,6 +153,7 @@ pub(crate) async fn models(
 }
 pub(crate) async fn write(
     config: &Path,
+    data: &Path,
     id: &str,
     instance: &Instance,
     kind: CredentialStoreKind,
@@ -158,20 +161,40 @@ pub(crate) async fn write(
     expected: Option<[u8; 32]>,
 ) -> Result<Vec<String>, LoginError> {
     let path = path(config, id)?;
+    let (previous_server, previous_bytes) = server_models::read_server_models(data, id).await;
+    let existing_value: Option<Value> = match read_path(&path).await {
+        Ok(bytes) => serde_json::from_slice(&bytes).ok(),
+        Err(_) => None,
+    };
+    let existing_models = server_models::models_map(existing_value.as_ref());
+    let merged = server_models::merge_models(&existing_models, &previous_server, &models);
+    server_models::store_server_models(data, id, &models).await?;
     let host = url::Url::parse(instance.origin().as_str())
         .ok()
         .and_then(|u| u.host_str().map(str::to_owned))
         .unwrap_or_default();
-    let names = models.keys().cloned().collect();
+    let names = merged.keys().cloned().collect();
     let auth = ProviderAuth {
         kind: AuthKind::Wsmp,
         origin: instance.origin().to_string(),
         store: kind,
     };
-    let value = serde_json::json!({"type":"openai-chat", "label":format!("wsmp ({host})"), "baseUrl":instance.model_api(), "auth":auth, "models":models});
+    let mut value = existing_value
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let object = value.as_object_mut().unwrap();
+    object.insert("baseUrl".into(), instance.model_api().into());
+    object.insert("auth".into(), serde_json::to_value(&auth).unwrap());
+    object.insert("models".into(), serde_json::to_value(&merged).unwrap());
+    if object.get("type").is_none() {
+        object.insert("type".into(), "openai-chat".into());
+    }
+    if object.get("label").is_none() {
+        object.insert("label".into(), format!("wsmp ({host})").into());
+    }
     let bytes = serde_json::to_vec_pretty(&value)
         .map_err(|_| LoginError::Config("could not encode the provider; run login again".into()))?;
-    tokio::task::spawn_blocking(move || {
+    let published = tokio::task::spawn_blocking(move || {
         let parent = path
             .parent()
             .ok_or_else(|| LoginError::Config("invalid config directory; check its path".into()))?;
@@ -195,8 +218,14 @@ pub(crate) async fn write(
         }
     })
     .await
-    .map_err(|_| LoginError::Config("provider write interrupted; run login again".into()))??;
-    Ok(names)
+    .map_err(|_| LoginError::Config("provider write interrupted; run login again".into()))?;
+    match published {
+        Ok(()) => Ok(names),
+        Err(error) => {
+            server_models::restore_server_models(data, id, previous_bytes.as_deref()).await;
+            Err(error)
+        }
+    }
 }
 
 /// Configuration locks precede credential locks. The lock inode is never

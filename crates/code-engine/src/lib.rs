@@ -264,6 +264,11 @@ pub(crate) struct Control {
     /// Reports of helper models not in use yet, by agent and asset path.
     helper_reports: Mutex<std::collections::BTreeMap<(String, String), media_helper::Report>>,
     request_limits: request_limits::RequestLimits,
+    /// Context limits a provider stated while rejecting a request as too
+    /// long, by model. A stated ceiling is the observed effective maximum,
+    /// so it beats the configured window wherever a window is needed.
+    /// Process-local, never written to disk.
+    learned_windows: Mutex<std::collections::BTreeMap<String, u64>>,
     config: Arc<Mutex<ConfigStore>>,
     pub journal: Mutex<Journal>,
     usage: Arc<usage::Cache>,
@@ -313,6 +318,8 @@ pub(crate) struct Control {
     goal_clock: Mutex<goal_controller::GoalClock>,
     goal_progress: AtomicU64,
     discovery_pending: Mutex<std::collections::BTreeSet<String>>,
+    /// Wsmp-login providers whose model lists are refreshing in the background.
+    login_pending: Mutex<std::collections::BTreeSet<String>>,
     /// Safety models missing from a list that is not out of date, which were
     /// looked for once more.
     safety_discovered: Mutex<std::collections::BTreeSet<String>>,
@@ -538,12 +545,14 @@ impl Control {
             let Ok(_slot) = control.scheduler.short("auto-title", &model, &cancel).await else { return; };
             let proposal = Arc::new(Mutex::new(None));
             let fork = hidden_fork::HiddenFork {
+                learned: None,
                 model, author,
                 tail: injection::notice("Generate a readable title describing this session, at most 60 characters. Call script with code rename_session(title=\"Your title\"). rename_session is a function available only inside this hidden script fork. Only rename_session is callable; every other tool and script function is refused. Do not answer the user's request, use other tools, or include a preamble."),
                 copies: 1, max_steps: Some(2),
                 functions: vec![hidden_fork::title_function(proposal.clone())],
                 agent_id: "auto-title".into(), purpose: "auto_title".into(),
-            };
+            }
+            .learned_from(&control);
             let (usage_tx, mut usage_rx) = mpsc::unbounded_channel();
             let result = {
                 let pending = fork.run_for(&usage_tx, &cancel, &hidden_fork::ForkTask::Functions);
@@ -706,6 +715,33 @@ impl Control {
     }
     fn commit(&self, agent: &str, event: HistoryEvent) -> Result<EventEnvelope, EngineError> {
         self.commit_typed(agent, event, None)
+    }
+    /// Remembers a provider-stated context limit for `model` for this process:
+    /// the smallest stated wins, so a stricter limit is never raised again.
+    /// `None` (no limit stated) changes nothing.
+    fn learn_window(&self, model: &str, limit: Option<u64>) {
+        let Some(limit) = limit.filter(|l| *l > 1) else {
+            return;
+        };
+        let mut learned = self.learned_windows.lock().unwrap();
+        learned
+            .entry(model.to_owned())
+            .and_modify(|known| *known = (*known).min(limit))
+            .or_insert(limit);
+    }
+    /// The context limit a provider stated for `model` in a rejection, when
+    /// it has.
+    pub(crate) fn learned_window(&self, model: &str) -> Option<u64> {
+        self.learned_windows.lock().unwrap().get(model).copied()
+    }
+    /// A provider-stated ceiling for `model` when one has been learned, so a
+    /// model built elsewhere (fork, draft) can carry it without reaching
+    /// inside the map. The one precedence rule: learned beats configured.
+    pub(crate) fn effective_window_for(&self, model: &model::Model) -> Option<u64> {
+        model
+            .learned_ceiling()
+            .or_else(|| self.learned_window(&model.id()))
+            .or_else(|| model.context_window())
     }
     /// Commits an event that delivers `words` the user typed.
     fn commit_typed(
@@ -1254,6 +1290,7 @@ impl Session {
             releasing: Mutex::default(),
             helper_reports: Mutex::default(),
             request_limits: request_limits::RequestLimits::new(&store.directories()),
+            learned_windows: Mutex::default(),
             config: config.clone(),
             usage,
             exclusive_policy,
@@ -1290,6 +1327,7 @@ impl Session {
             goal_clock: Mutex::default(),
             goal_progress: AtomicU64::new(0),
             discovery_pending: Mutex::default(),
+            login_pending: Mutex::default(),
             safety_discovered: Mutex::default(),
             harness_host: Mutex::default(),
             harness_instance_id: Uuid::new_v4().to_string(),
@@ -1545,6 +1583,12 @@ impl Session {
     pub fn context_meter(&self) -> ContextMeter {
         self.control.meter.lock().unwrap().clone()
     }
+    /// The context limit a provider stated for a model in a rejection, when
+    /// it has. It is the observed effective maximum, so the session's window
+    /// is this first and the configured window only when none was learned.
+    pub fn learned_window(&self, model: &str) -> Option<u64> {
+        self.control.learned_window(model)
+    }
     pub fn context_window(&self) -> Option<u64> {
         let settings = self.settings();
         let snapshot = self.config.lock().unwrap();
@@ -1552,7 +1596,10 @@ impl Session {
             .model
             .as_deref()
             .or(snapshot.config().default_model.as_deref())?;
-        snapshot.model(id)?.1.context_window
+        // A provider-stated ceiling is the observed effective maximum, so it
+        // beats the configured window, never the other way round.
+        self.learned_window(id)
+            .or_else(|| snapshot.model(id).and_then(|(_, m)| m.context_window))
     }
     pub fn lock_status(&self) -> Result<sessions::LockStatus, EngineError> {
         self.control.journal.lock().unwrap().lock_status()
@@ -1584,13 +1631,14 @@ impl Session {
             if !discovery::pending_model(&snapshot, &id) {
                 // Synchronous constructors/settings may select a model while its
                 // provider is loading. Every inference boundary awaits readiness.
-                build_model(
+                build_model_with(
                     &snapshot,
                     &SessionSettings {
                         model: Some(id.clone()),
                         effort: None,
                         ..settings
                     },
+                    &self.control,
                 )?;
             }
             id
@@ -1638,7 +1686,7 @@ impl Session {
                 .as_deref()
                 .is_some_and(|id| discovery::pending_model(&snapshot, id))
             {
-                build_model(&snapshot, &settings)?;
+                build_model_with(&snapshot, &settings, &self.control)?;
             }
             (None, effort)
         };
@@ -2390,7 +2438,11 @@ impl ModelSource {
             frozen: None,
         })
     }
-    fn build(&self, snapshot: &ConfigStore) -> Result<model::Model, EngineError> {
+    fn build(
+        &self,
+        snapshot: &ConfigStore,
+        control: &Control,
+    ) -> Result<model::Model, EngineError> {
         let id = &self.id;
         let (p, m) = id
             .split_once('/')
@@ -2418,7 +2470,15 @@ impl ModelSource {
             }
         };
         config.strict_tools = self.strict_tools.or(config.strict_tools);
-        model::Model::new(p.into(), m.into(), provider, config, self.effort.as_deref())
+        let mut model =
+            model::Model::new(p.into(), m.into(), provider, config, self.effort.as_deref())?;
+        // A ceiling this process learned from a provider rejection is the
+        // observed effective maximum: every model built from now on carries
+        // it, so display and compaction see it, not the configured belief.
+        if let Some(limit) = control.learned_window(id) {
+            model.learn_ceiling(limit);
+        }
+        Ok(model)
     }
 }
 /// The last model an agent built, for as long as nothing it was built from
@@ -2431,11 +2491,14 @@ struct CachedModel {
     runtime: Option<tokio::runtime::Id>,
     model: model::Model,
 }
-fn build_model(
+/// Builds the selected model, carrying any ceiling this process has learned
+/// for it from a provider rejection.
+fn build_model_with(
     snapshot: &ConfigStore,
     settings: &SessionSettings,
+    control: &Control,
 ) -> Result<model::Model, EngineError> {
-    ModelSource::selected(snapshot, settings)?.build(snapshot)
+    ModelSource::selected(snapshot, settings)?.build(snapshot, control)
 }
 impl State {
     fn reload(&mut self) -> Result<(), EngineError> {
@@ -2483,10 +2546,14 @@ impl State {
             && cached.runtime == runtime
             && cached.config.same_version(&self.store)
             && cached.source == source
+            // A ceiling learned since the build is part of what the
+            // model was built from: rebuild so it carries it.
+            && cached.model.learned_ceiling()
+                == self.control.learned_window(&source.id)
         {
             return Ok(cached.model.clone());
         }
-        let model = source.build(&self.store)?;
+        let model = source.build(&self.store, &self.control)?;
         *cache = Some(CachedModel {
             source,
             config: self.store.clone(),
@@ -3237,7 +3304,7 @@ impl State {
             return Ok(false);
         }
         let used = self.context_used(request.input_estimate).0;
-        let Some(window) = model.context_window() else {
+        let Some(window) = self.control.effective_window_for(model) else {
             return Ok(false);
         };
         let bucket = if used >= window * 9 / 10 {
@@ -3503,17 +3570,28 @@ impl State {
                 && usage.model == model.id()
                 && !usage.partial
             {
+                // The provider's own reported window wins when it sent one;
+                // otherwise the learned-first rule (learned ceiling, stamp or
+                // Control, over the configured window), never the configured
+                // window before the learned one.
                 let context = if let Some(used) = usage.context_used {
                     if model.command_latest() && usage.context_window.is_none() {
                         None
                     } else {
-                        Some((used, usage.context_window.or(model.context_window())))
+                        Some((
+                            used,
+                            usage
+                                .context_window
+                                .or_else(|| self.control.effective_window_for(model)),
+                        ))
                     }
                 } else if !model.command_latest() {
                     usage.tokens.input_tokens.map(|input| {
                         (
                             input.saturating_add(usage.tokens.output_tokens.unwrap_or(0)),
-                            usage.context_window.or(model.context_window()),
+                            usage
+                                .context_window
+                                .or_else(|| self.control.effective_window_for(model)),
                         )
                     })
                 } else {
@@ -3608,6 +3686,12 @@ impl State {
                 _ => None,
             });
             let reported = usage.and_then(|u| u.context_used.zip(u.context_window));
+            let reported = match reported {
+                Some(pair) => Some(pair),
+                None => usage
+                    .and_then(|u| u.context_used)
+                    .and_then(|u| self.control.effective_window_for(model).map(|w| (u, w))),
+            };
             let meter = ContextMeter {
                 used: reported.map_or(0, |(u, _)| u),
                 window: reported.map(|(_, w)| w),
@@ -3629,24 +3713,20 @@ impl State {
         }
         let (used, source) = self.context_used(request.input_estimate);
         let output = model.output_reservation();
+        let window = self.control.effective_window_for(model);
         let meter = ContextMeter {
             used,
-            window: model.context_window(),
+            window,
             output_reservation: output,
             source: source.into(),
-            warning: model
-                .context_window()
-                .is_some_and(|w| used.saturating_add(output) >= w * 9 / 10),
+            warning: window.is_some_and(|w| used.saturating_add(output) >= w * 9 / 10),
         };
         if self.agent_id == "root" {
             *self.control.meter.lock().unwrap() = meter.clone();
         }
         self.control
             .emit_for(&self.agent_id, EngineEvent::Context { meter });
-        if model
-            .context_window()
-            .is_some_and(|window| used.saturating_add(output) >= window)
-        {
+        if window.is_some_and(|window| used.saturating_add(output) >= window) {
             return Err(EngineError {
                 kind: ErrorKind::ContextOverflow,
                 message:
@@ -3654,6 +3734,7 @@ impl State {
                         .into(),
                 retryable: false,
                 retry_after_secs: None,
+                context_limit: None,
             });
         }
         Ok(())
@@ -3951,13 +4032,24 @@ async fn run(
         config.model_reminder_turns = steering.map(|s| s.reminder_turns);
         config.kind = Some(turn_model.wire());
         config.reasoning.default = turn_model.effort.clone();
-        let model = model::Model::new(
+        let mut model = model::Model::new(
             turn_model.provider_id.clone(),
             turn_model.model_id.clone(),
             provider,
             config,
             None,
         )?;
+        // This copy is built without ModelSource::build, so it would carry no
+        // provider-stated ceiling: budget_full and the usage meter would judge
+        // against the configured window while the session's model carries the
+        // learned one. Stamp it from the turn model, then from Control for a
+        // ceiling learned since that model was built.
+        if let Some(limit) = turn_model.learned_ceiling() {
+            model.learn_ceiling(limit);
+        }
+        if let Some(limit) = state.control.learned_window(&model.id()) {
+            model.learn_ceiling(limit);
+        }
         let requested_focus = state.compact_request.lock().unwrap().take();
         if let Some(focus) = requested_focus {
             Box::pin(compact(state, focus, false, tx, cancel)).await?;
@@ -3979,17 +4071,24 @@ async fn run(
                 .or(model.config.compact_at)
                 .unwrap_or(0.8);
             let used = state.context_used(request.input_estimate).0;
-            let ratio = model
-                .context_window()
+            let ratio = state
+                .control
+                .effective_window_for(&model)
                 .map(|w| used as f64 / w.max(1) as f64)
                 .unwrap_or(0.0);
-            let budget_full = model.budget_full(used);
+            // Learned-first, like the ratio: a provider-stated ceiling the
+            // copy does not carry must still hold the budget check.
+            let budget_full = state
+                .control
+                .effective_window_for(&model)
+                .is_some_and(|w| used.saturating_add(model.output_reservation()) >= w);
             if (ratio >= threshold || budget_full)
                 && state.compacted_estimate.is_none_or(|previous| {
                     request.input_estimate
                         > previous.saturating_add(
-                            model
-                                .context_window()
+                            state
+                                .control
+                                .effective_window_for(&model)
                                 .unwrap_or(5120)
                                 .saturating_div(20)
                                 .max(256),
@@ -4097,7 +4196,8 @@ async fn run(
                     let mut settings = state.model_settings();
                     settings.model = Some(id.clone());
                     settings.effort = None;
-                    let Ok(candidate) = build_model(&state.store, &settings) else {
+                    let Ok(candidate) = build_model_with(&state.store, &settings, &state.control)
+                    else {
                         continue;
                     };
                     if exclusive::check_model(&settings, &candidate).is_err()
@@ -4143,7 +4243,7 @@ async fn run(
                     let Ok(preview) = state.prepare(&candidate, &defs, &history) else {
                         continue;
                     };
-                    if candidate.config.context_window.is_some_and(|w| {
+                    if candidate.effective_window().is_some_and(|w| {
                         preview
                             .input_estimate
                             .saturating_add(candidate.config.max_output_tokens.unwrap_or(8192))
@@ -5163,7 +5263,7 @@ async fn compact(
     state.deliver_settings()?;
     state.drain_mail(false)?;
     let mut model = state.model()?;
-    let window = model.context_window().unwrap_or(65536);
+    let window = state.control.effective_window_for(&model).unwrap_or(65536);
     model.reserve_output(model.output_reservation().min((window / 8).max(256)));
 
     state.apply_releases()?;
@@ -5334,7 +5434,10 @@ async fn compact(
         }
         let tail_len = tail.len();
         events.extend(tail);
-        let active_model = state.model()?;
+        let mut active_model = state.model()?;
+        if let Some(limit) = state.control.learned_window(&active_model.id()) {
+            active_model.learn_ceiling(limit);
+        }
         // Sized with the new tools, which replace the old ones only once rotated.
         let mut planner = state.for_script(None);
         planner.context_state.frozen = Some(context.clone());
@@ -6512,6 +6615,79 @@ mod tests {
         session.shutdown().await.unwrap();
     }
 
+    /// A limit a provider stated in a rejection is remembered for the process,
+    /// the smallest stated wins, nothing is learned without one, and the
+    /// session reports it when its configuration names no window.
+    #[tokio::test]
+    async fn a_provider_stated_context_limit_is_learned_and_kept() {
+        let (temp, store) = crate::test_support::store(serde_json::json!({"defaultModel":"p/m"}));
+        std::fs::create_dir_all(store.directories().config.join("providers")).unwrap();
+        std::fs::write(
+            store.directories().config.join("providers/p.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "type":"openai-chat", "baseUrl":"http://127.0.0.1:9",
+                "models":{"m":{"capabilities":{"input":["text"],"output":["text"],"tools":true}}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let store = ConfigStore::load(store.directories()).unwrap();
+        let session = Session::create(store, temp.path().to_owned(), Default::default()).unwrap();
+        let control = session.control.clone();
+        // Absent and dummy ceilings learn nothing.
+        control.learn_window("p/m", None);
+        control.learn_window("p/m", Some(1));
+        assert_eq!(control.learned_window("p/m"), None);
+        // A stated limit is remembered; the smaller of two wins.
+        control.learn_window("p/m", Some(64000));
+        assert_eq!(control.learned_window("p/m"), Some(64000));
+        control.learn_window("p/m", Some(32000));
+        control.learn_window("p/m", Some(131072));
+        assert_eq!(control.learned_window("p/m"), Some(32000));
+        // The session's own window falls back to it when none is configured.
+        session.set_model("p/m").unwrap();
+        assert_eq!(session.context_window(), Some(32000));
+        session.shutdown().await.unwrap();
+    }
+
+    /// A provider-stated ceiling beats a larger configured window: the
+    /// display, the session window and newly built models all report the
+    /// observed effective maximum, not the configured belief.
+    #[tokio::test]
+    async fn a_learned_ceiling_beats_a_larger_configured_window() {
+        let (temp, store) = crate::test_support::store(serde_json::json!({"defaultModel":"p/m"}));
+        std::fs::create_dir_all(store.directories().config.join("providers")).unwrap();
+        std::fs::write(
+            store.directories().config.join("providers/p.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "type":"openai-chat", "baseUrl":"http://127.0.0.1:9",
+                "models":{"m":{"contextWindow":131072,"capabilities":{"input":["text"],"output":["text"],"tools":true}}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let store = ConfigStore::load(store.directories()).unwrap();
+        let session = Session::create(store, temp.path().to_owned(), Default::default()).unwrap();
+        let control = session.control.clone();
+        // Nothing learned yet: the configured window.
+        assert_eq!(session.context_window(), Some(131072));
+        // The provider states a smaller effective ceiling.
+        control.learn_window("p/m", Some(64000));
+        // The session window reports the learned ceiling.
+        assert_eq!(session.context_window(), Some(64000));
+        // A model built now carries it: effective_window and budget_full
+        // judge against 64000, while context_window stays the configuration.
+        let state = session.state.lock().await;
+        let model = state.model().unwrap();
+        assert_eq!(model.context_window(), Some(131072));
+        assert_eq!(model.effective_window(), Some(64000));
+        assert_eq!(control.effective_window_for(&model), Some(64000));
+        assert!(model.budget_full(64000));
+        assert!(!model.budget_full(1000));
+        drop(state);
+        session.shutdown().await.unwrap();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn root_gets_once_per_turn_guidance_and_one_silent_stretch_reminder() {
@@ -6568,6 +6744,165 @@ mod tests {
         state.context_state.note_completion(false, true);
         assert_eq!(nudges(&reminders(&mut state)), 1);
         drop(state);
+        session.shutdown().await.unwrap();
+    }
+
+    /// A too-long rejection that states its limit teaches it to the engine:
+    /// the next meter and the session's window use the provider's number.
+    #[tokio::test]
+    async fn an_overflow_error_stating_a_limit_teaches_it_to_the_engine() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (temp, store) = crate::test_support::store(serde_json::json!({"defaultModel":"p/m"}));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::fs::create_dir_all(store.directories().config.join("providers")).unwrap();
+        std::fs::write(
+            store.directories().config.join("providers/p.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "type":"openai-chat", "baseUrl":format!("http://127.0.0.1:{port}/v1"),
+                "models":{"m":{"capabilities":{"input":["text"],"output":["text"],"tools":true}}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let store = ConfigStore::load(store.directories()).unwrap();
+        // vLLM's wording, on every request: the turn keeps overflowing.
+        let server = tokio::spawn(async move {
+            let body = serde_json::json!({
+                "error":{
+                    "message":"This model's maximum context length is 8192 tokens. However, you requested 9000 tokens (5000 in the messages, 4000 in the completion). Please reduce the length of the messages or completion.",
+                    "type":"BadRequestError","param":"messages","code":400
+                }
+            })
+            .to_string();
+            let reply = format!(
+                "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 65536];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(reply.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let session = Session::create(store, temp.path().to_owned(), Default::default()).unwrap();
+        let mut turn = session.send("hello");
+        let mut saw_overflow = false;
+        while let Some(event) = turn.recv().await {
+            if let EngineEvent::Error { error } = event {
+                assert_eq!(error.kind, ErrorKind::ContextOverflow, "{}", error.message);
+                assert_eq!(error.context_limit, Some(8192));
+                saw_overflow = true;
+            }
+        }
+        assert!(saw_overflow, "the provider's rejection never arrived");
+        assert_eq!(session.control.learned_window("p/m"), Some(8192));
+        assert_eq!(session.context_window(), Some(8192));
+        server.abort();
+        session.shutdown().await.unwrap();
+    }
+
+    /// Regression for the per-turn copy `run()` rebuilds around a request:
+    /// a ceiling learned from one turn's rejection must survive into the next
+    /// turn's copy, so the usage meter reports the provider's number rather
+    /// than falling back to the configured window the bare rebuild carries.
+    #[tokio::test]
+    async fn a_learned_ceiling_survives_the_per_turn_model_rebuild() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (temp, store) = crate::test_support::store(serde_json::json!({"defaultModel":"p/m"}));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::fs::create_dir_all(store.directories().config.join("providers")).unwrap();
+        std::fs::write(
+            store.directories().config.join("providers/p.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "type":"openai-chat", "baseUrl":format!("http://127.0.0.1:{port}/v1"),
+                "models":{"m":{"contextWindow":131072,"capabilities":{"input":["text"],"output":["text"],"tools":true}}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let store = ConfigStore::load(store.directories()).unwrap();
+        // The first request is rejected stating a 64000 ceiling (vLLM's
+        // wording); every later one succeeds, reporting usage but no window.
+        let server = tokio::spawn(async move {
+            let rejected = serde_json::json!({
+                "error":{
+                    "message":"This model's maximum context length is 64000 tokens. However, you requested 100000 tokens (90000 in the messages, 10000 in the completion). Please reduce the length of the messages or completion.",
+                    "type":"BadRequestError","param":"messages","code":400
+                }
+            })
+            .to_string();
+            let usage = serde_json::json!({"prompt_tokens":1000,"completion_tokens":50});
+            let done = serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":usage});
+            let accepted = format!(
+                "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                serde_json::json!({"choices":[{"index":0,"delta":{"content":"done"}}]}),
+                done
+            );
+            let mut first = true;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 65536];
+                let _ = sock.read(&mut buf).await;
+                let reply = if first {
+                    first = false;
+                    format!(
+                        "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        rejected.len(),
+                        rejected
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        accepted.len(),
+                        accepted
+                    )
+                };
+                let _ = sock.write_all(reply.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let session = Session::create(store, temp.path().to_owned(), Default::default()).unwrap();
+        // Turn one learns the ceiling from the rejection.
+        {
+            let mut turn = session.send("hello");
+            let mut saw_overflow = false;
+            while let Some(event) = turn.recv().await {
+                if let EngineEvent::Error { error } = event {
+                    assert_eq!(error.kind, ErrorKind::ContextOverflow, "{}", error.message);
+                    assert_eq!(error.context_limit, Some(64000));
+                    saw_overflow = true;
+                }
+            }
+            assert!(saw_overflow, "the provider's rejection never arrived");
+        }
+        assert_eq!(session.control.learned_window("p/m"), Some(64000));
+        // Turn two's request is answered with usage but no window. Its copy is
+        // rebuilt fresh inside run(), so the learned ceiling has to be stamped
+        // onto it there — the meter must show 64000, not the configured 131072.
+        {
+            let mut turn = session.send("again");
+            let mut finished = false;
+            while let Some(event) = turn.recv().await {
+                if let EngineEvent::Error { error } = &event {
+                    panic!("second turn failed: {} ({:?})", error.message, error.kind);
+                }
+                if matches!(event, EngineEvent::TurnEnd { .. }) {
+                    finished = true;
+                }
+            }
+            assert!(finished, "the second turn never completed");
+        }
+        let meter = session.context_meter();
+        assert_eq!(
+            meter.window,
+            Some(64000),
+            "meter must use the learned ceiling"
+        );
+        assert_eq!(meter.used, 1050);
+        server.abort();
         session.shutdown().await.unwrap();
     }
 

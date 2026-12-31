@@ -326,6 +326,7 @@ async fn endpoint_normalization_and_device_display_sanitization() {
     let config = tempfile::tempdir().unwrap();
     provider::write(
         config.path(),
+        config.path(),
         "wsmp",
         &discovered,
         CredentialStoreKind::File,

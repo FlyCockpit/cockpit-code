@@ -248,6 +248,7 @@ async fn failed_restore_repairs_working_new_grant_or_revokes_unreferenced_new_gr
                     let expected = provider::revision(&config, "wsmp").await?;
                     provider::write(
                         &config,
+                        &data,
                         "wsmp",
                         &discovered,
                         CredentialStoreKind::File,

@@ -315,7 +315,10 @@ async fn run_inner(options: Options, drained: &mut bool) -> Result<(), String> {
         harness_host: options.harness_host,
     });
     let typed = early.end();
-    let (engine, events, issue) = started?;
+    let (mut engine, events, issue) = started?;
+    // Already-logged-in wsmp providers quietly repair their model lists
+    // (images, context sizes, reasoning levels) without a new login.
+    engine.refresh_login_models();
     let catalog = engine.catalog();
     let initial_theme = theme::initial_theme(&catalog.theme);
     let allow_late_theme = matches!(initial_theme, theme::InitialTheme::ProbeOsc11);
