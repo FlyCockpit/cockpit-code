@@ -177,7 +177,7 @@ pub(super) fn compact_card(pct: u64, used: u64, window: u64) -> Card {
             fmt_tokens(window)
         ),
         body: vec![CardPart::Md(
-            "The root never compacts itself. Run `/compact` (optionally with a focus) when the current step is done; the model was told it may ask you to. This shows once each time the context rises past the mark (`rootCompactSuggestAt`, default 75%).".into(),
+            "In manual mode root does not compact itself before its context is full. Run `/compact` (optionally with a focus) when the current step is done; the model was told it may ask you to. This shows once each time the context rises past the mark (`rootCompactSuggestAt`, default 75%). In the other modes root compacts itself at `compactAt` (default 80%) and keeps working.".into(),
         )],
     }
 }

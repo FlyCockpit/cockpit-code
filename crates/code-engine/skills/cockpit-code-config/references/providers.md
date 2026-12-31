@@ -56,8 +56,8 @@ in [config-json.md](config-json.md).
 | `reportedCost` | object | provider's | Overrides the provider's locator. |
 | `benchmarks` | object | `{}` | Benchmark key → number. Register keys in `config.json` `benchmarks`. |
 | `assets.keepTurns` | positive int | config.json `assets.keepTurns` (3) | How many user turns this model keeps images and other files (below). |
-| `compactAt` | number 0..1 | 0.8 | Subagent autocompaction threshold. |
-| `rootCompactSuggestAt` | number (0, 1] | provider's, else 0.75 | Part of the context window at which root is told it may suggest `/compact`; reaching it only suggests (an overflow or idle compaction is separate). Also a provider field. |
+| `compactAt` | number 0..1 | 0.8 | Part of the context window at which an agent compacts by itself between two model requests and keeps working: subagents in every mode, root in `auto`, `unattended` and `yolo`. It also does when no room for the output is left. Not without a known window, for external harnesses or `history: latest` helpers. If compacting would free too little, the context stays until it has grown further. |
+| `rootCompactSuggestAt` | number (0, 1] | provider's, else 0.75 | Part of the context window at which root is told it may suggest `/compact`, in `manual` mode and for models that do not compact by `compactAt`; reaching it only suggests (an overflow or idle compaction is separate). Also a provider field. |
 | `fallback` | string[] | `[]` | Ordered `provider/model` backups for the current turn after a network, unavailable or billing error. One that is not allowed, cannot read the inputs or is too small for the context is skipped; a billing error skips its whole provider. |
 | `selfEvaluateWrites` | positive int | `1` (off) | N > 1: for each `write`/`edit` this model proposes, N candidates are generated in hidden forks sharing the author's cache and an evaluator picks one. Costs extra requests; past `permissions.reviewTimeoutSecs` the original is kept. |
 | `maxConcurrentContexts` | positive int | unlimited | Caps this model only. It never raises the provider's limit; when both are set, both apply. |

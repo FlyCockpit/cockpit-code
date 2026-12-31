@@ -19,6 +19,8 @@ pub(crate) enum Reply {
     Tool,
     Reject,
     TooLarge,
+    /// Refused with the model's context limit, in tokens.
+    Window(u64),
     /// Cut off at the output limit.
     Cut,
 }
@@ -74,6 +76,7 @@ impl Provider {
                 tokio::time::sleep(Duration::from_micros(10 * (input - cached) + cached)).await;
                 let (status, reply) = match answer(&text) {
                     Reply::Reject => (400, json!({"error":{"message":"no"}}).to_string()),
+                    Reply::Window(limit) => (400, json!({"error":{"message":format!("This model's maximum context length is {limit} tokens. Please reduce the length of the messages or completion.")}}).to_string()),
                     Reply::TooLarge => (413, json!({"error":{"message":"too large"}}).to_string()),
                     reply => (200, stream(wire, reply, input, cached)),
                 };

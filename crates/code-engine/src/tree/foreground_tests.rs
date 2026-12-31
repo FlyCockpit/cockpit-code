@@ -6,6 +6,7 @@ use std::{io::Write, path::PathBuf};
 
 mod mail;
 mod never_waits_goals;
+mod pressure;
 
 const LIMIT: Duration = Duration::from_secs(30);
 // Publish request and reply via atomic temp-file renames instead of a FIFO:
@@ -102,7 +103,15 @@ impl Scene {
         Self::limited(config, usize::MAX)
     }
     /// A scene on a provider with `contexts` slots.
-    fn limited(mut config: Value, contexts: usize) -> Self {
+    fn limited(config: Value, contexts: usize) -> Self {
+        Self::on_model(config, contexts, json!({}))
+    }
+    /// A scene whose default model has `extra` settings.
+    fn on_model(mut config: Value, contexts: usize, extra: Value) -> Self {
+        let mut model = json!({"capabilities":{"output":["text"],"tools":true}});
+        for (key, value) in extra.as_object().unwrap() {
+            model[key] = value.clone();
+        }
         // Context slots are shared by every session of the process, by provider name,
         // and a limit makes a parent yield to its children.
         let provider = format!("p{}", uuid::Uuid::new_v4().simple());
@@ -121,7 +130,7 @@ impl Scene {
             providers.join(format!("{provider}.json")),
             json!({"type":"command","maxConcurrentContexts":contexts,
                 "command":{"argv":["sh","-c",ADAPTER,calls,"{messagesFile}"],"output":"jsonl"},
-                "models":{"m":{"capabilities":{"output":["text"],"tools":true}},
+                "models":{"m":model,
                     "n":{"capabilities":{"output":["text"],"tools":true}}}})
             .to_string(),
         )

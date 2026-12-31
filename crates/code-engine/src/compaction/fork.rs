@@ -21,7 +21,6 @@ use crate::{
     schema::*,
 };
 use code_config::ProviderType;
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// The validated handoff, or `None` when the transcript draft has to do.
@@ -56,6 +55,7 @@ pub(crate) async fn fork(
             // Overflow, a rejected parameter, an outage: the transcript draft
             // decides, with a byte limit learned from this request.
             Err(e) => {
+                state.control.learn_window(&model.id(), e.context_limit);
                 if model::command::is_too_large(&e.message) {
                     let limits = &state.control.request_limits;
                     limits.rejected(&model.id(), bytes, &revision);
@@ -102,22 +102,13 @@ async fn stream(
     tx: &EventSender,
     cancel: &CancellationToken,
 ) -> Result<Result<model::Completion, EngineError>, EngineError> {
-    let (private, mut events) = mpsc::unbounded_channel();
-    let completion = async move {
-        let result = state
+    let shown = |event: &EngineEvent| !matches!(event, EngineEvent::ToolCallDelta { .. });
+    super::filtered(tx, shown, |private| async move {
+        state
             .stream_observed(model, request, &private, cancel)
-            .await;
-        drop(private);
-        result
-    };
-    let forward = async {
-        while let Some(event) = events.recv().await {
-            if !matches!(event, EngineEvent::ToolCallDelta { .. }) {
-                let _ = tx.send(event);
-            }
-        }
-    };
-    tokio::join!(completion, forward).0
+            .await
+    })
+    .await
 }
 
 /// The instruction appended to the conversation as one user message.
@@ -127,6 +118,23 @@ fn handoff(focus: &str, retained: Option<&HistoryEvent>, attempt: u32) -> String
             let start: String = text.chars().take(160).collect();
             format!(
                 "The conversation from the user message beginning {start:?} onward stays verbatim after this handoff: cover everything before it in full, and that part only as far as continuity needs."
+            )
+        }
+        Some(HistoryEvent::Assistant {
+            text, tool_calls, ..
+        }) => {
+            let start: String = text.trim_start().chars().take(160).collect();
+            let named = match tool_calls.first() {
+                _ if !start.is_empty() => format!("beginning {start:?}"),
+                Some(call) => {
+                    let arguments: String =
+                        call.arguments.to_string().chars().take(160).collect();
+                    format!("that calls `{}` with arguments beginning {arguments}", call.name)
+                }
+                None => "after them".into(),
+            };
+            format!(
+                "Your most recent steps, from the assistant message {named} onward, stay after this handoff with their tool results (very long results may be shortened): cover everything before that message in full, the user's requests included, and those steps only as far as continuity needs."
             )
         }
         Some(_) => "The most recent exchanges stay verbatim after this handoff; cover everything before them in full.".into(),

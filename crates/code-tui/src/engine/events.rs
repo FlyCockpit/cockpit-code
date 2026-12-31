@@ -337,7 +337,7 @@ pub(super) fn subscribe(session: &Session, assets: PathBuf) -> EventRx {
                         compacted_turn = Some(envelope.turn_id.clone());
                     }
                     HistoryEvent::User { text, attachments }
-                        if compacted_turn.as_ref() != Some(&envelope.turn_id) =>
+                        if !carried(envelope, compacted_turn.as_ref()) =>
                     {
                         let text = user_wire(text, attachments, &assets);
                         if tx.send(UiEvent::UserRecorded(text)).is_err() {
@@ -456,6 +456,13 @@ fn console_decline_status(
             "Could not decline {request}. Closing the session. {error}"
         ))),
     }
+}
+
+/// Whether a message is a copy that a compaction made in `turn`: rotating
+/// copies messages into the turn that compacts, without the user's words. What
+/// the user sends within that turn has them, even if they are empty.
+pub(super) fn carried(envelope: &EventEnvelope, turn: Option<&Option<String>>) -> bool {
+    envelope.words.is_none() && turn == Some(&envelope.turn_id)
 }
 
 /// The agent and event id of a compaction's summary.
@@ -971,6 +978,25 @@ mod tests {
             })
             .collect();
         assert_eq!(ids, ["pick", "another-pick"]);
+    }
+
+    #[test]
+    fn only_copies_count_as_carried_over_by_a_compaction() {
+        let message = |turn: &str, words: Option<&str>| -> EventEnvelope {
+            serde_json::from_value(serde_json::json!({
+                "version":1,"eventId":"e","sessionId":"s","agentId":"root","turnId":turn,
+                "sequence":1,"ts":"now","kind":"user","text":"go on","attachments":[],
+                "words":words
+            }))
+            .unwrap()
+        };
+        let compacted = Some("t1".to_owned());
+        assert!(carried(&message("t1", None), Some(&compacted)));
+        // Sent while the turn that compacted goes on.
+        assert!(!carried(&message("t1", Some("go on")), Some(&compacted)));
+        assert!(!carried(&message("t1", Some("")), Some(&compacted)));
+        assert!(!carried(&message("t2", None), Some(&compacted)));
+        assert!(!carried(&message("t1", None), None));
     }
 
     #[test]
