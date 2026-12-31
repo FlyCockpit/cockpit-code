@@ -17,30 +17,8 @@ use shell_vars::{
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-/// How certainly an operation reaches the wsmp credential files: by a literal
-/// path inside them or a Secret Service program, or only through an unknown or
-/// dynamic working directory or a search root above them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum WsmpHit {
-    Clear,
-    Possible,
-}
-impl WsmpHit {
-    /// `hits`: whether a scan finds anything, or with `true` a clear hit.
-    fn of(hits: impl Fn(bool) -> bool) -> Option<Self> {
-        hits(false).then(|| {
-            if hits(true) {
-                Self::Clear
-            } else {
-                Self::Possible
-            }
-        })
-    }
-}
-
-/// Whether the wsmp scan matches `op` at all (`clear_only` false) or by a
-/// clear hit only (`clear_only` true).
-fn scan_of(op: &PreparedOperation, data: &Path, clear_only: bool) -> bool {
+/// Token files must never be exposed by a cached verdict or session grant.
+pub(super) fn requires_approval(op: &PreparedOperation, data: &Path) -> bool {
     let resolver = Resolver::new(op.effective_cwd().to_owned());
     let configured = data.join("credentials");
     // Resolve existing ancestors too (notably /var -> /private/var on macOS).
@@ -48,14 +26,15 @@ fn scan_of(op: &PreparedOperation, data: &Path, clear_only: bool) -> bool {
         .resolve_literal(&configured.to_string_lossy())
         .unwrap_or_else(|_| configured.clone());
     let credentials = [configured, resolved];
+    let search = matches!(op.call.name.as_str(), "grep" | "glob");
     if matches!(op.call.name.as_str(), "read" | "grep" | "glob") {
-        // A literal path inside the credentials directory is clear; a
-        // search root above it (or any glob) is merely possible.
-        let inside = |p: &Path| touches(p, &credentials, false);
-        let search = op.call.name != "read" && !clear_only;
-        let wide = |p: &Path| search && touches(p, &credentials, true);
-        return op.target.as_deref().is_some_and(|p| inside(p) || wide(p))
-            || op.named().is_some_and(|p| inside(&p) || wide(&p));
+        return op
+            .target
+            .as_deref()
+            .is_some_and(|p| touches(p, &credentials, search))
+            || op
+                .named()
+                .is_some_and(|p| touches(&p, &credentials, search));
     }
     let command = match op.call.name.as_str() {
         "shell" => op.command.as_deref(),
@@ -77,30 +56,16 @@ fn scan_of(op: &PreparedOperation, data: &Path, clear_only: bool) -> bool {
         credentials: &credentials,
         jobs: op.call.name == "jobs",
         interactive: op.call.arguments["tty"] == true,
-        clear_only,
     };
-    let mut state = ExecState::new(op.effective_cwd().to_owned(), false);
-    let mut steps = MAX_AST_STEPS;
-    if scan.command(command, shell, &mut state, 0, &mut steps) {
-        return true;
-    }
-    // An interactive shell whose working directory is inside the
-    // credentials directory is a clear hit; a search root above it is
-    // merely possible (mirrors the in-argv interactive check).
-    op.call.name == "shell"
+    if op.call.name == "shell"
         && op.call.arguments["tty"] == true
         && touches(op.effective_cwd(), &credentials, true)
-        && (!clear_only || touches(op.effective_cwd(), &credentials, false))
-}
-
-/// Token files must never be exposed by a cached verdict or session grant.
-#[cfg(test)]
-pub(super) fn requires_approval(op: &PreparedOperation, data: &Path) -> bool {
-    scan_of(op, data, false)
-}
-
-pub(super) fn hit(op: &PreparedOperation, data: &Path) -> Option<WsmpHit> {
-    WsmpHit::of(|clear_only| scan_of(op, data, clear_only))
+    {
+        return true;
+    }
+    let mut state = ExecState::new(op.effective_cwd().to_owned(), false);
+    let mut steps = MAX_AST_STEPS;
+    scan.command(command, shell, &mut state, 0, &mut steps)
 }
 
 pub(super) fn requires_approval_in_job(
@@ -108,39 +73,30 @@ pub(super) fn requires_approval_in_job(
     data: &Path,
     context: Option<(PathBuf, bool, bool)>,
 ) -> bool {
-    hit_in_job(op, data, context).is_some()
-}
-
-pub(super) fn hit_in_job(
-    op: &PreparedOperation,
-    data: &Path,
-    context: Option<(PathBuf, bool, bool)>,
-) -> Option<WsmpHit> {
     let Some((cwd, unknown, interpreter)) = context else {
-        return hit(op, data);
+        return requires_approval(op, data);
     };
     let mut op = op.clone();
     op.execution_cwd = Some(cwd.clone());
+    if requires_approval(&op, data) {
+        return true;
+    }
     let configured = data.join("credentials");
     let resolved = Resolver::new(cwd.clone())
         .resolve_literal(&configured.to_string_lossy())
         .unwrap_or_else(|_| configured.clone());
     let credentials = [configured, resolved];
-    let hits = |clear_only: bool| {
-        let scan = Scan {
-            data,
-            credentials: &credentials,
-            jobs: true,
-            interactive: false,
-            clear_only,
-        };
-        let text = op.call.arguments["chars"].as_str().unwrap_or("");
-        let mut state = ExecState::new(cwd.clone(), unknown);
-        let mut steps = MAX_AST_STEPS;
-        (interpreter && scan.script(text, &state.cwd, state.unknown, &state.vars))
-            || scan.command(text, "bash", &mut state, 0, &mut steps)
+    let scan = Scan {
+        data,
+        credentials: &credentials,
+        jobs: true,
+        interactive: false,
     };
-    WsmpHit::of(hits)
+    let text = op.call.arguments["chars"].as_str().unwrap_or("");
+    let mut state = ExecState::new(cwd, unknown);
+    let mut steps = MAX_AST_STEPS;
+    (interpreter && scan.script(text, &state.cwd, state.unknown, &state.vars))
+        || scan.command(text, "bash", &mut state, 0, &mut steps)
 }
 
 #[derive(Clone)]
@@ -176,13 +132,12 @@ struct WalkCtx<'a> {
     shell: &'a str,
     raw: &'a str,
     steps: &'a mut usize,
-    clear_only: bool,
 }
 
 impl WalkCtx<'_> {
     fn exhausted(&mut self, depth: usize) -> bool {
         if depth >= MAX_AST_DEPTH || *self.steps == 0 {
-            return !self.clear_only;
+            return true;
         }
         *self.steps -= 1;
         false
@@ -195,8 +150,6 @@ struct Scan<'a> {
     credentials: &'a [PathBuf],
     jobs: bool,
     interactive: bool,
-    /// Report only what is a `WsmpHit::Clear`.
-    clear_only: bool,
 }
 
 impl Scan<'_> {
@@ -212,19 +165,17 @@ impl Scan<'_> {
             shell,
             raw: text,
             steps,
-            clear_only: self.clear_only,
         };
         if ctx.exhausted(depth) {
             return true;
         }
         let program = match parse_program_bounded(text, shell) {
             ParseOutcome::Parsed(program) => program,
-            ParseOutcome::NestingExceeded => return !self.clear_only,
+            ParseOutcome::NestingExceeded => return true,
             ParseOutcome::Unparseable => {
-                return !self.clear_only
-                    && loose_scan_words(text).iter().any(|word| {
-                        self.word_raw(word, &state.cwd, state.unknown, false, &state.vars)
-                    });
+                return loose_scan_words(text).iter().any(|word| {
+                    self.word_raw(word, &state.cwd, state.unknown, false, &state.vars)
+                });
             }
         };
         for complete in &program.complete_commands {
@@ -884,11 +835,7 @@ impl Scan<'_> {
 
     fn touches_data_or_credentials(&self, word: &ExpandedWord, cwd: &Path) -> bool {
         if path_shape(&word.text, self.data) || path_shape(&word.raw, self.data) {
-            // Clear only when the data segment precedes every variable:
-            // `$HOME/.../credentials/$FILE` may point anywhere.
-            return !self.clear_only
-                || clear_path_shape(&word.text, self.data)
-                || clear_path_shape(&word.raw, self.data);
+            return true;
         }
         resolve_expanded(&Resolver::new(cwd.to_owned()), word).is_some_and(|(path, _)| {
             let resolved = crate::paths::existing(&path).ok();
@@ -899,7 +846,6 @@ impl Scan<'_> {
                         p.starts_with(dir) || dir.parent().is_some_and(|data| p.starts_with(data))
                     })
                 })
-                && (!self.clear_only || !word.has_unexpanded_var)
         })
     }
 
@@ -970,7 +916,7 @@ impl Scan<'_> {
         ctx: &mut WalkCtx<'_>,
     ) -> bool {
         let Some(bodies) = command_substitutions(raw_word, heredoc) else {
-            return !self.clear_only;
+            return true;
         };
         for body in bodies {
             let mut sub = state.clone();
@@ -995,7 +941,7 @@ impl Scan<'_> {
         ctx: &mut WalkCtx<'_>,
     ) -> bool {
         if self.interactive && touches(cwd, self.credentials, true) {
-            return !self.clear_only || touches(cwd, self.credentials, false);
+            return true;
         }
         if program.chars().any(char::is_whitespace) {
             let nested = std::iter::once(program.to_owned())
@@ -1139,7 +1085,7 @@ impl Scan<'_> {
             && recursive
             && (*unknown || touches(cwd, self.credentials, true))
         {
-            return !self.clear_only;
+            return true;
         }
         let hit = match roots {
             Some(roots) => roots
@@ -1160,7 +1106,7 @@ impl Scan<'_> {
             if (self.jobs && self.sensitive_directory(&dir))
                 || touches(&dir, self.credentials, dynamic)
             {
-                return !self.clear_only || (!dynamic && touches(&dir, self.credentials, false));
+                return true;
             }
             *cwd = dir;
         }
@@ -1182,7 +1128,7 @@ impl Scan<'_> {
                 parent,
             } => {
                 if path_shape(text, self.data) {
-                    return !self.clear_only || clear_path_shape(text, self.data);
+                    return true;
                 }
                 let sliced_pos = parent
                     .first_dynamic_pos
@@ -1229,7 +1175,7 @@ impl Scan<'_> {
 
     fn word_text(&self, text: &str, cwd: &Path, unknown: bool, recursive: bool) -> bool {
         if path_shape(text, self.data) {
-            return !self.clear_only || clear_path_shape(text, self.data);
+            return true;
         }
         let word = ExpandedWord {
             text: text.to_owned(),
@@ -1252,14 +1198,10 @@ impl Scan<'_> {
         recursive: bool,
     ) -> bool {
         if path_shape(&word.text, self.data) || path_shape(&word.raw, self.data) {
-            // Clear only when the data segment precedes every variable:
-            // `$HOME/.../credentials/$FILE` may point anywhere.
-            return !self.clear_only
-                || clear_path_shape(&word.text, self.data)
-                || clear_path_shape(&word.raw, self.data);
+            return true;
         }
         if word.dynamic_wsmp_suffix() {
-            return !self.clear_only;
+            return true;
         }
         let expanded = word.text.as_str();
         if unknown
@@ -1271,7 +1213,7 @@ impl Scan<'_> {
                     .any(|part| part.as_os_str() == "credentials")
                 || self.credentials.iter().any(|dir| dir.ends_with(expanded)))
         {
-            return !self.clear_only;
+            return true;
         }
         resolve_expanded(&Resolver::new(cwd.to_owned()), word).is_some_and(|(path, dynamic)| {
             let full = if Path::new(expanded).is_absolute() {
@@ -1285,19 +1227,13 @@ impl Scan<'_> {
                     .credentials
                     .iter()
                     .any(|dir| full.components().count() > dir.components().count());
-            (touches(&path, self.credentials, recursive || (dynamic && deep))
+            touches(&path, self.credentials, recursive || (dynamic && deep))
                 || (unknown
                     && Path::new(expanded).is_absolute()
                     && self
                         .credentials
                         .iter()
-                        .any(|dir| dir.parent().is_some_and(|data| path.starts_with(data)))))
-                // A glob under a literal credentials prefix is clear, but a
-                // word reached through an unknown variable or command
-                // substitution (`$DIR/token` from a credentials cwd) is only
-                // possible: static-prefix resolution must not promote it.
-                && (!self.clear_only
-                    || (!word.has_unexpanded_var && touches(&path, self.credentials, false)))
+                        .any(|dir| dir.parent().is_some_and(|data| path.starts_with(data))))
         })
     }
 
@@ -1310,9 +1246,8 @@ impl Scan<'_> {
         let changes_cwd = ["os.chdir", "process.chdir", "Dir.chdir", "chdir"]
             .iter()
             .any(|call| text.contains(call));
-        (!self.clear_only && sensitive_identifier(text))
-            || (!self.clear_only
-                && changes_cwd
+        sensitive_identifier(text)
+            || (changes_cwd
                 && words().any(|word| {
                     Path::new(word)
                         .components()
@@ -1321,8 +1256,7 @@ impl Scan<'_> {
                             .file_name()
                             .is_some_and(|name| name == "wsmp.json")
                 }))
-            || (path_shape(text, self.data)
-                && (!self.clear_only || clear_path_shape(text, self.data)))
+            || path_shape(text, self.data)
             || text
                 .split(|c: char| {
                     c.is_whitespace() || matches!(c, '\'' | '"' | '(' | ')' | ';' | ',' | '=')
@@ -1766,36 +1700,6 @@ fn wrapper_value(program: &str, option: &str) -> bool {
     }
 }
 
-/// The clear half of `path_shape`: the shape is literal up to and after
-/// `credentials` -- no part may carry an expansion, because one before the
-/// credentials segment may name another directory and one after it (a
-/// variable tail like `$FILE`) may leave it. Globs stay inside, so a glob
-/// under a literal credentials prefix keeps the hit clear.
-fn clear_path_shape(word: &str, data: &Path) -> bool {
-    let text = word.replace(['\'', '"', ' ', '+'], "");
-    let parts: Vec<&str> = text
-        .split('/')
-        .filter(|part| !part.is_empty() && *part != ".")
-        .collect();
-    [
-        Some("cockpit-code"),
-        data.file_name().and_then(|p| p.to_str()),
-    ]
-    .into_iter()
-    .flatten()
-    .any(|name| {
-        parts
-            .windows(2)
-            .position(|pair| pair[0] == name && pair[1] == "credentials")
-            .is_some_and(|_| {
-                parts
-                    .iter()
-                    .all(|part| !part.contains(['$', '`', '~', '{', '}']))
-            })
-    })
-}
-
-/// Whether a word names the data directory's credentials directory by shape.
 fn path_shape(word: &str, data: &Path) -> bool {
     let text = word.replace(['\'', '"', ' ', '+'], "");
     let text = text

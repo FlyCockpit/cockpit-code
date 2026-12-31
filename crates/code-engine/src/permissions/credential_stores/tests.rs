@@ -1,6 +1,5 @@
 //! The gate around cockpit-code's own wsmp credential files.
 use super::*;
-use crate::permissions::credential_stores::{WsmpHit, hit, hit_in_job};
 
 #[test]
 fn wsmp_credentials_and_lock_are_never_proven_or_cached_safe() {
@@ -485,83 +484,6 @@ async fn wsmp_yolo_runs_every_credential_operation_without_asking() {
         }
     }
     session.shutdown().await.unwrap();
-}
-
-/// The certainty levels in unattended mode: a hit reached only through a
-/// dynamic word or an ancestor-only path is merely possible (the safety
-/// sidecar judges it), while a literal path inside the credentials
-/// directory is clear (refused). A glob under a literal credentials prefix
-/// stays clear; a variable before the credentials segment does not.
-#[test]
-fn wsmp_hit_certainty_levels() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    let data = root.join("custom-data");
-    let credentials = data.join("credentials");
-    std::fs::create_dir_all(&credentials).unwrap();
-    std::fs::write(credentials.join("wsmp.json"), "private").unwrap();
-    let level = |command: &str, cwd: &Path| hit(&shell(command, cwd, None), &data);
-    // Clear: literal paths inside the credentials directory.
-    for command in [
-        format!("cat {}", credentials.join("wsmp.json").display()),
-        format!("cat {}", credentials.display()),
-        format!("cat {}/*.json", credentials.display()),
-        format!("cat {}/credentials/wsmp.json", data.display()),
-        "secret-tool lookup service cockpit-code".to_owned(),
-    ] {
-        assert_eq!(level(&command, &root), Some(WsmpHit::Clear), "{command}");
-    }
-    let mut interactive = shell("bash", &root, Some(data.clone()));
-    interactive.call.arguments["tty"] = json!(true);
-    interactive.execution_cwd = Some(credentials.clone());
-    assert_eq!(
-        hit(&interactive, &data),
-        Some(WsmpHit::Clear),
-        "interactive shell inside credentials"
-    );
-    // Possible: reached only through a dynamic word, an unknown
-    // directory, or a search root above the credentials directory.
-    for command in [
-        "find / -name x".to_owned(),
-        "grep -r foo /".to_owned(),
-        "rg foo /".to_owned(),
-        "cd $DIR && grep foo *.rs".to_owned(),
-        "mkdir -p build && cd build && cp *.so /tmp/x".to_owned(),
-        "cd $(git rev-parse --show-toplevel) && ls *.toml".to_owned(),
-    ] {
-        assert_eq!(level(&command, &root), Some(WsmpHit::Possible), "{command}");
-    }
-    // A dynamic word from inside the credentials directory is only
-    // possible too: its static prefix may resolve there, but the word
-    // itself is unknown.
-    for command in [
-        "cat $DIR/token".to_owned(),
-        format!(
-            "cat $HOME/{}/credentials/$FILE",
-            data.file_name().unwrap().to_string_lossy()
-        ),
-    ] {
-        let mut op = shell(&command, &credentials, None);
-        op.execution_cwd = Some(credentials.clone());
-        assert_eq!(hit(&op, &data), Some(WsmpHit::Possible), "{command}");
-    }
-    // A jobs interpreter script clearly naming the credentials file is a
-    // clear hit in its job context, not merely possible.
-    let jobs = PreparedOperation::metadata(
-        ToolCall {
-            id: "job-hit".into(),
-            name: "jobs".into(),
-            complete: true,
-            arguments: json!({"action":"input","jobId":"test","chars":format!("python3 -c \"open('{}').read()\"\n", credentials.join("wsmp.json").display())}),
-        },
-        root.clone(),
-        None,
-    );
-    assert_eq!(
-        hit_in_job(&jobs, &data, Some((root.clone(), false, true))),
-        Some(WsmpHit::Clear),
-        "jobs interpreter script naming credentials directly"
-    );
 }
 
 /// Manual and auto keep today's rule for the whole operation list the yolo

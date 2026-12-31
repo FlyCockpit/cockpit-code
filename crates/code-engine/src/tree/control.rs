@@ -1521,11 +1521,12 @@ impl Control {
             let Some(mut q) = j.questions.get(id).cloned() else {
                 return Ok(None);
             };
-            if let Some(answer) = &q.answer {
-                return Ok(Some(answer.clone()));
-            }
+            // Its answer, even one that is there already, comes as mail.
             if !q.blocking {
                 return Ok(None);
+            }
+            if let Some(answer) = &q.answer {
+                return Ok(Some(answer.clone()));
             }
             q.blocking = false;
             let envelope = j.append(

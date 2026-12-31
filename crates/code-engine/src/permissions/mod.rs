@@ -177,10 +177,6 @@ impl SessionGate {
     fn credential_op(&self, op: &PreparedOperation) -> bool {
         credential_stores::credential_operation_in_job(op, self.job_context(op))
     }
-    /// How certainly `op` reaches the wsmp login files.
-    fn wsmp_hit(&self, op: &PreparedOperation) -> Option<credential_stores::WsmpHit> {
-        credential_stores::hit_in_job(op, &self.control.data_dir, self.job_context(op))
-    }
     /// Some means a proven artifact read. An artifact write always fails before mode/grants.
     pub(crate) fn output_policy(&self, op: &PreparedOperation) -> Result<Option<()>> {
         let dir = self.control.outputs_dir();
@@ -1796,17 +1792,13 @@ impl SessionGate {
         if mode == PermissionMode::Yolo {
             return Ok(Decided::Allowed);
         }
-        // Unattended never asks. It refuses credentials and the wsmp login files,
-        // but lets the safety model judge a call that only might reach the latter.
+        // Unattended never asks: it refuses credentials, and the safety model judges
+        // what the other modes ask a person about.
         let unattended = mode == PermissionMode::Unattended;
-        if unattended {
-            use credential_stores::WsmpHit::{Clear, Possible};
-            let hit = self.wsmp_hit(op);
-            if hit == Some(Clear) || (credential && hit != Some(Possible)) {
-                bail!(
-                    "permission denied: unattended mode refuses credentials (.env, .ssh, keys, browser profiles, wsmp logins); nobody is there to approve them"
-                );
-            }
+        if credential && unattended {
+            bail!(
+                "permission denied: unattended mode refuses credential-shaped paths (.env, .ssh, keys, browser profiles); nobody is there to approve them"
+            );
         }
         if let Some(reason) = protected.filter(|_| !unattended) {
             return self.ask(op, reason.into(), None, None, cancel).await;

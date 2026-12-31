@@ -63,6 +63,9 @@ pub(super) struct Reviewed {
 }
 impl Reviewed {
     pub(super) fn new(setup: Setup) -> Self {
+        // The first count loads the token table, about a second in a debug build:
+        // that must not come out of a review's time limit.
+        crate::model::count_tokens(b"warm");
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().canonicalize().unwrap();
         // Scratch is used only where no other user can replace it.
@@ -1745,10 +1748,10 @@ async fn unattended_protected_writes_are_never_waved_through_as_scratch() {
     s.session.shutdown().await.unwrap();
 }
 
-/// What needs a person elsewhere is refused or judged in unattended mode, also
-/// where nothing else would have the call reviewed.
+/// What needs a person elsewhere is judged in unattended mode, also where
+/// nothing else would have the call reviewed.
 #[tokio::test]
-async fn unattended_refuses_or_judges_every_protected_call() {
+async fn unattended_has_every_protected_call_judged() {
     let s = Reviewed::new(Setup::default());
     let gate = SessionGate::new(s.session.control.clone(), s.session.config.clone());
     let base = s.root.parent().unwrap().to_owned();
@@ -1762,12 +1765,6 @@ async fn unattended_refuses_or_judges_every_protected_call() {
         PreparedOperation::metadata(call, cwd.clone(), target)
     };
     let cancel = CancellationToken::new();
-    // The login itself, by a program and not by a path.
-    let command = json!({"command":"secret-tool lookup service cockpit-code"});
-    let mut login = op("shell", command, &s.root, None);
-    login.command = Some("secret-tool lookup service cockpit-code".into());
-    assert!(gate.decide(&login, &cancel).await.is_err());
-    assert_eq!(s.reviews(), 0, "nothing to judge");
     // An approval for the folder, given while a person was there.
     let path = s.root.join(".cockpit-code/reviewer-guidance.md");
     let write = op("write", json!({"path":path}), &s.root, Some(path.clone()));
