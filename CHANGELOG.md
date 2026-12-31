@@ -26,6 +26,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - Safe commands that only search for or assign words like `token` no longer ask as if they read credentials.
 - Model discovery warns only about harnesses that are installed.
+- The first word of an answer is no longer cut off from the rest by the last words of the thinking.
 
 ### Security
 
