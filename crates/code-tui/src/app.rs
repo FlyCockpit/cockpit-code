@@ -2611,6 +2611,14 @@ impl App {
                 self.transcript.begin_attempt();
                 self.start();
                 self.phase = Phase::Waiting;
+            } else if self.running && !self.compacting {
+                // Root compacts within its turn.
+                match (status, self.phase) {
+                    (_, Phase::Cancelling) => {}
+                    ("compacting", _) => self.phase = Phase::Compacting,
+                    ("running", Phase::Compacting) => self.phase = Phase::Waiting,
+                    _ => {}
+                }
             }
             return;
         }

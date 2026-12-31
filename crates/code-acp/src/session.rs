@@ -1485,7 +1485,7 @@ impl AcpSession {
                     self.retire_approval(&id, verdict.as_deref() == Some("retry"));
                 }
                 HistoryEvent::Compaction { summary } if envelope.agent_id == "root" => {
-                    self.message(&format!("\n\n_Context compacted._\n\n{summary}\n\n"))
+                    self.message(&mapping::compaction_notice(&summary, usize::MAX))
                 }
                 _ => {}
             },

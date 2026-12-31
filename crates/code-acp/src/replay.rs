@@ -298,7 +298,7 @@ pub fn replay(out: &Out, sid: &str, session: &Session) {
             // The leading summary of a later context.
             HistoryEvent::Compaction { summary } if !spoke => out.update(
                 sid,
-                json!({"sessionUpdate": "agent_message_chunk", "content": text_block(&format!("\n\n_Context compacted._\n\n{}\n\n", clip(summary, 16 * 1024)))}),
+                json!({"sessionUpdate": "agent_message_chunk", "content": text_block(&mapping::compaction_notice(summary, 16 * 1024))}),
             ),
             _ => {}
         }

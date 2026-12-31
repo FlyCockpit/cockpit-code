@@ -2,6 +2,7 @@
 pub mod attachments;
 pub mod bundled_skills;
 mod compaction;
+pub use compaction::split_compaction_summary;
 pub mod context;
 mod discovery;
 mod exclusive;
@@ -734,11 +735,14 @@ impl Control {
     }
     /// A provider-stated ceiling for `model` when one has been learned, so a
     /// model built elsewhere (fork, draft) can carry it without reaching
-    /// inside the map. The one precedence rule: learned beats configured.
+    /// inside the map. The one precedence rule: learned beats configured. The
+    /// model may predate the last rejection, so the smaller one learned counts.
     pub(crate) fn effective_window_for(&self, model: &model::Model) -> Option<u64> {
         model
             .learned_ceiling()
-            .or_else(|| self.learned_window(&model.id()))
+            .into_iter()
+            .chain(self.learned_window(&model.id()))
+            .min()
             .or_else(|| model.context_window())
     }
     /// Commits an event that delivers `words` the user typed.
@@ -1363,6 +1367,12 @@ impl Session {
                     })
                 })
         };
+        let compacted_estimate = {
+            let j = control.journal.lock().unwrap();
+            j.checkpoint("root")
+                .filter(|p| j.contexts.get("root") == Some(&p.context))
+                .and_then(|p| p.compacted_estimate)
+        };
         let state = State {
             store,
             tools,
@@ -1380,7 +1390,7 @@ impl Session {
             script_depth: 0,
             parent_call_id: None,
             warned_context: false,
-            compacted_estimate: None,
+            compacted_estimate,
             child_profile: None,
             continuing: false,
             guidance_turn: control.guidance_turn("root"),
@@ -3936,6 +3946,7 @@ async fn run(
     let mut criteria_warned = false;
     let mut empty_report_warned = false;
     let mut final_turn = false;
+    // `Compacted` until a reply comes: the request after a compaction starts no other.
     let mut recovery = media_budget::Recovery::default();
     loop {
         if !final_turn && state.control.is_finalizing(&state.agent_id) {
@@ -4048,51 +4059,33 @@ async fn run(
         let requested_focus = state.compact_request.lock().unwrap().take();
         if let Some(focus) = requested_focus {
             Box::pin(compact(state, focus, false, tx, cancel)).await?;
+            if let Some(limit) = state.control.learned_window(&model.id()) {
+                model.learn_ceiling(limit);
+            }
+            recovery = media_budget::Recovery::Compacted;
         }
         state.apply_releases()?;
         Box::pin(state.read_for(&model, cancel)).await?;
         definitions = state.definitions();
-        let revision = state.control.request_limits.revision(&model.id());
+        let mut revision = state.control.request_limits.revision(&model.id());
         let mut request = state.prepare(&model, &definitions, &state.history())?;
         if state.fit_media_budget(&model, &request)? {
             request = state.prepare(&model, &definitions, &state.history())?;
         }
-        if state.agent_id != "root" && !model.command_latest() {
-            let threshold = state
-                .model_settings()
-                .compact_at
-                .get(&format!("{}/{}", model.provider_id, model.model_id))
-                .copied()
-                .or(model.config.compact_at)
-                .unwrap_or(0.8);
-            let used = state.context_used(request.input_estimate).0;
-            let ratio = state
-                .control
-                .effective_window_for(&model)
-                .map(|w| used as f64 / w.max(1) as f64)
-                .unwrap_or(0.0);
-            // Learned-first, like the ratio: a provider-stated ceiling the
-            // copy does not carry must still hold the budget check.
-            let budget_full = state
-                .control
-                .effective_window_for(&model)
-                .is_some_and(|w| used.saturating_add(model.output_reservation()) >= w);
-            if (ratio >= threshold || budget_full)
-                && state.compacted_estimate.is_none_or(|previous| {
-                    request.input_estimate
-                        > previous.saturating_add(
-                            state
-                                .control
-                                .effective_window_for(&model)
-                                .unwrap_or(5120)
-                                .saturating_div(20)
-                                .max(256),
-                        )
-                })
-            {
-                Box::pin(compact(state, None, false, tx, cancel)).await?;
-                definitions = state.definitions();
-                request = state.prepare(&model, &definitions, &state.history())?;
+        if let Some(pressure) = state.pressure(&model, &request) {
+            let outcome = Box::pin(relieve(state, &pressure, &turn_model, tx, cancel)).await?;
+            // Drafting may have taught a lower window or byte limit.
+            if let Some(limit) = state.control.learned_window(&model.id()) {
+                model.learn_ceiling(limit);
+            }
+            revision = state.control.request_limits.revision(&model.id());
+            definitions = state.definitions();
+            request = state.prepare(&model, &definitions, &state.history())?;
+            match outcome {
+                pressure::Outcome::Rotated => recovery = media_budget::Recovery::Compacted,
+                pressure::Outcome::NotUseful => {
+                    state.compacted_estimate = Some(request.input_estimate);
+                }
             }
         }
         // Estimates above may compact; publish completed selections only once the
@@ -5203,21 +5196,6 @@ fn external_metadata(
     }
     Ok(Some((target, scope, named)))
 }
-fn compaction_git_status(cwd: &std::path::Path) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new("git");
-    command
-        .args([
-            "--no-optional-locks",
-            "status",
-            "--porcelain=v1",
-            "--branch",
-            "--untracked-files=normal",
-        ])
-        .current_dir(cwd)
-        .kill_on_drop(true);
-    command
-}
-
 /// Compacts because a request failed with `error`.
 async fn compact_overflow(
     state: &mut State,
@@ -5235,7 +5213,31 @@ async fn compact_overflow(
     }
 }
 
-/// `overflow`: a request just failed to fit, so a fork of it cannot fit either.
+/// Compacts between two requests of a turn on `model`. No useful compaction is
+/// no error: whoever sends the request finds out whether it still fits.
+async fn relieve(
+    state: &mut State,
+    pressure: &pressure::Pressure,
+    model: &model::Model,
+    tx: &EventSender,
+    cancel: &CancellationToken,
+) -> Result<pressure::Outcome, EngineError> {
+    // The turn keeps its model, whatever the user selected meanwhile.
+    let active = state.active_model.replace(model.clone());
+    let result = compact_for(state, None, Cause::Pressure(pressure), tx, cancel).await;
+    state.active_model = active;
+    result.map_err(compaction::Failure::into_error)
+}
+
+/// Why a context is compacted.
+enum Cause<'a> {
+    /// The user, the agent or an idle session wants it.
+    Asked,
+    /// A request just failed to fit, so a fork of it cannot fit either.
+    Overflow,
+    /// The turn's next request is large; a new context has to relieve that.
+    Pressure(&'a pressure::Pressure),
+}
 async fn compact(
     state: &mut State,
     focus: Option<String>,
@@ -5243,29 +5245,43 @@ async fn compact(
     tx: &EventSender,
     cancel: &CancellationToken,
 ) -> Result<String, EngineError> {
+    let cause = if overflow {
+        Cause::Overflow
+    } else {
+        Cause::Asked
+    };
+    compact_for(state, focus, cause, tx, cancel)
+        .await
+        .map_err(compaction::Failure::into_error)?;
+    Ok("compacted".into())
+}
+async fn compact_for(
+    state: &mut State,
+    focus: Option<String>,
+    cause: Cause<'_>,
+    tx: &EventSender,
+    cancel: &CancellationToken,
+) -> Result<pressure::Outcome, compaction::Failure> {
     state.control.check_owner()?;
     state.reload()?;
+    // A turn that already runs on a native model stays there.
     if state.agent_id == "root"
+        && !matches!(cause, Cause::Pressure(_))
         && let Some((harness_name, harness_model)) = state.control.active_root_harness_model()
     {
-        return compaction::compact_root_harness(
-            state,
-            harness_name,
-            harness_model,
-            focus,
-            tx,
-            cancel,
-        )
-        .await;
+        compaction::compact_root_harness(state, harness_name, harness_model, focus, tx, cancel)
+            .await?;
+        return Ok(pressure::Outcome::Rotated);
     }
     state.await_model(cancel).await?;
     state.pair_interrupted_calls()?;
-    // The user's messages wait for a turn that answers them; mail it takes gets one after.
+    // The user's messages wait for a turn that answers them; mail it takes gets one
+    // after, unless this happens within a turn that goes on.
     state.drain_local_commands()?;
     // Settings notices depend on the tools this agent knows.
     state.freeze_context()?;
     state.deliver_settings()?;
-    state.drain_mail(false)?;
+    state.drain_mail(matches!(cause, Cause::Pressure(_)))?;
     let mut model = state.model()?;
     let window = state.control.effective_window_for(&model).unwrap_or(65536);
     model.reserve_output(model.output_reservation().min((window / 8).max(256)));
@@ -5278,212 +5294,35 @@ async fn compact(
     }
     let mut history = state.history();
     state.without_media(&mut history);
-    let latest = history.iter().rposition(|e| match e {
-        HistoryEvent::User {..} => true,
-        HistoryEvent::SystemReminder {text} => injection::body(text).unwrap_or(text).starts_with("Latest unanswered"),
-        HistoryEvent::Message {to,..} => to == &state.agent_id,
-        _ => false,
-    }).and_then(|i| {
-        let answered = history[i+1..].iter().any(|e| matches!(e,HistoryEvent::Assistant {tool_calls,status,..} if tool_calls.is_empty() && matches!(status,CompletionStatus::EndTurn|CompletionStatus::Refusal|CompletionStatus::Filtered)));
-        if answered { None } else {
-            let request = match &history[i] {
-            HistoryEvent::Message {from,text,..} => HistoryEvent::SystemReminder {text:format!("Latest unanswered message from {from} (continue from the summary; do not repeat completed steps): {text}")},
-            HistoryEvent::User { attachments, .. } if !attachments.is_empty() => history[i].clone(),
-            HistoryEvent::User { text, .. } => HistoryEvent::SystemReminder {text:format!("Latest unanswered user request (continue from the summary; do not repeat completed steps): {text}")},
-            HistoryEvent::SystemReminder { text } => HistoryEvent::SystemReminder { text:injection::body(text).unwrap_or(text).to_owned() },
-            event => event.clone(),
-            };
-            Some((i, vec![request]))
-        }
-    });
-    // Bytes can be scarcer than tokens.
-    let max_bytes = state.control.request_limits.get(&model.id());
-    let mut tail_start = compaction::tail_start(&history, window / 4, max_bytes / 4);
-    #[cfg(test)]
-    if let Some(at) = state
-        .control
-        .skill_compaction_tail_start
-        .lock()
-        .unwrap()
-        .take()
-    {
-        tail_start = at;
-    }
-    let mut focus = focus.unwrap_or_else(|| "all unfinished work".into());
-    let focused = focus.clone();
-    let mut shortenings = 0;
-    let mut forkable = !overflow;
     state.control.agent_status(&state.agent_id, "compacting")?;
-    let (summary, events, context, active_model) = loop {
-        // Its older prompt contexts would win over the new one on resume.
-        let mut tail = history[tail_start..].to_vec();
-        tail.retain(|e| !matches!(e, HistoryEvent::PromptContext { .. }));
-        // The fork reuses the provider's cache; the transcript draft is the fallback.
-        let forked = if forkable {
-            compaction::fork(state, &model, &history, tail_start, &focus, tx, cancel).await?
-        } else {
-            None
-        };
-        forkable &= forked.is_some();
-        let brief = match forked {
-            Some(brief) => brief,
-            None => {
-                compaction::draft(
-                    state,
-                    &model,
-                    &history[..tail_start],
-                    Some(&focus),
-                    tx,
-                    cancel,
-                )
-                .await?
-            }
-        };
-        let facts = progress::facts(&state.control, &state.agent_id);
-        let git = compaction_git_status(&state.cwd).output();
-        let git = tokio::select! {
-            _ = cancel.cancelled() => return Err(EngineError::cancelled()),
-            result = tokio::time::timeout(std::time::Duration::from_secs(3), git) => {
-                match result {
-                    Ok(Ok(output)) if output.status.success() => {
-                        let text = String::from_utf8_lossy(&output.stdout);
-                        format!("Git: {}; dirty entries: {}", text.lines().next().unwrap_or("unknown branch"), text.lines().skip(1).count())
-                    }
-                    _ => "Git: unavailable (not a repository, timeout, or command error)".into(),
-                }
-            }
-        };
-        let appendix = format!("Deterministic journal appendix:\n{facts}\n{git}");
-        // Keep a bounded appendix and an explicit history pointer if unusually large.
-        let appendix_limit = (window / 10).max(128);
-        let mut appendix_end = appendix.len();
-        while model::count_tokens(&appendix.as_bytes()[..appendix_end]) > appendix_limit {
-            appendix_end = appendix_end * 3 / 4;
-            while !appendix.is_char_boundary(appendix_end) {
-                appendix_end -= 1;
-            }
-        }
-        let appendix = if appendix_end < appendix.len() {
-            format!(
-                "{}\n[Appendix abbreviated; complete facts remain in earlier context history.]\n{git}",
-                &appendix[..appendix_end]
-            )
-        } else {
-            appendix
-        };
-        let footer = session_tools::earlier_context_footer(
-            &state.control.journal.lock().unwrap(),
-            &state.agent_id,
-        );
-        let footer = state.control.tool_names(&state.agent_id).rewrite(&footer);
-        let summary = format!("{brief}\n\n{appendix}\n\n{footer}");
-        state.freeze_context()?;
-        let mut context = state.context_state.frozen.as_ref().unwrap().clone();
-        let id = state.model()?.id();
-        let retooled = state
-            .control
-            .retool(&state.agent_id, Some(&id), &mut context);
-        let prompt = if retooled.is_some() {
-            "only the tool section of the session system prompt changed"
-        } else {
-            "the session system prompt is unchanged"
-        };
-        let mut events = vec![
-            HistoryEvent::PromptContext {
-                context: Box::new(context.clone()),
-            },
-            HistoryEvent::SystemReminder {
-                text: format!(
-                    "cwd: {}. {} Continue from this compacted context; {prompt}.",
-                    state.cwd.display(),
-                    state.control.spaces.scratch_notice()
-                ),
-            },
-            HistoryEvent::Compaction {
-                summary: summary.clone(),
-            },
-        ];
-        events.extend(retooled);
-        let contract = state.control.contract(&state.agent_id);
-        events.push(HistoryEvent::Goal {
-            contract: contract.clone(),
-        });
-        events.push(HistoryEvent::SystemReminder {
-            text: format!(
-                "Your current contract (authoritative after compaction): {}",
-                serde_json::to_string(&contract).unwrap()
-            ),
-        });
-        events.push(HistoryEvent::SystemReminder {
-            text: state.control.decision_context(&state.agent_id),
-        });
-        events.push(HistoryEvent::SystemReminder {
-            text: state.control.background_snapshot(&state.agent_id),
-        });
-        events.push(HistoryEvent::SystemReminder {
-            text: state.control.scope_context_snapshot(&state.agent_id),
-        });
-        if let Some((at, latest)) = &latest
-            && *at < tail_start
-        {
-            events.extend(latest.clone());
-            // Only restore frames dropped with this unanswered request. Retained
-            // events keep their original order, including any suggestion copies.
-            events.extend(
-                history[at + 1..tail_start]
-                    .iter()
-                    .filter(|event| matches!(event, HistoryEvent::SkillSuggestion { .. }))
-                    .cloned(),
-            );
-        }
-        let tail_len = tail.len();
-        events.extend(tail);
-        let mut active_model = state.model()?;
-        if let Some(limit) = state.control.learned_window(&active_model.id()) {
-            active_model.learn_ceiling(limit);
-        }
-        // Sized with the new tools, which replace the old ones only once rotated.
-        let mut planner = state.for_script(None);
-        planner.context_state.frozen = Some(context.clone());
-        let final_request = planner.prepare(&active_model, &planner.definitions(), &events)?;
-        if active_model.budget_full(final_request.input_estimate) {
-            return Err(EngineError::bad(
-                "compacted summary, whole-exchange tail and authoritative criteria do not fit; current context retained",
-            ));
-        }
-        // Rejected drafts lower the limit.
-        let max_bytes = state.control.request_limits.get(&model.id());
-        if final_request.body.len() as u64 <= max_bytes || shortenings == 2 {
-            // The limit is below what was rejected, so a little more may still do.
-            break (summary, events, context, active_model);
-        }
-        // Again without a tail, and with a handoff that fits what else is sent.
-        let mut rest = events[..events.len() - tail_len].to_vec();
-        if let Some((at, latest)) = &latest
-            && *at >= tail_start
-        {
-            rest.extend(latest.clone());
-        }
-        for event in &mut rest {
-            if let HistoryEvent::Compaction { summary } = event {
-                summary.drain(..brief.len());
-            }
-        }
-        let fixed = planner
-            .prepare(&active_model, &planner.definitions(), &rest)?
-            .body
-            .len() as u64;
-        // The next request starts with a few notices more.
-        let room = max_bytes.saturating_sub(fixed + 4096);
-        if room == 0 {
-            break (summary, events, context, active_model);
-        }
-        shortenings += 1;
-        // Escapes take bytes too; the second time, ask for half.
-        let bound = room * 9 / 10 / shortenings;
-        tail_start = history.len();
-        focus = format!("{focused}. Keep the whole handoff under {bound} bytes");
+    let overflow = matches!(cause, Cause::Overflow);
+    let fitted = if state.agent_id == "root" && !matches!(cause, Cause::Asked) {
+        // Within root's turn a handoff would look like its reply.
+        let state = &mut *state;
+        compaction::filtered(tx, compaction::beside_draft, |tx| async move {
+            compaction::fit(state, &model, history, focus, overflow, &tx, cancel).await
+        })
+        .await
+    } else {
+        compaction::fit(state, &model, history, focus, overflow, tx, cancel).await
     };
+    if let Cause::Pressure(pressure) = &cause
+        && !cancel.is_cancelled()
+        && match &fitted {
+            Ok(fitted) => !pressure.relieved_by(&fitted.model, fitted.estimate),
+            Err(failure) => matches!(failure, compaction::Failure::Unhelpful(_)),
+        }
+    {
+        state.control.agent_status(&state.agent_id, "running")?;
+        return Ok(pressure::Outcome::NotUseful);
+    }
+    let compaction::Fitted {
+        summary,
+        events,
+        context,
+        model: active_model,
+        ..
+    } = fitted?;
     state
         .control
         .commit(&state.agent_id, HistoryEvent::Compaction { summary })?;
@@ -5509,7 +5348,7 @@ async fn compact(
     state.compacted_estimate = Some(request.input_estimate);
     state.control.agent_status(&state.agent_id, "running")?;
     state.meter(&request, &active_model)?;
-    Ok("compacted".into())
+    Ok(pressure::Outcome::Rotated)
 }
 
 #[cfg(test)]
@@ -5958,7 +5797,7 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut command = compaction_git_status(temp.path());
+        let mut command = compaction::compaction_git_status(temp.path());
         command
             .env("PATH", temp.path())
             .env("COCKPIT_TEST_PID", &pid_file);

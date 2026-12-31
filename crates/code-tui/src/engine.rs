@@ -34,7 +34,7 @@ use convert::{
     cost_of, guidance_sel, guidance_view, job_view, prune_view, queued_view, scope_view,
     structured_items, totals_view, usage_view, user_wire,
 };
-use events::{replay_items, subscribe, translate};
+use events::{carried, replay_items, subscribe, translate};
 pub use goal::{
     ContractDraft, ContractView, CriterionView, DraftItem, GoalView, ProposalView, RoadblockView,
     Section,
@@ -509,17 +509,20 @@ impl Engine {
                 continue;
             };
             // rotate() gives the carried context the compaction turn's identity.
-            // Later user turns have different identities. Skip carried copies,
+            // Later user turns have different identities, and what the user
+            // sent within that turn has their words. Skip carried copies,
             // while preserving genuinely repeated messages and the original tail.
             let compacted = number > 1
                 && events
                     .iter()
                     .take(3)
                     .any(|event| matches!(event.event, HistoryEvent::Compaction { .. }));
-            let seed_turn = events.first().and_then(|event| event.turn_id.as_deref());
+            let seed_turn = events
+                .first()
+                .filter(|_| compacted)
+                .map(|event| &event.turn_id);
             for event in &events {
-                if event.agent_id != "root" || (compacted && event.turn_id.as_deref() == seed_turn)
-                {
+                if event.agent_id != "root" || carried(event, seed_turn) {
                     continue;
                 }
                 if let HistoryEvent::User { text, attachments } = &event.event {

@@ -141,7 +141,7 @@ impl HiddenFork {
             crate::pressure::tag(
                 percent,
                 self.agent_id != "root",
-                self.model.config.compact_at.unwrap_or(0.8)
+                (self.agent_id != "root").then(|| self.model.config.compact_at.unwrap_or(0.8))
             )
         );
         let mut request = branch(&self.author, &[], &tail)?;
@@ -586,7 +586,7 @@ impl HiddenFork {
                 output.push_str(&crate::pressure::tag(
                     percent,
                     self.agent_id != "root",
-                    self.model.config.compact_at.unwrap_or(0.8),
+                    (self.agent_id != "root").then(|| self.model.config.compact_at.unwrap_or(0.8)),
                 ));
             }
             request = crate::model::history::append(&request, &tail)?;

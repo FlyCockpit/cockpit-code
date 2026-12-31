@@ -23,6 +23,17 @@ pub fn clip(s: &str, max: usize) -> String {
     format!("{}…", &s[..end])
 }
 
+/// The notice of a compaction: how many recent steps stayed, if its summary
+/// records that, and at most `max` bytes of the summary.
+pub fn compaction_notice(summary: &str, max: usize) -> String {
+    let (text, kept) = match code_engine::split_compaction_summary(summary) {
+        Some((text, 1)) => (text, "; kept 1 recent step".into()),
+        Some((text, steps)) => (text, format!("; kept {steps} recent steps")),
+        None => (summary, String::new()),
+    };
+    format!("\n\n_Context compacted{kept}._\n\n{}\n\n", clip(text, max))
+}
+
 fn first_line(s: &str, max: usize) -> String {
     clip(s.lines().next().unwrap_or("").trim(), max)
 }
@@ -784,6 +795,42 @@ pub fn format_indeterminate_steer_resolved(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_compaction_notice_says_how_many_steps_stayed() {
+        for (steps, kept) in [
+            (0, "kept 0 recent steps"),
+            (1, "kept 1 recent step"),
+            (12, "kept 12 recent steps"),
+        ] {
+            let text = format!("Objective: o\nContext compacted; recent steps kept: {steps}.");
+            // As the journal stores it.
+            let stored = format!(
+                "<system-message id=\"{0}\">\n{text}\n</system-message id=\"{0}\">",
+                "0".repeat(32)
+            );
+            for summary in [text, stored] {
+                assert_eq!(
+                    compaction_notice(&summary, 1024),
+                    format!("\n\n_Context compacted; {kept}._\n\nObjective: o\n\n")
+                );
+            }
+        }
+        // A long summary is clipped, the count is not.
+        let long = format!(
+            "{}\nContext compacted; recent steps kept: 3.",
+            "x".repeat(100)
+        );
+        assert_eq!(
+            compaction_notice(&long, 4),
+            "\n\n_Context compacted; kept 3 recent steps._\n\nxxxx…\n\n"
+        );
+        // Written before the count was recorded.
+        assert_eq!(
+            compaction_notice("Objective: o", 1024),
+            "\n\n_Context compacted._\n\nObjective: o\n\n"
+        );
+    }
 
     #[test]
     fn shell_calls_show_the_command_and_selected_shell() {

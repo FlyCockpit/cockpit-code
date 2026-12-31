@@ -1099,9 +1099,15 @@ impl Entry {
                 )]
             }
             Kind::Compacted(summary) => {
-                let words = summary.split_whitespace().count();
+                let (text, kept) = match code_engine::split_compaction_summary(summary) {
+                    Some((text, 1)) => (text, "kept 1 recent step · ".into()),
+                    Some((text, steps)) => (text, format!("kept {steps} recent steps · ")),
+                    // Written before the number of steps was recorded.
+                    None => (summary.as_str(), String::new()),
+                };
+                let words = text.split_whitespace().count();
                 let marker = if self.expanded { "▾" } else { "▸" };
-                let label = format!(" {marker} compacted · summary {words} words ");
+                let label = format!(" {marker} compacted · {kept}summary {words} words ");
                 let side = width.saturating_sub(label.chars().count()) / 2;
                 let mut out = vec![(
                     Line::from(vec![
@@ -1117,7 +1123,7 @@ impl Entry {
                 )];
                 if self.expanded {
                     let gutter = [Span::styled("  ┊ ", Style::default().fg(t.dim))];
-                    let rows = markdown::render_md(summary, width.saturating_sub(4), false)
+                    let rows = markdown::render_md(text, width.saturating_sub(4), false)
                         .rows
                         .into_iter()
                         .map(|(l, m)| (l.style(Style::default().fg(t.fog)), m))
@@ -1336,6 +1342,31 @@ fn render_card(card: &Card, expanded: bool, width: usize) -> Vec<Row> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_compaction_divider_says_how_many_steps_stayed() {
+        for (summary, label) in [
+            (
+                "one two\nContext compacted; recent steps kept: 12.",
+                " ▸ compacted · kept 12 recent steps · summary 2 words ",
+            ),
+            (
+                "one two\nContext compacted; recent steps kept: 1.",
+                " ▸ compacted · kept 1 recent step · summary 2 words ",
+            ),
+            (
+                "one two\nContext compacted; recent steps kept: 0.",
+                " ▸ compacted · kept 0 recent steps · summary 2 words ",
+            ),
+            ("one two", " ▸ compacted · summary 2 words "),
+        ] {
+            let mut tr = super::super::Transcript::default();
+            tr.push(Kind::Compacted(summary.into()));
+            let rows = &tr[0].render(90, 0).lines;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].spans[1].content, label);
+        }
+    }
 
     #[test]
     fn page_entries_are_sealed_and_trim_reaches_children() {
