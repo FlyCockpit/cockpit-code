@@ -70,6 +70,20 @@ pub(crate) fn merge_models(
     merged
 }
 
+/// What to remember of a model list: the server's words, and its earlier words
+/// about a kept model it leaves out for now (its computer is off, say), so
+/// that a value the user set there is still known as theirs when it returns.
+pub(crate) fn record(
+    previous: &BTreeMap<String, Value>,
+    server: &BTreeMap<String, Value>,
+    merged: &BTreeMap<String, Value>,
+) -> BTreeMap<String, Value> {
+    let mut record = previous.clone();
+    record.retain(|id, _| merged.contains_key(id));
+    record.extend(server.clone());
+    record
+}
+
 /// Where the record of what the server last said lives: one small file per
 /// provider in the data directory.
 fn server_models_path(data: &Path, id: &str) -> Result<PathBuf, LoginError> {
@@ -176,6 +190,7 @@ pub(crate) async fn refresh_models(
     }
     let (previous_server, previous_bytes) = read_server_models(data, id).await;
     let merged = merge_models(&models_map(Some(&current)), &previous_server, server);
+    let record = record(&previous_server, server, &merged);
     let mut next = current;
     next["models"] = serde_json::to_value(&merged)
         .map_err(|_| LoginError::Config("could not encode the provider".into()))?;
@@ -186,13 +201,13 @@ pub(crate) async fn refresh_models(
         // server last said, so a user without a record yet leaves the
         // legacy fallback (which would otherwise overwrite a later hand
         // edit) and a refresh that changes nothing skips the record write.
-        if previous_server == *server {
+        if previous_server == record {
             return Ok(());
         }
-        store_server_models(data, id, server).await?;
+        store_server_models(data, id, &record).await?;
         return Ok(());
     }
-    store_server_models(data, id, server).await?;
+    store_server_models(data, id, &record).await?;
     let expected: [u8; 32] = Sha256::digest(&current_bytes).into();
     let published = tokio::task::spawn_blocking(move || {
         let fail = || {

@@ -172,7 +172,8 @@ pub(crate) async fn write(
     };
     let existing_models = server_models::models_map(existing_value.as_ref());
     let merged = server_models::merge_models(&existing_models, &previous_server, &models);
-    server_models::store_server_models(data, id, &models).await?;
+    let record = server_models::record(&previous_server, &models, &merged);
+    server_models::store_server_models(data, id, &record).await?;
     let host = url::Url::parse(instance.origin().as_str())
         .ok()
         .and_then(|u| u.host_str().map(str::to_owned))

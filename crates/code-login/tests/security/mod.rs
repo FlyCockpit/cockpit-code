@@ -1047,6 +1047,23 @@ async fn refresh_takes_server_changed_values_and_new_models() {
     let after: Value = serde_json::from_slice(&std::fs::read(&provider_path).unwrap()).unwrap();
     assert!(after["models"].get("brand/new").is_none());
     assert!(after["models"].get(id).is_some());
+
+    // A model the user limited to text is left out for a while and returns:
+    // the limit is still theirs.
+    let full = server.models_value();
+    let text_only = json!({"input":["text"],"output":["text"],"tools":true});
+    let mut limited = after;
+    limited["models"][id]["capabilities"] = text_only.clone();
+    std::fs::write(&provider_path, serde_json::to_vec_pretty(&limited).unwrap()).unwrap();
+    for list in [json!({"data":[{"id":"another"}]}), full] {
+        server.set_models(list);
+        refresh(&server.client(), &config, &server.login_ref(&data))
+            .await
+            .unwrap();
+    }
+    let after: Value = serde_json::from_slice(&std::fs::read(&provider_path).unwrap()).unwrap();
+    assert_eq!(after["models"][id]["capabilities"], text_only);
+    assert!(after["models"].get("another").is_none());
 }
 
 #[tokio::test]
