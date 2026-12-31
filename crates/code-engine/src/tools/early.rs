@@ -142,14 +142,15 @@ impl<'a> EarlyReviews<'a> {
         self.started.insert(index, None);
         self.ready.extend(review.map(|review| (index, review)));
     }
-    /// Runs `work`, and the reviews as long as it takes.
+    /// Runs `work`, and the reviews as long as it takes. A new review is polled first:
+    /// it notes the files its command names before `work` can change them.
     pub(crate) async fn alongside<T>(&mut self, work: impl Future<Output = T>) -> T {
         tokio::pin!(work);
         loop {
             tokio::select! {
                 biased;
-                done = &mut work => return done,
                 Some(review) = self.running.next() => self.finished(review),
+                done = &mut work => return done,
             }
         }
     }

@@ -220,6 +220,48 @@ async fn a_script_changed_in_the_turn_never_runs_on_an_old_approval() {
     }
 }
 
+#[tokio::test]
+async fn a_script_two_directories_down_is_noticed_when_it_changes() {
+    let s = Reviewed::new(setup(LOG));
+    std::fs::create_dir_all(s.root.join("a/deep")).unwrap();
+    let path = s.root.join("a/deep/run.sh");
+    std::fs::write(&path, "touch old\n").unwrap();
+    s.turn(&[
+        shell("sleep 0.5; echo 'touch new' > a/deep/run.sh"),
+        shell("cd a && cd deep && sh run.sh"),
+    ])
+    .await;
+    assert_eq!(s.early_and_late(), (1, 2));
+    s.session.shutdown().await.unwrap();
+}
+
+/// The earlier call may be done before the review reads anything: what the files were
+/// is noted before it starts.
+#[tokio::test]
+async fn a_change_made_at_once_is_noticed() {
+    let s = Reviewed::new(setup(LOG));
+    let path = s.root.join("s.sh");
+    std::fs::write(&path, "touch old\n").unwrap();
+    let calls = ["touch fa", "sh s.sh"].map(|command| ToolCall {
+        id: command.into(),
+        name: "shell".into(),
+        arguments: json!({"command":command}),
+        complete: true,
+    });
+    let (tools, cancel) = (root_tools(&s), CancellationToken::new());
+    let op = tools.prepare(calls[1].clone(), None, &tools.shells());
+    let mut early = crate::tools::EarlyReviews::new(&tools, None, &cancel);
+    early.look_ahead(&calls, 0, 1, |call| Some(call.clone()));
+    early
+        .alongside(async { std::fs::write(&path, "touch changed\n").unwrap() })
+        .await;
+    let review = early.offer(1).await;
+    assert!(review.is_some());
+    s.gate.revise(&op.unwrap(), true, &cancel).await.unwrap();
+    assert_eq!(s.early_and_late(), (1, 1));
+    s.session.shutdown().await.unwrap();
+}
+
 /// A command after a write may depend on it unseen; an unrelated write need not wait,
 /// and one to a file the turn reads or writes first cannot be prepared yet.
 #[tokio::test]

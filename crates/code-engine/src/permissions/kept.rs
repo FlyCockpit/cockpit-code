@@ -124,6 +124,8 @@ impl SessionGate {
     fn named_now(&self, op: &PreparedOperation) -> Option<Named> {
         /// More words than this wait for the call's turn.
         const MAX_WORDS: usize = 64;
+        /// So do more directories than this.
+        const MAX_DIRS: usize = 32;
         let Some(command) = op.command.as_deref().filter(|_| op.call.name == "shell") else {
             return Some(Named::new());
         };
@@ -140,10 +142,21 @@ impl SessionGate {
                 .filter_map(|word| resolver.resolve_literal(word).ok())
                 .collect::<BTreeSet<_>>()
         };
-        let mut paths = resolve(op.effective_cwd());
-        // Any word may be a directory the command changes to (`cd x && ./y`).
-        let dirs: Vec<PathBuf> = paths.iter().filter(|p| p.is_dir()).cloned().collect();
-        paths.extend(dirs.iter().flat_map(|dir| resolve(dir)));
+        // Any word may be a directory the command changes to (`cd x && cd y && ./z`).
+        let mut paths = BTreeSet::new();
+        let mut dirs = BTreeSet::from([op.effective_cwd().to_owned()]);
+        let mut open: Vec<PathBuf> = dirs.iter().cloned().collect();
+        while let Some(dir) = open.pop() {
+            for path in resolve(&dir) {
+                if path.is_dir() && dirs.insert(path.clone()) {
+                    open.push(path.clone());
+                }
+                paths.insert(path);
+            }
+            if dirs.len() > MAX_DIRS {
+                return None;
+            }
+        }
         let referenced = self.referenced(op).resolutions.into_iter();
         paths.extend(referenced.filter_map(|(_, path)| path));
         let stamped = paths.into_iter().map(|path| {
