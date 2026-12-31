@@ -999,7 +999,7 @@ impl App {
             let tr = self.view_transcript();
             let actionable = !buttons.is_empty()
                 || tr[e].selectable()
-                || (tr.mode() == crate::transcript::ViewMode::Condensed
+                || (tr.mode() == code_config::ToolView::Condensed
                     && tr.blocks().iter().any(|b| b.start == e));
             if actionable {
                 self.focus = Some(Focus {

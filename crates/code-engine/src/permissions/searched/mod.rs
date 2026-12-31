@@ -206,5 +206,4 @@ fn personal_files(env: Env) -> anyhow::Result<Vec<PathBuf>> {
 }
 
 #[cfg(all(test, unix))]
-#[path = "searched_tests.rs"]
 mod tests;

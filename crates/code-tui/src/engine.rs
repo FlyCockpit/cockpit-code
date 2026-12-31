@@ -803,11 +803,7 @@ impl Engine {
     }
 
     /// Write `toolView` to config.json and re-read it.
-    pub fn set_tool_view(&mut self, view: crate::transcript::ViewMode) -> Result<(), String> {
-        let view = match view {
-            crate::transcript::ViewMode::Condensed => code_config::ToolView::Condensed,
-            crate::transcript::ViewMode::Verbose => code_config::ToolView::Verbose,
-        };
+    pub fn set_tool_view(&mut self, view: code_config::ToolView) -> Result<(), String> {
         self.directories
             .set_tool_view(&view)
             .map_err(|e| e.to_string())?;

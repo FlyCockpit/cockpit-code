@@ -2583,10 +2583,10 @@ impl App {
     }
 
     /// Set the tool-call view on the root transcript and every child's.
-    fn set_tool_view(&mut self, mode: crate::transcript::ViewMode) {
-        self.transcript.set_mode(mode);
-        for a in &mut self.tree.agents {
-            a.transcript.set_mode(mode);
+    fn set_tool_view(&mut self, mode: code_config::ToolView) {
+        let children = self.tree.agents.iter_mut().map(|a| &mut a.transcript);
+        for transcript in std::iter::once(&mut self.transcript).chain(children) {
+            transcript.set_mode(mode);
         }
     }
 
@@ -4731,9 +4731,9 @@ impl App {
             }
             "condensed" | "verbose" => {
                 let mode = if cmd == "condensed" {
-                    crate::transcript::ViewMode::Condensed
+                    code_config::ToolView::Condensed
                 } else {
-                    crate::transcript::ViewMode::Verbose
+                    code_config::ToolView::Verbose
                 };
                 let mut saved = false;
                 if arg.trim() == "default" {
@@ -5927,21 +5927,15 @@ mod tests {
     async fn verbose_default_writes_config_but_plain_command_does_not() {
         let (_dir, mut app) = app();
         // Condensed is the default view; config.json has no toolView yet.
-        assert_eq!(
-            app.transcript.mode(),
-            crate::transcript::ViewMode::Condensed
-        );
+        assert_eq!(app.transcript.mode(), code_config::ToolView::Condensed);
         assert!(!config_text(&app).contains("toolView"));
         // A plain /verbose switches this session only.
         app.command("verbose", "");
-        assert_eq!(app.transcript.mode(), crate::transcript::ViewMode::Verbose);
+        assert_eq!(app.transcript.mode(), code_config::ToolView::Verbose);
         assert!(!config_text(&app).contains("toolView"));
         // /condensed default also saves the global default.
         app.command("condensed", "default");
-        assert_eq!(
-            app.transcript.mode(),
-            crate::transcript::ViewMode::Condensed
-        );
+        assert_eq!(app.transcript.mode(), code_config::ToolView::Condensed);
         let saved = config_text(&app);
         assert!(saved.contains("\"toolView\""), "{saved}");
         assert!(saved.contains("condensed"), "{saved}");
@@ -5956,7 +5950,7 @@ mod tests {
         app.command("verbose", "");
         let mut tr = Transcript::default();
         tr.adopt_mode(&app.transcript);
-        assert_eq!(tr.mode(), crate::transcript::ViewMode::Verbose);
+        assert_eq!(tr.mode(), code_config::ToolView::Verbose);
     }
 
     #[tokio::test]

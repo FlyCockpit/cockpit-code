@@ -1,6 +1,7 @@
 //! Session-only policy and no-history model safety gate, lifted from Cockpit with DB/redaction removed.
 pub mod classify;
 mod clock;
+mod identity;
 mod ledger;
 pub(crate) use ledger::WordsReader;
 mod credential_stores;
@@ -31,6 +32,7 @@ use anyhow::{Result, bail};
 use async_trait::async_trait;
 use classify::path_candidates;
 use code_config::{ConfigStore, PermissionMode, ThinkingMode};
+use identity::{operation_key, reviewer_action};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -854,41 +856,6 @@ fn call_key(op: &PreparedOperation) -> CallKey {
         op.call.name.clone(),
         op.in_chat,
     )
-}
-/// Identifies everything an operation executes. Only the arguments as first
-/// requested are left out: the canonical call is what runs.
-fn operation_key(op: &PreparedOperation) -> String {
-    use sha2::{Digest, Sha256};
-    let mut value = serde_json::to_value(op).unwrap();
-    strip_description(&mut value);
-    value.as_object_mut().unwrap().remove("requested");
-    let key = json!([value, op.expected_digest()]);
-    crate::hex::hex(&Sha256::digest(key.to_string().as_bytes()))
-}
-/// The agent's plain-words summary of a call is display-only: it never
-/// identifies what runs, so rewording it keeps the operation, grant and review
-/// identity of the same command. Only `shell` and `script` have one: in any
-/// other tool, such as an MCP one, `description` is real content.
-fn strip_description(value: &mut serde_json::Value) {
-    if !matches!(value["call"]["name"].as_str(), Some("shell" | "script")) {
-        return;
-    }
-    for field in ["call", "requested"] {
-        if let Some(arguments) = value
-            .get_mut(field)
-            .and_then(|call| call.get_mut("arguments"))
-            .and_then(|arguments| arguments.as_object_mut())
-        {
-            arguments.remove("description");
-        }
-    }
-}
-/// What the reviewer sees of the operation: the op as prepared, minus the
-/// agent's own display summary, which must never colour the verdict.
-fn reviewer_action(op: &PreparedOperation) -> serde_json::Value {
-    let mut action = serde_json::to_value(op).unwrap();
-    strip_description(&mut action);
-    action
 }
 fn needs_review(op: &PreparedOperation) -> bool {
     if op.in_scratch() {

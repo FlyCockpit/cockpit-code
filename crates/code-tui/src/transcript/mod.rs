@@ -9,12 +9,13 @@
 mod blocks;
 mod calls;
 pub mod entry;
-pub use blocks::{Block, ViewMode};
+pub use blocks::Block;
 
 use crate::engine::{FileEdit, ReviewWait, SummaryAt, ToolCall, ToolResultData, ToolResultDetails};
 use crate::rows::{Meta, Row};
 use crate::theme::theme;
 use calls::{partial_field, pending_key};
+use code_config::ToolView;
 pub use entry::PageKey;
 use entry::{Clip, Entry, Kind, Stream};
 use ratatui::text::{Line, Span};
@@ -200,7 +201,7 @@ pub struct Transcript {
     attempt_start: usize,
     show_reasoning: bool,
     /// Condensed (default) or verbose tool-call view.
-    mode: ViewMode,
+    mode: ToolView,
     /// Blocks the user expanded by hand, keyed by first call id.
     block_open: std::collections::HashMap<String, bool>,
     /// Bumped whenever entries are removed or reordered (selections and
@@ -496,7 +497,7 @@ impl Transcript {
     pub fn search(&mut self, query: &str, width: usize, tick: usize) -> Vec<(usize, usize)> {
         // Block members match against their opened-block rendering, so
         // the row indices are the ones drawn once the block opens.
-        let members: std::collections::HashSet<usize> = if self.mode == ViewMode::Verbose {
+        let members: std::collections::HashSet<usize> = if self.mode == ToolView::Verbose {
             Default::default()
         } else {
             blocks::compute_blocks(&self.entries)
@@ -524,7 +525,7 @@ impl Transcript {
     }
     /// The block containing entry `i`, plus whether `i` is its head.
     fn block_at(&self, i: usize) -> Option<(Block, bool)> {
-        if self.mode == ViewMode::Verbose {
+        if self.mode == ToolView::Verbose {
             return None;
         }
         blocks::block_at(&self.entries, i).map(|b| {
@@ -1273,12 +1274,13 @@ impl Transcript {
         }
     }
     /// The current tool-call view (condensed by default).
-    pub fn mode(&self) -> ViewMode {
+    pub fn mode(&self) -> ToolView {
         self.mode
     }
-    /// Switch the tool-call view for this transcript.
-    pub fn set_mode(&mut self, mode: ViewMode) {
+    /// Show the whole transcript in `mode`: blocks opened by hand close again.
+    pub fn set_mode(&mut self, mode: ToolView) {
         self.mode = mode;
+        self.block_open.clear();
     }
     /// A transcript that has nothing yet follows `other`'s view.
     pub fn adopt_mode(&mut self, other: &Transcript) {
@@ -1288,7 +1290,7 @@ impl Transcript {
     }
     /// The computed tool-call blocks (condensed mode only).
     pub fn blocks(&self) -> Vec<Block> {
-        if self.mode == ViewMode::Verbose {
+        if self.mode == ToolView::Verbose {
             return vec![];
         }
         blocks::compute_blocks(&self.entries)
@@ -1305,7 +1307,7 @@ impl Transcript {
     }
     /// Open the block containing entry `i`; true when it was closed.
     pub fn open_block_at(&mut self, i: usize) -> bool {
-        if self.mode == ViewMode::Verbose {
+        if self.mode == ToolView::Verbose {
             return false;
         }
         let Some((b, _)) = self.block_at(i) else {

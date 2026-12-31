@@ -19,24 +19,6 @@ use ratatui::text::{Line, Span};
 use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
 
-/// How tool calls are shown in a transcript. Mirrors the persisted
-/// `toolView` config (condensed by default).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ViewMode {
-    #[default]
-    Condensed,
-    Verbose,
-}
-
-impl ViewMode {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            ViewMode::Condensed => "condensed",
-            ViewMode::Verbose => "verbose",
-        }
-    }
-}
-
 /// One computed run of call entries, kept in entry order.
 #[derive(Clone, Debug)]
 pub struct Block {
@@ -479,6 +461,7 @@ pub fn block_rows(
 mod tests {
     use super::*;
     use crate::transcript::{Kind, Transcript};
+    use code_config::ToolView;
 
     fn shell(id: &str, cmd: &str) -> Tool {
         Tool {
@@ -784,7 +767,7 @@ mod tests {
             serde_json::json!({ "path": "b.rs" }),
         );
         tr.tool_end("b", "B".into(), false, Default::default());
-        tr.set_mode(ViewMode::Verbose);
+        tr.set_mode(ToolView::Verbose);
         assert!(tr.blocks().is_empty());
         let lines = flat(&mut tr);
         assert!(lines.iter().any(|l| l.contains("a.rs")));
@@ -817,6 +800,25 @@ mod tests {
             assert!(head.contains("2 tool calls"), "{head}");
             assert!(head.contains("failed"), "{head}");
         }
+    }
+
+    #[test]
+    fn choosing_the_condensed_view_closes_blocks_opened_by_hand() {
+        let mut tr = Transcript::default();
+        for id in ["a", "b"] {
+            tr.tool_start(
+                id.into(),
+                "read".into(),
+                serde_json::json!({ "path": format!("{id}.rs") }),
+            );
+            tr.tool_end(id, "text".into(), false, Default::default());
+        }
+        let closed = flat(&mut tr);
+        let key = tr.blocks()[0].key.clone();
+        assert!(tr.toggle_block(&key));
+        assert_ne!(flat(&mut tr), closed);
+        tr.set_mode(ToolView::Condensed);
+        assert_eq!(flat(&mut tr), closed);
     }
 
     #[test]
@@ -977,7 +979,7 @@ mod tests {
         assert!(open.join("\n").contains("secret-output"), "{open:?}");
         // Verbose (today's view) shows the member collapsed again: the
         // expansion was view-only, not persisted.
-        tr.set_mode(ViewMode::Verbose);
+        tr.set_mode(ToolView::Verbose);
         let verbose: Vec<String> = {
             let r = tr.rows_at(0, 100, 0);
             r.lines
