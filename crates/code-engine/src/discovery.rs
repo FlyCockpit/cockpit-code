@@ -471,63 +471,18 @@ mod login_refresh_tests {
         (store, login)
     }
 
-    async fn wait_for<T>(
-        receiver: &mut mpsc::UnboundedReceiver<EngineEvent>,
-        server: &Server,
-        check: impl Fn(&EngineEvent) -> Option<T>,
-    ) -> T {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the background refresh never announced itself"
-            );
-            let event =
-                tokio::time::timeout(std::time::Duration::from_millis(500), receiver.recv())
-                    .await
-                    .expect("the session stayed quiet for 10s");
-            let Some(event) = event else {
-                panic!("the event stream ended");
-            };
-            if let Some(found) = check(&event) {
-                return found;
-            }
-            // An announcement whose request never went out came from
-            // something else (lsp detection, usage): ignore it, but only
-            // while the model list is still to be fetched.
-            if server.count() == 0 {
-                continue;
-            }
-        }
-    }
-
-    /// The first announcement that also brought the model list: earlier
-    /// unrelated events (usage, detection) are skipped, not awaited through.
-    async fn wait_for_first<T>(
-        receiver: &mut mpsc::UnboundedReceiver<EngineEvent>,
-        server: &Server,
-        check: impl Fn(&EngineEvent) -> Option<T>,
-    ) -> T {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        let mut seen: Vec<EngineEvent> = Vec::new();
-        loop {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the background refresh never announced itself"
-            );
-            if server.count() == 0 {
+    /// Refresh the login's models and wait until they are adopted. Other
+    /// background work announces itself too, so no event stands for this.
+    async fn refreshed(session: &Session) {
+        session.refresh_login_models();
+        let landed = async {
+            while !session.refreshing_login().is_empty() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                continue;
             }
-            let event = tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv())
-                .await
-                .expect("the session stayed quiet")
-                .expect("the event stream ended");
-            if let Some(found) = check(&event) {
-                return found;
-            }
-            seen.push(event);
-        }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), landed)
+            .await
+            .expect("the background refresh never ended");
     }
 
     async fn drained(mut receiver: mpsc::UnboundedReceiver<EngineEvent>) {
@@ -563,17 +518,18 @@ mod login_refresh_tests {
         )
         .unwrap();
         let mut events = session.subscribe();
-        session.refresh_login_models();
-
-        let discovered = wait_for_first(&mut events, &server, |event| match event {
-            EngineEvent::DiscoveryUpdated { errors } => Some(errors.clone()),
-            _ => None,
-        })
-        .await;
-        assert!(
-            discovered.is_empty(),
-            "a background model refresh must stay quiet"
-        );
+        refreshed(&session).await;
+        // It announces itself, without an error.
+        loop {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(30), events.recv())
+                .await
+                .expect("the refresh never announced itself")
+                .expect("the event stream ended");
+            if let EngineEvent::DiscoveryUpdated { errors } = event {
+                assert!(errors.is_empty(), "a background refresh must stay quiet");
+                break;
+            }
+        }
         // The adopt refreshed the provider: capabilities, window, levels.
         let configuration = session.configuration();
         let (_, model) = configuration
@@ -595,21 +551,16 @@ mod login_refresh_tests {
              "capabilities":{"tools":true},
              "reasoning_levels":["none","low","high","max"],"default_reasoning_level":"high"}
         ]}));
-        session.refresh_login_models();
-        // Poll the outcome: announcements from unrelated background work may
-        // interleave, the refreshed value itself is the fact under test.
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the second refresh never adopted the server's value"
-            );
-            let configuration = session.configuration();
-            if configuration.model("wsmp/m").unwrap().1.context_window == Some(262144) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        refreshed(&session).await;
+        assert_eq!(
+            session
+                .configuration()
+                .model("wsmp/m")
+                .unwrap()
+                .1
+                .context_window,
+            Some(262144)
+        );
     }
 
     #[tokio::test]
@@ -649,22 +600,12 @@ mod login_refresh_tests {
             SessionOptions::default(),
         )
         .unwrap();
-        let mut events = session.subscribe();
-        wait_for(&mut events, &server, |event| match event {
-            EngineEvent::DiscoveryUpdated { errors } => Some(errors.clone()),
-            _ => None,
-        })
-        .await;
+        refreshed(&session).await;
         // The server gains capabilities; the next start refreshes them in.
         server.set_models(serde_json::json!({"data":[
             {"id":"m","architecture":{"input_modalities":["text","image"],"output_modalities":["text"]}}
         ]}));
-        session.refresh_login_models();
-        wait_for(&mut events, &server, |event| match event {
-            EngineEvent::DiscoveryUpdated { errors } => Some(errors.clone()),
-            _ => None,
-        })
-        .await;
+        refreshed(&session).await;
         assert_eq!(
             session
                 .configuration()

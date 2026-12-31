@@ -30,8 +30,9 @@ fn legacy_capabilities(value: &Value) -> bool {
 /// file. A field the user set wins and survives; a field that still equals
 /// what the server last said (the `previous` record) is replaced by the
 /// server's current value; a missing field is filled from the server.
-/// Server models absent from the file are added; file-only models (added by
-/// hand) are kept untouched. With no `previous` record yet, the legacy
+/// Server models absent from the file are added; a model the server no longer
+/// offers goes when it is still as the server last described it; file-only
+/// models (added or changed by hand) are kept untouched. With no `previous` record yet, the legacy
 /// default capabilities count as login-written and are replaced.
 pub(crate) fn merge_models(
     existing: &BTreeMap<String, Value>,
@@ -39,6 +40,7 @@ pub(crate) fn merge_models(
     server: &BTreeMap<String, Value>,
 ) -> BTreeMap<String, Value> {
     let mut merged = existing.clone();
+    merged.retain(|id, config| server.contains_key(id) || previous.get(id) != Some(config));
     for (id, server_config) in server {
         let Some(server_object) = server_config.as_object() else {
             continue;

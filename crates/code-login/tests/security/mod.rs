@@ -977,6 +977,36 @@ async fn user_set_values_survive_refresh_and_a_new_login() {
 
 #[tokio::test]
 #[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
+async fn a_login_replaces_another_kind_of_provider_whole() {
+    let server = Server::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let provider_path = tmp.path().join("config/providers/wsmp.json");
+    std::fs::create_dir_all(provider_path.parent().unwrap()).unwrap();
+    // Set up by hand before: its own header does not go with a login.
+    std::fs::write(
+        &provider_path,
+        br#"{"type":"openai-chat","baseUrl":"https://old.invalid/v1","headers":{"Authorization":"$OLD"},"models":{"old":{}}}"#,
+    )
+    .unwrap();
+    let mut req = request(&server, &tmp);
+    req.provider_id = Some("wsmp".into());
+    session::login_inner(
+        &server.client(),
+        req,
+        &Ui::new(),
+        &CancellationToken::new(),
+        Some((CredentialStoreKind::File, Flow::Device)),
+    )
+    .await
+    .unwrap();
+    let after: Value = serde_json::from_slice(&std::fs::read(&provider_path).unwrap()).unwrap();
+    assert!(after.get("headers").is_none());
+    assert!(after["models"].get("old").is_none());
+    assert_eq!(after["auth"]["type"], "wsmp");
+}
+
+#[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn refresh_takes_server_changed_values_and_new_models() {
     let server = Server::start().await;
     let tmp = tempfile::tempdir().unwrap();
@@ -1006,6 +1036,17 @@ async fn refresh_takes_server_changed_values_and_new_models() {
     assert_eq!(after["models"][id]["contextWindow"], 262144);
     assert_eq!(after["models"]["brand/new"]["contextWindow"], 4096);
     assert_eq!(server.count("/api/auth/oauth2/token"), token_requests);
+
+    // The server drops the new model again: it goes here too.
+    let mut dropped = server.models_value();
+    dropped["data"].as_array_mut().unwrap().pop();
+    server.set_models(dropped);
+    refresh(&server.client(), &config, &server.login_ref(&data))
+        .await
+        .unwrap();
+    let after: Value = serde_json::from_slice(&std::fs::read(&provider_path).unwrap()).unwrap();
+    assert!(after["models"].get("brand/new").is_none());
+    assert!(after["models"].get(id).is_some());
 }
 
 #[tokio::test]

@@ -163,7 +163,11 @@ pub(crate) async fn write(
     let path = path(config, id)?;
     let (previous_server, previous_bytes) = server_models::read_server_models(data, id).await;
     let existing_value: Option<Value> = match read_path(&path).await {
-        Ok(bytes) => serde_json::from_slice(&bytes).ok(),
+        // Another kind of provider brings settings (such as an `Authorization`
+        // header) that don't go with a login: the login replaces it whole.
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .ok()
+            .filter(|value: &Value| value["auth"]["type"] == "wsmp"),
         Err(_) => None,
     };
     let existing_models = server_models::models_map(existing_value.as_ref());
@@ -179,9 +183,7 @@ pub(crate) async fn write(
         origin: instance.origin().to_string(),
         store: kind,
     };
-    let mut value = existing_value
-        .filter(|v| v.is_object())
-        .unwrap_or_else(|| serde_json::json!({}));
+    let mut value = existing_value.unwrap_or_else(|| serde_json::json!({}));
     let object = value.as_object_mut().unwrap();
     object.insert("baseUrl".into(), instance.model_api().into());
     object.insert("auth".into(), serde_json::to_value(&auth).unwrap());
