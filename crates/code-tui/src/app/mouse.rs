@@ -992,6 +992,9 @@ impl App {
                 return self.hint("no more entries");
             }
             let e = i as usize;
+            if !self.view_transcript().is_drawn(e) {
+                continue;
+            }
             let buttons = self.entry_buttons(e);
             let tr = self.view_transcript();
             let actionable = !buttons.is_empty()

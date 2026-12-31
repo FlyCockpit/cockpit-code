@@ -1593,14 +1593,12 @@ impl App {
         let n = tr.len();
         let gaps: Vec<bool> = (0..n).map(|i| tr.gap_before(i)).collect();
         let mut starts = Vec::with_capacity(n);
-        let mut lens = Vec::with_capacity(n);
+        let lens = tr.heights(width, tick);
         let mut total = 0usize;
         for (i, gap) in gaps.iter().enumerate() {
             total += *gap as usize;
             starts.push(total);
-            let len = tr.height_at(i, width, tick);
-            lens.push(len);
-            total += len;
+            total += lens[i];
         }
         // Toggle anchoring: keep the clicked header on its screen row.
         let mut scroll = scroll;
@@ -1681,7 +1679,7 @@ impl App {
                 out.push(Line::default());
                 row_refs.push(None);
             }
-            if start + lens[i] <= top {
+            if lens[i] == 0 || start + lens[i] <= top {
                 continue;
             }
             let rendered = tr.rows_at(i, width, tick);

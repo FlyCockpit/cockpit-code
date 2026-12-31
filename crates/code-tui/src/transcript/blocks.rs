@@ -77,7 +77,7 @@ fn block_key(entries: &[Entry], start: usize) -> String {
 }
 
 /// The block entry `i` belongs to, looking only at its neighbours: every
-/// redraw asks this for each entry.
+/// drawn row asks this.
 pub fn block_at(entries: &[Entry], i: usize) -> Option<Block> {
     let run = |e: &&Entry| is_block_entry(e);
     let start = i + 1 - entries[..=i].iter().rev().take_while(run).count();
@@ -151,15 +151,21 @@ fn always_visible(tool: &Tool) -> bool {
     {
         return true;
     }
-    if matches!(tool.name.as_str(), "write" | "edit") {
-        if let Some((status, _)) = tool.output.as_deref().and_then(scope_result)
-            && status != "applied"
-        {
-            return true;
-        }
-        if !tool.edits.is_empty() {
-            return true;
-        }
+    // Whatever the tool is called: names can be configured, and an external
+    // harness reports edits under its own.
+    if !tool.edits.is_empty()
+        || matches!(
+            tool.name.as_str(),
+            "harness.edit" | "harness.delete" | "harness.move"
+        )
+    {
+        return true;
+    }
+    if matches!(tool.name.as_str(), "write" | "edit")
+        && let Some((status, _)) = tool.output.as_deref().and_then(scope_result)
+        && status != "applied"
+    {
+        return true;
     }
     tool.name == "task" && tool.child.is_some()
 }
@@ -362,7 +368,7 @@ fn finished_head(
 
 /// Whether a closed block draws this member's own rows: a call that must stay
 /// visible, or one the model is still writing.
-fn stays_visible(entry: &Entry, no_calls: bool) -> bool {
+pub fn stays_visible(entry: &Entry, no_calls: bool) -> bool {
     match (entry.tool(), entry.pending()) {
         (Some(tool), _) => tool.output.is_some() && always_visible(tool),
         (_, Some(pending)) => no_calls || pending.abandoned.is_none(),
@@ -533,6 +539,36 @@ mod tests {
                 assert_eq!(block_height(&mut tr.entries, b, open, 60, 0), rows);
             }
         }
+        for open in [false, true] {
+            if open {
+                tr.toggle_block("a");
+            }
+            let drawn: Vec<usize> = (0..tr.len())
+                .map(|i| tr.rows_at(i, 60, 0).lines.len())
+                .collect();
+            assert_eq!(tr.heights(60, 0), drawn);
+        }
+    }
+
+    #[test]
+    fn a_closed_block_shows_edits_of_any_tool_and_skips_what_it_only_counts() {
+        let mut tr = Transcript::default();
+        let mut push = |id: &str, name: &str| {
+            let mut t = shell(id, "");
+            t.name = name.into();
+            t.output = Some("ok".into());
+            tr.push(Kind::Tool(Box::new(t)));
+        };
+        push("a", "read");
+        push("b", "read");
+        push("c", "harness.edit");
+        let drawn = |tr: &Transcript| (0..3).map(|i| tr.is_drawn(i)).collect::<Vec<_>>();
+        assert_eq!(drawn(&tr), [true, false, true]);
+        // What a search opened, leaving the search closes again.
+        assert!(tr.open_earlier(1));
+        assert_eq!(drawn(&tr), [true, true, true]);
+        tr.collapse(1);
+        assert_eq!(drawn(&tr), [true, false, true]);
     }
 
     fn flat(tr: &mut Transcript) -> Vec<String> {

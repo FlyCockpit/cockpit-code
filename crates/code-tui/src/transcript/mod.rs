@@ -589,16 +589,32 @@ impl Transcript {
         }
         r
     }
-    /// Row count of entry `i` as drawn (see [`Self::rows_at`]).
-    pub fn height_at(&mut self, i: usize, width: usize, tick: usize) -> usize {
-        match self.block_at(i) {
-            Some((b, true)) => {
-                let open = self.block_open(&b.key);
-                blocks::block_height(&mut self.entries, &b, open, width, tick)
+    /// Row count of every entry as drawn (see [`Self::rows_at`]): one pass
+    /// over the entries, since every redraw needs it.
+    pub fn heights(&mut self, width: usize, tick: usize) -> Vec<usize> {
+        let blocks = self.blocks();
+        let mut heights = vec![0; self.entries.len()];
+        let mut next = 0;
+        for block in &blocks {
+            for (i, height) in heights.iter_mut().enumerate().take(block.start).skip(next) {
+                *height = self.entries[i].height(width, tick);
             }
-            Some(_) => 0,
-            None => self.entries[i].height(width, tick),
+            let open = self.block_open(&block.key);
+            heights[block.start] =
+                blocks::block_height(&mut self.entries, block, open, width, tick);
+            next = block.start + block.members.len();
         }
+        for (i, height) in heights.iter_mut().enumerate().skip(next) {
+            *height = self.entries[i].height(width, tick);
+        }
+        heights
+    }
+    /// Whether entry `i` has rows of its own on screen: not when a closed
+    /// block only counts it.
+    pub fn is_drawn(&self, i: usize) -> bool {
+        self.block_at(i).is_none_or(|(b, head)| {
+            head || self.block_open(&b.key) || blocks::stays_visible(&self.entries[i], false)
+        })
     }
     /// Open entry `i` when it is a collapsed earlier context, or the
     /// closed tool-call block containing it; true when either opened.
@@ -606,8 +622,11 @@ impl Transcript {
         let earlier = self.entries.get_mut(i).is_some_and(Entry::open_earlier);
         earlier || self.open_block_at(i)
     }
+    /// Undo [`Self::open_earlier`].
     pub fn collapse(&mut self, i: usize) {
-        if let Some(e) = self.entries.get_mut(i) {
+        if let Some((b, _)) = self.block_at(i) {
+            self.block_open.remove(&b.key);
+        } else if let Some(e) = self.entries.get_mut(i) {
             e.collapse();
         }
     }
