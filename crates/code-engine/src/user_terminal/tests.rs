@@ -441,13 +441,15 @@ async fn the_result_tells_how_the_terminal_ended() {
     session.shutdown().await.unwrap();
 }
 
-/// A command whose output is not what was typed for it, and that output.
-const ANSWER: (&str, &str) = ("echo $((40+2))", "\n42\n");
+/// A command that fails with 1, whose output is not what was typed for it, and that
+/// output.
+const ANSWER: (&str, &str) = ("echo $((40+2)); (exit 1)", "\n42\n");
 
 /// Reads on until the shell waits for more than what was `typed`, if anything; false
 /// if it ended instead. It asks with a prompt at the end of a line of its own: its
 /// first, or one after the line that was typed, and after the output of [`ANSWER`].
-/// Bash may show no prompt after a ^C, which is done once the shell reacts.
+/// Bash may show no prompt after a ^C, which is done once the shell reacts. Zsh answers
+/// a refused ^D below its prompt and moves back up to it, without showing it again.
 async fn asks(reader: &mut crate::pty::Reader, typed: Option<&str>) -> bool {
     static PROMPT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         // `bash-5.3$ `, `host% `, root's `# `, or for the rest of a command `> `
@@ -460,6 +462,14 @@ async fn asks(reader: &mut crate::pty::Reader, typed: Option<&str>) -> bool {
             match reader.read(&mut buf).await {
                 Ok(0) | Err(_) => return false,
                 Ok(n) => output.extend_from_slice(&buf[..n]),
+            }
+            if typed == Some("\x04") {
+                // It reads a line again once it turned bracketed paste back on.
+                let raw = String::from_utf8_lossy(&output);
+                let refused = raw.split_once("zsh: use '");
+                if refused.is_some_and(|(_, since)| since.contains("\x1b[?2004h")) {
+                    return true;
+                }
             }
             // From a new line on.
             let text = plain_output(&output);
@@ -507,6 +517,8 @@ async fn run_in(
     }
     let pty = crate::pty::Pty::open(&mut command).unwrap();
     let mut child = command.spawn().unwrap();
+    // It holds the shell's side of the terminal open, which must end with the shell.
+    drop(command);
     let mut reader = crate::pty::Reader(pty.clone());
     assert!(asks(&mut reader, None).await, "the shell did not start");
     let mut parts = input.split('~').peekable();
@@ -634,7 +646,9 @@ async fn an_interactive_shell_reports_each_commands_status() {
             "", // an empty line runs nothing
             "(exit 3)",
             &format!(" abandoned\x03~\r{}", ANSWER.0), // after an empty line
-            "for )",                                   // does not parse
+            // Does not parse, which is no command. After a success it would be one in
+            // zsh, which then sets $? to 1 itself; an earlier failure's it leaves alone.
+            "for )",
             "if true",
             "then false; fi",
             proposed,
@@ -658,7 +672,7 @@ async fn an_interactive_shell_reports_each_commands_status() {
         let expected = [
             (7, 1),
             (3, 0),
-            (0, 0),
+            (1, 0),
             (1, 0),
             (7, 1),
             (0, 0),

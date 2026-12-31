@@ -11,7 +11,7 @@ use crate::{
 use code_config::{CredentialStoreKind, LoginRef};
 pub(crate) use lock::lock;
 #[cfg(test)]
-pub(crate) use lock::lock_file;
+pub(crate) use lock::{LOCK_BUSY, lock_file};
 use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,

@@ -206,7 +206,6 @@ async fn reject_revokes_matching_refresh_token_and_reports_store_failure() {
     ));
 }
 
-const ASKING: &str = "asking for the token";
 const DRAINING: &str = "draining";
 
 /// A process that runs `subprocess_access_token_helper` and tells how far it is.
@@ -314,7 +313,6 @@ async fn subprocess_access_token_helper() {
         eprintln!("{DRAINING}");
         drain(Duration::from_secs(3)).await;
     } else {
-        eprintln!("{ASKING}");
         let token = access_token(&client, &login, None).await.unwrap();
         assert!(token == Secret::new("access-secret-1"));
         drain(Duration::from_secs(3)).await;
@@ -329,11 +327,15 @@ async fn two_processes_share_one_refresh_and_both_read_rotated_token() {
     seed(&server, tmp.path(), 30).await;
     let mut refreshes = server.hold("/api/auth/oauth2/token");
     let mut processes = [(); 2].map(|()| TokenProcess::spawn(&server, tmp.path(), &[]));
-    for process in &mut processes {
-        process.reaches(ASKING).await;
+    let answer = refreshes.arrival().await;
+    // The refresh stays unanswered until the other process has found the lock taken.
+    let [first, second] = &mut processes;
+    tokio::select! {
+        _ = first.reaches(store::LOCK_BUSY) => {},
+        _ = second.reaches(store::LOCK_BUSY) => {},
+        _ = refreshes.arrival() => panic!("both processes refresh at once"),
     }
-    // Both ask before the one that refreshes gets its answer.
-    refreshes.arrival().await.release();
+    answer.release();
     drop(refreshes);
     for process in processes {
         process.succeeds().await;

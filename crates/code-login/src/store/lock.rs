@@ -95,8 +95,13 @@ pub(crate) async fn lock_file(login: &LoginRef) -> Result<FileLock, TokenError> 
     .map_err(|_| unavailable())??;
     acquire(file).await
 }
+/// Said by a test build when it finds the credential lock taken and waits for it.
+#[cfg(test)]
+pub(crate) const LOCK_BUSY: &str = "waiting for the credential lock";
 async fn acquire(file: File) -> Result<FileLock, TokenError> {
     let deadline = tokio::time::Instant::now() + crate::owned::LOCK_TIMEOUT;
+    #[cfg(test)]
+    let mut said = false;
     loop {
         #[cfg(unix)]
         // SAFETY: the descriptor belongs to `file`, which stays alive in the guard.
@@ -105,6 +110,10 @@ async fn acquire(file: File) -> Result<FileLock, TokenError> {
         let acquired = file.try_lock().is_ok();
         if acquired {
             return Ok(FileLock { _file: file });
+        }
+        #[cfg(test)]
+        if !std::mem::replace(&mut said, true) {
+            eprintln!("{LOCK_BUSY}");
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(unavailable());

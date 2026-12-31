@@ -5942,24 +5942,36 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let git = temp.path().join("git");
-        // The stub holds this open, so it ends with the stub, which outlasts the wait.
-        let pipe = temp.path().join("alive");
-        let mut alive = crate::test_support::Milestone::create(pipe.clone());
-        std::fs::write(
-            &git,
-            "#!/bin/sh\nexec 3> \"$COCKPIT_TEST_PIPE\"\necho ready >&3\nexec /bin/sleep 120\n",
-        )
-        .unwrap();
+        let mut started = crate::test_support::Milestone::create(temp.path().join("started"));
+        // Nobody writes to this one, so the stub waits in the shell itself until it is
+        // killed: a kill never meets it while it turns into another program.
+        let _never = crate::test_support::Milestone::create(temp.path().join("never"));
+        std::fs::write(&git, "#!/bin/sh\necho $$ > started\nread _ < never\n").unwrap();
         std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut command = compaction::compaction_git_status(temp.path());
-        command
-            .env("PATH", temp.path())
-            .env("COCKPIT_TEST_PIPE", &pipe);
+        command.env("PATH", temp.path());
         let task = tokio::spawn(command.output());
-        assert_eq!(alive.line().await.as_deref(), Some("ready"));
+        let pid = started.line().await.expect("the git stub did not start");
+        let pid: libc::pid_t = pid.parse().unwrap();
+        // Returns when the child ends, or fails if tokio collected its status first.
+        let ended = tokio::task::spawn_blocking(move || {
+            // SAFETY: siginfo_t is plain data, and `info` outlives the call.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let how = libc::WEXITED | libc::WNOWAIT;
+            match unsafe { libc::waitid(libc::P_PID, pid as _, &mut info, how) } {
+                0 => None,
+                _ => std::io::Error::last_os_error().raw_os_error(),
+            }
+        });
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        assert_eq!(alive.line().await, None, "the child still runs");
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(30), ended).await;
+        if ended.is_err() {
+            // SAFETY: nobody waited for the child yet, so the id is still its own.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        let error = ended.expect("dropping git output left the child running");
+        assert!(matches!(error.unwrap(), None | Some(libc::ECHILD)));
     }
 
     /// A model call's end reaches the frontend behind all of its text, on

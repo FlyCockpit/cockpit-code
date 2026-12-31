@@ -778,6 +778,10 @@ async fn skill_selection_index_build_is_timed_and_does_not_hold_the_map_lock() {
     builds.started.try_recv().unwrap();
     let record = &f.records()[0];
     assert_eq!(record.error.as_deref(), Some("selector failed: timeout"));
+    let timeout = Duration::from_secs(f.store.config().skills.suggest_timeout_secs);
+    // The configured deadline, not a longer one. This is the selector's own time, without
+    // HOME scans and agent/provider startup.
+    assert!(Duration::from_millis(record.duration_ms) < timeout * 2);
     assert!(f.session.control.skill_indexes.try_lock().is_ok());
     assert!(!f.path("selector-calls").exists());
     assert!(f.read("agent-1").contains("topic0000"));

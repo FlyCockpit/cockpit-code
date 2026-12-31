@@ -619,12 +619,23 @@ fn spill_writer<B: AsRef<[u8]> + Send + 'static>(
                 let _ = written.send(());
             }
         }
-        spill.finish()
+        let body = spill.finish()?;
+        #[cfg(test)]
+        let body = match body {
+            Spilled::File { file, len, .. } => Spilled::File {
+                file,
+                len,
+                _closed: written,
+            },
+            memory => memory,
+        };
+        Ok(body)
     })
 }
 #[cfg(test)]
 tokio::task_local! {
-    /// Told of each chunk that a response writer started by this task has written.
+    /// Told of each chunk that a response writer started by this task has written; its
+    /// channel ends once the writer has ended and its spill file is closed.
     static WRITTEN: tokio::sync::mpsc::UnboundedSender<()>;
 }
 
@@ -1768,15 +1779,16 @@ mod tests {
             server.await.unwrap();
             assert!(!path.exists());
             assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 0);
+            // The writer ends and closes its file while the session is still alive.
+            while writes.recv().await.is_some() {}
+            assert_eq!(open_files_under(&temp), 0);
             session.shutdown().await.unwrap();
-            (dir, temp)
         };
         let scene = async { tokio::time::timeout(Duration::from_secs(30), scene).await };
-        let (_dir, temp) = runtime.block_on(scene).expect("the generation hung");
-        // The blocking writer closes the file once it sees the dropped sender: a runtime
-        // is gone only after its blocking tasks.
-        drop(runtime);
-        assert_eq!(open_files_under(&temp), 0);
+        let ended = runtime.block_on(scene);
+        // A writer that never ends must fail the test, not block it.
+        runtime.shutdown_background();
+        ended.expect("the generation or its writer never ended");
     }
 
     #[cfg(unix)]
