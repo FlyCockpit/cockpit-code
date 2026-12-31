@@ -496,18 +496,6 @@ mod tests {
         }
     }
 
-    fn rows_text(r: &Rendered) -> Vec<String> {
-        r.lines
-            .iter()
-            .map(|l| {
-                l.spans
-                    .iter()
-                    .map(|s| s.content.as_ref())
-                    .collect::<String>()
-            })
-            .collect()
-    }
-
     #[test]
     fn a_block_answers_its_place_and_height_like_the_full_drawing() {
         let mut tr = Transcript::default();
