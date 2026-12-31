@@ -4,8 +4,34 @@ use crate::{Control, schema::*};
 use code_config::{ConfigError, ConfigStore};
 use serde_json::json;
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
+/// The permission mode at some time, and whether it has changed since: a mode the user
+/// left and came back to is not the same one.
+#[derive(Clone)]
+pub(crate) struct ModeFence {
+    mode: code_config::PermissionMode,
+    changed: CancellationToken,
+}
+impl ModeFence {
+    pub(crate) fn mode(&self) -> code_config::PermissionMode {
+        self.mode
+    }
+    /// `now`: a change that has not reached the token yet shows in the mode itself.
+    pub(crate) fn holds(&self, now: code_config::PermissionMode) -> bool {
+        self.mode == now && !self.changed.is_cancelled()
+    }
+    pub(crate) async fn changed(&self) {
+        self.changed.cancelled().await;
+    }
+}
 impl Control {
+    pub(crate) fn mode_fence(&self) -> ModeFence {
+        // The token first: a mode that changes in between cancels it.
+        let changed = self.mode_changed.lock().unwrap().clone();
+        let mode = self.mode();
+        ModeFence { mode, changed }
+    }
     pub(crate) fn mode(&self) -> code_config::PermissionMode {
         let mode = self.journal.lock().unwrap().settings.mode;
         mode.unwrap_or_else(|| self.config.lock().unwrap().config().permissions.mode)
@@ -109,6 +135,10 @@ impl Control {
         let before = self.mode();
         // Not the result: a failure can follow the change taking effect.
         let result = commit();
+        if self.mode() != before {
+            // Ends the early reviews made under the old mode.
+            std::mem::take(&mut *self.mode_changed.lock().unwrap()).cancel();
+        }
         if !always && self.mode() == before {
             return result;
         }

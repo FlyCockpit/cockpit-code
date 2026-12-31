@@ -1,6 +1,7 @@
 //! User-owned terminals. No job/spool/print/log path may receive these bytes.
 mod commands;
 mod mode;
+pub(crate) use mode::ModeFence;
 pub(crate) mod queue;
 #[cfg(all(test, unix))]
 mod queue_tests;

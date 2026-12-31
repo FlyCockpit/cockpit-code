@@ -296,6 +296,7 @@ impl SessionGate {
                 context,
                 &request.agent_id,
                 true,
+                false,
                 &unnamed,
                 clock,
                 started,

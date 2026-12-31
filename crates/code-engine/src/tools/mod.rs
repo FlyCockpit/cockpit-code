@@ -1,7 +1,10 @@
 //! Builtin tools. Every dispatch passes through PermissionGate; policy is external to tools.
 mod file_write;
-use file_write::{check_space, publish_file, stage_file};
-mod data_syntax;
+use file_write::{check_space, check_syntax, publish_file, stage_file};
+mod early;
+pub use early::EarlyTurn;
+use early::needs_pre_read;
+pub(crate) use early::{EarlyReviews, ran_as_shown};
 mod edit_match;
 pub(crate) mod elision;
 pub(crate) mod generate;
@@ -277,6 +280,19 @@ pub trait PermissionGate: Send + Sync {
     ) -> Result<Option<(ToolCall, String)>> {
         Ok(None)
     }
+    /// Reviews `operation` while earlier calls of its turn are unfinished. `None`
+    /// leaves it to [`Self::revise`] and [`Self::authorize`] at its turn.
+    async fn review_early(
+        &self,
+        _operation: &PreparedOperation,
+        _turn: &EarlyTurn<'_>,
+    ) -> Option<crate::permissions::EarlyReview> {
+        None
+    }
+    /// The turn of the call `review` judged has come: it may be used once.
+    fn keep_early(&self, _review: crate::permissions::EarlyReview) {}
+    /// Ends that.
+    fn drop_early(&self, _key: &crate::permissions::CallKey) {}
     async fn authorize(
         &self,
         operation: &PreparedOperation,
@@ -892,10 +908,7 @@ impl ToolBox {
             // An outside-cwd or credential-shaped edit needs a read decision
             // before reading bytes to compute its diff.
             // In a space, the stale check tells an agent nothing about bytes it has not read.
-            if (prepared.outside() || crate::permissions::credential_operation(&prepared))
-                && matches!(prepared.call.name.as_str(), "write" | "edit")
-                && prepared.target.as_ref().is_some_and(|p| p.exists())
-            {
+            if needs_pre_read(&prepared) {
                 self.gate.authorize(&prepared.pre_read(), &cancel).await?;
             }
             if matches!(prepared.call.name.as_str(), "write" | "edit") {
@@ -918,10 +931,7 @@ impl ToolBox {
                         continue;
                     }
                     prepared = self.prepare(call, Some(&prepared), &shells)?;
-                    if (prepared.outside() || crate::permissions::credential_operation(&prepared))
-                        && matches!(prepared.call.name.as_str(), "write" | "edit")
-                        && prepared.target.as_ref().is_some_and(|p| p.exists())
-                    {
+                    if needs_pre_read(&prepared) {
                         self.gate.authorize(&prepared.pre_read(), &cancel).await?;
                     }
                     if matches!(prepared.call.name.as_str(), "write" | "edit") {
@@ -1036,7 +1046,7 @@ impl ToolBox {
                         match self.lsp.after_write(before, &path, &text, &cancel).await {
                             Some(note) => note,
                             None => tokio::task::spawn_blocking(move || {
-                                data_syntax::check(&path, &text)
+                                check_syntax(&path, &text)
                             })
                             .await
                             .unwrap_or_default(),

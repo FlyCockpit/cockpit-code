@@ -28,7 +28,7 @@ impl Reviewed {
         let line = json!({"type":"text","delta":"{not JSON"}).to_string();
         std::fs::write(self.temp.path().join("answer"), line + "\n").unwrap();
     }
-    fn file(&self, name: &str) -> String {
+    pub(super) fn file(&self, name: &str) -> String {
         std::fs::read_to_string(self.temp.path().join(name)).unwrap()
     }
     /// The ledger the last review saw, as JSON inside its context.
@@ -56,7 +56,7 @@ impl Reviewed {
     }
 }
 /// Waits until `done`, at most 10 s.
-async fn until(what: &str, done: impl Fn() -> bool) {
+pub(super) async fn until(what: &str, done: impl Fn() -> bool) {
     let wait = async {
         while !done() {
             tokio::time::sleep(Duration::from_millis(20)).await;

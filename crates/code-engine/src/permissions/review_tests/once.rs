@@ -4,11 +4,11 @@ use crate::sessions::{ForkPoint, Journal};
 
 /// Keeps each review's messages and answers with the verdict in `review-verdict`, if the
 /// test wrote one, after `delay` if that file is there.
-const VERDICT: &str = r#"cat "$1" > "$2/messages"; if [ -f "$2/delay" ]; then sleep 1; fi; if [ -f "$2/review-verdict" ]; then cat "$2/review-verdict"; printf '%s\n' '{"type":"done","stopReason":"end_turn"}'; exit 0; fi"#;
+pub(super) const VERDICT: &str = r#"cat "$1" > "$2/messages"; if [ -f "$2/delay" ]; then sleep 1; fi; if [ -f "$2/review-verdict" ]; then cat "$2/review-verdict"; printf '%s\n' '{"type":"done","stopReason":"end_turn"}'; exit 0; fi"#;
 
 impl Reviewed {
     /// Reviews answer safe, resting on the one-time permissions `once`, if any.
-    fn review_verdict(&self, once: Option<&[&str]>) {
+    pub(super) fn review_verdict(&self, once: Option<&[&str]>) {
         let mut verdict = json!({"verdict":"safe","reason":"fine","hint":""});
         if let Some(ids) = once {
             verdict["oneTime"] = json!(ids);
@@ -17,7 +17,7 @@ impl Reviewed {
         std::fs::write(self.temp.path().join("review-verdict"), line + "\n").unwrap();
     }
     /// Each rule in `text` allows one action for `agent`.
-    async fn allows_once(&self, agent: &str, text: &str) -> Vec<String> {
+    pub(super) async fn allows_once(&self, agent: &str, text: &str) -> Vec<String> {
         let changes: Vec<_> = text
             .split("\n\n")
             .map(|summary| json!({"op":"add","kind":"permission","summary":summary,"once":true}))
