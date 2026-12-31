@@ -1593,14 +1593,12 @@ impl App {
         let n = tr.len();
         let gaps: Vec<bool> = (0..n).map(|i| tr.gap_before(i)).collect();
         let mut starts = Vec::with_capacity(n);
-        let mut lens = Vec::with_capacity(n);
+        let lens = tr.heights(width, tick);
         let mut total = 0usize;
         for (i, gap) in gaps.iter().enumerate() {
             total += *gap as usize;
             starts.push(total);
-            let len = tr[i].height(width, tick);
-            lens.push(len);
-            total += len;
+            total += lens[i];
         }
         // Toggle anchoring: keep the clicked header on its screen row.
         let mut scroll = scroll;
@@ -1611,24 +1609,35 @@ impl App {
                 _ => (max_top, None),
             }
         };
-        let resolve_anchor = |view_h: usize| -> Option<Option<usize>> {
-            let (e, line, off) = anchor_req?;
-            let max_top = total.saturating_sub(view_h) as isize;
-            let want = (starts.get(e)? + line) as isize - off;
-            let top = want.clamp(0, max_top);
-            Some((top < max_top).then_some(top as usize))
-        };
+        let resolve_anchor =
+            |tr: &mut crate::transcript::Transcript, view_h: usize| -> Option<Option<usize>> {
+                let (e, line, off) = anchor_req?;
+                let max_top = total.saturating_sub(view_h) as isize;
+                // A block member's rows live under its block head: find
+                // where the row was drawn instead of the flat start.
+                let want = match tr.drawn_offset(e, line, width, tick) {
+                    Some((group, pos)) => (starts[group] + pos) as isize - off,
+                    None => (starts.get(e)? + line) as isize - off,
+                };
+                let top = want.clamp(0, max_top);
+                Some((top < max_top).then_some(top as usize))
+            };
         let full_h = pane.height as usize;
-        if let Some(s) = resolve_anchor(full_h) {
+        if let Some(s) = resolve_anchor(tr, full_h) {
             scroll = s;
         }
-        // A search match: centred in the view.
-        if let Some((e, l)) = goto
-            && let Some(st) = starts.get(e)
-        {
-            let max_top = total.saturating_sub(full_h);
-            let want = (st + l).saturating_sub(full_h / 2);
-            scroll = (want < max_top).then_some(want);
+        // A search match: centred in the view. A match inside a closed
+        // block points at the member's drawn row once the block opens.
+        if let Some((e, l)) = goto {
+            let st = match tr.drawn_offset(e, l, width, tick) {
+                Some((group, pos)) => starts.get(group).map(|g| g + pos),
+                None => starts.get(e).map(|st| st + l),
+            };
+            if let Some(st) = st {
+                let max_top = total.saturating_sub(full_h);
+                let want = st.saturating_sub(full_h / 2);
+                scroll = (want < max_top).then_some(want);
+            }
         }
         let (top_full, _) = top_for(full_h, scroll);
         let mut sticky = Self::sticky_target(tr, &starts, &lens, top_full);
@@ -1636,7 +1645,7 @@ impl App {
         if sticky.is_some() && pane.height > 2 {
             area.y += 1;
             area.height -= 1;
-            if let Some(s) = resolve_anchor(area.height as usize) {
+            if let Some(s) = resolve_anchor(tr, area.height as usize) {
                 scroll = s;
             }
             let (top, _) = top_for(area.height as usize, scroll);
@@ -1655,7 +1664,12 @@ impl App {
             }
         }
         let mut out: Vec<Line<'static>> = Vec::with_capacity(view_h);
-        let mut row_refs: Vec<Option<(usize, usize)>> = Vec::with_capacity(view_h);
+        // Each drawn row: the (entry, row) it really belongs to, whether
+        // it is a block's summary row (clicking toggles the block), and
+        // the meta of that very row (block members keep their own, never
+        // the head's).
+        let mut row_refs: Vec<Option<(usize, usize, bool, Meta)>> = Vec::with_capacity(view_h);
+        let mut boxes: Vec<(usize, BoxInfo)> = vec![];
         for i in 0..n {
             let start = starts[i];
             if start > top + view_h {
@@ -1665,11 +1679,16 @@ impl App {
                 out.push(Line::default());
                 row_refs.push(None);
             }
-            if start + lens[i] <= top {
+            if lens[i] == 0 || start + lens[i] <= top {
                 continue;
             }
-            let r = tr[i].render(width, tick);
-            for (j, line) in r.lines.iter().enumerate() {
+            let rendered = tr.rows_at(i, width, tick);
+            for (e, b) in rendered.boxes.clone() {
+                if !boxes.iter().any(|(seen, _)| *seen == e) {
+                    boxes.push((e, b));
+                }
+            }
+            for (j, line) in rendered.lines.iter().enumerate() {
                 let row = start + j;
                 if row < top {
                     continue;
@@ -1678,31 +1697,28 @@ impl App {
                     break;
                 }
                 out.push(line.clone());
-                row_refs.push(Some((i, j)));
+                let head_row = rendered.heads.contains(&j);
+                let (oi, oj) = rendered.owners.get(j).copied().flatten().unwrap_or((i, j));
+                let meta = rendered.meta.get(j).cloned().unwrap_or_default();
+                row_refs.push(Some((oi, oj, head_row, meta)));
             }
         }
-        // Per-row metadata for hits, selection and boxes.
-        let mut metas: Vec<Option<Meta>> = Vec::with_capacity(row_refs.len());
-        let mut boxes: Vec<(usize, BoxInfo)> = vec![];
-        for r in &row_refs {
-            metas.push(r.map(|(i, j)| {
-                let rendered = tr[i].render(width, tick);
-                if let Some(b) = rendered.boxinfo
-                    && !boxes.iter().any(|(e, _)| *e == i)
-                {
-                    boxes.push((i, b));
-                }
-                rendered.meta[j].clone()
-            }));
-        }
         let anchored = tr.anchor();
+        // Everything downstream (task links, fork anchors, buttons)
+        // addresses the row's own entry, never the block head.
         let task_child: Vec<Option<String>> = row_refs
             .iter()
-            .map(|r| r.and_then(|(i, _)| tr[i].task_child().map(str::to_string)))
+            .map(|r| {
+                r.as_ref()
+                    .and_then(|(oi, _, _, _)| tr[*oi].task_child().map(str::to_string))
+            })
             .collect();
         let users: Vec<bool> = row_refs
             .iter()
-            .map(|r| r.is_some_and(|(i, _)| tr[i].user_text().is_some()))
+            .map(|r| {
+                r.as_ref()
+                    .is_some_and(|(oi, _, _, _)| tr[*oi].user_text().is_some())
+            })
             .collect();
         let sticky_text = sticky.and_then(|i| tr[i].user_text().map(str::to_string));
         if scroll.is_some() && view_h > 0 {
@@ -1716,7 +1732,6 @@ impl App {
                     Span::raw(" ".repeat(width.saturating_sub(w + 1))),
                     Span::styled(label, Style::default().fg(t.ink).bg(t.select_bg)),
                 ]);
-                metas[last] = Some(Meta::skip());
                 row_refs[last] = None;
             }
         }
@@ -1739,7 +1754,7 @@ impl App {
                 height: 1,
                 ..area
             };
-            let (Some((i, j)), Some(meta)) = (r, &metas[k]) else {
+            let Some((i, j, head_row, meta)) = r else {
                 continue;
             };
             if Some(*i) == anchored {
@@ -1749,9 +1764,14 @@ impl App {
                 self.hits.add(row, Target::User(*i));
             }
             if meta.header {
-                match &task_child[k] {
-                    Some(id) => self.hits.add(row, Target::Task(id.clone())),
-                    None => self.hits.add(row, Target::Header(*i, *j)),
+                if *head_row {
+                    // A block summary row: click toggles the whole block.
+                    self.hits.add(row, Target::Block(tr.head_of(*i)));
+                } else {
+                    match &task_child[k] {
+                        Some(id) => self.hits.add(row, Target::Task(id.clone())),
+                        None => self.hits.add(row, Target::Header(*i, *j)),
+                    }
                 }
             }
             for &(a, b, btn) in &meta.buttons {
@@ -1801,7 +1821,9 @@ impl App {
                     .collect();
                 let text: Vec<char> = cells.iter().map(|(c, _)| *c).collect();
                 let qv: Vec<char> = q.chars().collect();
-                let current = r.is_some() && *r == *cur;
+                let current = r
+                    .as_ref()
+                    .is_some_and(|(oi, oj, _, _)| Some((*oi, *oj)) == *cur);
                 let mut i = 0;
                 while i + qn <= text.len() {
                     if text[i..i + qn] == qv[..] {
@@ -1886,7 +1908,7 @@ impl App {
         if let Some(f) = &self.focus {
             // A thin marker beside the focused entry.
             for (k, r) in row_refs.iter().enumerate() {
-                if r.is_some_and(|(i, _)| i == f.entry)
+                if r.as_ref().is_some_and(|(i, _, _, _)| *i == f.entry)
                     && let Some(cell) = buf.cell_mut((area.x, area.y + k as u16))
                     && cell.symbol() == " "
                 {
@@ -1899,8 +1921,9 @@ impl App {
         for (e, info) in &boxes {
             let rows: Vec<u16> = (0..row_refs.len())
                 .filter(|&k| {
-                    row_refs[k].is_some_and(|(i, _)| i == *e)
-                        && metas[k].as_ref().is_some_and(|m| m.boxed && !m.skip)
+                    row_refs[k]
+                        .as_ref()
+                        .is_some_and(|(i, _, _, m)| *i == *e && m.boxed && !m.skip)
                 })
                 .map(|k| k as u16)
                 .collect();

@@ -6,13 +6,16 @@
 //! copy buttons and toggles, and are cached per entry and width. Long
 //! thinking and long tool results render inside an inner scroll box with
 //! its own offset.
+mod blocks;
 mod calls;
 pub mod entry;
+pub use blocks::Block;
 
 use crate::engine::{FileEdit, ReviewWait, SummaryAt, ToolCall, ToolResultData, ToolResultDetails};
 use crate::rows::{Meta, Row};
 use crate::theme::theme;
 use calls::{partial_field, pending_key};
+use code_config::ToolView;
 pub use entry::PageKey;
 use entry::{Clip, Entry, Kind, Stream};
 use ratatui::text::{Line, Span};
@@ -174,11 +177,20 @@ pub struct BoxInfo {
     pub follow: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Rendered {
     pub lines: Vec<Line<'static>>,
     pub meta: Vec<Meta>,
     pub boxinfo: Option<BoxInfo>,
+    /// Which (entry, row) each drawn row belongs to; None means the
+    /// entry the rows were rendered for, at that row. Block rows carry
+    /// their real member entry, never the block head, so meta, buttons,
+    /// boxes and selection always resolve against the row's own entry.
+    pub owners: Vec<Option<(usize, usize)>>,
+    /// Row indices that are block summary/head rows (click toggles).
+    pub heads: Vec<usize>,
+    /// Inner-box geometry per owning entry (block rows).
+    pub boxes: Vec<(usize, BoxInfo)>,
 }
 
 #[derive(Default)]
@@ -188,6 +200,10 @@ pub struct Transcript {
     /// discards assistant text and reasoning from there on.
     attempt_start: usize,
     show_reasoning: bool,
+    /// Condensed (default) or verbose tool-call view.
+    mode: ToolView,
+    /// Blocks the user expanded by hand, keyed by first call id.
+    block_open: std::collections::HashMap<String, bool>,
     /// Bumped whenever entries are removed or reordered (selections and
     /// anchors by index become invalid).
     pub generation: u64,
@@ -479,20 +495,139 @@ impl Transcript {
     }
     /// Every (entry, row) whose text contains `query` (lowercase), at `width`.
     pub fn search(&mut self, query: &str, width: usize, tick: usize) -> Vec<(usize, usize)> {
+        // Block members match against their opened-block rendering, so
+        // the row indices are the ones drawn once the block opens.
+        let members: std::collections::HashSet<usize> = if self.mode == ToolView::Verbose {
+            Default::default()
+        } else {
+            blocks::compute_blocks(&self.entries)
+                .iter()
+                .flat_map(|b| b.members.iter().copied())
+                .collect()
+        };
         let mut matches = vec![];
         for (i, e) in self.entries.iter_mut().enumerate() {
-            for j in e.matching_lines(query, width, tick) {
-                matches.push((i, j));
+            if members.contains(&i) {
+                let r = e.render_view(width, tick, true);
+                for (j, line) in r.lines.iter().enumerate() {
+                    let text: String = line.spans.iter().map(|sp| sp.content.as_ref()).collect();
+                    if text.to_lowercase().contains(query) {
+                        matches.push((i, j));
+                    }
+                }
+            } else {
+                for j in e.matching_lines(query, width, tick) {
+                    matches.push((i, j));
+                }
             }
         }
         matches
     }
-    /// Open entry `i` when it is a collapsed earlier context; true when it was.
-    pub fn open_earlier(&mut self, i: usize) -> bool {
-        self.entries.get_mut(i).is_some_and(Entry::open_earlier)
+    /// The block containing entry `i`, plus whether `i` is its head.
+    fn block_at(&self, i: usize) -> Option<(Block, bool)> {
+        if self.mode == ToolView::Verbose {
+            return None;
+        }
+        blocks::block_at(&self.entries, i).map(|b| {
+            let head = b.start == i;
+            (b, head)
+        })
     }
+    /// Head of the block containing entry `i` (itself when not in one).
+    pub fn head_of(&self, i: usize) -> usize {
+        self.block_at(i).map_or(i, |(b, _)| b.start)
+    }
+    /// Where drawn row `(member, j)` sits: its group and the row inside it.
+    pub fn drawn_offset(
+        &mut self,
+        member: usize,
+        j: usize,
+        width: usize,
+        tick: usize,
+    ) -> Option<(usize, usize)> {
+        let group = self.head_of(member);
+        let r = self.rows_at(group, width, tick);
+        r.owners
+            .iter()
+            .position(|o| *o == Some((member, j)))
+            .map(|pos| (group, pos))
+    }
+    /// The drawn row `j` of entry group `i` as (owner entry, owner row, line, meta).
+    pub fn drawn(
+        &mut self,
+        i: usize,
+        j: usize,
+        width: usize,
+        tick: usize,
+    ) -> Option<(usize, usize, Line<'static>, Meta)> {
+        let r = self.rows_at(i, width, tick);
+        let line = r.lines.get(j).cloned()?;
+        let meta = r.meta.get(j).cloned().unwrap_or_default();
+        let (oi, oj) = r.owners.get(j).copied().flatten().unwrap_or((i, j));
+        Some((oi, oj, line, meta))
+    }
+
+    /// Rows of entry `i` as the view draws them: for a block head, the
+    /// block (summary when closed, members verbatim when open); for a
+    /// swallowed member, nothing. Every row carries the (entry, row) it
+    /// belongs to.
+    pub fn rows_at(&mut self, i: usize, width: usize, tick: usize) -> Rendered {
+        match self.block_at(i) {
+            // A block head draws its block: the summary when closed, the
+            // members verbatim when open.
+            Some((b, true)) => {
+                let open = self.block_open(&b.key);
+                return blocks::block_rows(&mut self.entries, &b, open, width, tick);
+            }
+            // A swallowed member draws nothing of its own.
+            Some(_) => return Rendered::default(),
+            None => {}
+        }
+        let mut r = self.entries[i].render(width, tick).clone();
+        r.owners = (0..r.lines.len()).map(|j| Some((i, j))).collect();
+        if let Some(b) = r.boxinfo {
+            r.boxes.push((i, b));
+        }
+        r
+    }
+    /// Row count of every entry as drawn (see [`Self::rows_at`]): one pass
+    /// over the entries, since every redraw needs it.
+    pub fn heights(&mut self, width: usize, tick: usize) -> Vec<usize> {
+        let blocks = self.blocks();
+        let mut heights = vec![0; self.entries.len()];
+        let mut next = 0;
+        for block in &blocks {
+            for (i, height) in heights.iter_mut().enumerate().take(block.start).skip(next) {
+                *height = self.entries[i].height(width, tick);
+            }
+            let open = self.block_open(&block.key);
+            heights[block.start] =
+                blocks::block_height(&mut self.entries, block, open, width, tick);
+            next = block.start + block.members.len();
+        }
+        for (i, height) in heights.iter_mut().enumerate().skip(next) {
+            *height = self.entries[i].height(width, tick);
+        }
+        heights
+    }
+    /// Whether entry `i` has rows of its own on screen: not when a closed
+    /// block only counts it.
+    pub fn is_drawn(&self, i: usize) -> bool {
+        self.block_at(i).is_none_or(|(b, head)| {
+            head || self.block_open(&b.key) || blocks::stays_visible(&self.entries[i], false)
+        })
+    }
+    /// Open entry `i` when it is a collapsed earlier context, or the
+    /// closed tool-call block containing it; true when either opened.
+    pub fn open_earlier(&mut self, i: usize) -> bool {
+        let earlier = self.entries.get_mut(i).is_some_and(Entry::open_earlier);
+        earlier || self.open_block_at(i)
+    }
+    /// Undo [`Self::open_earlier`].
     pub fn collapse(&mut self, i: usize) {
-        if let Some(e) = self.entries.get_mut(i) {
+        if let Some((b, _)) = self.block_at(i) {
+            self.block_open.remove(&b.key);
+        } else if let Some(e) = self.entries.get_mut(i) {
             e.collapse();
         }
     }
@@ -1137,6 +1272,52 @@ impl Transcript {
         if self.entries.is_empty() {
             self.show_reasoning = other.show_reasoning;
         }
+    }
+    /// The current tool-call view (condensed by default).
+    pub fn mode(&self) -> ToolView {
+        self.mode
+    }
+    /// Show the whole transcript in `mode`: blocks opened by hand close again.
+    pub fn set_mode(&mut self, mode: ToolView) {
+        self.mode = mode;
+        self.block_open.clear();
+    }
+    /// A transcript that has nothing yet follows `other`'s view.
+    pub fn adopt_mode(&mut self, other: &Transcript) {
+        if self.entries.is_empty() {
+            self.mode = other.mode;
+        }
+    }
+    /// The computed tool-call blocks (condensed mode only).
+    pub fn blocks(&self) -> Vec<Block> {
+        if self.mode == ToolView::Verbose {
+            return vec![];
+        }
+        blocks::compute_blocks(&self.entries)
+    }
+    /// Whether block `key` is expanded by hand.
+    pub fn block_open(&self, key: &str) -> bool {
+        self.block_open.get(key).copied().unwrap_or(false)
+    }
+    /// Toggle block `key`; true when it is now open.
+    pub fn toggle_block(&mut self, key: &str) -> bool {
+        let open = !self.block_open(key);
+        self.block_open.insert(key.to_string(), open);
+        open
+    }
+    /// Open the block containing entry `i`; true when it was closed.
+    pub fn open_block_at(&mut self, i: usize) -> bool {
+        if self.mode == ToolView::Verbose {
+            return false;
+        }
+        let Some((b, _)) = self.block_at(i) else {
+            return false;
+        };
+        if self.block_open(&b.key) {
+            return false;
+        }
+        self.block_open.insert(b.key, true);
+        true
     }
     /// `task` rows whose link is missing or contradicted by the result:
     /// (entry index, child id hint, whether the row continues a child). The

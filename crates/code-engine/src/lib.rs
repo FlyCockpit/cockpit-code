@@ -137,6 +137,10 @@ use tokio_util::sync::CancellationToken;
 use tools::{CommitBarrier, PermissionGate, ToolBox, ToolOutput};
 use uuid::Uuid;
 pub const BUILD_PROMPT: &str = include_str!("builtin/build.md");
+/// Root-only guidance, once per root turn, about telling the user what runs.
+const UPDATE_GUIDANCE: &str = "Before a group of tool calls, tell the user in one short sentence what you are about to do and why; skip a single trivial read, and do not repeat yourself.";
+/// The root-only nudge after a silent stretch of tool rounds.
+const SILENT_UPDATE_REMINDER: &str = "You have run several groups of tool calls without telling the user anything. Say in one short sentence what you are about to do and why; one sentence before the next group is enough.";
 pub const PLAN_PROMPT: &str = include_str!("builtin/plan.md");
 pub const EXPLORE_PROMPT: &str = include_str!("builtin/explore.md");
 #[derive(Clone, Default)]
@@ -3169,6 +3173,7 @@ impl State {
                 }
             }
         }
+        self.root_update_notices()?;
         self.control.mcp.poll_health();
         for text in self.control.mcp.take_notices() {
             let recipients = self
@@ -3191,6 +3196,35 @@ impl State {
                     },
                 )?;
             }
+        }
+        Ok(())
+    }
+    /// Root-only short-update guidance. Top-level agents owe the user a one
+    /// short sentence before a group of tool calls, and one nudge after a long
+    /// silent stretch of them; subagents report through their parent instead,
+    /// so both notices stay out of their prompt (`boundary_notices` runs for
+    /// every agent before each model request).
+    fn root_update_notices(&mut self) -> Result<(), EngineError> {
+        if self.agent_id != "root" {
+            return Ok(());
+        }
+        if !self.context_state.turn_notice_sent {
+            self.context_state.turn_notice_sent = true;
+            self.control.commit(
+                &self.agent_id,
+                HistoryEvent::SystemReminder {
+                    text: self.tool_names().rewrite(UPDATE_GUIDANCE),
+                },
+            )?;
+        }
+        if self.context_state.silent_stretch_due() {
+            self.context_state.silent_reminded = true;
+            self.control.commit(
+                &self.agent_id,
+                HistoryEvent::SystemReminder {
+                    text: self.tool_names().rewrite(SILENT_UPDATE_REMINDER),
+                },
+            )?;
         }
         Ok(())
     }
@@ -3654,6 +3688,11 @@ async fn run(
     state.control.agent_status(&state.agent_id, "running")?;
     state.pair_interrupted_calls()?;
     state.deliver_queue(state.agent_id != "root")?;
+    // A fresh turn starts a new stretch: root owes no update for tools run in
+    // an earlier turn, and the once-per-turn notice is spent.
+    state.context_state.silent_tool_rounds = 0;
+    state.context_state.silent_reminded = false;
+    state.context_state.turn_notice_sent = false;
     // A local command the user ran reads before their next prompt.
     state.drain_local_commands()?;
     if let Some((prompt, attachments)) = prompt {
@@ -4374,6 +4413,11 @@ async fn run(
         );
         let empty_final = completion.text.trim().is_empty();
         let status = completion.status.clone();
+        if state.agent_id == "root" {
+            state
+                .context_state
+                .note_completion(empty_final, !completion.tool_calls.is_empty());
+        }
         state.control.commit(
             &state.agent_id,
             HistoryEvent::Assistant {
@@ -6464,6 +6508,123 @@ mod tests {
         edit(&|p| p["enabled"] = false.into());
         state.reload().unwrap();
         assert!(state.model().is_err());
+        drop(state);
+        session.shutdown().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn root_gets_once_per_turn_guidance_and_one_silent_stretch_reminder() {
+        let (temp, store) = crate::test_support::store(serde_json::json!({"defaultModel":"p/m"}));
+        std::fs::create_dir_all(store.directories().config.join("providers")).unwrap();
+        std::fs::write(
+            store.directories().config.join("providers/p.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "type":"openai-chat", "baseUrl":"http://127.0.0.1:9",
+                "models":{"m":{"capabilities":{"input":["text"],"output":["text"],"tools":true}}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let store = ConfigStore::load(store.directories()).unwrap();
+        let session = Session::create(store, temp.path().to_owned(), Default::default()).unwrap();
+        let mut state = session.state.lock().await;
+        let reminders = |state: &mut State| {
+            state.boundary_notices().unwrap();
+            state
+                .history()
+                .iter()
+                .filter_map(|e| match e {
+                    HistoryEvent::SystemReminder { text } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let guidance = |reminders: &[String]| {
+            reminders
+                .iter()
+                .filter(|t| t.contains("Before a group of tool calls"))
+                .count()
+        };
+        let nudges = |reminders: &[String]| {
+            reminders
+                .iter()
+                .filter(|t| t.contains("several groups of tool calls"))
+                .count()
+        };
+        // The first boundary of the turn carries the once-per-turn guidance.
+        let first = reminders(&mut state);
+        assert_eq!(guidance(&first), 1, "{first:?}");
+        assert_eq!(nudges(&first), 0);
+        // A second boundary in the same turn does not repeat it.
+        assert_eq!(guidance(&reminders(&mut state)), 1);
+        // Eight silent tool rounds make exactly one boundary carry the nudge.
+        for _ in 0..8 {
+            state.context_state.note_completion(true, true);
+        }
+        assert_eq!(nudges(&reminders(&mut state)), 1);
+        assert_eq!(nudges(&reminders(&mut state)), 1);
+        // Text ends the stretch: no further nudge is owed.
+        state.context_state.note_completion(false, true);
+        assert_eq!(nudges(&reminders(&mut state)), 1);
+        drop(state);
+        session.shutdown().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_subagent_never_gets_the_short_update_notices() {
+        let (temp, store) = crate::test_support::store(serde_json::json!({"defaultModel":"p/m"}));
+        std::fs::create_dir_all(store.directories().config.join("providers")).unwrap();
+        std::fs::write(
+            store.directories().config.join("providers/p.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "type":"openai-chat", "baseUrl":"http://127.0.0.1:9",
+                "models":{"m":{"capabilities":{"input":["text"],"output":["text"],"tools":true}}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let store = ConfigStore::load(store.directories()).unwrap();
+        let session = Session::create(store, temp.path().to_owned(), Default::default()).unwrap();
+        let mut state = session.state.lock().await;
+        // A registered subagent speaking through the same state machinery.
+        session
+            .control
+            .journal
+            .lock()
+            .unwrap()
+            .register(crate::sessions::AgentRecord {
+                agent_id: "sub".into(),
+                parent_id: Some("root".into()),
+                agent: "explore".into(),
+                model: Some("p/m".into()),
+                status: "running".into(),
+                created_at: crate::sessions::now(),
+                stable_prompt: String::new(),
+            })
+            .unwrap();
+        // The same state as root's, but speaking for a subagent: nothing is owed.
+        state.agent_id = "sub".into();
+        for _ in 0..12 {
+            state.context_state.note_completion(true, true);
+        }
+        state.boundary_notices().unwrap();
+        let reminders = state
+            .history()
+            .iter()
+            .filter_map(|e| match e {
+                HistoryEvent::SystemReminder { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            !reminders
+                .iter()
+                .any(|t| t.contains("Before a group of tool calls")
+                    || t.contains("several groups of tool calls")),
+            "{reminders:?}"
+        );
         drop(state);
         session.shutdown().await.unwrap();
     }

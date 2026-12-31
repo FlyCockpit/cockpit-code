@@ -1,6 +1,7 @@
 //! Session-only policy and no-history model safety gate, lifted from Cockpit with DB/redaction removed.
 pub mod classify;
 mod clock;
+mod identity;
 mod ledger;
 pub(crate) use ledger::WordsReader;
 mod credential_stores;
@@ -31,6 +32,7 @@ use anyhow::{Result, bail};
 use async_trait::async_trait;
 use classify::path_candidates;
 use code_config::{ConfigStore, PermissionMode, ThinkingMode};
+use identity::{operation_key, reviewer_action};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -855,15 +857,6 @@ fn call_key(op: &PreparedOperation) -> CallKey {
         op.in_chat,
     )
 }
-/// Identifies everything an operation executes. Only the arguments as first
-/// requested are left out: the canonical call is what runs.
-fn operation_key(op: &PreparedOperation) -> String {
-    use sha2::{Digest, Sha256};
-    let mut value = serde_json::to_value(op).unwrap();
-    value.as_object_mut().unwrap().remove("requested");
-    let key = json!([value, op.expected_digest()]);
-    crate::hex::hex(&Sha256::digest(key.to_string().as_bytes()))
-}
 fn needs_review(op: &PreparedOperation) -> bool {
     if op.in_scratch() {
         return false;
@@ -1036,7 +1029,7 @@ impl SessionGate {
         });
         let shared_paths = self.config.lock().unwrap().config().shared_paths.clone();
         let agent_scope = agent_scope_context(j, agent, op.target.as_deref(), &shared_paths);
-        let mut context = json!({"action":op,"contract":contract,"latestMessage":latest,"latestMessageFrom":from,"approvalLedger":j.approval_context(agent, !op.in_chat)?,"scratch":self.control.spaces.scratch_location(),"tempDirs":self.control.spaces.temp(),"ownDirs":self.control.spaces.own(),"countsAsInside":op.in_space(),"agentScope":agent_scope});
+        let mut context = json!({"action":reviewer_action(op),"contract":contract,"latestMessage":latest,"latestMessageFrom":from,"approvalLedger":j.approval_context(agent, !op.in_chat)?,"scratch":self.control.spaces.scratch_location(),"tempDirs":self.control.spaces.temp(),"ownDirs":self.control.spaces.own(),"countsAsInside":op.in_space(),"agentScope":agent_scope});
         // A subagent's own history has only its parent's words.
         if op.agent_id != "root" {
             context["recentUserMessages"] = j.recent_words();

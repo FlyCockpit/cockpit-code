@@ -256,9 +256,9 @@ impl App {
                 let width = a.width as usize;
                 let tick = self.tick;
                 let tr = self.view_transcript();
-                if let Some(e) = tr.entry_mut(i)
-                    && e.render(width, tick).meta.get(j).is_some_and(|m| m.boxed)
-                    && e.scroll_box(delta)
+                if let Some((oi, _, _, meta)) = tr.drawn(i, j, width, tick)
+                    && meta.boxed
+                    && tr.entry_mut(oi).is_some_and(|e| e.scroll_box(delta))
                 {
                     return;
                 }
@@ -282,8 +282,10 @@ impl App {
                 let width = a.width as usize;
                 let tick = self.tick;
                 let tr = self.view_transcript();
-                if tr[i].render(width, tick).meta[j].boxed {
-                    boxed = Some(i);
+                if let Some((oi, _, _, meta)) = tr.drawn(i, j, width, tick)
+                    && meta.boxed
+                {
+                    boxed = Some(oi);
                 }
             }
         }
@@ -447,6 +449,7 @@ impl App {
                 self.run_button(e, btn);
             }
             Target::Header(e, line) => self.toggle_entry(e, line, y),
+            Target::Block(e) => self.toggle_block(e, y),
             Target::Task(id) => self.open_view(&id),
             Target::Url(url) => match crate::links::open(&url) {
                 Ok(()) => self.hint(format!("opened {}", truncate(&url, 60))),
@@ -529,6 +532,19 @@ impl App {
         if !tr.entry_mut(e).is_some_and(|entry| entry.toggle()) {
             return;
         }
+        self.anchor_req = Some((e, 0, off));
+        self.sel = None;
+    }
+
+    /// Expand/collapse the condensed block whose head is entry `e`
+    /// (clicked at screen row `y`), keeping the head on screen.
+    pub(super) fn toggle_block(&mut self, e: usize, y: u16) {
+        let off = y as isize - self.layout.area.y as isize;
+        let tr = self.view_transcript();
+        let Some(block) = tr.blocks().into_iter().find(|b| b.start == e) else {
+            return;
+        };
+        tr.toggle_block(&block.key);
         self.anchor_req = Some((e, 0, off));
         self.sel = None;
     }
@@ -631,12 +647,13 @@ impl App {
             };
             match layout.locate(abs) {
                 Some((i, j)) => {
-                    let r = tr[i].render(width, tick);
-                    let meta = r.meta[j].clone();
-                    if sel.boxed.is_some_and(|b| b != i || !meta.boxed) {
+                    let Some((oi, _, line, meta)) = tr.drawn(i, j, width, tick) else {
+                        continue;
+                    };
+                    if sel.boxed.is_some_and(|b| b != oi || !meta.boxed) {
                         continue;
                     }
-                    rows_.push((r.lines[j].clone(), meta, c0, c1));
+                    rows_.push((line, meta, c0, c1));
                 }
                 None if sel.boxed.is_none() => {
                     rows_.push((Default::default(), Default::default(), 0, 0));
@@ -897,9 +914,15 @@ impl App {
         if !(y >= a.y && y < a.bottom() && x >= a.x && x < a.right()) {
             return;
         }
-        let Some((e, _)) = self.layout.locate(self.layout.abs_at(y)) else {
+        let Some((i, j)) = self.layout.locate(self.layout.abs_at(y)) else {
             return;
         };
+        let tick = self.tick;
+        let width = a.width as usize;
+        let e = self
+            .view_transcript()
+            .drawn(i, j, width, tick)
+            .map_or(i, |(oi, _, _, _)| oi);
         let items = self.entry_buttons(e);
         if items.is_empty() {
             return;
@@ -969,9 +992,15 @@ impl App {
                 return self.hint("no more entries");
             }
             let e = i as usize;
+            if !self.view_transcript().is_drawn(e) {
+                continue;
+            }
             let buttons = self.entry_buttons(e);
             let tr = self.view_transcript();
-            let actionable = !buttons.is_empty() || tr[e].selectable();
+            let actionable = !buttons.is_empty()
+                || tr[e].selectable()
+                || (tr.mode() == code_config::ToolView::Condensed
+                    && tr.blocks().iter().any(|b| b.start == e));
             if actionable {
                 self.focus = Some(Focus {
                     entry: e,
@@ -1044,6 +1073,11 @@ impl App {
             .get(e)
             .map(|&s| (l.area.y as isize + s as isize - l.top as isize).max(0) as u16)
             .unwrap_or(l.area.y);
-        self.toggle_entry(e, 0, y);
+        let is_head = self.view_transcript().blocks().iter().any(|b| b.start == e);
+        if is_head {
+            self.toggle_block(e, y);
+        } else {
+            self.toggle_entry(e, 0, y);
+        }
     }
 }

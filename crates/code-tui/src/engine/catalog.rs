@@ -2,7 +2,7 @@
 //! catalog, which providers need discovery, and each provider's usage.
 use super::views::QueueClass;
 use crate::usage::{self, Budget, ProviderUsage};
-use code_config::{Billing, ConfigStore, Directories, Modality, ModelToggles};
+use code_config::{Billing, ConfigStore, Directories, Modality, ModelToggles, ToolView};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -125,6 +125,8 @@ pub struct Catalog {
     pub paste_collapse_lines: usize,
     /// `queueDefault`.
     pub queue_default: QueueClass,
+    /// `toolView`: condensed by default.
+    pub tool_view: ToolView,
     /// Resolved config directory and the variable that chose it, if any.
     pub config_dir: PathBuf,
     pub config_var: Option<&'static str>,
@@ -497,6 +499,7 @@ pub(super) fn build_with_harnesses(
         vim: snap.config().vim,
         paste_collapse_lines: snap.config().paste_collapse_lines,
         queue_default: QueueClass::from_config(snap.config().queue_default),
+        tool_view: snap.config().tool_view,
         config_dir: config_dir.to_path_buf(),
         config_var,
         errors,

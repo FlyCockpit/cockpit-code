@@ -134,6 +134,14 @@ const COMMANDS: &[(&str, &str)] = &[
     ("mouse", "toggle mouse capture (also F12)"),
     ("vim", "toggle vim keys in the composer for this session"),
     (
+        "condensed",
+        "collapse finished tool calls into blocks: /condensed [default]",
+    ),
+    (
+        "verbose",
+        "show every tool call on its own row: /verbose [default]",
+    ),
+    (
         "exclusive",
         "one model for everything: /exclusive [model] · /exclusive off",
     ),
@@ -676,6 +684,8 @@ impl App {
         if app.catalog.vim {
             app.composer.enable_vim();
         }
+        let tool_view = app.catalog.tool_view;
+        app.set_tool_view(tool_view);
         let deferred = app.engine.deferred_model.take();
         app.load_session(events, "session");
         match issue {
@@ -2469,6 +2479,7 @@ impl App {
                 let i = self.tree.add(v, true);
                 let a = &mut self.tree.agents[i];
                 a.transcript.adopt_reasoning(&self.transcript);
+                a.transcript.adopt_mode(&self.transcript);
                 // A follow-up appends its new task to the existing transcript.
                 if a.loaded || !known {
                     a.transcript.push(Kind::User(task));
@@ -2568,6 +2579,14 @@ impl App {
         match self.view_index() {
             Some(i) => &mut self.tree.agents[i].transcript,
             None => &mut self.transcript,
+        }
+    }
+
+    /// Set the tool-call view on the root transcript and every child's.
+    fn set_tool_view(&mut self, mode: code_config::ToolView) {
+        let children = self.tree.agents.iter_mut().map(|a| &mut a.transcript);
+        for transcript in std::iter::once(&mut self.transcript).chain(children) {
+            transcript.set_mode(mode);
         }
     }
 
@@ -3208,6 +3227,7 @@ impl App {
             let replay = self.engine.replay_agent(id, false);
             let mut tr = Transcript::default();
             tr.adopt_reasoning(&self.transcript);
+            tr.adopt_mode(&self.transcript);
             tr.push_older(id, replay.older, replay.context);
             fill(&mut tr, replay.current, &self.tree, id);
             let a = &mut self.tree.agents[i];
@@ -4709,6 +4729,34 @@ impl App {
                     self.hint("vim keys on for this session · esc: normal mode · ctrl+c stops a turn · config.json \"vim\": true makes it the default");
                 }
             }
+            "condensed" | "verbose" => {
+                let mode = if cmd == "condensed" {
+                    code_config::ToolView::Condensed
+                } else {
+                    code_config::ToolView::Verbose
+                };
+                let mut saved = false;
+                if arg.trim() == "default" {
+                    match self.engine.set_tool_view(mode) {
+                        Ok(()) => {
+                            self.catalog = self.engine.catalog();
+                            saved = true;
+                        }
+                        Err(e) => self.transcript.notice(Level::Error, e),
+                    }
+                }
+                let name = mode.as_str();
+                let shown = if saved {
+                    format!("{name} (saved as the default)")
+                } else {
+                    name.to_string()
+                };
+                self.set_tool_view(mode);
+                self.hint(format!(
+                    "{shown} view · click a block head or space to expand"
+                ));
+                self.scroll = None;
+            }
             "rename" => {
                 let title = arg.trim();
                 if title.is_empty() {
@@ -5797,7 +5845,8 @@ const HELP: &str = "**Keys**
 **Mouse**
 
 - **Select**: drag in the chat; the text is copied on release (as plain rendered text).
-- **Expand**: click a header to expand or collapse it; a `task` row or strip row opens that agent; the sticky header walks back through your prompts.
+- **Expand**: click a header to expand or collapse it; a `task` row or strip row opens that agent; the sticky header walks back through your prompts. In condensed view (the default) finished tool calls collapse into one `▸ N tool calls · total` line — errors, refused reviews, waiting questions, edited files (+/- counts with a Diff button), subagent status and pending scope requests stay visible without expanding; click or press space on a block head to open it.
+- **Condensed blocks**: `/condensed` and `/verbose` switch the whole transcript at once; adding `default` (e.g. `/verbose default`) also saves the choice as `toolView` in config.json.
 - **Your messages**: click one for fork here · copy; right-click any message for its actions.
 - **Copy**: under replies copy text · copy rich · copy markdown; tables copy md · copy html; code blocks copy code; write/edit rows copy diff.
 - **Chips**: a large paste becomes a chip (`[paste #1 · 120 lines · 4.1k chars]`); click it in the composer to view, edit in $EDITOR, expand or remove it, or in a sent message to view it. Attachment chips (`[image #1 · shot.png]`) open in the system viewer; a yellow one is an input the active model can't take and no `helperModels` entry reads, and sending waits until you switch models or remove it.
@@ -5812,7 +5861,7 @@ While a child's transcript is open, the composer sends it a steering message (de
 
 **Attention**: when an approval, question, proposal, roadblock or trust prompt starts waiting, or a turn finishes, the terminal bell rings (tmux flags the window) and the window title gets a `●` marker until you come back; `attention: desktop` in config.json also sends an OSC 9 / OSC 777 desktop notification, `attention: off` disables it.
 
-**Commands** `/model` `/effort` `/permissions` `/compact [focus]` (queued while a turn runs, before any queued message; again replaces the focus; `/compact cancel` drops it) `/resume` (`/session`, `/sessions`) `/fork` `/new` `/rename <title>` `/goal [text|pause|resume|edit|clear|status]` `/criteria` `/agents` `/decisions` `/queue` `/heartbeats` `/ledger` `/subagents [tree|flat]` `/jobs` `/terminal` `/mcp` `/answer` `/btw [question]` `/diff [staged|turn]` `/guidance` `/prune` `/cost` `/usage` `/copy` `/mouse` `/vim` `/exclusive [model|off]` `/help` `/quit` (`/exit`)
+**Commands** `/model` `/effort` `/permissions` `/compact [focus]` (queued while a turn runs, before any queued message; again replaces the focus; `/compact cancel` drops it) `/resume` (`/session`, `/sessions`) `/fork` `/new` `/rename <title>` `/goal [text|pause|resume|edit|clear|status]` `/criteria` `/agents` `/decisions` `/queue` `/heartbeats` `/ledger` `/subagents [tree|flat]` `/jobs` `/terminal` `/mcp` `/answer` `/btw [question]` `/diff [staged|turn]` `/guidance` `/prune` `/cost` `/usage` `/copy` `/mouse` `/vim` `/condensed` `/verbose` `/exclusive [model|off]` `/help` `/quit` (`/exit`)
 
 **Scopes**: a child given `scope` dirs writes only there; a write outside asks the owner. Requests show as `⇄ scope request` rows (click for the diff); the owner answers apply/reject/grant, or escalates with a reason; only then a dialog offers apply · reject with a reason · grant scope (esc puts it off, `/answer` reopens it). Watched-path changes show as `✎` rows (who changed what; click for the diffs). The agent strip shows a viewed child's scope and watched paths.
 
@@ -5867,6 +5916,41 @@ mod tests {
     fn app() -> (TestDir, App) {
         let (dir, engine, rx) = test_support::engine();
         (dir, App::new(engine, rx, None))
+    }
+
+    fn config_text(app: &App) -> String {
+        let path = app.engine.config_dir().join("config.json");
+        std::fs::read_to_string(path).unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn verbose_default_writes_config_but_plain_command_does_not() {
+        let (_dir, mut app) = app();
+        // Condensed is the default view; config.json has no toolView yet.
+        assert_eq!(app.transcript.mode(), code_config::ToolView::Condensed);
+        assert!(!config_text(&app).contains("toolView"));
+        // A plain /verbose switches this session only.
+        app.command("verbose", "");
+        assert_eq!(app.transcript.mode(), code_config::ToolView::Verbose);
+        assert!(!config_text(&app).contains("toolView"));
+        // /condensed default also saves the global default.
+        app.command("condensed", "default");
+        assert_eq!(app.transcript.mode(), code_config::ToolView::Condensed);
+        let saved = config_text(&app);
+        assert!(saved.contains("\"toolView\""), "{saved}");
+        assert!(saved.contains("condensed"), "{saved}");
+        // /verbose default flips the saved default.
+        app.command("verbose", "default");
+        assert!(config_text(&app).contains("verbose"));
+    }
+
+    #[tokio::test]
+    async fn new_child_transcripts_follow_the_saved_view() {
+        let (_dir, mut app) = app();
+        app.command("verbose", "");
+        let mut tr = Transcript::default();
+        tr.adopt_mode(&app.transcript);
+        assert_eq!(tr.mode(), code_config::ToolView::Verbose);
     }
 
     #[tokio::test]

@@ -52,6 +52,8 @@ pub enum Target {
     Button(usize, Btn),
     /// The toggle header of transcript entry `.0` (row `.1` of the entry).
     Header(usize, usize),
+    /// A condensed tool-call block head: entry `.0` is the block start.
+    Block(usize),
     /// A `task` row: open the child.
     Task(String),
     /// A past user message: anchor it.
