@@ -1235,13 +1235,6 @@ impl State {
                 self.usage(&v["usage"]);
                 let choice = &v["choices"][0];
                 let d = &choice["delta"];
-                if let Some(s) = d["content"].as_str() {
-                    self.text(s, tx);
-                }
-                if let Some(s) = d["refusal"].as_str() {
-                    self.refusal = true;
-                    self.text(s, tx);
-                }
                 if let Some(s) = d["reasoning"]
                     .as_str()
                     .or_else(|| d["reasoning_content"].as_str())
@@ -1287,6 +1280,14 @@ impl State {
                             detail,
                         );
                     }
+                }
+                // After the reasoning: one chunk can carry its last words and the first of the answer.
+                if let Some(s) = d["content"].as_str() {
+                    self.text(s, tx);
+                }
+                if let Some(s) = d["refusal"].as_str() {
+                    self.refusal = true;
+                    self.text(s, tx);
                 }
                 if let Some(calls) = d["tool_calls"].as_array() {
                     for c in calls {
@@ -1763,6 +1764,38 @@ mod tests {
             assert_eq!(error.message, "provider HTTP 413: request too large");
             assert!(!error.retryable);
         }
+    }
+
+    #[test]
+    fn a_chat_chunk_with_both_kinds_ends_the_thinking_before_the_answer_starts() {
+        use super::*;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::default();
+        for delta in [
+            json!({"reasoning_content": "Few"}),
+            json!({"reasoning_content": " edits.", "content": "I"}),
+            json!({"content": "'ll add it."}),
+        ] {
+            let chunk = json!({"choices": [{"delta": delta}]});
+            state
+                .event(
+                    ProviderType::OpenaiChat,
+                    &chunk,
+                    &tx,
+                    &Credentials::default(),
+                )
+                .unwrap();
+        }
+        let mut seen = vec![];
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                EngineEvent::Reasoning { delta } => seen.push(format!("think:{delta}")),
+                EngineEvent::Text { delta } => seen.push(delta),
+                _ => {}
+            }
+        }
+        assert_eq!(seen, ["think:Few", "think: edits.", "I", "'ll add it."]);
     }
 
     #[test]
