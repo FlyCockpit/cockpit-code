@@ -1160,9 +1160,23 @@ impl App {
         let unknown =
             context_unknown || (ctx.1.is_none() && meter_info.is_some_and(|i| i.context_unknown));
         match window {
-            _ if unknown => push(
+            // No usage known at all: nothing to show (`?` while the provider
+            // itself is unknown, `—` when it is known to report none).
+            _ if unknown && ctx.0 == 0 => push(
                 &mut spans,
                 Span::styled(format!("{prefix} ?"), t.muted()),
+                None,
+            ),
+            _ if ctx.0 == 0 => push(
+                &mut spans,
+                Span::styled(format!("{prefix} —"), t.muted()),
+                None,
+            ),
+            // Usage without any window (provider, configuration, or learned):
+            // the tokens alone, never a percentage.
+            _ if window.is_none() => push(
+                &mut spans,
+                Span::styled(format!("{prefix} ~{}", fmt_tokens(ctx.0)), t.muted()),
                 None,
             ),
             Some(w) if ctx.0 > 0 => {

@@ -676,6 +676,7 @@ fn event(
                 retryable: kind != ErrorKind::ContextOverflow
                     && v["retryable"].as_bool().unwrap_or(false),
                 retry_after_secs: v["retryAfterSecs"].as_u64(),
+                context_limit: None,
             });
         }
         "done" => {
@@ -933,6 +934,7 @@ pub(super) async fn attempt(
             ),
             retryable: status.code() == Some(75),
             retry_after_secs: None,
+            context_limit: None,
         }),
         Err(error) => {
             // A tool call waits for a review; nothing it wrote is kept.

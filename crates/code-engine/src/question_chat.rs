@@ -331,6 +331,7 @@ impl Session {
         let model = chat_model(&self.config, || self.settings(), &checkpoint)?;
         let id = format!("question-fork-{}", uuid::Uuid::new_v4());
         let fork = HiddenFork {
+            learned: None,
             model,
             author: checkpoint.request.clone(),
             tail: crate::injection::notice(format!(
@@ -344,7 +345,8 @@ impl Session {
             functions: vec![],
             agent_id: q.asker.clone(),
             purpose: "question_fork".into(),
-        };
+        }
+        .learned_from(&self.control);
         let record = Record {
             chat: QuestionFork {
                 id: id.clone(),
@@ -406,6 +408,7 @@ impl Session {
         let model = chat_model(&self.config, || self.settings(), &checkpoint)?;
         let id = format!("side-chat-{}", uuid::Uuid::new_v4());
         let fork = HiddenFork {
+            learned: None,
             model,
             author: checkpoint.request.clone(),
             tail: crate::injection::notice(format!(
@@ -417,7 +420,8 @@ impl Session {
             functions: vec![],
             agent_id: agent.into(),
             purpose: "side_chat".into(),
-        };
+        }
+        .learned_from(&self.control);
         let record = Record {
             chat: QuestionFork {
                 id: id.clone(),

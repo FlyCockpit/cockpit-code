@@ -607,6 +607,13 @@ impl Engine {
         !retry.is_empty()
     }
 
+    /// Refresh every wsmp-login provider's model list in the background with
+    /// its stored login. Coalesced in the engine; failures stay silent (an
+    /// offline server costs nothing but a quiet no-op).
+    pub fn refresh_login_models(&mut self) {
+        self.session.refresh_login_models();
+    }
+
     /// Default config directories with provider files that are not read.
     pub fn unread_configs(&self) -> Vec<PathBuf> {
         self.directories.unread_configs()
@@ -1466,30 +1473,41 @@ impl Engine {
                 unknown: false,
             };
         }
-        if unknown {
-            return ResumeContext {
-                unknown: true,
-                ..ResumeContext::default()
-            };
-        }
-        if let Some(u) = last
+        // The usage is known even where the window is not: show it as
+        // `ctx ~84k` right away instead of `ctx ?`.
+        if let Some(u) = last.as_ref()
             && Some(&u.model) == model.as_ref()
-            && let Some(input) = u.tokens.input_tokens
+            && let Some(used) = u.context_used
         {
             return ResumeContext {
-                used: input + u.tokens.output_tokens.unwrap_or(0),
+                used,
                 window,
                 estimate: false,
-                unknown: false,
+                unknown,
             };
         }
-        let chars: usize = current
-            .iter()
-            .map(|e| match &e.event {
-                HistoryEvent::Usage { .. } => 0,
-                ev => serde_json::to_string(ev).map(|s| s.len()).unwrap_or(0),
-            })
-            .sum();
+        if unknown {
+            if let Some(used) = last.as_ref().and_then(|u| {
+                u.tokens
+                    .input_tokens
+                    .map(|input| input + u.tokens.output_tokens.unwrap_or(0))
+            }) {
+                return ResumeContext {
+                    used,
+                    window: None,
+                    estimate: false,
+                    unknown: true,
+                };
+            }
+            let chars = char_estimate(&current);
+            return ResumeContext {
+                used: (chars / 4) as u64,
+                window: None,
+                estimate: chars > 0,
+                unknown: true,
+            };
+        }
+        let chars = char_estimate(&current);
         ResumeContext {
             used: (chars / 4) as u64,
             window,
@@ -1784,6 +1802,18 @@ impl Engine {
         self.harness_host = Some(host);
         self
     }
+}
+
+/// Characters the persisted events hold, for the ~4 chars/token estimate of
+/// a context without a reported usage; usage events carry none themselves.
+fn char_estimate(events: &[code_engine::schema::EventEnvelope]) -> usize {
+    events
+        .iter()
+        .map(|e| match &e.event {
+            HistoryEvent::Usage { .. } => 0,
+            ev => serde_json::to_string(ev).map(|s| s.len()).unwrap_or(0),
+        })
+        .sum()
 }
 
 #[cfg(test)]

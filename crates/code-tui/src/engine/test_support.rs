@@ -129,6 +129,90 @@ pub(crate) fn engine() -> (TestDir, Engine, EventRx) {
     engine_with(None)
 }
 
+/// A resumed session whose journal holds one agent usage record: the meter a
+/// reopened session starts from.
+pub(crate) async fn session_with_usage(
+    used: u64,
+    window: Option<u64>,
+) -> (TestDir, Engine, EventRx) {
+    use std::io::Write;
+    let (dir, mut engine, _) = engine();
+    let id = engine.session_id();
+    engine.rename("usage resume").unwrap();
+    engine.close().await;
+    // The usage names model `p/m`; make that the resumed session's model.
+    let providers = dir.0.join("config/providers");
+    std::fs::create_dir_all(&providers).unwrap();
+    std::fs::write(
+        dir.0.join("config/config.json"),
+        r#"{"defaultModel":"p/m","skills":{"suggest":false}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        providers.join("p.json"),
+        serde_json::json!({"type":"openai-chat","baseUrl":"http://127.0.0.1:9",
+            "models":{"m":{"capabilities":{"input":["text"],"output":["text"],"tools":true}}}})
+        .to_string(),
+    )
+    .unwrap();
+    let contexts = dir
+        .0
+        .join("data/sessions")
+        .join(&id)
+        .join("agents/root/contexts");
+    std::fs::create_dir_all(&contexts).unwrap();
+    let record = HistoryEvent::Usage {
+        usage: code_engine::schema::UsageRecord {
+            call_id: "call".into(),
+            session_id: id.clone(),
+            agent_id: "root".into(),
+            provider: "p".into(),
+            endpoint: "e".into(),
+            attempt: 0,
+            input_estimate: None,
+            // The model the session resumes with (`defaultModel`).
+            model: "p/m".into(),
+            kind: "agent".into(),
+            tokens: Default::default(),
+            cost_usd: None,
+            partial: false,
+            context_used: Some(used),
+            context_window: window,
+            quota: None,
+        },
+    };
+    let envelope = EventEnvelope {
+        version: 1,
+        id: "event-1".into(),
+        session_id: id.clone(),
+        agent_id: "root".into(),
+        turn_id: None,
+        attempt_id: None,
+        sequence: 1,
+        ts: "2026-01-01T00:00:00Z".into(),
+        words: None,
+        root_steer_transition: None,
+        event: record,
+    };
+    let file = std::fs::File::create(contexts.join("0001.jsonl")).unwrap();
+    let mut file = std::io::BufWriter::new(file);
+    serde_json::to_writer(&mut file, &envelope).unwrap();
+    file.write_all(b"\n").unwrap();
+    drop(file);
+    let directories = Directories {
+        config: dir.0.join("config"),
+        data: dir.0.join("data"),
+        cache: dir.0.join("cache"),
+    };
+    let (mut engine, _) = at(directories, dir.0.clone());
+    let rx = match engine.switch(Target::Resume(id)) {
+        Ok(rx) => rx,
+        Err(OpenError::Other(e)) => panic!("resume session with usage: {e}"),
+        Err(OpenError::Locked(_)) => panic!("resumed session is still locked"),
+    };
+    (dir, engine, rx)
+}
+
 /// An engine whose default model is a `sh` script over the messages file (`$1`).
 pub(crate) fn engine_with(model: Option<&str>) -> (TestDir, Engine, EventRx) {
     static NEXT: AtomicU64 = AtomicU64::new(0);

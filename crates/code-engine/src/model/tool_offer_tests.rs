@@ -149,6 +149,7 @@ async fn hidden_forks_of_a_final_turn_offer_callable_tools() {
             .unwrap();
         author.disable_tools().unwrap();
         let fork = crate::hidden_fork::HiddenFork {
+            learned: None,
             model: model.clone(),
             author: author.clone(),
             tail: "question".into(),

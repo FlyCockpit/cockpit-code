@@ -368,6 +368,7 @@ pub fn delete_session(data: &Path, id: &str) -> Result<()> {
                 message: format!("session {id} is open in another process; not deleted"),
                 retryable: false,
                 retry_after_secs: None,
+                context_limit: None,
             });
         }
     }
@@ -1464,6 +1465,7 @@ impl Journal {
                 ),
                 retryable: false,
                 retry_after_secs: None,
+                context_limit: None,
             });
         }
         let lock = LockRecord {
@@ -1896,6 +1898,7 @@ impl Journal {
                 message: "session claimed by another process".into(),
                 retryable: false,
                 retry_after_secs: None,
+                context_limit: None,
             });
         }
         Ok(())

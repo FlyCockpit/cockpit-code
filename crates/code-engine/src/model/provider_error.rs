@@ -327,8 +327,26 @@ pub(crate) fn quote_with(
     Some(cut)
 }
 
+/// vLLM's limit, from "This model's maximum context length is 4096 tokens".
+fn vllm_limit(lower: &str) -> Option<u64> {
+    lower
+        .match_indices("maximum context length")
+        .find_map(|(at, _)| {
+            let rest = &lower[at + "maximum context length".len()..];
+            let digits = rest.trim_start_matches(|c: char| !c.is_ascii_digit());
+            let end = digits
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(digits.len());
+            if end == 0 {
+                return None;
+            }
+            digits[..end].parse::<u64>().ok().filter(|n| *n > 1)
+        })
+}
+
 pub(super) fn classify(status: u16, body: &str, credentials: &Credentials) -> EngineError {
     let lower = body.to_ascii_lowercase();
+    let value = serde_json::from_str::<Value>(body).ok();
     let usage_limited = status == 402
         || [
             "insufficient_quota",
@@ -340,6 +358,20 @@ pub(super) fn classify(status: u16, body: &str, credentials: &Credentials) -> En
         ]
         .iter()
         .any(|s| lower.contains(s));
+    // A provider that names a context ceiling is talking about the context,
+    // whatever its wording and error type say; the field's value 1 means
+    // unknown (wsmp: `error.details.effectiveContextCeilingTokens`).
+    let ceiling = value
+        .as_ref()
+        .and_then(|value| value["error"]["details"]["effectiveContextCeilingTokens"].as_u64())
+        .filter(|n| *n > 1);
+    let context_words = lower.contains("context_length")
+        || lower.contains("context length")
+        || lower.contains("context window")
+        || lower.contains("context too long")
+        || lower.contains("exceed_context_size_error")
+        || lower.contains("too many tokens")
+        || lower.contains("prompt is too long");
     let kind = if status == 413 {
         ErrorKind::ContextOverflow
     } else if lower.contains("authentication_error") || lower.contains("invalid_api_key") {
@@ -350,14 +382,13 @@ pub(super) fn classify(status: u16, body: &str, credentials: &Credentials) -> En
         ErrorKind::Unavailable
     } else if lower.contains("rate_limit_error") {
         ErrorKind::RateLimit
+    } else if ceiling.is_some() || context_words {
+        // Checked before `invalid_request_error`: vLLM and OpenAI send a
+        // too-long request as an invalid_request_error, and llama.cpp's
+        // `exceed_context_size_error` is its own type.
+        ErrorKind::ContextOverflow
     } else if lower.contains("invalid_request_error") && !lower.contains("context") {
         ErrorKind::BadRequest
-    } else if lower.contains("context_length")
-        || lower.contains("context window")
-        || lower.contains("too many tokens")
-        || lower.contains("prompt is too long")
-    {
-        ErrorKind::ContextOverflow
     } else {
         match status {
             401 | 403 => ErrorKind::Auth,
@@ -365,6 +396,11 @@ pub(super) fn classify(status: u16, body: &str, credentials: &Credentials) -> En
             408 | 500..=599 => ErrorKind::Unavailable,
             _ => ErrorKind::BadRequest,
         }
+    };
+    let context_limit = if matches!(kind, ErrorKind::ContextOverflow) {
+        ceiling.or_else(|| vllm_limit(&lower))
+    } else {
+        None
     };
     EngineError {
         kind,
@@ -378,7 +414,7 @@ pub(super) fn classify(status: u16, body: &str, credentials: &Credentials) -> En
                 ErrorKind::ContextOverflow if status == 413 => "request too large".into(),
                 ErrorKind::ContextOverflow =>
                     "context limit reached; compact or start a new session".into(),
-                ErrorKind::BadRequest => match serde_json::from_str(body)
+                ErrorKind::BadRequest => match serde_json::from_str::<Value>(body)
                     .ok()
                     .and_then(|value| reason(&value, credentials))
                 {
@@ -391,6 +427,7 @@ pub(super) fn classify(status: u16, body: &str, credentials: &Credentials) -> En
         ),
         retryable: !usage_limited && matches!(kind, ErrorKind::RateLimit | ErrorKind::Unavailable),
         retry_after_secs: None,
+        context_limit,
     }
 }
 
@@ -575,6 +612,66 @@ mod tests {
         ] {
             assert_eq!(message(status, body.clone()), expected);
         }
+    }
+
+    #[test]
+    fn every_context_overflow_wording_is_classified_with_its_stated_limit() {
+        let limit = |status: u16, body: Value| {
+            let error = classify(status, &body.to_string(), &Credentials::default());
+            assert_eq!(error.kind, ErrorKind::ContextOverflow, "{body}");
+            error.context_limit
+        };
+        // vLLM: the limit is in the message, often as an invalid_request_error.
+        assert_eq!(
+            limit(
+                400,
+                json!({"error":{"message":"This model's maximum context length is 8192 tokens. However, you requested 9000 tokens (5000 in the messages, 4000 in the completion). Please reduce the length of the messages or completion.","type":"BadRequestError","code":400}})
+            ),
+            Some(8192)
+        );
+        assert_eq!(
+            limit(
+                400,
+                json!({"error":{"message":"This model's maximum context length is 4096 tokens","type":"invalid_request_error","param":"messages","code":400}})
+            ),
+            Some(4096)
+        );
+        // llama.cpp: its own error type, no number to take.
+        let llama = classify(
+            400,
+            &json!({"error":{"message":"the request exceeds the available context size. Try increasing the context size via -c / --ctx-size","type":"exceed_context_size_error","code":400}}).to_string(),
+            &Credentials::default(),
+        );
+        assert_eq!(llama.kind, ErrorKind::ContextOverflow);
+        assert_eq!(llama.context_limit, None);
+        // wsmp: a structured ceiling; 1 means unknown.
+        assert_eq!(
+            limit(
+                400,
+                json!({"error":{"message":"context too long","details":{"effectiveContextCeilingTokens":64000}}})
+            ),
+            Some(64000)
+        );
+        assert_eq!(
+            limit(
+                400,
+                json!({"error":{"message":"context too long","details":{"effectiveContextCeilingTokens":1}}})
+            ),
+            None
+        );
+        assert_eq!(
+            limit(400, json!({"error":{"message":"context too long"}})),
+            None
+        );
+        // An invalid_request_error without context wording stays a BadRequest,
+        // with no limit learned.
+        let rejected = classify(
+            400,
+            &json!({"error":{"message":"`tools` must not be an empty array","type":"invalid_request_error"}}).to_string(),
+            &Credentials::default(),
+        );
+        assert_eq!(rejected.kind, ErrorKind::BadRequest);
+        assert_eq!(rejected.context_limit, None);
     }
 
     #[test]

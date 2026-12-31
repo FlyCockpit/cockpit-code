@@ -74,6 +74,10 @@ pub struct ForkFunction {
 #[derive(Clone)]
 pub struct HiddenFork {
     pub model: Model,
+    /// A context ceiling this process learned from a provider rejection for
+    /// this model, when the fork was built. It is the observed effective
+    /// maximum, so it beats the configured window in pressure percentages.
+    pub learned: Option<u64>,
     pub author: PreparedRequest,
     /// Already canonicalized notice, appended as one user-role message.
     pub tail: String,
@@ -110,6 +114,16 @@ pub(crate) enum ForkTask {
     },
 }
 impl HiddenFork {
+    /// The window pressure is judged against: a learned ceiling first, then
+    /// the model's own ceiling, then its configured window.
+    fn pressure_window(&self) -> Option<u64> {
+        self.learned.or_else(|| self.model.effective_window())
+    }
+    /// Records the ceiling this process has learned for this fork's model.
+    pub(crate) fn learned_from(mut self, control: &crate::Control) -> Self {
+        self.learned = control.learned_window(&self.model.id());
+        self
+    }
     /// Construct the exact first request for inspection, then verify the frozen prefix.
     pub fn prepare(&self) -> Result<PreparedRequest, EngineError> {
         self.prepare_tail(&self.tail)
@@ -118,7 +132,7 @@ impl HiddenFork {
         if self.model.command_latest() {
             return Err(EngineError::bad("history: latest disables hidden forks"));
         }
-        let percent = self.model.context_window().map_or(0, |w| {
+        let percent = self.pressure_window().map_or(0, |w| {
             self.author.input_estimate.saturating_mul(100) / w.max(1)
         });
         let tail = format!(
@@ -567,8 +581,7 @@ impl HiddenFork {
             }
             if let Some(HistoryEvent::ToolResult { output, .. }) = tail.last_mut() {
                 let percent = self
-                    .model
-                    .context_window()
+                    .pressure_window()
                     .map_or(0, |w| request.input_estimate.saturating_mul(100) / w.max(1));
                 output.push_str(&crate::pressure::tag(
                     percent,

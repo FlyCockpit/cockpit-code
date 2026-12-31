@@ -104,6 +104,7 @@ fn retryable_verdict_error(message: &'static str) -> EngineError {
         message: message.into(),
         retryable: true,
         retry_after_secs: None,
+        context_limit: None,
     }
 }
 #[allow(clippy::too_many_arguments)]

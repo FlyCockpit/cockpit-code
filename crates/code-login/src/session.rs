@@ -113,7 +113,7 @@ pub(crate) async fn login_inner(
                 backend.as_ref(),
                 pending.credential(),
                 prior,
-                provider::write(&request.config_dir, &id, &instance, kind, models, revision),
+                provider::write(&request.config_dir, &request.data_dir, &id, &instance, kind, models, revision),
             )
             .await;
             let models = match installed {
@@ -166,6 +166,41 @@ pub(crate) async fn login_inner(
         keychain_notice(ui);
     }
     result
+}
+
+/// Re-fetch the model list with the stored login and merge it into the
+/// provider file: server-owned fields take the server's current values,
+/// hand-set fields survive. Any failure (server unreachable, login ended,
+/// unwritable files) is silent and leaves the provider file as it is, so
+/// callers can run this in the background without surfacing errors.
+pub async fn refresh(
+    client: &reqwest::Client,
+    config_dir: &std::path::Path,
+    login: &LoginRef,
+) -> Result<(), LoginError> {
+    let _ = refresh_inner(client, config_dir, login).await;
+    Ok(())
+}
+
+async fn refresh_inner(
+    client: &reqwest::Client,
+    config_dir: &std::path::Path,
+    login: &LoginRef,
+) -> Result<(), LoginError> {
+    let origin = parse_instance(login.origin())?;
+    let direct_client = crate::http::client_for(client, origin.as_str())?;
+    let token = crate::tokens::access_token(&direct_client, login, None)
+        .await
+        .map_err(|error| LoginError::Store(error.to_string()))?;
+    let url = crate::contract::models_url(&crate::contract::resource(origin.as_str()));
+    let models = provider::models(direct_client.get(&url).bearer_auth(token.expose())).await?;
+    provider::server_models::refresh_models(
+        config_dir,
+        login.data_dir(),
+        login.provider_id(),
+        &models,
+    )
+    .await
 }
 
 /// Revoke the grant and remove its credential, then offer to remove the provider.

@@ -276,6 +276,7 @@ impl State {
         request: &model::PreparedRequest,
         revision: &str,
     ) -> Result<Recovery, EngineError> {
+        self.control.learn_window(&model.id(), error.context_limit);
         if tried == Recovery::Compacted {
             return Err(overflow(
                 error,

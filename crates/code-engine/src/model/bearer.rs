@@ -121,6 +121,7 @@ fn token_error(error: TokenError) -> EngineError {
             message: error.to_string(),
             retryable: false,
             retry_after_secs: None,
+            context_limit: None,
         },
     }
 }

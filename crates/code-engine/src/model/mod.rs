@@ -12,6 +12,7 @@ pub(crate) use retry::connect_timeout;
 mod tokens;
 pub use tokens::count_tokens;
 pub(crate) mod sse;
+mod window;
 use crate::{schema::*, think::ThinkSplitter, tools::ToolDefinition};
 use code_config::{
     Billing, ModelConfig, PromptCaching, Provider, ProviderType, ReportedCost, ThinkingMode,
@@ -53,6 +54,13 @@ pub struct Model {
     pub provider_id: String,
     pub model_id: String,
     pub effort: Option<String>,
+    /// A context ceiling this very process learned from a provider's
+    /// too-long rejection (wsmp's `effectiveContextCeilingTokens`, vLLM's
+    /// "maximum context length is N tokens"). It is the observed effective
+    /// maximum, so wherever a window is needed it beats the configured
+    /// belief in `config.context_window`. Learned at build time from
+    /// `Control::learned_windows`; `None` until a rejection states one.
+    ceiling: Option<u64>,
 }
 #[derive(Default)]
 pub struct Completion {
@@ -418,6 +426,7 @@ impl Model {
             provider_id,
             model_id,
             effort,
+            ceiling: None,
         })
     }
     pub fn id(&self) -> String {
@@ -449,9 +458,6 @@ impl Model {
     pub fn capabilities(&self) -> &code_config::Capabilities {
         &self.config.capabilities
     }
-    pub fn context_window(&self) -> Option<u64> {
-        self.config.context_window
-    }
     /// Completion budget held back for output (`maxOutputTokens`, default 8192).
     pub fn output_reservation(&self) -> u64 {
         self.config.max_output_tokens.unwrap_or(8192)
@@ -466,11 +472,6 @@ impl Model {
     /// Hold back exactly `tokens` for output on this model's requests.
     pub fn reserve_output(&mut self, tokens: u64) {
         self.config.max_output_tokens = Some(tokens);
-    }
-    /// `used` input tokens plus the output reservation reach the context window.
-    pub fn budget_full(&self, used: u64) -> bool {
-        self.context_window()
-            .is_some_and(|w| used.saturating_add(self.output_reservation()) >= w)
     }
     pub fn prepare(
         &self,

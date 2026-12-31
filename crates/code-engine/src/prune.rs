@@ -297,7 +297,7 @@ pub(crate) fn apply(
         let model = state.model()?;
         let meter = ContextMeter {
             used: report.tokens_after,
-            window: model.context_window(),
+            window: state.control.effective_window_for(&model),
             output_reservation: model.output_reservation(),
             source: "tokenizer (after user prune)".into(),
             warning: false,

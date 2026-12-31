@@ -596,6 +596,10 @@ pub struct EngineError {
     pub message: String,
     pub retryable: bool,
     pub retry_after_secs: Option<u64>,
+    /// The context limit the provider stated while rejecting the request as
+    /// too long, when its response carried one (`None` = not stated).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_limit: Option<u64>,
 }
 impl EngineError {
     pub fn bad(message: impl Into<String>) -> Self {
@@ -604,6 +608,7 @@ impl EngineError {
             message: message.into(),
             retryable: false,
             retry_after_secs: None,
+            context_limit: None,
         }
     }
     pub fn unavailable(message: impl Into<String>) -> Self {
@@ -612,6 +617,7 @@ impl EngineError {
             message: message.into(),
             retryable: true,
             retry_after_secs: None,
+            context_limit: None,
         }
     }
     pub fn network(message: impl Into<String>) -> Self {
@@ -626,6 +632,7 @@ impl EngineError {
             message: "turn cancelled".into(),
             retryable: false,
             retry_after_secs: None,
+            context_limit: None,
         }
     }
 }

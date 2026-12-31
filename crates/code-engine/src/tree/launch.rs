@@ -320,13 +320,14 @@ pub(super) async fn start_child(
         None => state.model()?.effort.clone(),
         _ => return Err(EngineError::bad("reasoningEffort must be a string")),
     };
-    build_model(
+    build_model_with(
         snapshot,
         &SessionSettings {
             model: Some(model_id.clone()),
             effort: effort.clone(),
             ..settings
         },
+        &state.control,
     )?;
     let store = code_config::ConfigStore::load(state.store.directories())
         .map_err(|e| EngineError::bad(e.to_string()))?;

@@ -319,7 +319,7 @@ impl Session {
         }
         let snapshot = self.config.lock().unwrap().clone();
         let settings = self.settings();
-        let model = crate::build_model(&snapshot, &settings)?;
+        let model = crate::build_model_with(&snapshot, &settings, &self.control)?;
         if model.command_latest() || model.command_text() || !model.capabilities().tools {
             return Err(EngineError::bad(
                 "/goal requires a model with native tool calls so drafting and review restrictions can be enforced",

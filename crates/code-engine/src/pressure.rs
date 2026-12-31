@@ -46,7 +46,9 @@ impl Control {
         };
         let model_config = id.and_then(|id| config.model(id)).map(|(_, m)| m);
         let model_config = checkpoint.map(|p| &p.config).or(model_config);
-        let window = model_config.and_then(|m| m.context_window);
+        let window = id
+            .and_then(|id| self.learned_window(id))
+            .or_else(|| model_config.and_then(|m| m.context_window));
         let compact_at = id
             .and_then(|id| j.settings.compact_at.get(id))
             .copied()

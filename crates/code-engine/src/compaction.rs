@@ -307,8 +307,8 @@ pub(crate) async fn compact_root_harness(
             effort: None,
             ..settings.clone()
         };
-        let mut model = crate::build_model(&ready_store, &native_settings)?;
-        let window = model.context_window().unwrap_or(65536);
+        let mut model = crate::build_model_with(&ready_store, &native_settings, &state.control)?;
+        let window = state.control.effective_window_for(&model).unwrap_or(65536);
         model.reserve_output(model.output_reservation().min((window / 8).max(256)));
         draft(state, &model, &history, Some(&focus_text), tx, cancel).await?
     } else {
@@ -534,7 +534,7 @@ pub(crate) async fn draft(
     tx: &EventSender,
     cancel: &CancellationToken,
 ) -> Result<String, EngineError> {
-    let window = model.context_window().unwrap_or(65536);
+    let window = state.control.effective_window_for(model).unwrap_or(65536);
     // Reasoning and visible output share the provider's completion budget. A
     // 4096-token author limit can leave Flash no room for the actual handoff.
     let mut draft_model = model.clone();
@@ -565,6 +565,7 @@ pub(crate) async fn draft(
             match sample(state, model, part, focus, allowance, tx, cancel).await {
                 Ok(text) => summaries.push(text),
                 Err(e) if matches!(e.kind, ErrorKind::ContextOverflow) && overflow_retries < 3 => {
+                    state.control.learn_window(&model.id(), e.context_limit);
                     if model::command::is_too_large(&e.message) {
                         let sent = request(state, model, part, focus)?.body.len() as u64;
                         state

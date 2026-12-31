@@ -208,40 +208,135 @@ impl ModelList {
         self.data
     }
 }
+/// One `/v1/models` entry. The names follow the shapes real servers send:
+/// wsmp's `architecture` modalities (the same names OpenRouter uses),
+/// `supports_vision`, and a short list of context-size / answer-size names
+/// (`context_length`, `context_window`, `max_model_len`,
+/// `top_provider.max_completion_tokens`, `max_output_tokens`). Unknown or
+/// extra fields are ignored; a known field of the wrong type is a protocol
+/// error.
 #[derive(Deserialize)]
 pub(crate) struct Model {
     id: String,
     #[serde(default, alias = "contextWindow")]
     context_window: Option<u64>,
+    #[serde(default)]
+    context_length: Option<u64>,
+    #[serde(default)]
+    max_model_len: Option<u64>,
     #[serde(default, alias = "maxOutputTokens")]
     max_output_tokens: Option<u64>,
-    #[serde(default, alias = "modalities")]
-    capabilities: serde_json::Value,
+    #[serde(default)]
+    top_provider: Option<TopProvider>,
+    #[serde(default)]
+    architecture: Option<Architecture>,
+    #[serde(default)]
+    capabilities: Option<ServerCapabilities>,
+    #[serde(default)]
+    supports_vision: Option<bool>,
+    #[serde(default)]
+    supports_tools: Option<bool>,
+    #[serde(default)]
+    supports_reasoning: Option<bool>,
+    #[serde(default)]
+    reasoning_levels: Option<Vec<String>>,
+    #[serde(default)]
+    default_reasoning_level: Option<String>,
+}
+#[derive(Deserialize)]
+pub(crate) struct Architecture {
+    #[serde(default)]
+    input_modalities: Option<Vec<String>>,
+    #[serde(default)]
+    output_modalities: Option<Vec<String>>,
+}
+#[derive(Deserialize)]
+pub(crate) struct TopProvider {
+    #[serde(default, alias = "maxCompletionTokens")]
+    max_completion_tokens: Option<u64>,
+}
+#[derive(Deserialize)]
+pub(crate) struct ServerCapabilities {
+    #[serde(default)]
+    tools: Option<bool>,
+    #[serde(default)]
+    reasoning_levels: Option<Vec<String>>,
+    #[serde(default)]
+    default_reasoning_level: Option<String>,
 }
 impl Model {
     pub(crate) fn into_config(self) -> (String, serde_json::Value) {
-        let mut caps = serde_json::json!({"input":["text"],"output":["text"],"tools":true});
-        for key in ["input", "output"] {
-            if let Some(values) = self.capabilities.get(key).and_then(|v| v.as_array()) {
-                let allowed: Vec<_> = values
-                    .iter()
-                    .filter_map(|v| v.as_str())
-                    .filter(|v| matches!(*v, "text" | "image" | "audio" | "video" | "pdf" | "file"))
-                    .collect();
-                if !allowed.is_empty() {
-                    caps[key] = serde_json::json!(allowed);
+        fn modalities(values: Option<&Vec<String>>) -> Option<Vec<String>> {
+            let mut allowed: Vec<String> = Vec::new();
+            for value in values? {
+                let value = value.to_ascii_lowercase();
+                if matches!(
+                    value.as_str(),
+                    "text" | "image" | "audio" | "video" | "pdf" | "file"
+                ) && !allowed.contains(&value)
+                {
+                    allowed.push(value);
                 }
             }
+            (!allowed.is_empty()).then_some(allowed)
         }
-        if let Some(tools) = self.capabilities.get("tools").and_then(|v| v.as_bool()) {
-            caps["tools"] = tools.into();
+        let architecture = self.architecture.as_ref();
+        let from_architecture = architecture.and_then(|a| a.input_modalities.as_ref());
+        let mut input = modalities(from_architecture).unwrap_or_else(|| vec!["text".into()]);
+        // Without architecture modalities, a vision flag still adds images.
+        if from_architecture.is_none()
+            && self.supports_vision == Some(true)
+            && !input.iter().any(|v| v == "image")
+        {
+            input.push("image".into());
         }
-        let mut config = serde_json::json!({"capabilities":caps});
-        if let Some(n) = self.context_window.filter(|n| *n > 0) {
+        let output = modalities(architecture.and_then(|a| a.output_modalities.as_ref()))
+            .unwrap_or_else(|| vec!["text".into()]);
+        let tools = self
+            .capabilities
+            .as_ref()
+            .and_then(|caps| caps.tools)
+            .or(self.supports_tools)
+            .unwrap_or(true);
+        let mut config = serde_json::json!({
+            "capabilities": {"input": input, "output": output, "tools": tools}
+        });
+        let context = self
+            .context_length
+            .or(self.context_window)
+            .or(self.max_model_len)
+            .filter(|n| *n > 0);
+        if let Some(n) = context {
             config["contextWindow"] = n.into();
         }
-        if let Some(n) = self.max_output_tokens.filter(|n| *n > 0) {
+        let max_output = self
+            .top_provider
+            .as_ref()
+            .and_then(|top| top.max_completion_tokens)
+            .or(self.max_output_tokens)
+            .filter(|n| *n > 0);
+        if let Some(n) = max_output {
             config["maxOutputTokens"] = n.into();
+        }
+        // Reasoning levels go into the config's `reasoning` field when the
+        // server sends any; nothing is written when it does not, so the
+        // config default (no efforts) stays valid.
+        if self.supports_reasoning != Some(false) {
+            let caps = self.capabilities.as_ref();
+            let levels: Vec<String> = self
+                .reasoning_levels
+                .or_else(|| caps.and_then(|caps| caps.reasoning_levels.clone()))
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|level| !level.is_empty())
+                .collect();
+            if !levels.is_empty() {
+                let default = self
+                    .default_reasoning_level
+                    .or_else(|| caps.and_then(|caps| caps.default_reasoning_level.clone()))
+                    .filter(|level| levels.contains(level));
+                config["reasoning"] = serde_json::json!({"efforts": levels, "default": default});
+            }
         }
         (self.id, config)
     }
@@ -328,4 +423,92 @@ pub(crate) fn revocation_form<'a>(client: &'a str, token: &'a str) -> [(&'static
         ("token", token),
         ("token_type_hint", "refresh_token"),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn parse_config(entry: serde_json::Value) -> serde_json::Value {
+        let list: ModelList = serde_json::from_value(serde_json::json!({"data": [entry]})).unwrap();
+        list.models().into_iter().next().unwrap().into_config().1
+    }
+    #[test]
+    fn real_wsmp_entry_gives_image_reasoning_and_sizes() {
+        let config = parse_config(serde_json::json!({
+            "id": "kapic/deepseek-v41-flash-uncensored",
+            "object": "model",
+            "created": 0,
+            "owned_by": "kapic",
+            "supports_vision": true,
+            "supports_video_input": false,
+            "supports_audio_input": false,
+            "supports_tools": true,
+            "supports_reasoning": true,
+            "reasoning_levels": ["none", "low", "high", "max"],
+            "default_reasoning_level": "high",
+            "capabilities": {"embeddings": false, "vision": true, "video_input": false, "audio_input": false, "tools": true, "reasoning": true, "reasoning_levels": ["none", "low", "high", "max"], "default_reasoning_level": "high"},
+            "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["text"], "modality": "text+image->text"},
+            "context_window": 131072,
+            "max_output_tokens": 16384
+        }));
+        assert_eq!(
+            config["capabilities"],
+            serde_json::json!({"input": ["text", "image"], "output": ["text"], "tools": true})
+        );
+        assert_eq!(config["contextWindow"], 131072);
+        assert_eq!(config["maxOutputTokens"], 16384);
+        assert_eq!(
+            config["reasoning"],
+            serde_json::json!({"efforts": ["none", "low", "high", "max"], "default": "high"})
+        );
+    }
+    #[test]
+    fn minimal_entry_stays_text_only_without_reasoning() {
+        let config = parse_config(serde_json::json!({"id": "minimal"}));
+        assert_eq!(
+            config["capabilities"],
+            serde_json::json!({"input": ["text"], "output": ["text"], "tools": true})
+        );
+        assert!(config.get("reasoning").is_none());
+        assert!(config.get("contextWindow").is_none());
+        assert!(config.get("maxOutputTokens").is_none());
+    }
+    #[test]
+    fn openrouter_names_and_vision_flag() {
+        let config = parse_config(serde_json::json!({
+            "id": "or/x",
+            "context_length": 200000,
+            "top_provider": {"max_completion_tokens": 8192},
+            "supports_vision": true
+        }));
+        assert_eq!(
+            config["capabilities"]["input"],
+            serde_json::json!(["text", "image"])
+        );
+        assert_eq!(config["contextWindow"], 200000);
+        assert_eq!(config["maxOutputTokens"], 8192);
+    }
+    #[test]
+    fn sizes_fall_back_in_order_and_tools_can_be_false() {
+        let config = parse_config(serde_json::json!({
+            "id": "x",
+            "context_length": 100,
+            "context_window": 200,
+            "max_model_len": 300,
+            "capabilities": {"tools": false}
+        }));
+        assert_eq!(config["contextWindow"], 100);
+        assert_eq!(config["capabilities"]["tools"], false);
+        let config = parse_config(serde_json::json!({"id": "x", "max_model_len": 300}));
+        assert_eq!(config["contextWindow"], 300);
+    }
+    #[test]
+    fn unknown_fields_never_fail_parsing() {
+        let config = parse_config(serde_json::json!({
+            "id": "x",
+            "something_new": {"nested": [1, "two", null, true]},
+            "architecture": {"input_modalities": ["text"], "future_field": 42}
+        }));
+        assert_eq!(config["capabilities"]["input"], serde_json::json!(["text"]));
+    }
 }

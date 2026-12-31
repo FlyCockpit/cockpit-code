@@ -2219,11 +2219,12 @@ impl App {
             } => {
                 self.ctx_estimate = estimate;
                 self.ctx_unknown = !known;
-                // Never imply a limit the provider did not report.
+                // Keep the last window the provider or configuration named:
+                // unknown means only the usage is unreported, never a limit.
                 self.ctx = if known {
                     (used, window.or(self.ctx.1))
                 } else {
-                    (0, None)
+                    (used, self.ctx.1)
                 };
                 // The engine warns at 90% including the output reservation.
                 let pct = window.map(|w| (used + reserved) as f64 / w.max(1) as f64 * 100.0);
@@ -2730,10 +2731,12 @@ impl App {
             } => {
                 a.ctx_estimate = estimate;
                 a.ctx_unknown = !known;
+                // Keep the last window the provider or configuration named:
+                // unknown means only the usage is unreported, never a limit.
                 a.ctx = if known {
                     (used, window.or(a.ctx.1))
                 } else {
-                    (0, None)
+                    (used, a.ctx.1)
                 }
             }
             UiEvent::TurnEnd { .. } => tr.seal(),
@@ -4534,8 +4537,10 @@ impl App {
             "exclusive" => self.exclusive_command(arg),
             "model" => {
                 self.catalog = self.engine.catalog();
-                // Out-of-date discovery caches refresh in the background.
+                // Out-of-date discovery caches and wsmp logins refresh in
+                // the background; the picker picks their results up in place.
                 self.engine.discover(false);
+                self.engine.refresh_login_models();
                 let discovers = |p: &ProviderView| p.discovers && p.enabled;
                 if self.catalog.models.is_empty() && !self.catalog.providers.iter().any(discovers) {
                     self.config_notices();
@@ -5916,6 +5921,96 @@ mod tests {
     fn app() -> (TestDir, App) {
         let (dir, engine, rx) = test_support::engine();
         (dir, App::new(engine, rx, None))
+    }
+
+    /// The status line's context segment for the current meter state.
+    fn ctx_segment(app: &mut App) -> String {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 8)).unwrap();
+        term.draw(|frame| app.draw(frame)).unwrap();
+        screen_rows(&term)
+            .into_iter()
+            .find(|row| row.contains("ctx"))
+            .map(|row| {
+                let at = row.find("ctx").unwrap();
+                let rest = &row[at..];
+                let end = rest.find(" │ ").unwrap_or(rest.len());
+                rest[..end].trim_end().to_owned()
+            })
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn ctx_shows_used_tokens_without_a_window_and_percent_with_one() {
+        let (_dir, mut app) = app();
+        // Unknown window, usage known: the tokens alone, never a percentage.
+        app.on_engine_event(Some(UiEvent::Context {
+            used: 84_000,
+            window: None,
+            reserved: 8192,
+            warning: false,
+            known: true,
+            estimate: false,
+        }));
+        assert_eq!(ctx_segment(&mut app), "ctx ~84k", "unknown window");
+        // With a window: today's percentage form, unchanged.
+        app.on_engine_event(Some(UiEvent::Context {
+            used: 84_000,
+            window: Some(128_000),
+            reserved: 8192,
+            warning: false,
+            known: true,
+            estimate: false,
+        }));
+        assert_eq!(ctx_segment(&mut app), "ctx 66% (84k/128k)");
+        // No usage at all: `ctx —` while known, `ctx ?` when the provider
+        // itself is unknown.
+        app.on_engine_event(Some(UiEvent::Context {
+            used: 0,
+            window: Some(128_000),
+            reserved: 0,
+            warning: false,
+            known: true,
+            estimate: false,
+        }));
+        assert_eq!(ctx_segment(&mut app), "ctx —");
+        app.on_engine_event(Some(UiEvent::Context {
+            used: 0,
+            window: None,
+            reserved: 0,
+            warning: false,
+            known: false,
+            estimate: false,
+        }));
+        assert_eq!(ctx_segment(&mut app), "ctx ?");
+        // A fresh meter from an unknown-source provider that still carries
+        // usage keeps it (`ctx ~…`) instead of discarding it.
+        let (_dir, unknown_engine, unknown_rx) = test_support::engine();
+        let mut unknown_app = App::new(unknown_engine, unknown_rx, None);
+        unknown_app.on_engine_event(Some(UiEvent::Context {
+            used: 84_000,
+            window: None,
+            reserved: 8192,
+            warning: false,
+            known: false,
+            estimate: false,
+        }));
+        assert_eq!(ctx_segment(&mut unknown_app), "ctx ~84k", "unknown source");
+    }
+
+    #[tokio::test]
+    async fn a_resumed_session_shows_its_last_usage_even_without_a_window() {
+        // A provider-reported usage without a window: `ctx ~84k` at once.
+        let (_dir, engine, rx) = test_support::session_with_usage(84_000, None).await;
+        let mut app = App::new(engine, rx, None);
+        let events = app.events.take().unwrap();
+        app.load_session(events, "resumed");
+        assert_eq!(ctx_segment(&mut app), "ctx ~84k");
+        // With a window the percentage form comes straight back too.
+        let (_dir, engine, rx) = test_support::session_with_usage(84_000, Some(128_000)).await;
+        let mut app = App::new(engine, rx, None);
+        let events = app.events.take().unwrap();
+        app.load_session(events, "resumed");
+        assert_eq!(ctx_segment(&mut app), "ctx 66% (84k/128k)");
     }
 
     fn config_text(app: &App) -> String {
