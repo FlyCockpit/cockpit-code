@@ -394,7 +394,8 @@ pub(crate) async fn fit(
         // Drafting may have taught a lower limit.
         let window = state.control.effective_window_for(model).unwrap_or(65536);
         let attempt = around.assemble(state, window, &kept, request, &brief)?;
-        if attempt.fits(Size::default()) {
+        // Kept steps make room for the notices that follow; with none left, any fit will do.
+        if attempt.fits(if kept.last { Size::default() } else { MARGIN }) {
             return Ok(attempt.fitted);
         }
         if hopeless || bounds == 2 {

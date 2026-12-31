@@ -426,12 +426,15 @@ async fn measured() -> u64 {
 }
 /// Whether the next request to the model fits its window.
 async fn fits(session: &Session) -> bool {
+    fits_with(session, 0).await
+}
+async fn fits_with(session: &Session, more: u64) -> bool {
     let state = session.state.lock().await;
     let model = state.model().unwrap();
     let request = state
         .prepare(&model, &state.definitions(), &state.history())
         .unwrap();
-    !model.budget_full(request.input_estimate)
+    !model.budget_full(request.input_estimate + more)
 }
 
 #[tokio::test]
@@ -492,6 +495,20 @@ async fn a_fork_names_the_assistant_message_where_the_kept_steps_begin() {
 
 /// A quarter of the window does not fit beside the prompt and tools: about
 /// half of that stays.
+#[tokio::test]
+async fn kept_steps_leave_room_for_the_notices_that_follow() {
+    let server = Provider::start("openai-chat", answer).await;
+    // A quarter of the window fits beside the handoff, with a few hundred tokens to spare.
+    let window = 48_000;
+    let output = window - measured().await - 2000 - window / 4;
+    let history = run("THE-PROMPT", 100, 300);
+    let (_dir, session) = session("openai-chat", &server.base, Some(window), output, history).await;
+    compact(&session, false).await.unwrap();
+    assert!(steps(&session) > 0);
+    assert!(fits_with(&session, 1000).await);
+    session.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn kept_steps_are_halved_until_they_fit() {
     let server = Provider::start("openai-chat", answer).await;
