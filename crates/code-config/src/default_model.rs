@@ -27,6 +27,14 @@ impl Directories {
     }
     /// Set `harnesses.enabled` atomically, preserving the file's access
     /// policy and validating the candidate config before writing.
+    /// Set `toolView` atomically, validating the candidate config.
+    pub fn set_tool_view(&self, view: &ToolView) -> Result<()> {
+        let value = view.as_str().to_string();
+        self.rewrite_json(|obj| {
+            obj.insert("toolView".into(), value.clone().into());
+            Ok(())
+        })
+    }
     pub fn set_harnesses_enabled(&self, enabled: bool) -> Result<()> {
         self.rewrite_json(|obj| {
             let harnesses = obj
@@ -431,5 +439,23 @@ mod tests {
             permissions.set_readonly(false);
             fs::set_permissions(temp.file(), permissions).unwrap();
         }
+    }
+
+    #[test]
+    fn tool_view_is_written_validated_and_kept() {
+        let temp = Temp::new("tool-view-create");
+        temp.0.set_tool_view(&ToolView::Verbose).unwrap();
+        assert_eq!(temp.read(), "{\n  \"toolView\": \"verbose\"\n}\n");
+        let store = ConfigStore::load(temp.0.clone()).unwrap();
+        assert_eq!(store.config().tool_view, ToolView::Verbose);
+        // Switching back leaves every other member alone.
+        temp.0.set_tool_view(&ToolView::Condensed).unwrap();
+        let store = ConfigStore::load(temp.0.clone()).unwrap();
+        assert_eq!(store.config().tool_view, ToolView::Condensed);
+        assert!(temp.read().contains("\"toolView\""));
+        // An invalid file is not touched.
+        let bad = Temp::new("tool-view-invalid").with("{ nope");
+        bad.0.set_tool_view(&ToolView::Verbose).unwrap_err();
+        assert_eq!(bad.read(), "{ nope");
     }
 }

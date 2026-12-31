@@ -1550,3 +1550,58 @@ fn agent_scope_context_exposes_read_only_and_sibling_exclusive_paths() {
 // The wsmp login credentials directory (credential_stores).
 #[path = "credential_stores/tests.rs"]
 mod credential;
+
+mod description_identity {
+    use super::*;
+
+    fn with_description(command: &str, description: Option<&str>, cwd: &Path) -> PreparedOperation {
+        let mut arguments = json!({"command": command});
+        if let Some(description) = description {
+            arguments["description"] = json!(description);
+        }
+        PreparedOperation::metadata(
+            ToolCall {
+                id: "permission-test".into(),
+                name: "shell".into(),
+                arguments,
+                complete: true,
+            },
+            cwd.to_owned(),
+            None,
+        )
+    }
+
+    #[test]
+    fn the_same_command_with_another_description_keeps_its_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().canonicalize().unwrap();
+        let plain = with_description("ls -la", None, &cwd);
+        let described = with_description("ls -la", Some("list files in the folder"), &cwd);
+        let reworded = with_description("ls -la", Some("show what is here"), &cwd);
+        assert_eq!(
+            super::operation_key(&plain),
+            super::operation_key(&described)
+        );
+        assert_eq!(
+            super::operation_key(&plain),
+            super::operation_key(&reworded)
+        );
+        assert_eq!(grant_key(&plain), grant_key(&described),);
+        // A different command is still a different operation.
+        assert_ne!(
+            super::operation_key(&plain),
+            super::operation_key(&with_description("ls -R", None, &cwd))
+        );
+    }
+
+    #[test]
+    fn the_reviewer_never_sees_the_description() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().canonicalize().unwrap();
+        let op = with_description("git status", Some("show changed files briefly"), &cwd);
+        let rendered = super::reviewer_action(&op).to_string();
+        assert!(!rendered.contains("show changed files briefly"));
+        // The command itself still reaches the reviewer.
+        assert!(rendered.contains("git status"));
+    }
+}

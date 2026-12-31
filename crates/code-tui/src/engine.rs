@@ -366,6 +366,12 @@ impl Engine {
         &self.cwd
     }
 
+    /// The resolved config directory (tests read back config.json).
+    #[cfg(test)]
+    pub(crate) fn config_dir(&self) -> &Path {
+        &self.directories.config
+    }
+
     /// Lock holder of an unopened session, if any.
     pub fn lock_info(&self, id: &str) -> Option<LockInfo> {
         lock_info(&self.directories, id)
@@ -791,6 +797,19 @@ impl Engine {
     pub fn set_default_safety_model(&mut self, id: &str) -> Result<(), String> {
         self.directories
             .set_default_safety_model(id)
+            .map_err(|e| e.to_string())?;
+        self.reload().map_or(Ok(()), Err)?;
+        self.session.reload_configuration().map_err(err)
+    }
+
+    /// Write `toolView` to config.json and re-read it.
+    pub fn set_tool_view(&mut self, view: crate::transcript::ViewMode) -> Result<(), String> {
+        let view = match view {
+            crate::transcript::ViewMode::Condensed => code_config::ToolView::Condensed,
+            crate::transcript::ViewMode::Verbose => code_config::ToolView::Verbose,
+        };
+        self.directories
+            .set_tool_view(&view)
             .map_err(|e| e.to_string())?;
         self.reload().map_or(Ok(()), Err)?;
         self.session.reload_configuration().map_err(err)

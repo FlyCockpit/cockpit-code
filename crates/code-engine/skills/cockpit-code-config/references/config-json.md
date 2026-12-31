@@ -62,6 +62,7 @@ Every key is optional. Unknown keys are ignored, except inside `tools`, `helperM
 | `attention` | `bell` | TUI signal when a prompt waits or a turn ends: `bell` (the terminal bell and a title marker), `desktop` (also an OSC 9 / OSC 777 notification) or `off`. |
 | `mouse` | `true` | TUI mouse capture. |
 | `vim` | `false` | TUI composer vim mode. |
+| `toolView` | `condensed` | TUI tool-call view. `condensed` groups consecutive tool calls into one collapsible block (`/verbose` and `/condensed [default]` switch at runtime); `verbose` shows every call on its own row. |
 | `pasteCollapseLines` | `8` | TUI: a paste of at least this many lines (or over 800 characters) becomes a chip. |
 | `modelSwitchWarnMinutes` | `60` | 0 turns the warm-cache warning off. |
 | `queueDefault` | `next-turn` | `next-turn` \| `steer` \| `interrupt`. A message sent while foreground `task` calls run, or while root is in `jobs wait`, is queued as `steer` instead of `next-turn`. |

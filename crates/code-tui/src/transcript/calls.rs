@@ -27,7 +27,7 @@ const MAX_HARNESS_INPUT_LINES: usize = 30;
 /// A write/edit result that is a scope request: (status, owner). The
 /// no-wait form is `{requestId, owner, status, applied:false}`; a waited
 /// one is the whole request (`requester`, `owner`, `status`).
-fn scope_result(output: &str) -> Option<(String, String)> {
+pub(super) fn scope_result(output: &str) -> Option<(String, String)> {
     let v: Value = serde_json::from_str(output.lines().next()?.trim()).ok()?;
     let is_request =
         v.get("requestId").is_some() || (v.get("requester").is_some() && v.get("call").is_some());
@@ -40,7 +40,7 @@ fn scope_result(output: &str) -> Option<(String, String)> {
 }
 
 /// The argument that identifies a call at a glance.
-fn key_arg(tool: &Tool) -> String {
+pub(super) fn key_arg(tool: &Tool) -> String {
     call_arg(&tool.name, &tool.args)
 }
 
@@ -718,7 +718,7 @@ const TAMPER: &str = "REVIEWER-GUIDANCE TAMPER";
 
 /// A reviewer-guidance tamper flag in a tool result: (a short reading of the flag,
 /// the output without it). JSON results carry it as `reviewerGuidanceTamper`.
-fn tamper_flag(out: &str) -> (Option<String>, Option<String>) {
+pub(super) fn tamper_flag(out: &str) -> (Option<String>, Option<String>) {
     if !out.contains(TAMPER) {
         return (None, None);
     }
@@ -813,7 +813,7 @@ fn script_display(out: &str) -> Option<String> {
     Some(parts.join("\n"))
 }
 
-fn fmt_duration(d: Duration) -> String {
+pub(super) fn fmt_duration(d: Duration) -> String {
     let ms = d.as_millis();
     if ms < 1000 {
         format!("{ms}ms")

@@ -322,4 +322,30 @@ mod tests {
             assert!(check(&unknown).is_some());
         }
     }
+
+    #[test]
+    fn the_plain_words_description_arg_is_accepted_where_offered() {
+        let defs = crate::tool_defaults::definitions();
+        assert!(defs.iter().any(|d| d.name == "shell"));
+        assert!(defs.iter().any(|d| d.name == "script"));
+        for (name, arguments) in [
+            (
+                "shell",
+                serde_json::json!({"command": "ls", "description": "list files here"}),
+            ),
+            (
+                "script",
+                serde_json::json!({"code": "print(1)", "description": "run a quick check"}),
+            ),
+            ("shell", serde_json::json!({"command": "ls"})),
+        ] {
+            let mut call = ToolCall {
+                id: "c1".into(),
+                name: name.into(),
+                arguments,
+                complete: true,
+            };
+            assert!(repair(&mut call, &defs).is_ok(), "{name}");
+        }
+    }
 }

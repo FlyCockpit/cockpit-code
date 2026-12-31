@@ -1040,6 +1040,32 @@ pub(crate) struct BoundaryState {
     pub date: String,
     pub reload_error: Option<String>,
     pub announced_capabilities: bool,
+    /// Root only: whether the once-per-turn short-update notice went out.
+    pub turn_notice_sent: bool,
+    /// Root only: tool-call groups since the last sentence the agent told the
+    /// user, for the one short-update reminder after a silent stretch.
+    pub silent_tool_rounds: u32,
+    /// Root only: the silent-stretch reminder was sent and waits for text.
+    pub silent_reminded: bool,
+}
+
+impl BoundaryState {
+    /// Root only: how silent tool rounds since the last sentence the user
+    /// heard count. An empty completion that runs tool calls is one more
+    /// silent group; any text ends the stretch and re-arms the reminder.
+    pub fn note_completion(&mut self, empty_text: bool, has_tool_calls: bool) {
+        if empty_text && has_tool_calls {
+            self.silent_tool_rounds += 1;
+        } else if !empty_text {
+            self.silent_tool_rounds = 0;
+            self.silent_reminded = false;
+        }
+    }
+    /// Root only: whether the next boundary owes the one silent-stretch
+    /// reminder now.
+    pub fn silent_stretch_due(&self) -> bool {
+        self.silent_tool_rounds >= 8 && !self.silent_reminded
+    }
 }
 
 #[cfg(test)]
@@ -1268,6 +1294,32 @@ mod tests {
         ] {
             assert!(skill_metadata(body, "fallback").is_err(), "{body}");
         }
+    }
+
+    #[test]
+    fn eight_silent_tool_rounds_owe_exactly_one_reminder_until_text() {
+        let mut state = super::BoundaryState::default();
+        // Seven silent groups are not yet long enough.
+        for _ in 0..7 {
+            state.note_completion(true, true);
+            assert!(!state.silent_stretch_due());
+        }
+        state.note_completion(true, true);
+        assert_eq!(state.silent_tool_rounds, 8);
+        assert!(state.silent_stretch_due());
+        // The one reminder goes out; the 9th silent round owes nothing.
+        state.silent_reminded = true;
+        state.note_completion(true, true);
+        assert_eq!(state.silent_tool_rounds, 9);
+        assert!(!state.silent_stretch_due());
+        // Text ends the stretch and re-arms the reminder.
+        state.note_completion(false, true);
+        assert_eq!(state.silent_tool_rounds, 0);
+        assert!(!state.silent_reminded);
+        // An empty completion without calls neither counts nor resets.
+        state.note_completion(true, true);
+        state.note_completion(true, false);
+        assert_eq!(state.silent_tool_rounds, 1);
     }
 }
 

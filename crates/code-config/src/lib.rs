@@ -213,6 +213,8 @@ pub struct Config {
     /// TUI: the class a message typed while the agent works is queued
     /// with: `next-turn` (default), `steer` or `interrupt`.
     pub queue_default: QueueClass,
+    /// TUI tool-call view default.
+    pub tool_view: ToolView,
     /// Minimum foreground runtime before a pending steer backgrounds it.
     pub steer_background_secs: u64,
     /// Minimum time a steer waits before backgrounding a foreground call.
@@ -257,6 +259,31 @@ pub enum WebProvider {
     Firecrawl,
     Tinyfish,
 }
+/// TUI: how consecutive tool calls are shown — `condensed` (default) groups
+/// them into one collapsible block, `verbose` shows every call on its own row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolView {
+    #[default]
+    Condensed,
+    Verbose,
+}
+impl ToolView {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ToolView::Condensed => "condensed",
+            ToolView::Verbose => "verbose",
+        }
+    }
+    pub fn parse(s: &str) -> Option<ToolView> {
+        match s {
+            "condensed" => Some(ToolView::Condensed),
+            "verbose" => Some(ToolView::Verbose),
+            _ => None,
+        }
+    }
+}
+
 /// How a queued user message is delivered.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -316,6 +343,7 @@ impl Default for Config {
             vim: false,
             paste_collapse_lines: 8,
             queue_default: QueueClass::NextTurn,
+            tool_view: ToolView::Condensed,
             steer_background_secs: 60,
             steer_min_wait_secs: 15,
             web: WebConfig::default(),

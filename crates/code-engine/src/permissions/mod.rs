@@ -860,9 +860,31 @@ fn call_key(op: &PreparedOperation) -> CallKey {
 fn operation_key(op: &PreparedOperation) -> String {
     use sha2::{Digest, Sha256};
     let mut value = serde_json::to_value(op).unwrap();
+    strip_description(&mut value);
     value.as_object_mut().unwrap().remove("requested");
     let key = json!([value, op.expected_digest()]);
     crate::hex::hex(&Sha256::digest(key.to_string().as_bytes()))
+}
+/// The agent's plain-words summary of a call is display-only: it never
+/// identifies what runs, so rewording it keeps the operation, grant and review
+/// identity of the same command.
+fn strip_description(value: &mut serde_json::Value) {
+    for field in ["call", "requested"] {
+        if let Some(arguments) = value
+            .get_mut(field)
+            .and_then(|call| call.get_mut("arguments"))
+            .and_then(|arguments| arguments.as_object_mut())
+        {
+            arguments.remove("description");
+        }
+    }
+}
+/// What the reviewer sees of the operation: the op as prepared, minus the
+/// agent's own display summary, which must never colour the verdict.
+fn reviewer_action(op: &PreparedOperation) -> serde_json::Value {
+    let mut action = serde_json::to_value(op).unwrap();
+    strip_description(&mut action);
+    action
 }
 fn needs_review(op: &PreparedOperation) -> bool {
     if op.in_scratch() {
@@ -1036,7 +1058,7 @@ impl SessionGate {
         });
         let shared_paths = self.config.lock().unwrap().config().shared_paths.clone();
         let agent_scope = agent_scope_context(j, agent, op.target.as_deref(), &shared_paths);
-        let mut context = json!({"action":op,"contract":contract,"latestMessage":latest,"latestMessageFrom":from,"approvalLedger":j.approval_context(agent, !op.in_chat)?,"scratch":self.control.spaces.scratch_location(),"tempDirs":self.control.spaces.temp(),"ownDirs":self.control.spaces.own(),"countsAsInside":op.in_space(),"agentScope":agent_scope});
+        let mut context = json!({"action":reviewer_action(op),"contract":contract,"latestMessage":latest,"latestMessageFrom":from,"approvalLedger":j.approval_context(agent, !op.in_chat)?,"scratch":self.control.spaces.scratch_location(),"tempDirs":self.control.spaces.temp(),"ownDirs":self.control.spaces.own(),"countsAsInside":op.in_space(),"agentScope":agent_scope});
         // A subagent's own history has only its parent's words.
         if op.agent_id != "root" {
             context["recentUserMessages"] = j.recent_words();

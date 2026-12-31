@@ -198,6 +198,20 @@ impl Entry {
     pub(super) fn expand(&mut self) {
         self.expanded = true;
     }
+    /// Render as if `expanded` were the fold state, without persisting
+    /// it: an opened block shows its members expanded, but the member's
+    /// own fold state (what verbose mode shows) is untouched. The
+    /// transient render is cached under the transient key, so the next
+    /// ordinary render recomputes.
+    pub(super) fn render_view(&mut self, width: usize, tick: usize, expanded: bool) -> Rendered {
+        if self.expanded == expanded || !self.selectable() {
+            return self.render(width, tick).clone();
+        }
+        self.expanded = expanded;
+        let shown = self.render(width, tick).clone();
+        self.expanded = !expanded;
+        shown
+    }
     /// Open a collapsed earlier context; false when this is not one or it
     /// is open already.
     pub(super) fn open_earlier(&mut self) -> bool {
@@ -275,6 +289,9 @@ impl Entry {
                     lines,
                     meta,
                     boxinfo,
+                    owners: vec![],
+                    heads: vec![],
+                    boxes: vec![],
                 },
             ));
         }
@@ -360,6 +377,10 @@ impl Entry {
             Kind::Tool(t) => Some(t),
             _ => None,
         }
+    }
+    /// Whether this entry is reasoning text.
+    pub(super) fn kind_is_reasoning(&self) -> bool {
+        matches!(self.kind, Kind::Reasoning(_))
     }
     /// Change the call of a tool row; `edit` says whether it changed
     /// anything. False for other rows.
