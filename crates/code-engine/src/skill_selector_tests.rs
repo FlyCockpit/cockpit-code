@@ -48,6 +48,8 @@ impl Fixture {
         first: Option<&str>,
         tools: Option<Value>,
     ) -> Self {
+        // Loads the token table, which must not come out of a turn's time limit.
+        crate::model::count_tokens(b"warm");
         Self::with_provider(config, count, first, tools, false).await
     }
     async fn with_provider(
