@@ -4,6 +4,34 @@ All notable changes to Cockpit Code are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- Condensed tool calls: consecutive tool calls form one block that shows what is running now, in the agent's own words, and can be expanded. Errors, refused reviews, questions, edited files and subagents stay visible. It is the default; `/verbose` and `/condensed` switch it, and `/verbose default` or `/condensed default` saves the choice (`toolView`).
+- The main agent compacts its context by itself at 80% (`compactAt`) in `auto`, `unattended` and `yolo`, and goes on working. In `manual` it still only suggests `/compact`.
+- A verified one-line install script for Linux and macOS.
+
+### Changed
+
+- Compaction keeps the agent's recent steps word for word, also in a long run after one prompt, and says how many it kept. If they do not fit, it keeps fewer instead of failing, and long tool results or a very long message are shortened with a pointer to the history.
+- `yolo` and `unattended` never wait for a person. Questions are collected for you to answer later while the agent goes on. In `unattended`, the safety model refuses with a reason, so the agent can write a better call. In `yolo` there are no restrictions.
+- Models from a ws-model-proxy server are read with their image support, context size and reasoning levels. The model list is refreshed in the background, and a context limit that a provider states in an error is remembered.
+- The tokens used are shown also when a model's limit is unknown.
+- Startup is faster: terminal checks no longer block it, and language servers are found in the background.
+- Agents write short updates between tool calls.
+- Upgraded dependencies within the seven-day release-age policy.
+
+### Fixed
+
+- Safe commands that only search for or assign words like `token` no longer ask as if they read credentials.
+- Model discovery warns only about harnesses that are installed.
+
+### Security
+
+- No approval rests on a script whose `PATH` entry leads to a kernel path.
+- Updated `zbus` for RUSTSEC-2026-0724 and RUSTSEC-2026-0740.
+
 ## 1.1.3 - 2026-12-21
 
 `v1.1.2` was tagged before `about.toml` was synced with `deny.toml` for `monty 1.7.0`'s `Python-2.0.1` license and was not published; `1.1.3` includes all changes since `1.1.1`.
