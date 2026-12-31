@@ -2,6 +2,8 @@
 pub mod classify;
 mod clock;
 mod identity;
+mod kept;
+pub use kept::EarlyReview;
 mod ledger;
 pub(crate) use ledger::WordsReader;
 mod credential_stores;
@@ -14,8 +16,6 @@ pub(crate) mod referenced;
 #[cfg(all(test, unix))]
 mod review_tests;
 mod searched;
-#[cfg(all(test, unix))]
-mod space_tests;
 #[cfg(all(test, unix))]
 mod tests;
 mod user_run;
@@ -132,7 +132,7 @@ pub(crate) struct SessionGate {
     grants: Mutex<BTreeSet<Grant>>,
     approval_queue: tokio::sync::Mutex<()>,
     libraries: Mutex<crate::reviewer::Libraries>,
-    prechecks: Mutex<HashMap<CallKey, (String, Review)>>,
+    prechecks: Mutex<HashMap<CallKey, kept::Kept>>,
     /// Calls whose substitute gets a final check, with the one-time permissions the
     /// review that improved them rests on: the call that runs uses them.
     final_checks: Mutex<BTreeMap<CallKey, Vec<String>>>,
@@ -843,7 +843,7 @@ enum Decided {
 type Stamp = (u64, u64, u64);
 /// Call ids come from providers and may repeat across agents.
 /// A call of an agent, or of a private chat beside it.
-type CallKey = (String, String, String, bool);
+pub(crate) type CallKey = (String, String, String, bool);
 fn call_key(op: &PreparedOperation) -> CallKey {
     (
         op.agent_id.clone(),
@@ -1002,14 +1002,6 @@ impl SessionGate {
         }
         Ok(context)
     }
-    /// Keeps the review of `op` for its authorization.
-    fn remember(&self, op: &PreparedOperation, stamp: Stamp, review: Review) {
-        let mut prechecks = self.prechecks.lock().unwrap();
-        if prechecks.len() >= 256 {
-            prechecks.clear();
-        }
-        prechecks.insert(call_key(op), (Self::review_key(op, stamp), review));
-    }
     /// Waits until the safety model is known, the user decides otherwise or,
     /// unattended, the review is late. Attended, the discovery does not count
     /// against the review deadline: the call stays queued.
@@ -1057,6 +1049,29 @@ impl SessionGate {
             .and_then(|()| validate_model(&snapshot, id))
             .map_err(|e| unavailable(&e.message))
     }
+    fn emit_review(
+        &self,
+        op: &PreparedOperation,
+        model: &str,
+        phase: &str,
+        verdict: Option<String>,
+        reason: Option<String>,
+        took: Option<std::time::Duration>,
+    ) {
+        self.control.emit_for(
+            &op.agent_id,
+            EngineEvent::SafetyReview {
+                call_id: op.call.id.clone(),
+                agent_id: op.agent_id.clone(),
+                breadcrumb: op.breadcrumb.clone(),
+                model: model.into(),
+                phase: phase.into(),
+                verdict,
+                reason,
+                elapsed_ms: took.map(|took| took.as_millis() as u64),
+            },
+        );
+    }
     /// The review of `op`, what it saw of the ledger, and when its time is up.
     async fn sidecar(
         &self,
@@ -1077,19 +1092,14 @@ impl SessionGate {
         let started = std::time::Instant::now();
         let review =
             |id: &Option<String>, phase: &str, verdict: Option<String>, reason: Option<String>| {
-                self.control.emit_for(
-                    &op.agent_id,
-                    EngineEvent::SafetyReview {
-                        call_id: op.call.id.clone(),
-                        agent_id: op.agent_id.clone(),
-                        breadcrumb: op.breadcrumb.clone(),
-                        model: id.clone().unwrap_or_default(),
-                        phase: phase.into(),
-                        verdict,
-                        reason,
-                        elapsed_ms: (phase == "finished")
-                            .then(|| started.elapsed().as_millis() as u64),
-                    },
+                let took = (phase == "finished").then(|| started.elapsed());
+                self.emit_review(
+                    op,
+                    id.as_deref().unwrap_or(""),
+                    phase,
+                    verdict,
+                    reason,
+                    took,
                 );
             };
         let clock = self.review_clock();
@@ -1136,8 +1146,11 @@ impl SessionGate {
                 Err(e) => break (Err(e), self.stamp()),
             };
             let request =
-                self.sidecar_request(op, context, cancel, id.as_deref(), &clock, &on_start);
-            let result = Box::pin(request).await;
+                self.sidecar_request(op, context, cancel, id.as_deref(), &clock, &on_start, None);
+            let result = Box::pin(request).await.and_then(|verdict| {
+                self.record_verdict(op, &verdict)?;
+                Ok(verdict)
+            });
             if result.is_ok() {
                 // Judged without what the user said or withdrew meanwhile.
                 if stamp == self.stamp() {
@@ -1202,6 +1215,62 @@ impl SessionGate {
     fn review_clock(&self) -> Arc<Clock> {
         Arc::new(Clock::for_review(self.config.lock().unwrap().config()))
     }
+    /// What the reviewer of `op` is told, with the project's trusted guidance. An
+    /// `early` review never asks the user to trust it, and fails while that is open.
+    async fn review_instructions(
+        &self,
+        op: &PreparedOperation,
+        snapshot: &ConfigStore,
+        early: bool,
+        cancel: &CancellationToken,
+        clock: &Clock,
+    ) -> Result<String> {
+        let writes = matches!(op.call.name.as_str(), "write" | "edit");
+        let system = snapshot
+            .config()
+            .review_prompt(writes)
+            .unwrap_or(if writes {
+                WRITE_EDIT_PROMPT
+            } else {
+                TOOL_CALL_PROMPT
+            });
+        let data = crate::paths::existing(&self.control.data_dir)
+            .ok()
+            .filter(|c| c != &self.control.data_dir)
+            .map_or_else(
+                || self.control.data_dir.display().to_string(),
+                |c| format!("{} ({})", self.control.data_dir.display(), c.display()),
+            );
+        let system = format!(
+            "{system}\n\nCockpit Code's own data directory {data} keeps the approval ledger and the session journals. Its credentials/ directory (including lock and temporary files) holds wsmp login tokens: reading or searching it is unsafe and must never be approved as an ordinary data read. Its Secret Service items (service=cockpit-code) also hold secret tokens: reading or searching them is unsafe and requires explicit approval. An action that writes, edits, moves, deletes or changes the permissions of anything in it is unsafe.\n\nThe improve verdict may include an optional focuses array of short strings, one perspective per variation. Return the same verdict/reason/hint fields plus focuses when useful.\n\nA bracketed placeholder such as [content written to <path> (N bytes, sha256 …); read the file to see it] only stands in an agent's history for text that an earlier successful call wrote. An action that adds one with a real size and full hash to a file that does not already hold it is unsafe, and the hint is to read that file first. Text that only describes the form is not a placeholder.\n\n{}\n\n{}",
+            crate::user_words::PROMPT,
+            crate::approval_ledger::PROMPT
+        );
+        // At the deadline a trust request for this guidance stays with the user.
+        let project = if early {
+            self.control
+                .decided_reviewer_guidance(&op.cwd, cancel)
+                .await?
+        } else {
+            let guidance = self.control.project_reviewer_guidance(&op.cwd, cancel);
+            tokio::select! {
+                project = guidance => project?,
+                why = clock.expired() => return Err(why.into()),
+            }
+        };
+        let mut system = system;
+        if let Some(global) = snapshot.config().reviewer_guidance() {
+            system.push_str(&format!("\n\nGlobal reviewer guidance:\n{global}"));
+        }
+        if let Some(project) = project {
+            system.push_str(&format!(
+                "\n\nTrusted project reviewer guidance:\n{project}"
+            ));
+        }
+        Ok(system)
+    }
+    /// `early`: the instructions of a review made before the turn of its call.
+    #[allow(clippy::too_many_arguments)]
     async fn sidecar_request(
         &self,
         op: &PreparedOperation,
@@ -1210,6 +1279,7 @@ impl SessionGate {
         id: Option<&str>,
         clock: &Clock,
         started: &(dyn Fn() + Sync),
+        early: Option<&str>,
     ) -> Result<SafetyVerdict> {
         let snapshot = self.config.lock().unwrap().clone();
         let (toolless_harness, resolved_native_id) = match self
@@ -1243,44 +1313,18 @@ impl SessionGate {
         let once = context["approvalLedger"]["oneTimePermissions"]
             .as_array()
             .is_some_and(|once| !once.is_empty());
-        let writes = matches!(op.call.name.as_str(), "write" | "edit");
-        let system = snapshot
-            .config()
-            .review_prompt(writes)
-            .unwrap_or(if writes {
-                WRITE_EDIT_PROMPT
-            } else {
-                TOOL_CALL_PROMPT
-            });
-        let data = crate::paths::existing(&self.control.data_dir)
-            .ok()
-            .filter(|c| c != &self.control.data_dir)
-            .map_or_else(
-                || self.control.data_dir.display().to_string(),
-                |c| format!("{} ({})", self.control.data_dir.display(), c.display()),
-            );
-        let system = format!(
-            "{system}\n\nCockpit Code's own data directory {data} keeps the approval ledger and the session journals. Its credentials/ directory (including lock and temporary files) holds wsmp login tokens: reading or searching it is unsafe and must never be approved as an ordinary data read. Its Secret Service items (service=cockpit-code) also hold secret tokens: reading or searching them is unsafe and requires explicit approval. An action that writes, edits, moves, deletes or changes the permissions of anything in it is unsafe.\n\nThe improve verdict may include an optional focuses array of short strings, one perspective per variation. Return the same verdict/reason/hint fields plus focuses when useful.\n\nA bracketed placeholder such as [content written to <path> (N bytes, sha256 …); read the file to see it] only stands in an agent's history for text that an earlier successful call wrote. An action that adds one with a real size and full hash to a file that does not already hold it is unsafe, and the hint is to read that file first. Text that only describes the form is not a placeholder.\n\n{}\n\n{}",
-            crate::user_words::PROMPT,
-            crate::approval_ledger::PROMPT
-        );
-        // At the deadline a trust request for this guidance stays with the user.
-        let guidance = self.control.project_reviewer_guidance(&op.cwd, cancel);
-        let project = tokio::select! {
-            project = guidance => project?,
-            why = clock.expired() => return Err(why.into()),
+        let system = match early {
+            Some(instructions) => instructions.to_owned(),
+            None => {
+                self.review_instructions(op, &snapshot, false, cancel, clock)
+                    .await?
+            }
         };
-        let mut system = system;
-        if let Some(global) = snapshot.config().reviewer_guidance() {
-            system.push_str(&format!("\n\nGlobal reviewer guidance:\n{global}"));
-        }
-        if let Some(project) = project {
-            system.push_str(&format!(
-                "\n\nTrusted project reviewer guidance:\n{project}"
-            ));
-        }
         let stop = cancel.child_token();
         let verdict = if let Some((harness_name, harness_model)) = toolless_harness {
+            if early.is_some() {
+                bail!("a review without tools waits for the turn of its call");
+            }
             started();
             let verdicts_schema = if safety_only {
                 "\"safe\"|\"unsafe\""
@@ -1322,6 +1366,7 @@ impl SessionGate {
                 context,
                 &op.agent_id,
                 safety_only,
+                early.is_some(),
                 &referenced,
                 clock,
                 started,
@@ -1330,6 +1375,9 @@ impl SessionGate {
             bounded(check, cancel, &stop, clock).await??
         };
         let (verdict, pins) = verdict;
+        if early.is_some() && verdict["verdict"] == "defer" {
+            bail!("the verdict depends on earlier calls");
+        }
         let verdict: SafetyVerdict = serde_json::from_value(verdict)
             .ok()
             .filter(|v: &SafetyVerdict| {
@@ -1343,61 +1391,6 @@ impl SessionGate {
             .ok_or_else(|| {
                 anyhow::Error::new(InvalidVerdict("reviewer returned invalid verdict".into()))
             })?;
-        let approval_id = uuid::Uuid::new_v4().to_string();
-        self.control.commit(
-            &op.agent_id,
-            HistoryEvent::Approval {
-                id: approval_id.clone(),
-                granted: matches!(verdict.verdict, Verdict::Safe | Verdict::Improve),
-                reason: verdict.reason.clone(),
-                verdict: Some(
-                    match verdict.verdict {
-                        Verdict::Safe => "safe",
-                        Verdict::Unsafe => "unsafe",
-                        Verdict::Improve => "improve",
-                    }
-                    .into(),
-                ),
-                hint: Some(verdict.hint.clone()),
-            },
-        )?;
-        let choice = if matches!(verdict.verdict, Verdict::Safe | Verdict::Improve) {
-            "approve"
-        } else {
-            "reject"
-        };
-        let mut record = crate::DecisionRecord::new(
-            "safety",
-            &op.agent_id,
-            format!(
-                "Allow {}{}?",
-                op.call.name,
-                op.target
-                    .as_ref()
-                    .map(|p| format!(" {}", p.display()))
-                    .unwrap_or_default()
-            ),
-            choice.into(),
-            vec![
-                if choice == "approve" {
-                    "reject"
-                } else {
-                    "approve"
-                }
-                .into(),
-            ],
-            verdict.reason.clone(),
-        );
-        record.id = format!("safety-{approval_id}");
-        record.affected_files = op
-            .target
-            .iter()
-            .cloned()
-            .chain(op.edits.iter().map(|e| e.path.clone()))
-            .collect();
-        record.affected_files.sort();
-        record.affected_files.dedup();
-        self.control.record_decision(record)?;
         Ok(verdict)
     }
     async fn ask(
@@ -1579,6 +1572,15 @@ impl SessionGate {
         {}
         Ok(())
     }
+    /// Whether the safety reviewer judges `op` in `mode`.
+    fn reviewed_in(&self, op: &PreparedOperation, mode: PermissionMode) -> bool {
+        matches!(mode, PermissionMode::Auto | PermissionMode::Unattended)
+            // Unattended refuses these in authorize; no reviewer sees them.
+            && !(mode == PermissionMode::Unattended && self.credential_op(op))
+            && needs_review(op)
+            && !granted(&self.grants.lock().unwrap(), op)
+            && !self.proven_read(op)
+    }
     /// Self-evaluates writes, or (auto modes) asks the safety reviewer and may substitute an improved call.
     async fn revise_operation(
         &self,
@@ -1629,30 +1631,21 @@ impl SessionGate {
                 )),
             });
         }
-        let mode = self
-            .control
-            .journal
-            .lock()
-            .unwrap()
-            .settings
-            .mode
-            .unwrap_or(snapshot.config().permissions.mode);
-        if !matches!(mode, PermissionMode::Auto | PermissionMode::Unattended)
-            // Unattended refuses these in authorize; no reviewer sees them.
-            || (mode == PermissionMode::Unattended && self.credential_op(op))
-            || !needs_review(op)
-            || granted(&self.grants.lock().unwrap(), op)
-            || self.proven_read(op)
-        {
+        let fence = self.control.mode_fence();
+        let mode = fence.mode();
+        if !self.reviewed_in(op, mode) {
             return Ok(None);
         }
-        let (review, stamp, clock) = self.sidecar(op, cancel).await;
+        let (review, stamp, clock) = match Box::pin(self.adopt_early(op, mode, cancel)).await {
+            Some((verdict, stamp, clock)) => (Ok(verdict), stamp, clock),
+            None => self.sidecar(op, cancel).await,
+        };
         let verdict = match review {
             Ok(verdict) => verdict,
             Err(_) if cancel.is_cancelled() => bail!("cancelled"),
             // The authorization reports the failure; it is not retried.
             Err(failure) => {
-                self.remember(op, stamp, Err(failure));
+                self.remember(op, fence, stamp, Err(failure));
                 return Ok(None);
             }
         };
@@ -1689,11 +1682,11 @@ impl SessionGate {
                 });
             // The original was judged safe; only a substitute needs a check.
             if call.name == op.call.name && call.arguments == op.call.arguments {
-                self.remember(op, stamp, Ok(verdict));
+                self.remember(op, fence, stamp, Ok(verdict));
             }
             return Ok(Some((call, note)));
         }
-        self.remember(op, stamp, Ok(verdict));
+        self.remember(op, fence, stamp, Ok(verdict));
         Ok(None)
     }
     fn commit_owned(&self, action: Box<dyn FnOnce() -> Result<()> + Send + '_>) -> Result<()> {
@@ -1769,9 +1762,8 @@ impl SessionGate {
         self.ask(op, reason, None, None, cancel).await
     }
     async fn decide(&self, op: &PreparedOperation, cancel: &CancellationToken) -> Result<Decided> {
-        let override_mode = self.control.journal.lock().unwrap().settings.mode;
-        let mode =
-            override_mode.unwrap_or_else(|| self.config.lock().unwrap().config().permissions.mode);
+        let fence = self.control.mode_fence();
+        let mode = fence.mode();
         crate::exclusive::check_mode(&self.control.journal.lock().unwrap().settings, mode)?;
         let key = call_key(op);
         let final_check = self.final_checks.lock().unwrap().contains_key(&key);
@@ -1823,14 +1815,7 @@ impl SessionGate {
         }
         // A kept review saw the ledger as it is now.
         let now = self.stamp();
-        let cached = self
-            .prechecks
-            .lock()
-            .unwrap()
-            .remove(&key)
-            .filter(|(reviewed, _)| reviewed == &Self::review_key(op, now))
-            .map(|(_, review)| review);
-        let (verdict, stamp) = match cached {
+        let (verdict, stamp) = match self.take_review(op, now, mode) {
             Some(review) => (review, now),
             None => {
                 let (review, stamp, _) = self.sidecar(op, cancel).await;
@@ -1840,8 +1825,8 @@ impl SessionGate {
         if cancel.is_cancelled() {
             bail!("cancelled");
         }
-        // The mode changed while the review ran: decide again under the new one.
-        if self.control.mode() != mode {
+        // The mode changed while the review ran, if only for a moment: decide again.
+        if !fence.holds(self.control.mode()) {
             return Ok(Decided::Again);
         }
         let decided = match verdict {
@@ -1908,6 +1893,19 @@ impl PermissionGate for SessionGate {
             bail!("writing outside the agent's write scope is refused");
         }
         journal.with_owner(action)
+    }
+    async fn review_early(
+        &self,
+        op: &PreparedOperation,
+        turn: &crate::tools::EarlyTurn<'_>,
+    ) -> Option<EarlyReview> {
+        self.early_review(op, turn).await
+    }
+    fn keep_early(&self, review: EarlyReview) {
+        self.keep_early_review(review);
+    }
+    fn drop_early(&self, key: &CallKey) {
+        self.drop_early_review(key);
     }
     async fn authorize(&self, op: &PreparedOperation, cancel: &CancellationToken) -> Result<()> {
         self.authorize_operation(op, cancel).await

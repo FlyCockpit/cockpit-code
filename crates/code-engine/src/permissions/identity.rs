@@ -32,6 +32,13 @@ fn strip_description(value: &mut serde_json::Value) {
     }
 }
 
+/// What the reviewer of a later call sees of `call`, which runs first.
+pub(super) fn reviewer_call(call: &crate::schema::ToolCall) -> serde_json::Value {
+    let mut value = json!({"call": call});
+    strip_description(&mut value);
+    value["call"].take()
+}
+
 /// What the reviewer sees of the operation: the op as prepared, minus the
 /// agent's own display summary, which must never colour the verdict.
 pub(super) fn reviewer_action(op: &PreparedOperation) -> serde_json::Value {

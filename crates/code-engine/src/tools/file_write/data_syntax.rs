@@ -1,7 +1,7 @@
 //! Advisory parse checks only when LSP diagnostics did not cover the write.
 use std::path::Path;
 
-pub(super) fn check(path: &Path, text: &str) -> String {
+pub(in crate::tools) fn check(path: &Path, text: &str) -> String {
     let extension = path
         .extension()
         .and_then(|s| s.to_str())

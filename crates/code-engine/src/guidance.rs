@@ -320,6 +320,13 @@ fn read_pins(path: &Path) -> BTreeMap<PathBuf, String> {
             .unwrap_or_default()
     }
 }
+/// Who reads a project guidance file.
+#[derive(Clone, Copy, PartialEq)]
+enum Purpose {
+    Review,
+    EarlyReview,
+    Library,
+}
 impl Control {
     fn save_guidance_pending(
         &self,
@@ -732,7 +739,21 @@ impl Control {
     ) -> Result<Option<String>, EngineError> {
         self.project_guidance_file(
             &cwd.join(".cockpit-code/reviewer-guidance.md"),
-            false,
+            Purpose::Review,
+            cancel,
+        )
+        .await
+    }
+    /// The same for a review made ahead of its call's turn: an error while the user
+    /// has not decided whether to trust it, which this neither asks nor waits for.
+    pub(crate) async fn decided_reviewer_guidance(
+        &self,
+        cwd: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<Option<String>, EngineError> {
+        self.project_guidance_file(
+            &cwd.join(".cockpit-code/reviewer-guidance.md"),
+            Purpose::EarlyReview,
             cancel,
         )
         .await
@@ -742,14 +763,16 @@ impl Control {
         path: &Path,
         cancel: &CancellationToken,
     ) -> Result<Option<String>, EngineError> {
-        self.project_guidance_file(path, true, cancel).await
+        self.project_guidance_file(path, Purpose::Library, cancel)
+            .await
     }
     async fn project_guidance_file(
         &self,
         path: &Path,
-        library: bool,
+        purpose: Purpose,
         cancel: &CancellationToken,
     ) -> Result<Option<String>, EngineError> {
+        let library = purpose == Purpose::Library;
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
@@ -758,7 +781,9 @@ impl Control {
             if self.is_private_path(&path) {
                 return Ok(None);
             }
-            if !library && let Some(cwd) = path.parent().and_then(Path::parent) {
+            if purpose == Purpose::Review
+                && let Some(cwd) = path.parent().and_then(Path::parent)
+            {
                 self.watch_reviewer_guidance(cwd)?;
             }
             #[cfg(unix)]
@@ -795,6 +820,11 @@ impl Control {
                     && seen == &hash
                 {
                     return Ok(allowed.then_some(content));
+                }
+                if purpose == Purpose::EarlyReview {
+                    return Err(EngineError::bad(
+                        "reviewer guidance awaits the user's trust",
+                    ));
                 }
                 if state
                     .pending

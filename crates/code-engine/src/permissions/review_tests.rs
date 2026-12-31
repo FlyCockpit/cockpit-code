@@ -9,9 +9,11 @@ use crate::{
 };
 use std::time::Duration;
 
+mod early;
 mod ledger;
 mod named;
 mod once;
+mod space;
 mod user_guidance;
 
 pub(super) struct Setup<'a> {
@@ -593,7 +595,12 @@ async fn an_improved_call_is_checked_again_only_when_it_changed() {
             .lock()
             .unwrap()
             .insert(call_key(&reviewed), vec![]);
-        gate.remember(&reviewed, gate.stamp(), improve());
+        gate.remember(
+            &reviewed,
+            s.session.control.mode_fence(),
+            gate.stamp(),
+            improve(),
+        );
     };
     mark();
     let mut same = op("touch x");

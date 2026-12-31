@@ -1,8 +1,10 @@
 //! Check scoped write paths and stage files with their platform access policy.
+mod data_syntax;
 use super::Space;
 #[cfg(windows)]
 use super::hash;
 use anyhow::{Context, Result, bail};
+pub(super) use data_syntax::check as check_syntax;
 #[cfg(unix)]
 use std::fs;
 #[cfg(windows)]

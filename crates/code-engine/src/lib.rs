@@ -274,6 +274,8 @@ pub(crate) struct Control {
     pub journal: Mutex<Journal>,
     usage: Arc<usage::Cache>,
     pub approvals: Mutex<HashMap<String, PendingApproval>>,
+    /// Cancelled, and replaced, when the permission mode changes.
+    mode_changed: Mutex<CancellationToken>,
     claimed_emitted: AtomicBool,
     front: Mutex<Option<EventSender>>,
     subscribers: Mutex<Vec<EventSender>>,
@@ -386,16 +388,21 @@ impl Control {
         &self,
         model: &model::Model,
         request: &model::PreparedRequest,
+        early: bool,
         clock: &permissions::Clock,
         started: &(dyn Fn() + Sync),
         cancel: &CancellationToken,
     ) -> Result<model::Completion, EngineError> {
         let (owner, display) = Self::auxiliary_owner(request);
         let waiting = clock.slot_wait();
-        let _slot = self
-            .scheduler
-            .review(&owner, &display, model, cancel)
-            .await?;
+        // An agent does not wait for an early review: its status stays its own.
+        let _slot = if early {
+            self.scheduler.review_detached(model, cancel).await?
+        } else {
+            self.scheduler
+                .review(&owner, &display, model, cancel)
+                .await?
+        };
         drop(waiting);
         started();
         self.auxiliary_unscheduled(model, request, cancel).await
@@ -1311,6 +1318,7 @@ impl Session {
             last_root_request: Mutex::default(),
             title_work: Mutex::default(),
             lsp_work: Mutex::default(),
+            mode_changed: Mutex::default(),
             reading_words: Mutex::default(),
             ledger_store: approval_ledger::Store::new(&store.directories().data, &cwd),
             scheduler: Arc::new(scheduler::Scheduler::reporting(agent_status(weak.clone()))),
@@ -4602,6 +4610,7 @@ async fn run(
             return Ok(status.as_str().into());
         }
         let stop = stopped.as_deref();
+        let mut early = tools::EarlyReviews::new(&state.tools, state.job_id.clone(), cancel);
         let tool_execution = async {
             let mut index = 0;
             while index < calls.len() {
@@ -4646,6 +4655,22 @@ async fn run(
                     let _ = tx.send(EngineEvent::ToolStart { call: call.clone() });
                     pending.push((call.clone(), failure));
                 }
+                // As a call runs, with the tool's own name.
+                let runs = |call: &ToolCall| {
+                    let mut call = call.clone();
+                    let ok = offered.iter().any(|tool| tool.name == call.name)
+                        && repair::repair(&mut call, offered).is_ok()
+                        && call.complete;
+                    call.name = names.canonical(&call.name).into();
+                    ok.then_some(call)
+                };
+                if stop.is_none() && pending.iter().all(|(_, failure)| failure.is_none()) {
+                    early.look_ahead(&calls, start, index, runs);
+                }
+                let _review = match pending.as_slice() {
+                    [(_, None)] => early.offer(start).await,
+                    _ => None,
+                };
                 let state_ref = &*state;
                 let batch = &tree::Batch::new(state_ref);
                 let mut futures = FuturesOrdered::from_iter(pending.into_iter().map(|(call, failure)| {
@@ -4686,7 +4711,12 @@ async fn run(
                     })
                 }));
                 let mut completed = start;
-                while let Some(mut result) = futures.next().await {
+                while let Some(mut result) = early.alongside(futures.next()).await {
+                    // The reviews of later calls assumed that this one succeeds.
+                    let shown = runs(&calls[completed]);
+                    if !shown.is_some_and(|call| tools::ran_as_shown(&call, &result)) {
+                        early.discard().await;
+                    }
                     completed += 1;
                     if completed == calls.len() {
                         result
@@ -4747,6 +4777,8 @@ async fn run(
             Ok::<(), EngineError>(())
         };
         let (thinking_result, tool_result) = tokio::join!(thinking, tool_execution);
+        early.discard().await;
+        drop(early);
         thinking_result?;
         tool_result?;
         if cancel.is_cancelled() {
