@@ -491,6 +491,8 @@ async fn unattended_refuses_clear_wsmp_hits_without_asking() {
     for command in [
         format!("cat {}", credential.display()),
         format!("cat {}", data.join("credentials").display()),
+        // A program that reads the login names no path.
+        "secret-tool lookup service cockpit-code".to_owned(),
     ] {
         let error = h
             .authorize(&h.shell_op(&command))
@@ -502,23 +504,11 @@ async fn unattended_refuses_clear_wsmp_hits_without_asking() {
             "{command}: {error}"
         );
     }
-    // Secret Service programs are clear wsmp hits when they reach the
-    // session's own credentials; without a path that names them they are
-    // judged by the sidecar, which refuses with its reason.
-    for command in [
-        "secret-tool lookup service cockpit-code".to_owned(),
-        "python3 -c 'import secretstorage'".to_owned(),
-    ] {
-        let error = h
-            .authorize(&h.shell_op(&command))
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("safety model unavailable"),
-            "{command}: {error}"
-        );
-    }
+    // A script that could only possibly read it is for the safety model, which
+    // is missing here.
+    let script = h.shell_op("python3 -c 'import secretstorage'");
+    let error = h.authorize(&script).await.unwrap_err().to_string();
+    assert!(error.contains("safety model unavailable"), "{error}");
     assert_eq!(
         (h.reviews(), h.asks()),
         (0, 0),

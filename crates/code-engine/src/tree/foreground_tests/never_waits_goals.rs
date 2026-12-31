@@ -249,6 +249,11 @@ async fn never_waits_switch_releases_blocking_questions() {
         assert_eq!(answer.unwrap(), None, "{mode:?}");
         // Both stay open for the user.
         assert_eq!(scene.session.pending_questions().len(), 2);
+        // An answer that beats the waiter comes as mail, and only once.
+        control.answer_question(&late, "blue".into()).unwrap();
+        let answer = control.wait_question("root", &late, &cancel);
+        let answer = tokio::time::timeout(LIMIT, answer).await.unwrap();
+        assert_eq!(answer.unwrap(), None, "{mode:?}");
         stop(scene).await;
     }
 }

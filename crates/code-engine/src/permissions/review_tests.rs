@@ -1744,3 +1744,45 @@ async fn unattended_protected_writes_are_never_waved_through_as_scratch() {
     );
     s.session.shutdown().await.unwrap();
 }
+
+/// What needs a person elsewhere is refused or judged in unattended mode, also
+/// where nothing else would have the call reviewed.
+#[tokio::test]
+async fn unattended_refuses_or_judges_every_protected_call() {
+    let s = Reviewed::new(Setup::default());
+    let gate = SessionGate::new(s.session.control.clone(), s.session.config.clone());
+    let base = s.root.parent().unwrap().to_owned();
+    let op = |name: &str, arguments, cwd: &PathBuf, target| {
+        let call = crate::schema::ToolCall {
+            id: format!("tc-{}", uuid::Uuid::new_v4()),
+            name: name.into(),
+            arguments,
+            complete: true,
+        };
+        PreparedOperation::metadata(call, cwd.clone(), target)
+    };
+    let cancel = CancellationToken::new();
+    // The login itself, by a program and not by a path.
+    let command = json!({"command":"secret-tool lookup service cockpit-code"});
+    let mut login = op("shell", command, &s.root, None);
+    login.command = Some("secret-tool lookup service cockpit-code".into());
+    assert!(gate.decide(&login, &cancel).await.is_err());
+    assert_eq!(s.reviews(), 0, "nothing to judge");
+    // An approval for the folder, given while a person was there.
+    let path = s.root.join(".cockpit-code/reviewer-guidance.md");
+    let write = op("write", json!({"path":path}), &s.root, Some(path.clone()));
+    let given = super::grant(&write).unwrap();
+    gate.grants.lock().unwrap().insert(given);
+    assert!(super::granted(&gate.grants.lock().unwrap(), &write));
+    assert!(gate.decide(&write, &cancel).await.is_ok());
+    assert_eq!(s.reviews(), 1, "judged, not waved through");
+    // A search inside the project that has the login files below it.
+    let search = op("grep", json!({"path":"."}), &base, Some(base.clone()));
+    assert!(!search.outside());
+    assert!(gate.decide(&search, &cancel).await.is_ok());
+    assert_eq!(s.reviews(), 2);
+    // A mistaken read of that folder is no search.
+    let read = op("read", json!({"path":"."}), &base, Some(base.clone()));
+    assert!(gate.protected(&read).is_none());
+    s.session.shutdown().await.unwrap();
+}

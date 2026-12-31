@@ -1780,8 +1780,10 @@ impl SessionGate {
         let key = call_key(op);
         let final_check = self.final_checks.lock().unwrap().contains_key(&key);
         let credential = self.credential_op(op);
+        let protected = self.protected(op);
         let gated = final_check
             || credential
+            || protected.is_some()
             || op.call.name == "shell"
             || (op.call.name == "jobs" && op.call.arguments["action"] == "input")
             || op.outside()
@@ -1794,18 +1796,18 @@ impl SessionGate {
         if mode == PermissionMode::Yolo {
             return Ok(Decided::Allowed);
         }
-        // Unattended never asks. It refuses credentials, but lets the safety model
-        // judge a call that only might reach the wsmp login files.
+        // Unattended never asks. It refuses credentials and the wsmp login files,
+        // but lets the safety model judge a call that only might reach the latter.
         let unattended = mode == PermissionMode::Unattended;
-        if credential
-            && unattended
-            && self.wsmp_hit(op) != Some(credential_stores::WsmpHit::Possible)
-        {
-            bail!(
-                "permission denied: unattended mode refuses credential-shaped paths (.env, .ssh, keys, browser profiles); nobody is there to approve them"
-            );
+        if unattended {
+            use credential_stores::WsmpHit::{Clear, Possible};
+            let hit = self.wsmp_hit(op);
+            if hit == Some(Clear) || (credential && hit != Some(Possible)) {
+                bail!(
+                    "permission denied: unattended mode refuses credentials (.env, .ssh, keys, browser profiles, wsmp logins); nobody is there to approve them"
+                );
+            }
         }
-        let protected = self.protected(op);
         if let Some(reason) = protected.filter(|_| !unattended) {
             return self.ask(op, reason.into(), None, None, cancel).await;
         }
@@ -1813,7 +1815,7 @@ impl SessionGate {
         if !gated || scratch {
             return Ok(Decided::Allowed);
         }
-        if !final_check && granted(&self.grants.lock().unwrap(), op) {
+        if !final_check && protected.is_none() && granted(&self.grants.lock().unwrap(), op) {
             return Ok(Decided::Allowed);
         }
         if mode == PermissionMode::Manual {

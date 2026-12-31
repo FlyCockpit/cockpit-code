@@ -1448,11 +1448,12 @@ impl Control {
                 {
                     let j = self.journal.lock().unwrap();
                     let question = j.questions.get(id);
-                    if let Some(answer) = question.and_then(|q| q.answer.clone()) {
-                        return Ok(Some(answer));
-                    }
+                    // Its answer, even one that is there already, comes as mail.
                     if question.is_some_and(|q| !q.blocking) {
                         return Ok(None);
+                    }
+                    if let Some(answer) = question.and_then(|q| q.answer.clone()) {
+                        return Ok(Some(answer));
                     }
                     // A finalizing recipient has no tools left to answer with, and
                     // waits for this asker before its own final turn.

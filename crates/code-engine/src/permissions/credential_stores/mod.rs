@@ -52,7 +52,8 @@ fn scan_of(op: &PreparedOperation, data: &Path, clear_only: bool) -> bool {
         // A literal path inside the credentials directory is clear; a
         // search root above it (or any glob) is merely possible.
         let inside = |p: &Path| touches(p, &credentials, false);
-        let wide = |p: &Path| touches(p, &credentials, true) && !clear_only;
+        let search = op.call.name != "read" && !clear_only;
+        let wide = |p: &Path| search && touches(p, &credentials, true);
         return op.target.as_deref().is_some_and(|p| inside(p) || wide(p))
             || op.named().is_some_and(|p| inside(&p) || wide(&p));
     }
