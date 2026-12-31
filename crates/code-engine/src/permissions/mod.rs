@@ -8,7 +8,6 @@ mod credential_stores;
 pub(crate) use crate::sensitive_paths::{credential_below, credential_path};
 pub(crate) use credential_stores::{advance_job_cwd, credential_operation};
 pub use proven_reads::static_read_only;
-use proven_reads::static_read_only_in;
 mod ledger_requests;
 mod proven_reads;
 pub(crate) mod referenced;
@@ -91,17 +90,7 @@ impl PermissionGate for CustomGate {
         {
             return Ok(());
         }
-        if self.policy.credential_op(operation) {
-            // The session's own mode rule first: ask, review or refuse (it
-            // also asks for protected writes and wsmp credential stores).
-            self.policy.authorize_operation(operation, cancel).await?;
-        } else if let Some(reason) = self.policy.protected(operation) {
-            while let Decided::Again = self
-                .policy
-                .ask(operation, reason.into(), None, None, cancel)
-                .await?
-            {}
-        }
+        self.policy.authorize_for_custom(operation, cancel).await?;
         #[cfg(windows)]
         {
             self.policy.confirm_mode(operation)?;
@@ -227,7 +216,12 @@ impl SessionGate {
                         .is_ok_and(|p| p.starts_with(&dir))
                 });
             if mentions {
-                if static_read_only_in(command, op.effective_cwd(), &op.shell, Some(&dir)) {
+                if proven_reads::static_read_only_in(
+                    command,
+                    op.effective_cwd(),
+                    &op.shell,
+                    Some(&dir),
+                ) {
                     return Ok(Some(()));
                 }
                 bail!(
@@ -839,6 +833,7 @@ struct ReviewFailure {
 }
 /// What a decision leaves to do.
 #[must_use]
+#[derive(Debug)]
 enum Decided {
     Allowed,
     /// The user wants the call decided again.
@@ -889,35 +884,6 @@ impl SessionGate {
             .as_deref()
             .is_some_and(|t| self.control.ledger_store.holds(t) || self.control.holds_data(t));
         (explicit && own).then_some("Agent changes to Cockpit Code's data directory, which keeps the approval ledger and the session journals, require approval in every mode: only the user's own words may change the ledger.")
-    }
-    /// A read the gate can prove needs no review: inside the session root or
-    /// the agent's cwd, and not credential-shaped.
-    fn proven_read(&self, op: &PreparedOperation) -> bool {
-        if web_tool(op) || self.credential_approval(op) || self.credential_op(op) {
-            return false;
-        }
-        let root = self.control.journal.lock().unwrap().header.cwd.clone();
-        let root = crate::paths::existing(&root).unwrap_or(root);
-        proven_reads::file(op, &root)
-            || proven_reads::shell(op, &root)
-            || proven_reads::directory(op).is_some_and(|dir| self.safe_directory(&dir))
-    }
-    /// The cache of outside reads pauses while any entry of the approval ledger is
-    /// live: none is reused, each is reviewed anew. A verdict may rest on what the
-    /// user's words say about one agent, file or occasion, while the cache is shared
-    /// by all agents and covers whole directories.
-    fn safe_directory(&self, dir: &proven_reads::Directory) -> bool {
-        self.control.refresh_ledger_levels();
-        let stamp = {
-            let j = self.control.journal.lock().unwrap();
-            if j.unread_words().is_some() || j.approvals_speak() {
-                return false;
-            }
-            j.approval_stamp()
-        };
-        // Kept under what the user said and the ledger had, as verdicts are.
-        let reads = self.safe_reads.lock().unwrap();
-        reads.0 == stamp && reads.1.contains(dir)
     }
     /// What a review of `op` is kept under: it answers for the same operation and
     /// the same words of the user.
@@ -1449,7 +1415,6 @@ impl SessionGate {
             guard = self.approval_queue.lock() => guard,
         };
         let force_once = self.protected(op).is_some();
-        let every_mode = force_once && !windows_shell_confirmation(op);
         // Every approval surface shows the reason; name a shell the call chose.
         let reason = match op.call.arguments["shell"].as_str() {
             Some(shell) if op.call.name == "shell" => format!("runs in {shell}: {reason}"),
@@ -1464,14 +1429,18 @@ impl SessionGate {
         {
             // Mode transitions hold this lock while changing mode and retiring tickets.
             let mut approvals = self.control.approvals.lock().unwrap();
-            if !every_mode && self.control.unattended() {
-                bail!("permission denied: {}", crate::UNATTENDED_DENIED);
+            // Neither yolo nor unattended ever inserts a pending approval:
+            // decided again, yolo runs the call; unattended refuses it.
+            if !self.control.may_wait_for_person() {
+                if self.control.unattended() {
+                    bail!("permission denied: {}", crate::UNATTENDED_DENIED);
+                }
+                return Ok(Decided::Again);
             }
             approvals.insert(
                 id.clone(),
                 crate::PendingApproval {
                     decision: tx,
-                    every_mode,
                     safety: unavailable.clone(),
                     agent: op.agent_id.clone(),
                 },
@@ -1591,6 +1560,25 @@ impl SessionGate {
     }
 }
 impl SessionGate {
+    /// What the session's mode demands before a custom gate decides: its rule for
+    /// credentials and protected calls. Yolo demands nothing.
+    async fn authorize_for_custom(
+        &self,
+        op: &PreparedOperation,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let protected = self.protected(op);
+        if self.credential_op(op) || (protected.is_some() && self.control.unattended()) {
+            return self.authorize_operation(op, cancel).await;
+        }
+        let Some(reason) = protected else {
+            return Ok(());
+        };
+        while !self.control.yolo()
+            && let Decided::Again = self.ask(op, reason.into(), None, None, cancel).await?
+        {}
+        Ok(())
+    }
     /// Self-evaluates writes, or (auto modes) asks the safety reviewer and may substitute an improved call.
     async fn revise_operation(
         &self,
@@ -1788,8 +1776,10 @@ impl SessionGate {
         let key = call_key(op);
         let final_check = self.final_checks.lock().unwrap().contains_key(&key);
         let credential = self.credential_op(op);
+        let protected = self.protected(op);
         let gated = final_check
             || credential
+            || protected.is_some()
             || op.call.name == "shell"
             || (op.call.name == "jobs" && op.call.arguments["action"] == "input")
             || op.outside()
@@ -1798,19 +1788,26 @@ impl SessionGate {
             || (matches!(mode, PermissionMode::Auto | PermissionMode::Unattended)
                 && (matches!(op.call.name.as_str(), "write" | "edit")
                     || (op.call.name == "generate" && op.target.is_some())));
-        if credential && mode == PermissionMode::Unattended {
+        // Yolo runs everything.
+        if mode == PermissionMode::Yolo {
+            return Ok(Decided::Allowed);
+        }
+        // Unattended never asks: it refuses credentials, and the safety model judges
+        // what the other modes ask a person about.
+        let unattended = mode == PermissionMode::Unattended;
+        if credential && unattended {
             bail!(
                 "permission denied: unattended mode refuses credential-shaped paths (.env, .ssh, keys, browser profiles); nobody is there to approve them"
             );
         }
-        if let Some(reason) = self.protected(op) {
+        if let Some(reason) = protected.filter(|_| !unattended) {
             return self.ask(op, reason.into(), None, None, cancel).await;
         }
-        let scratch = !final_check && !credential && op.in_scratch();
-        if !gated || scratch || mode == PermissionMode::Yolo {
+        let scratch = !final_check && !credential && protected.is_none() && op.in_scratch();
+        if !gated || scratch {
             return Ok(Decided::Allowed);
         }
-        if !final_check && granted(&self.grants.lock().unwrap(), op) {
+        if !final_check && protected.is_none() && granted(&self.grants.lock().unwrap(), op) {
             return Ok(Decided::Allowed);
         }
         if mode == PermissionMode::Manual {
@@ -1843,8 +1840,8 @@ impl SessionGate {
         if cancel.is_cancelled() {
             bail!("cancelled");
         }
-        // The user took the decision over while the review ran.
-        if self.control.mode() == PermissionMode::Manual {
+        // The mode changed while the review ran: decide again under the new one.
+        if self.control.mode() != mode {
             return Ok(Decided::Again);
         }
         let decided = match verdict {

@@ -133,7 +133,7 @@ impl State {
                 "{subject_cap} {verb_be} available through script; `tools.describe(name='terminal')` returns the schema."
             )),
             Some("whenever_only") => {
-                format!("The session is now unattended: {subject_low} {verb_remain} available with wait: \"whenever\" only (blocking wait is refused). Queued items wait for the user.")
+                format!("The session is now unattended: {subject_low} {verb_remain} available with wait: \"whenever\" only (a blocking request is treated as whenever). Queued items wait for the user.")
             }
             _ if native => {
                 // The boundary refuses such a session.

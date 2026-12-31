@@ -112,7 +112,7 @@ pub(crate) fn automatic(e: &EventEnvelope) -> Option<DecisionRecord> {
             r
         }
         HistoryEvent::ScopeRequest { request }
-            if request.resolved_by.as_deref().is_some_and(|a| a != "user")
+            if request.resolved_by_agent()
                 && !matches!(request.status.as_str(), "pending" | "applying") =>
         {
             let choice = match request.status.as_str() {

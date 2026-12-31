@@ -5,6 +5,7 @@ use code_config::QueueClass;
 use std::{io::Write, path::PathBuf};
 
 mod mail;
+mod never_waits_goals;
 
 const LIMIT: Duration = Duration::from_secs(30);
 // Publish request and reply via atomic temp-file renames instead of a FIFO:
@@ -106,7 +107,11 @@ impl Scene {
         // and a limit makes a parent yield to its children.
         let provider = format!("p{}", uuid::Uuid::new_v4().simple());
         config["defaultModel"] = json!(format!("{provider}/m"));
-        config["permissions"] = json!({"mode":"yolo"});
+        // Yolo by default: the scene's scripted provider cannot serve safety
+        // reviews. A test may attend itself by passing permissions.mode.
+        if config["permissions"].is_null() {
+            config["permissions"] = json!({"mode":"yolo"});
+        }
         let (temp, store) = crate::test_support::store(config);
         let calls = temp.path().join("calls");
         std::fs::create_dir(&calls).unwrap();
@@ -214,7 +219,9 @@ fn answer(id: &'static str, question: &Value, text: &str) -> (&'static str, &'st
 
 #[tokio::test(flavor = "multi_thread")]
 async fn parallel_children_keep_their_own_questions_answers_and_reports() {
-    let scene = Scene::new(json!({}));
+    // Attended mode: a child's blocking question reaches the parent as a
+    // waiting result, which yolo no longer produces (it never waits).
+    let scene = Scene::new(json!({"permissions":{"mode":"auto"}}));
     let mut turn = scene.session.send("ROOT-START");
     scene.call("ROOT-START", 1).await.tools(&[
         task("a", "KID-A"),
@@ -294,7 +301,10 @@ async fn parallel_children_keep_their_own_questions_answers_and_reports() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_task_over_the_cap_starts_when_a_sibling_finishes() {
-    let scene = Scene::new(json!({"subagents":{"maxConcurrentChildren":2}}));
+    // Attended mode: the blocked child keeps its slot by waiting on a question,
+    // which yolo no longer produces (it never waits).
+    let scene =
+        Scene::new(json!({"subagents":{"maxConcurrentChildren":2},"permissions":{"mode":"auto"}}));
     let _turn = scene.session.send("ROOT-START");
     scene.call("ROOT-START", 1).await.tools(&[
         task("a", "KID-A"),
@@ -359,7 +369,10 @@ async fn background_children_filling_the_cap_do_not_hold_the_parent() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn blocked_children_filling_the_cap_return_their_questions() {
-    let scene = Scene::new(json!({"subagents":{"maxConcurrentChildren":2}}));
+    // Attended mode: a child's blocking question returns as its task result,
+    // which yolo no longer produces (it never waits).
+    let scene =
+        Scene::new(json!({"subagents":{"maxConcurrentChildren":2},"permissions":{"mode":"auto"}}));
     let _turn = scene.session.send("ROOT-START");
     scene.call("ROOT-START", 1).await.tools(&[
         task("a", "KID-A"),
@@ -378,7 +391,9 @@ async fn blocked_children_filling_the_cap_return_their_questions() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn finalizing_a_parent_releases_the_child_blocked_on_its_answer() {
-    let scene = Scene::new(json!({}));
+    // Attended mode: the child blocks on its question until the parent
+    // finalizes, which yolo no longer produces (it never waits).
+    let scene = Scene::new(json!({"permissions":{"mode":"auto"}}));
     let _turn = scene.session.send("ROOT-START");
     scene
         .call("ROOT-START", 1)
@@ -831,7 +846,8 @@ async fn a_queued_compaction_is_dropped_on_request_and_by_a_cancel() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_compaction_keeps_the_model_and_a_goal_goes_on_after_it() {
-    let scene = Scene::new(json!({}));
+    // Attended: yolo starts the goal by itself.
+    let scene = Scene::new(json!({"permissions":{"mode":"auto"}}));
     let mut events = scene.session.subscribe();
     let _draft = scene.session.goal_start("ROOT-START").unwrap();
     scene.call("ROOT-START", 1).await.tools(&[(
@@ -883,7 +899,8 @@ async fn a_failed_compaction_keeps_the_model_and_a_goal_goes_on_after_it() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_compaction_does_not_wait_for_the_child_a_finished_goal_waits_for() {
-    let scene = Scene::new(json!({}));
+    // Attended: yolo starts the goal by itself.
+    let scene = Scene::new(json!({"permissions":{"mode":"auto"}}));
     let _draft = scene.session.goal_start("ROOT-START").unwrap();
     scene.call("ROOT-START", 1).await.tools(&[(
         "add",

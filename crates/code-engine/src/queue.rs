@@ -1383,7 +1383,7 @@ impl Control {
         if self.has_queued("root", true) {
             return Some(crate::Action::Queued);
         }
-        (goal && self.goal_state().is_some_and(|g| g.executing()))
+        ((goal && self.goal_state().is_some_and(|g| g.executing())) || self.unpark_goal())
             .then_some(crate::Action::GoalContinue)
     }
     /// Whether [`Self::take_waiting`] has something.
@@ -1394,6 +1394,7 @@ impl Control {
         self.compaction_queued()
             || self.has_queued("root", true)
             || (goal && self.goal_state().is_some_and(|g| g.executing()))
+            || self.goal_parked()
     }
     /// Runs `commit` for a selected model; it replaces the switch a compaction would make.
     /// As that `switch` itself, only while nothing has replaced it.

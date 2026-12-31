@@ -691,48 +691,74 @@ async fn an_unattended_session_never_approves_and_drops_requests_it_resumes_with
 
 #[tokio::test]
 async fn an_agent_never_writes_the_ledgers_files_without_the_user() {
-    // Even where nothing else asks, and with a review that allows everything.
+    // Manual and auto ask even with a review that allows everything.
+    for mode in ["manual", "auto"] {
+        let s = Reviewed::new(Setup {
+            mode,
+            ..Default::default()
+        });
+        let (_, global) = Store::new(&s.temp.path().join("data"), &s.root).paths();
+        let journal = s
+            .session
+            .control
+            .journal
+            .lock()
+            .unwrap()
+            .dir
+            .join("forged.jsonl");
+        let planted = json!({"version":1,"level":"global","entries":[]}).to_string();
+        for path in [&global, &journal] {
+            let mut events = s.session.subscribe();
+            let root = ToolBox::attached(s.root.clone(), s.gate.clone(), &s.session.control);
+            let call = run(&root, "write", json!({"path":path,"content":planted}));
+            let answer = async {
+                while let Some(event) = events.recv().await {
+                    if let EngineEvent::ApprovalRequest { request } = event {
+                        assert!(
+                            request.reason.contains("data directory"),
+                            "{}",
+                            request.reason
+                        );
+                        let deny = ApprovalDecision::Deny {
+                            feedback: "no".into(),
+                        };
+                        s.session.respond_approval(&request.id, deny).unwrap();
+                        return;
+                    }
+                }
+            };
+            // Never written without asking: no answer is a failure, not a wait.
+            let answer = tokio::time::timeout(Duration::from_secs(20), answer);
+            let (out, answered) = tokio::join!(call, answer);
+            assert!(answered.is_ok(), "written without asking: {}", out.output);
+            assert!(out.is_error, "{}", out.output);
+            assert!(!path.exists());
+        }
+        s.session.shutdown().await.unwrap();
+    }
+    // Yolo runs: the write goes through without an approval request, like
+    // every other call in that mode.
     let s = Reviewed::new(Setup {
         mode: "yolo",
         ..Default::default()
     });
     let (_, global) = Store::new(&s.temp.path().join("data"), &s.root).paths();
-    let journal = s
-        .session
-        .control
-        .journal
-        .lock()
-        .unwrap()
-        .dir
-        .join("forged.jsonl");
     let planted = json!({"version":1,"level":"global","entries":[]}).to_string();
-    for path in [&global, &journal] {
-        let mut events = s.session.subscribe();
-        let root = ToolBox::attached(s.root.clone(), s.gate.clone(), &s.session.control);
-        let call = run(&root, "write", json!({"path":path,"content":planted}));
-        let answer = async {
-            while let Some(event) = events.recv().await {
-                if let EngineEvent::ApprovalRequest { request } = event {
-                    assert!(
-                        request.reason.contains("data directory"),
-                        "{}",
-                        request.reason
-                    );
-                    let deny = ApprovalDecision::Deny {
-                        feedback: "no".into(),
-                    };
-                    s.session.respond_approval(&request.id, deny).unwrap();
-                    return;
-                }
+    let mut events = s.session.subscribe();
+    let root = ToolBox::attached(s.root.clone(), s.gate.clone(), &s.session.control);
+    let call = run(&root, "write", json!({"path":&global,"content":planted}));
+    let asks = async {
+        while let Some(event) = events.recv().await {
+            if let EngineEvent::ApprovalRequest { .. } = event {
+                panic!("yolo asked");
             }
-        };
-        // Never written without asking: no answer is a failure, not a wait.
-        let answer = tokio::time::timeout(Duration::from_secs(20), answer);
-        let (out, answered) = tokio::join!(call, answer);
-        assert!(answered.is_ok(), "written without asking: {}", out.output);
-        assert!(out.is_error, "{}", out.output);
-        assert!(!path.exists());
-    }
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(20), asks).await;
+    let out = tokio::time::timeout(Duration::from_secs(20), call)
+        .await
+        .unwrap();
+    assert!(!out.is_error, "{}", out.output);
     s.session.shutdown().await.unwrap();
 }
 

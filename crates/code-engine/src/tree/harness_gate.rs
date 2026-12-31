@@ -285,10 +285,16 @@ pub(super) async fn ask_explicit_approval(
     details: Value,
     cancel: &CancellationToken,
 ) -> std::result::Result<bool, String> {
-    if control.unattended() {
-        return Err(format!(
+    // Yolo runs everything: an explicit confirmation is granted at once.
+    let without_person = || match control.mode() {
+        code_config::PermissionMode::Yolo => Some(Ok(true)),
+        code_config::PermissionMode::Unattended => Some(Err(format!(
             "cannot prompt for {tool} confirmation in unattended mode: {reason}"
-        ));
+        ))),
+        _ => None,
+    };
+    if let Some(decided) = without_person() {
+        return decided;
     }
     if cancel.is_cancelled() {
         return Err("cancelled".into());
@@ -312,25 +318,26 @@ pub(super) async fn ask_explicit_approval(
             }
         }
     }
-    control.approvals.lock().unwrap().insert(
-        id.clone(),
-        crate::PendingApproval {
-            decision: tx,
-            every_mode: false,
-            safety: None,
-            agent: agent_id.to_owned(),
-        },
-    );
+    {
+        // A mode change holds this lock too: none falls between.
+        let mut approvals = control.approvals.lock().unwrap();
+        if let Some(decided) = without_person() {
+            return decided;
+        }
+        approvals.insert(
+            id.clone(),
+            crate::PendingApproval {
+                decision: tx,
+                safety: None,
+                agent: agent_id.to_owned(),
+            },
+        );
+    }
     let mut guard = ApprovalCleanupGuard {
         control: Arc::clone(control),
         id: id.clone(),
         clock_started: false,
     };
-    if control.unattended() {
-        return Err(format!(
-            "cannot prompt for {tool} confirmation in unattended mode: {reason}"
-        ));
-    }
     let request = ApprovalRequest {
         call_id: format!("ext-confirm-{id}"),
         parent_call_id: None,

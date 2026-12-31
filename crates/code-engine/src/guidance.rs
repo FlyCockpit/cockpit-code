@@ -822,7 +822,11 @@ impl Control {
             }
             // A library is advisory: keep trust pending without holding the
             // author's write result. A later load observes any new trust pin.
-            if library {
+            // Neither yolo nor unattended waits for the trust decision either:
+            // the turn continues without this guidance, the request stays
+            // pending for the user to answer, and it is never pinned or
+            // auto-trusted.
+            if library || !self.may_wait_for_person() {
                 return Ok(None);
             }
             tokio::select! {
@@ -878,6 +882,10 @@ pub(crate) mod windows_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{ToolCall, schema::EngineEvent};
+    use code_config::PermissionMode;
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
 
     #[tokio::test]
     async fn invalid_guidance_blobs_allow_startup_without_trusting_the_working_file() {
@@ -918,6 +926,251 @@ mod tests {
                     .is_none()
             );
             assert_eq!(session.pending_reviewer_guidance().len(), 1);
+            session.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn never_waits_guidance_returns_none_promptly_pending_and_unpinned_in_non_waiting_modes()
+    {
+        for mode in [PermissionMode::Yolo, PermissionMode::Unattended] {
+            let (temp, store) = crate::test_support::store(serde_json::json!({
+                "defaultModel": "p/m",
+                "permissions": {"mode": mode}
+            }));
+            let providers = store.directories().config.join("providers");
+            std::fs::create_dir_all(&providers).unwrap();
+            let main_script = r#"cat > /dev/null
+printf '%s\n' '{"type":"text","delta":"ok"}'
+printf '%s\n' '{"type":"done","stopReason":"end_turn"}'"#;
+            std::fs::write(
+                providers.join("p.json"),
+                serde_json::json!({
+                    "type": "command",
+                    "command": {"argv": ["sh", "-c", main_script, "p", "{messagesFile}"], "output": "jsonl"},
+                    "models": {"m": {"contextWindow": 1000000, "capabilities": {"input": ["text"], "output": ["text"], "tools": true}}}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let cwd = std::fs::canonicalize(temp.path()).unwrap().join("project");
+            let path = cwd.join(".cockpit-code/reviewer-guidance.md");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"untrusted guidance").unwrap();
+            let session = Session::create(store, cwd.clone(), Default::default()).unwrap();
+            assert_eq!(finish_turn(&session).await, None);
+            let started = std::time::Instant::now();
+            // The untrusted project file must not hold the turn: the read
+            // returns None at once, the trust request stays pending in the
+            // background, and nothing was pinned or auto-trusted.
+            let guidance = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                session
+                    .control
+                    .project_reviewer_guidance(&cwd, &CancellationToken::new()),
+            )
+            .await
+            .expect("project guidance must not wait for a person in this mode")
+            .unwrap();
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "{mode:?}: guidance read took too long"
+            );
+            assert_eq!(guidance, None, "{mode:?}: never returns untrusted content");
+            assert_eq!(
+                session.pending_reviewer_guidance().len(),
+                1,
+                "{mode:?}: request stays pending for the user"
+            );
+            let pins = read_pins(
+                &session
+                    .control
+                    .data_dir
+                    .join("reviewer-guidance-trust.json"),
+            );
+            assert!(pins.is_empty(), "{mode:?}: nothing may be auto-trusted");
+            session.shutdown().await.unwrap();
+        }
+    }
+
+    async fn finish_turn(session: &Session) -> Option<String> {
+        let mut turn = session.send("hi");
+        let mut error = None;
+        while let Some(event) = turn.recv().await {
+            match event {
+                EngineEvent::Error { error: e } => error = Some(e.message),
+                EngineEvent::TurnEnd { .. } => break,
+                _ => {}
+            }
+        }
+        error
+    }
+
+    #[tokio::test]
+    async fn never_waits_mail_launches_with_open_background_question() {
+        let (temp, store) = crate::test_support::store(serde_json::json!({
+            "defaultModel": "p/m",
+            "permissions": {"mode": "manual"}
+        }));
+        let providers = store.directories().config.join("providers");
+        std::fs::create_dir_all(&providers).unwrap();
+        let main_script = r#"cat > /dev/null
+printf '%s\n' '{"type":"text","delta":"ok"}'
+printf '%s\n' '{"type":"done","stopReason":"end_turn"}'"#;
+        std::fs::write(
+            providers.join("p.json"),
+            serde_json::json!({
+                "type": "command",
+                "command": {"argv": ["sh", "-c", main_script, "p", "{messagesFile}"], "output": "jsonl"},
+                "models": {"m": {"contextWindow": 1000000, "capabilities": {"input": ["text"], "output": ["text"], "tools": true}}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cwd = std::fs::canonicalize(temp.path()).unwrap().join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let session = Session::create(store, cwd, Default::default()).unwrap();
+        assert_eq!(finish_turn(&session).await, None);
+        // An open user question holds mail turns back in manual mode.
+        let _ = session.ask_question("root", "which database?");
+        assert!(session.mail_dialog_open());
+        for mode in [PermissionMode::Yolo, PermissionMode::Unattended] {
+            let (temp_mode, store_mode) = crate::test_support::store(serde_json::json!({
+                "defaultModel": "p/m",
+                "permissions": {"mode": mode}
+            }));
+            let providers = store_mode.directories().config.join("providers");
+            std::fs::create_dir_all(&providers).unwrap();
+            std::fs::write(
+                providers.join("p.json"),
+                serde_json::json!({
+                    "type": "command",
+                    "command": {"argv": ["sh", "-c", main_script, "p", "{messagesFile}"], "output": "jsonl"},
+                    "models": {"m": {"contextWindow": 1000000, "capabilities": {"input": ["text"], "output": ["text"], "tools": true}}}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let cwd = std::fs::canonicalize(temp_mode.path())
+                .unwrap()
+                .join("project");
+            std::fs::create_dir_all(&cwd).unwrap();
+            let session = Session::create(store_mode, cwd, Default::default()).unwrap();
+            assert_eq!(finish_turn(&session).await, None);
+            let _question = session.ask_question("root", "which database?");
+            assert!(
+                !session.mail_dialog_open(),
+                "{mode:?}: an open background question must not hold mail back"
+            );
+            // A question chat that is being answered still does.
+            let busy = &session.control.fork_busy;
+            busy.lock().unwrap().insert("chat".into());
+            assert!(session.mail_dialog_open(), "{mode:?}");
+            busy.lock().unwrap().remove("chat");
+            // A subagent report (mail) wakes the agent while the question is open:
+            // the turn actually runs and ends.
+            session
+                .control
+                .message(
+                    "jobs",
+                    "root",
+                    "Subagent report: done with the sweep".into(),
+                )
+                .unwrap();
+            let started = std::time::Instant::now();
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                let mut turn = session.launch_mail_turn();
+                while let Some(event) = turn.recv().await {
+                    if matches!(event, EngineEvent::TurnEnd { .. }) {
+                        break;
+                    }
+                }
+            })
+            .await;
+            assert!(
+                outcome.is_ok(),
+                "{mode:?}: mail turn with an open question must run"
+            );
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(15),
+                "{mode:?}: mail turn must not stall on the open question"
+            );
+            session.shutdown().await.unwrap();
+        }
+        // Manual keeps waiting for the person.
+        assert!(session.mail_dialog_open());
+        session.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn never_waits_blocking_question_returns_pending_with_note_within_timeout() {
+        for mode in [PermissionMode::Yolo, PermissionMode::Unattended] {
+            let (temp, store) = crate::test_support::store(serde_json::json!({
+                "defaultModel": "p/m",
+                "permissions": {"mode": mode}
+            }));
+            let providers = store.directories().config.join("providers");
+            std::fs::create_dir_all(&providers).unwrap();
+            let main_script = r#"cat > /dev/null
+printf '%s\n' '{"type":"text","delta":"ok"}'
+printf '%s\n' '{"type":"done","stopReason":"end_turn"}'"#;
+            std::fs::write(
+                providers.join("p.json"),
+                serde_json::json!({
+                    "type": "command",
+                    "command": {"argv": ["sh", "-c", main_script, "p", "{messagesFile}"], "output": "jsonl"},
+                    "models": {"m": {"contextWindow": 1000000, "capabilities": {"input": ["text"], "output": ["text"], "tools": true}}}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let cwd = std::fs::canonicalize(temp.path()).unwrap().join("project");
+            std::fs::create_dir_all(&cwd).unwrap();
+            let session = Arc::new(Session::create(store, cwd, Default::default()).unwrap());
+            assert_eq!(finish_turn(&session).await, None);
+            let started = std::time::Instant::now();
+            let session_for_call = session.clone();
+            let result = tokio::time::timeout(std::time::Duration::from_secs(20), async move {
+                let st = session_for_call.state.lock().await;
+                let call = ToolCall {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    name: "question".into(),
+                    arguments: serde_json::json!({
+                        "questions": [{"text": "which database?", "kind": "text"}],
+                        "wait": "blocking"
+                    }),
+                    complete: true,
+                };
+                let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+                crate::execute(&st, call, CancellationToken::new(), Default::default(), &tx).await
+            })
+            .await
+            .expect("{mode:?}: a blocking question must not wait for a person");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "{mode:?}: question call returned too late"
+            );
+            assert!(!result.is_error, "{mode:?}: {}", result.output);
+            let parsed: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+            assert_eq!(
+                parsed["status"],
+                "pending; answer arrives at next model boundary"
+            );
+            let note = parsed["note"].as_str().expect("{mode:?}: downgrade note");
+            assert!(
+                note.contains("never waits") && note.contains("assumption"),
+                "{mode:?}: note must tell the agent what to do: {note}"
+            );
+            // The question stays open in the background for the user to answer.
+            let released = {
+                let j = session.control.journal.lock().unwrap();
+                j.questions
+                    .values()
+                    .find(|q| q.id == parsed["questionId"])
+                    .map(|q| q.blocking)
+                    .expect("{mode:?}: question stays pending")
+            };
+            assert!(!released, "{mode:?}: released to whenever");
             session.shutdown().await.unwrap();
         }
     }

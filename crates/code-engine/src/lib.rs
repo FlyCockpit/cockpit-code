@@ -334,8 +334,6 @@ pub(crate) const UNATTENDED_DENIED: &str = "the session became unattended before
 /// An approval waiting for the user.
 pub(crate) struct PendingApproval {
     pub decision: oneshot::Sender<ApprovalDecision>,
-    /// It asks the user in unattended sessions too.
-    pub every_mode: bool,
     /// The unavailable safety model that left the call to the user.
     pub safety: Option<String>,
     /// The agent whose call it is.
@@ -1338,13 +1336,11 @@ impl Session {
         control.watch_reviewer_guidance(&cwd)?;
         control.restore_guidance_requests()?;
         control.refresh_ledger_levels();
-        // Requests left open by an attended run: nobody can answer them now.
-        if control.unattended() {
-            control.refuse_ledger_requests();
-        }
         control.restore_interrupted()?;
         control.restore_pending_root_steers();
         control.restore_scopes()?;
+        // Requests left open by an attended run: nobody can answer them now.
+        control.answer_for_person();
         control.start_subscription_watch()?;
         let gate = permissions::session_gate(control.clone(), config.clone(), custom_gate);
         let tools = ToolBox::for_session(cwd.clone(), gate.clone(), &control, control.lsp.clone());
@@ -1714,6 +1710,11 @@ impl Session {
     }
     pub fn safety_model(&self) -> Option<String> {
         exclusive::safety(&self.settings())
+    }
+    /// Whether the session may wait for a person to answer in its current mode:
+    /// not in yolo and unattended.
+    pub fn may_wait_for_person(&self) -> bool {
+        self.control.may_wait_for_person()
     }
     pub fn set_mode(&self, mode: PermissionMode) -> Result<(), EngineError> {
         self.control.change_mode(|| {
@@ -3944,13 +3945,7 @@ async fn run(
                 .await?;
             final_turn = true;
         }
-        if !final_turn
-            && state
-                .control
-                .contract(&state.agent_id)
-                .roadblock()
-                .is_some()
-        {
+        if !final_turn && state.control.roadblock_stops(&state.agent_id) {
             return Ok("roadblocked".into());
         }
         if state.agent_id == "root" && state.control.goal_limits()? {
@@ -4953,11 +4948,7 @@ fn execute_inner<'a>(
         if drafting && !draft_allowed {
             return ToolOutput { details: Default::default(),output:"Goal drafting is read-only. Allowed: read, grep, glob, history, models, criteria draft changes, and script containing those functions.".into(),is_error:true,canonical_call:call};
         }
-        if state
-            .control
-            .contract(&state.agent_id)
-            .roadblock()
-            .is_some()
+        if state.control.roadblock_stops(&state.agent_id)
             && !(call.name == "criteria"
                 && matches!(call.arguments["action"].as_str(), Some("show" | "query")))
             && !is_queue_cancel
@@ -5080,14 +5071,27 @@ fn execute_inner<'a>(
                     },
                     _ => return Err(EngineError::bad("wait must be blocking or whenever")),
                 };
-                let id = state.control.ask_questions(&state.agent_id, Some(call.id.clone()), questions, blocking)?;
-                if blocking {
-                    let answer = state.control.wait_question(&state.agent_id, &id, &cancel).await?;
-                    let answers = state.control.journal.lock().unwrap().questions.get(&id).and_then(|q|q.answers.clone());
-                    Ok(serde_json::json!({"questionId":id,"callId":call.id,"answer":answer,"answers":answers}).to_string())
+                // Yolo and unattended never wait for a person: a blocking ask
+                // degrades to whenever and the result says so.
+                let waits = blocking && state.control.may_wait_for_person();
+                let id = state.control.ask_questions(&state.agent_id, Some(call.id.clone()), questions, waits)?;
+                let answer = if waits {
+                    state.control.wait_question(&state.agent_id, &id, &cancel).await?
                 } else {
-                    Ok(serde_json::json!({"questionId":id,"callId":call.id,"status":"pending; answer arrives at next model boundary"}).to_string())
+                    None
+                };
+                let mut result = serde_json::json!({"questionId":id,"callId":call.id});
+                if let Some(answer) = answer {
+                    let answers = state.control.journal.lock().unwrap().questions.get(&id).and_then(|q|q.answers.clone());
+                    result["answer"] = answer.into();
+                    result["answers"] = serde_json::json!(answers);
+                } else {
+                    result["status"] = "pending; answer arrives at next model boundary".into();
+                    if blocking {
+                        result["note"] = "wait \"blocking\" was treated as \"whenever\": this session never waits for a person. Continue now with your best assumption and state that assumption in your report; the answer arrives as background mail when the user returns.".into();
+                    }
                 }
+                Ok(result.to_string())
             },
             _=>tree::execute(state, &call, &cancel, barrier.clone(), tx, approved_target.as_deref()).await,
 
@@ -6173,8 +6177,7 @@ mod tests {
         session.shutdown().await.unwrap();
     }
 
-    /// Switching to unattended refuses what waits for the user, except what
-    /// asks in every mode.
+    /// Switching to unattended refuses what waits for the user.
     #[tokio::test]
     async fn unattended_refuses_pending_approvals() {
         let (temp, store) = crate::test_support::store(serde_json::json!({}));
@@ -6215,30 +6218,25 @@ mod tests {
             "{error}"
         );
         assert!(session.control.approvals.lock().unwrap().is_empty());
+        // A protected guidance write never opens an approval request in
+        // unattended mode: the safety sidecar judges it (unavailable here,
+        // so it is refused with that reason) and the session moves on.
         let guidance = ask(
             "write",
             serde_json::json!({}),
             Some(cwd.join(".cockpit-code/reviewer-guidance.md")),
         );
-        let id = loop {
-            if let Some(EngineEvent::ApprovalRequest { request }) = events.recv().await
-                && request.tool == "write"
-            {
-                break request.id;
-            }
-        };
-        session.set_mode(PermissionMode::Unattended).unwrap();
-        tokio::task::yield_now().await;
-        session
-            .respond_approval(
-                &id,
-                ApprovalDecision::Deny {
-                    feedback: "no".into(),
-                },
-            )
-            .unwrap();
-        let error = guidance.await.unwrap().unwrap_err().to_string();
-        assert!(error.contains("no"), "{error}");
+        let error = tokio::time::timeout(std::time::Duration::from_secs(20), guidance)
+            .await
+            .expect("unattended must not wait for a person")
+            .unwrap()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("safety model unavailable") || error.contains(UNATTENDED_DENIED),
+            "{error}"
+        );
+        assert!(session.control.approvals.lock().unwrap().is_empty());
         session.shutdown().await.unwrap();
     }
 
@@ -6259,7 +6257,6 @@ mod tests {
             let (decision, decided) = oneshot::channel();
             let pending = PendingApproval {
                 decision,
-                every_mode: false,
                 safety: None,
                 agent: "root".into(),
             };
@@ -6316,7 +6313,6 @@ mod tests {
             "a".into(),
             PendingApproval {
                 decision,
-                every_mode: false,
                 safety: None,
                 agent: "root".into(),
             },

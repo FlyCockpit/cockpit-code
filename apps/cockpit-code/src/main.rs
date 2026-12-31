@@ -7,12 +7,10 @@ mod mcp_cli;
 mod windows;
 use clap::{Parser, Subcommand};
 use code_config::{ConfigStore, Directories, PermissionMode, ProviderType, ThinkingMode};
-#[cfg(not(windows))]
-use code_engine::schema::ApprovalDecision;
 use code_engine::{
     Session, SessionOptions,
     model::Model,
-    schema::{EngineEvent, HistoryEvent},
+    schema::{ApprovalDecision, EngineEvent, HistoryEvent},
     sessions::{self, ForkPoint},
 };
 #[cfg(not(windows))]
@@ -546,16 +544,16 @@ async fn run(_drained: &mut bool) -> Result<(), Box<dyn std::error::Error>> {
             consume(&session, session.compact(args.focus), args.json).await?;
         }
         if args.goal {
-            consume(&session,session.goal_start(prompt)?,args.json).await?;
-            let drafted=session.goal_status().ok_or("goal drafting failed")?;
-            if drafted.phase!="draft" {
-                let exit=drafted.exit_code();
-                if args.json {println!("{}",serde_json::json!({"type":"goal_result","contract":drafted.contract,"goal":drafted,"exitCode":exit}));}
-                return Err(Box::new(GoalExit(exit)) as Box<dyn std::error::Error>);
-            }
             let events = session.subscribe();
-            let initial = session.goal_approve(drafted.contract)?;
-            consume(&session,settling_events(&session, events, initial),args.json).await?;
+            let initial = session.goal_start(prompt)?;
+            consume(&session, settling_events(&session, events, initial), args.json).await?;
+            let drafted = session.goal_status().ok_or("goal drafting failed")?;
+            // Yolo and unattended have worked on the goal already.
+            if drafted.phase == "draft" {
+                let events = session.subscribe();
+                let initial = session.goal_approve(drafted.contract)?;
+                consume(&session, settling_events(&session, events, initial), args.json).await?;
+            }
             let state=session.goal_status().ok_or("goal state missing")?;
             let exit=state.exit_code();
             if args.json {println!("{}",serde_json::json!({"type":"goal_result","contract":state.contract,"goal":state,"exitCode":exit}));}
@@ -858,6 +856,25 @@ fn resolve_tty_dialog(
     }
 }
 
+/// What a headless run does with a dialog only a person can answer.
+#[derive(Debug, PartialEq, Eq)]
+enum DialogAction {
+    /// Ask on the controlling terminal.
+    Ask,
+    /// Answer without anybody, so that whatever waits for it goes on.
+    Decline,
+    /// Nothing waits for it: it stays open for the user to answer later.
+    LeaveOpen,
+}
+/// `blocks`: something waits for the answer.
+fn headless_dialog_action(session: &Session, blocks: bool) -> DialogAction {
+    match (session.may_wait_for_person(), blocks) {
+        (true, _) => DialogAction::Ask,
+        (false, true) => DialogAction::Decline,
+        (false, false) => DialogAction::LeaveOpen,
+    }
+}
+
 async fn consume(
     session: &Session,
     mut events: tokio::sync::mpsc::UnboundedReceiver<EngineEvent>,
@@ -969,12 +986,25 @@ async fn consume(
                     },
                     request.path.display()
                 );
-                session.resolve_reviewer_guidance(&request.id, false)?;
+                if headless_dialog_action(session, false) == DialogAction::Ask {
+                    session.resolve_reviewer_guidance(&request.id, false)?;
+                }
             }
             EngineEvent::LedgerRequest { request } => decline_ledger_request(session, &request)?,
             EngineEvent::LedgerChanged { error: Some(error) } => eprintln!("warning: {error}"),
             EngineEvent::SafetyReview { phase, model, .. } if !json && phase == "discovering" => {
                 eprintln!("Discovering safety model… ({model})")
+            }
+            EngineEvent::ApprovalRequest { request }
+                if headless_dialog_action(session, true) == DialogAction::Decline =>
+            {
+                let decision = ApprovalDecision::Deny {
+                    feedback: format!(
+                        "{}: this mode never waits for a person; do it another way",
+                        request.reason
+                    ),
+                };
+                resolve_tty_dialog(session.respond_approval(&request.id, decision))?;
             }
             #[cfg(windows)]
             EngineEvent::ApprovalRequest { request } => {
@@ -1054,8 +1084,23 @@ async fn consume(
                 if question.recipient.is_none()
                     && session.question_answer(&question.id).is_none() =>
             {
+                let action = headless_dialog_action(session, question.blocking);
+                if action == DialogAction::LeaveOpen {
+                    for spec in question.questions.iter().filter(|_| !json) {
+                        eprintln!("question left open for you: {}", spec.text);
+                    }
+                    continue;
+                }
                 let mut answers = Vec::new();
                 for spec in &question.questions {
+                    if action == DialogAction::Decline {
+                        answers.push(code_engine::schema::QuestionAnswer {
+                            id: spec.id.clone(),
+                            skipped: true,
+                            ..Default::default()
+                        });
+                        continue;
+                    }
                     #[cfg(not(windows))]
                     answers.push(tty_question(spec).await);
                     #[cfg(windows)]
@@ -1331,6 +1376,47 @@ mod tests {
             assert_eq!(actual.kind, error.kind);
             assert_eq!(actual.message, error.message);
         }
+    }
+
+    #[tokio::test]
+    async fn never_waits_headless_dialogs_by_mode() {
+        use DialogAction::{Ask, Decline, LeaveOpen};
+        let dir = std::env::temp_dir().join(format!("cockpit-code-dialogs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = ConfigStore::load(Directories {
+            config: dir.join("config"),
+            data: dir.join("data"),
+            cache: dir.join("cache"),
+        })
+        .unwrap();
+        let session = Session::create(store, dir.clone(), SessionOptions::default()).unwrap();
+        for (mode, blocking, background) in [
+            (PermissionMode::Manual, Ask, Ask),
+            (PermissionMode::Auto, Ask, Ask),
+            (PermissionMode::Unattended, Decline, LeaveOpen),
+            (PermissionMode::Yolo, Decline, LeaveOpen),
+        ] {
+            session.set_mode(mode).unwrap();
+            assert_eq!(headless_dialog_action(&session, true), blocking, "{mode:?}");
+            assert_eq!(
+                headless_dialog_action(&session, false),
+                background,
+                "{mode:?}"
+            );
+        }
+        // Still in yolo: a question of the agent is left for the user.
+        let mut events = session.subscribe();
+        let id = session.ask_question("root", "which database?").unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        while let Ok(event) = events.try_recv() {
+            tx.send(event).unwrap();
+        }
+        drop(tx);
+        consume(&session, rx, true).await.unwrap();
+        assert_eq!(session.question_answer(&id), None);
+        session.shutdown().await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

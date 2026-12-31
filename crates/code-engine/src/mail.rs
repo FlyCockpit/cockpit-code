@@ -54,18 +54,24 @@ pub(crate) fn wants_turn(text: &str) -> bool {
 
 impl Session {
     pub(crate) fn mail_dialog_open(&self) -> bool {
-        if !self.control.approvals.lock().unwrap().is_empty()
-            || !self.control.fork_busy.lock().unwrap().is_empty()
-            || !self.pending_reviewer_guidance().is_empty()
+        // Yolo and unattended never hold mail back for a person: subagent reports,
+        // heartbeats and mail wake the agent while a request is still open.
+        let waits_for_person = self.control.may_wait_for_person();
+        // A running question chat, or a request the turn would stall on.
+        if !self.control.fork_busy.lock().unwrap().is_empty()
+            || (waits_for_person
+                && (!self.control.approvals.lock().unwrap().is_empty()
+                    || !self.pending_reviewer_guidance().is_empty()))
         {
             return true;
         }
         let j = self.control.journal.lock().unwrap();
-        j.read_only
-            || j.is_closed()
-            || j.questions
-                .values()
-                .any(|q| (q.answer.is_none() && q.recipient.is_none()) || q.discussing)
+        if j.read_only || j.is_closed() || !waits_for_person {
+            return j.read_only || j.is_closed();
+        }
+        j.questions
+            .values()
+            .any(|q| (q.answer.is_none() && q.recipient.is_none()) || q.discussing)
             || j.contracts.iter().any(|(agent, c)| {
                 (agent == "root" && c.roadblock().is_some())
                     || c.proposals.iter().any(|p| {
@@ -84,6 +90,14 @@ impl Session {
     /// Whether deliverable root mail or an unserviced root scope request remains.
     pub fn has_pending_mail(&self) -> bool {
         self.control.root_mail_pending()
+    }
+
+    /// Starts a mail turn as `watch_mail_turns` does.
+    #[cfg(test)]
+    pub(crate) fn launch_mail_turn(
+        &self,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<crate::schema::EngineEvent> {
+        self.launch(Action::Mail)
     }
 
     /// Whether a user cancel suspended automatic root mail turns:
@@ -146,10 +160,15 @@ impl Session {
                 if control.health_cancel.is_cancelled() || lifetime.strong_count() == 0 {
                     break;
                 }
-                if control.root_mail_pending() {
-                    // A fixed window batches arrivals without starving delivery
-                    // when one child keeps sending updates.
-                    sleep(Duration::from_millis(75)).await;
+                // A mode switch does not wait for the user's word on the goal.
+                let goal = control.goal_parked();
+                let scopes = control.escalated_scope_waits();
+                if goal || scopes || control.root_mail_pending() {
+                    if !goal {
+                        // A fixed window batches arrivals without starving delivery
+                        // when one child keeps sending updates.
+                        sleep(Duration::from_millis(75)).await;
+                    }
                     let (Some(lifetime), Some(state), Some(gate)) =
                         (lifetime.upgrade(), state.upgrade(), gate.upgrade())
                     else {
@@ -164,8 +183,16 @@ impl Session {
                         coordinator: lifetime.coordinator.clone(),
                         _lifetime: lifetime,
                     };
-                    let mut turn = session.launch(Action::Mail);
-                    tokio::spawn(async move { while turn.recv().await.is_some() {} });
+                    if scopes {
+                        session.answer_escalated_scopes().await;
+                    }
+                    if goal {
+                        session.wake_queue_turn();
+                    }
+                    if goal || control.root_mail_pending() {
+                        let mut turn = session.launch(Action::Mail);
+                        tokio::spawn(async move { while turn.recv().await.is_some() {} });
+                    }
                 }
                 tokio::select! {
                     _ = &mut changed => {},

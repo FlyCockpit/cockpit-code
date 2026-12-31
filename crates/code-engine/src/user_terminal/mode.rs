@@ -13,6 +13,17 @@ impl Control {
     pub(crate) fn unattended(&self) -> bool {
         self.mode() == code_config::PermissionMode::Unattended
     }
+    pub(crate) fn yolo(&self) -> bool {
+        self.mode() == code_config::PermissionMode::Yolo
+    }
+    /// Whether a path may wait for a person to answer. False only in yolo
+    /// and unattended modes: neither ever waits.
+    pub(crate) fn may_wait_for_person(&self) -> bool {
+        !matches!(
+            self.mode(),
+            code_config::PermissionMode::Yolo | code_config::PermissionMode::Unattended
+        )
+    }
     /// Serializes Windows shell launch with a change to unattended mode.
     #[cfg(windows)]
     pub(crate) fn with_attended_shell<T>(
@@ -27,19 +38,27 @@ impl Control {
         }
         action()
     }
-    /// Run `commit`, which changes the mode. If that makes the session
-    /// unattended, close every user terminal and refuse the approvals only the
-    /// user could give: nobody is there. Terminal starts and results, answers
+    /// Run `commit`, which changes the mode. If the session then never waits for
+    /// a person, end what waits for one: yolo allows the open approvals,
+    /// unattended refuses them and closes the user terminals, and both release
+    /// blocking questions and user actions. Terminal starts and results, answers
     /// and other mode changes hold these locks too, so none falls between.
     pub(crate) fn change_mode(
         self: &Arc<Self>,
         commit: impl FnOnce() -> Result<(), EngineError>,
     ) -> Result<(), EngineError> {
         let result = self.transition(true, commit);
+        self.answer_for_person();
+        result
+    }
+    /// Answers the requests that stay open across turns and only a person could
+    /// answer, in the modes that never wait for one.
+    pub(crate) fn answer_for_person(self: &Arc<Self>) {
         if self.unattended() {
             self.refuse_ledger_requests();
         }
-        result
+        // The session's loop answers escalated scope requests.
+        self.changed.notify_waiters();
     }
     /// Share the configuration `read` returns, given the shared one. A default
     /// mode that changes the session's takes effect as in `change_mode`. Read
@@ -67,9 +86,7 @@ impl Control {
                 current
             });
             if current {
-                if self.unattended() {
-                    self.refuse_ledger_requests();
-                }
+                self.answer_for_person();
                 return Ok(());
             }
         }
@@ -95,116 +112,136 @@ impl Control {
         if !always && self.mode() == before {
             return result;
         }
-        if !self.unattended() {
+        if self.may_wait_for_person() {
             drop(approvals);
             self.retry_reviews();
             return result;
         }
+        let unattended = self.unattended();
+        // Not held while the rest takes other locks.
+        let retired = std::mem::take(&mut *approvals);
+        drop(approvals);
+        for approval in retired.into_values() {
+            let _ = approval.decision.send(if unattended {
+                ApprovalDecision::Deny {
+                    feedback: crate::UNATTENDED_DENIED.into(),
+                }
+            } else {
+                ApprovalDecision::Once
+            });
+        }
+        self.release_questions();
+        if unattended {
+            self.close_user_actions(&mut work);
+        }
+        // A shutdown ends them itself.
+        if !work.closing {
+            self.release_user_actions(unattended);
+        }
+        self.changed.notify_waiters();
+        result
+    }
+    /// Turns every blocking question into a background one.
+    fn release_questions(&self) {
+        let blocking: Vec<String> = {
+            let journal = self.journal.lock().unwrap();
+            let questions = journal.questions.values();
+            questions
+                .filter(|q| q.blocking && q.answer.is_none())
+                .map(|q| q.id.clone())
+                .collect()
+        };
+        for id in blocking {
+            // Its waiter releases it too, should this fail.
+            let _ = self.release_question_wait(&id);
+        }
+    }
+    /// Closes the user terminals and ends running user scripts: the user left.
+    fn close_user_actions(self: &Arc<Self>, work: &mut crate::TitleWork) {
         let open = self.terminals.user.lock().unwrap().clone();
         for terminal in open.values() {
             terminal.state.lock().unwrap().forced = Some(FORCED.into());
         }
-        for (_, approval) in approvals.extract_if(|_, approval| !approval.every_mode) {
-            let _ = approval.decision.send(ApprovalDecision::Deny {
-                feedback: crate::UNATTENDED_DENIED.into(),
+        // A shutdown closes them itself.
+        if work.closing {
+            return;
+        }
+        for (id, terminal) in open {
+            let control = self.clone();
+            let runtime = terminal.runtime.clone();
+            work.tasks.push(runtime.spawn(async move {
+                let _ = control.close_user_terminal(&id, None).await;
+            }));
+        }
+        let prompts = std::mem::take(&mut *self.terminals.script_prompts.lock().unwrap());
+        for pending in prompts.into_values() {
+            let _ = pending.answer_tx.send(UserScriptPromptAnswer::Cancel);
+            self.emit(EngineEvent::UserScriptPromptClosed {
+                item_id: pending.request.item_id,
+                prompt_id: pending.request.prompt_id,
             });
         }
-        drop(approvals);
-        // A shutdown closes them itself.
-        if !work.closing {
-            for (id, terminal) in &open {
-                let control = self.clone();
-                let id = id.clone();
-                work.tasks.push(terminal.runtime.spawn(async move {
-                    let _ = control.close_user_terminal(&id, None).await;
-                }));
-            }
-            // Cancel active user_script prompts and running scripts, and convert any
-            // parked blocking user_script waiters into non-blocking `whenever` items so
-            // no agent stays deadlocked after switching to unattended mode.
-            let prompts: Vec<_> =
-                std::mem::take(&mut *self.terminals.script_prompts.lock().unwrap())
-                    .into_values()
-                    .collect();
-            for pending in prompts {
-                let _ = pending.answer_tx.send(UserScriptPromptAnswer::Cancel);
-                self.emit(EngineEvent::UserScriptPromptClosed {
-                    item_id: pending.request.item_id,
-                    prompt_id: pending.request.prompt_id,
-                });
-            }
-            let script_cancels: Vec<_> = self
-                .terminals
-                .queue_cancels
-                .lock()
-                .unwrap()
-                .values()
-                .cloned()
-                .collect();
-            for token in script_cancels {
-                token.cancel();
-            }
-            let non_pty_waiters: Vec<(String, _)> = {
-                let mut waiters = self.terminals.queue_waiters.lock().unwrap();
-                let j = self.journal.lock().unwrap();
-                let ids: Vec<String> = waiters
-                    .keys()
-                    .filter(|id| {
-                        !open.contains_key(*id)
-                            && j.user_queue_item(id).is_some_and(|item| {
-                                matches!(
-                                    item.status,
-                                    UserActionStatus::Queued | UserActionStatus::Opened
-                                )
-                            })
-                    })
-                    .cloned()
-                    .collect();
-                drop(j);
-                ids.into_iter()
-                    .filter_map(|id| waiters.remove(&id).map(|tx| (id, tx)))
-                    .collect()
-            };
-            for (id, tx) in non_pty_waiters {
-                let converted = {
-                    let mut j = self.journal.lock().unwrap();
-                    if let Some(mut item) = j.user_queue_item(&id)
-                        && !item.status.is_final()
-                    {
-                        item.wait = "whenever".into();
-                        item.updated_at = crate::sessions::now();
-                        let agent = if j.agents.contains_key(&item.agent_id) {
-                            item.agent_id.clone()
-                        } else {
-                            "root".into()
-                        };
-                        let env = j.append(
-                            &agent,
-                            HistoryEvent::UserQueueUpserted {
-                                item: Box::new(item.clone()),
-                            },
-                        );
-                        let waiting = j.waiting_user_queue_count();
-                        env.ok().map(|e| (e, item, waiting))
-                    } else {
-                        None
-                    }
-                };
-                if let Some((envelope, saved, waiting)) = converted {
-                    self.emit(EngineEvent::Committed { envelope });
-                    self.emit(EngineEvent::UserQueueChanged {
-                        item: Box::new(saved),
-                        waiting_count: waiting,
-                    });
-                }
-                let _ = tx.send(Ok(json!({
-                    "id": id,
-                    "userScriptId": id,
-                    "status": "queued; session switched to unattended, result arrives when user runs or rejects it",
-                })
-                .to_string()));
-            }
+        let cancels = self.terminals.queue_cancels.lock().unwrap().clone();
+        for token in cancels.into_values() {
+            token.cancel();
         }
-        result
+    }
+    /// Turns the user actions an agent waits for into `whenever` ones, so none
+    /// stays parked. `unattended`: not those that are being closed, whose result
+    /// is about to reach the agent.
+    fn release_user_actions(&self, unattended: bool) {
+        let released: Vec<(String, _)> = {
+            let open = self.terminals.user.lock().unwrap().clone();
+            let mut waiters = self.terminals.queue_waiters.lock().unwrap();
+            let journal = self.journal.lock().unwrap();
+            let releases = |id: &String| {
+                journal.user_queue_item(id).is_some_and(|item| {
+                    let closing = open.contains_key(id) || item.status == UserActionStatus::Running;
+                    !item.status.is_final() && !(unattended && closing)
+                })
+            };
+            waiters.extract_if(.., |id, _| releases(id)).collect()
+        };
+        let mode = if unattended { "unattended" } else { "yolo" };
+        for (id, waiter) in released {
+            let key = match self.release_user_action(&id) {
+                Some(UserActionKind::Terminal { .. }) => "terminalId",
+                _ => "userScriptId",
+            };
+            let _ = waiter.send(Ok(json!({
+                "id": id,
+                key: id,
+                "status": format!("queued; session switched to {mode}, result arrives when the user finishes or rejects it"),
+            })
+            .to_string()));
+        }
+    }
+    /// Records that no agent waits for the user action `id` any more; its kind.
+    fn release_user_action(&self, id: &str) -> Option<UserActionKind> {
+        let (envelope, item, waiting_count) = {
+            let mut journal = self.journal.lock().unwrap();
+            let mut item = journal
+                .user_queue_item(id)
+                .filter(|item| !item.status.is_final())?;
+            item.wait = "whenever".into();
+            item.updated_at = crate::sessions::now();
+            let agent = if journal.agents.contains_key(&item.agent_id) {
+                item.agent_id.clone()
+            } else {
+                "root".into()
+            };
+            let event = HistoryEvent::UserQueueUpserted {
+                item: Box::new(item.clone()),
+            };
+            let envelope = journal.append(&agent, event).ok()?;
+            (envelope, item, journal.waiting_user_queue_count())
+        };
+        let kind = item.kind.clone();
+        self.emit(EngineEvent::Committed { envelope });
+        self.emit(EngineEvent::UserQueueChanged {
+            item: Box::new(item),
+            waiting_count,
+        });
+        Some(kind)
     }
 }

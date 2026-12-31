@@ -418,6 +418,63 @@ async fn unattended_refuses_credential_paths_for_every_tool() {
     h.session.shutdown().await.unwrap();
 }
 
+/// Unattended asks nobody about the wsmp logins. A call that names no
+/// credential path goes to the safety model, whose instructions call reading
+/// them unsafe. None is set up here.
+#[tokio::test]
+async fn unattended_sends_wsmp_hits_to_the_safety_reviewer() {
+    let h = Harness::new(PermissionMode::Unattended).await;
+    let data = h.session.control.data_dir.clone();
+    for command in [
+        "secret-tool lookup service cockpit-code",
+        "python3 -c 'import secretstorage'",
+        "cd $DIR && grep foo *.rs",
+    ] {
+        let op = h.shell_op(command);
+        let error = h.authorize(&op).await.unwrap_err().to_string();
+        assert!(
+            error.contains("safety model unavailable"),
+            "{command}: {error}"
+        );
+    }
+    // A credential's path is refused at once, whatever else the command does.
+    for command in [
+        format!("cat {}", data.join("credentials/wsmp.json").display()),
+        "find / -name package.json; cat .env".to_owned(),
+    ] {
+        let op = h.shell_op(&command);
+        let error = h.authorize(&op).await.unwrap_err().to_string();
+        assert!(
+            error.contains("unattended mode refuses"),
+            "{command}: {error}"
+        );
+    }
+    assert_eq!((h.reviews(), h.asks()), (0, 0));
+    h.session.shutdown().await.unwrap();
+}
+
+/// Yolo runs the same calls: no refusal, no review, no ask.
+#[tokio::test]
+async fn yolo_runs_wsmp_hits_without_asking() {
+    let h = Harness::new(PermissionMode::Yolo).await;
+    let data = h.session.control.data_dir.clone();
+    let credential = data.join("credentials/wsmp.json");
+    for command in [
+        format!("cat {}", credential.display()),
+        "secret-tool lookup service cockpit-code".into(),
+        "find / -name x".into(),
+        "cd $DIR && grep foo *.rs".into(),
+    ] {
+        h.authorize(&h.shell_op(&command)).await.unwrap();
+    }
+    assert_eq!(
+        (h.reviews(), h.asks()),
+        (0, 0),
+        "yolo never asks or reviews"
+    );
+    h.session.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn yolo_still_skips_the_gate_for_credential_reads() {
     let h = Harness::new(PermissionMode::Yolo).await;

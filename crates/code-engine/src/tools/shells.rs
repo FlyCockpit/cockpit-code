@@ -1,6 +1,7 @@
 //! Shells the shell tool can run a command in, resolved once per session.
 use super::ToolDefinition;
-use anyhow::{Result, bail};
+use crate::process_groups::{ProcessGroup, refuse_prompts};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -8,6 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 
 /// Shells by name; the first two are the only defaults, and the user's login
 /// shell is never one.
@@ -510,10 +512,40 @@ impl ShellLimits {
     }
 }
 
+impl super::ToolBox {
+    /// Starts a shell command, whose prompts fail at once in a mode that never
+    /// waits for a person. Takes `cmd`: it keeps the other end of a PTY open,
+    /// whose reader would otherwise never see its end.
+    pub(super) fn start_shell(
+        &self,
+        mut cmd: Command,
+        pty: bool,
+        cancel: &CancellationToken,
+    ) -> Result<(tokio::process::Child, ProcessGroup)> {
+        let control = self.control.upgrade();
+        let new_group = if control.as_ref().is_none_or(|c| c.may_wait_for_person()) {
+            !pty
+        } else {
+            refuse_prompts(&mut cmd, pty)
+        };
+        let mut spawn = || {
+            if cfg!(windows) && cancel.is_cancelled() {
+                bail!("shell launch cancelled");
+            }
+            ProcessGroup::spawn(&mut cmd, new_group).context("start shell")
+        };
+        #[cfg(windows)]
+        if let Some(control) = control {
+            return control.with_attended_shell(spawn);
+        }
+        spawn()
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::{os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
 
     fn install(dir: &Path, name: &str) {
         let path = dir.join(name);
@@ -687,6 +719,88 @@ mod tests {
                 .unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
             assert_eq!(stdout, "kept\ndone\n", "{name}: {output:?}");
+        }
+    }
+
+    /// Password prompts must fail at once where nobody answers them, in the
+    /// foreground, in a background job and in a `tty` job.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn never_waits_shell_commands_cannot_prompt() {
+        use code_config::PermissionMode;
+        // The session id is the shell's own pid only if it leads a session. The
+        // `ps` of macOS cannot show it.
+        const SESSIONS: bool = cfg!(target_os = "linux");
+        const PROBE: &str = "echo \"git=$GIT_TERMINAL_PROMPT ssh=$SSH_ASKPASS_REQUIRE:$SSH_ASKPASS sudo=$SUDO_ASKPASS helper=$GIT_ASKPASS\"; \
+            if [ \"$(ps -o sid= -p $$ 2>/dev/null | tr -d ' ')\" = $$ ]; then echo own-session; else echo shared-session; fi; \
+            if (: </dev/tty) 2>/dev/null; then echo terminal; else echo no-terminal; fi";
+        const REFUSED: &str = "git=0 ssh=force:/bin/false sudo=/bin/false helper=/bin/false\n";
+        for mode in [
+            PermissionMode::Yolo,
+            PermissionMode::Unattended,
+            PermissionMode::Manual,
+            PermissionMode::Auto,
+        ] {
+            let (temp, store) = crate::test_support::store(json!({"permissions":{"mode":mode}}));
+            let session =
+                crate::Session::create(store, temp.path().to_owned(), Default::default()).unwrap();
+            // Jobs need a saved session, as in a turn.
+            let journal = &session.control.journal;
+            journal.lock().unwrap().ensure_persisted().unwrap();
+            let tools = crate::tools::ToolBox::attached(
+                temp.path().to_owned(),
+                Arc::new(crate::tools::YoloGate),
+                &session.control,
+            );
+            for (extra, terminal) in [
+                (json!({}), "no-terminal"),
+                (json!({"yieldMs":15000}), "no-terminal"),
+                (json!({"yieldMs":15000,"tty":true}), "terminal"),
+            ] {
+                let mut arguments = json!({"command":PROBE,"shell":"sh"});
+                arguments
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                let call = crate::schema::ToolCall {
+                    id: "call-1".into(),
+                    name: "shell".into(),
+                    arguments,
+                    complete: true,
+                };
+                let cancel = Default::default();
+                let run = async {
+                    if extra["yieldMs"].is_null() {
+                        tools
+                            .run_shell(&call.id, &call.arguments, &cancel, None)
+                            .await
+                    } else {
+                        tools.interactive_shell(&call, &cancel).await
+                    }
+                };
+                let output = tokio::time::timeout(Duration::from_secs(20), run)
+                    .await
+                    .expect("the command ends by itself")
+                    .unwrap()
+                    .replace("\\r", "")
+                    .replace("\\n", "\n")
+                    .replace('\r', "");
+                if session.may_wait_for_person() {
+                    assert!(!output.contains("helper=/bin/false"), "{mode:?}: {output}");
+                    let own = output.contains("own-session");
+                    assert_eq!(
+                        own,
+                        SESSIONS && extra["tty"] == true,
+                        "{mode:?} {extra}: {output}"
+                    );
+                } else {
+                    let session = if SESSIONS { "own" } else { "shared" };
+                    let expected = format!("{REFUSED}{session}-session\n{terminal}\n");
+                    assert!(output.contains(&expected), "{mode:?} {extra}: {output}");
+                }
+            }
+            let ended = tokio::time::timeout(Duration::from_secs(20), session.shutdown()).await;
+            ended.expect("shutdown is not held up").unwrap();
         }
     }
 

@@ -1662,23 +1662,7 @@ impl ToolBox {
         } else {
             None
         };
-        #[cfg(unix)]
-        let (mut child, guard) =
-            crate::process_groups::ProcessGroup::spawn(&mut cmd, pty.is_none())
-                .context("start shell")?;
-        #[cfg(windows)]
-        let mut spawn = || {
-            if cancel.is_cancelled() {
-                bail!("shell launch cancelled");
-            }
-            crate::process_groups::ProcessGroup::spawn(&mut cmd, pty.is_none())
-                .context("start shell")
-        };
-        #[cfg(windows)]
-        let (mut child, guard) = match self.control.upgrade() {
-            Some(control) => control.with_attended_shell(spawn)?,
-            None => spawn()?,
-        };
+        let (mut child, guard) = self.start_shell(cmd, pty.is_some(), cancel)?;
         if own_run && let Some(foreground) = &self.foreground {
             foreground.started(Duration::from_millis(limits.wait_ms(SHELL_YIELD_MS)));
         }

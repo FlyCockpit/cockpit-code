@@ -12,7 +12,7 @@ use crate::{
         ToolDefinition, UserRunReviewRequest,
     },
     user_terminal::{
-        DISABLED, SHARED_CAP,
+        SHARED_CAP,
         secrets::{DualValue, SecretString, SecretVault, make_secret_token},
         vm::{
             HostFn, MAX_CHOOSE_OPTIONS, MAX_OPTION_BYTES, MAX_PROMPT_BYTES, Step, UserCall,
@@ -38,7 +38,7 @@ const MAX_ERROR_BYTES: usize = 2048;
 pub(crate) fn definition() -> ToolDefinition {
     ToolDefinition {
         name: "user_script".into(),
-        description: "Queue a bounded Monty Python script for the user to review, edit, and run themselves (never auto-runs). Every request is reviewed by the safety reviewer (shown as a warning; never blocks). Inside a user_script (and ONLY inside user_script, never agent `script`), `user` provides interactive prompts: `user.secret(prompt=...)` returns an opaque secret handle that can only be passed directly to MCP tools, foreground `shell`, `write`/`edit` content, or `user.format_secret(template, *args, **kwargs)` (converting, printing, comparing, slicing, hashing, `store()`, path/cwd arguments, or returning a secret fails; host substitutes secrets only at tool call time and redacts `[secret]` everywhere else); `user.text(prompt=..., default=None)`; `user.confirm(prompt=...)`; `user.choose(prompt=..., options=[...], multiple=False, allow_custom=False)`. Running the script approves its inner tool calls without second permission prompts while keeping cwd/path/scope rules. CPU and call budgets exclude user input waits and `user.*` prompts. `share` defaults `status` (only status and optional note return); `output` returns redacted stdout/value (never secrets) only if the user keeps `output` selected. `wait` defaults `blocking` in interactive modes (`whenever` in unattended); `whenever` queues across restarts and resumes you (or your parent/inbox) when finished. Absent without an interactive frontend (ACP/headless); unattended allows `wait: \"whenever\"` only.".into(),
+        description: "Queue a bounded Monty Python script for the user to review, edit, and run themselves (never auto-runs). Every request is reviewed by the safety reviewer (shown as a warning; never blocks). Inside a user_script (and ONLY inside user_script, never agent `script`), `user` provides interactive prompts: `user.secret(prompt=...)` returns an opaque secret handle that can only be passed directly to MCP tools, foreground `shell`, `write`/`edit` content, or `user.format_secret(template, *args, **kwargs)` (converting, printing, comparing, slicing, hashing, `store()`, path/cwd arguments, or returning a secret fails; host substitutes secrets only at tool call time and redacts `[secret]` everywhere else); `user.text(prompt=..., default=None)`; `user.confirm(prompt=...)`; `user.choose(prompt=..., options=[...], multiple=False, allow_custom=False)`. Running the script approves its inner tool calls without second permission prompts while keeping cwd/path/scope rules. CPU and call budgets exclude user input waits and `user.*` prompts. `share` defaults `status` (only status and optional note return); `output` returns redacted stdout/value (never secrets) only if the user keeps `output` selected. `wait` defaults `blocking` in interactive modes (`whenever` in yolo and unattended, which never wait for a person: a blocking request is treated as `whenever`); `whenever` queues across restarts and resumes you (or your parent/inbox) when finished. Absent without an interactive frontend (ACP/headless).".into(),
         schema: json!({
             "type": "object",
             "x-cockpit-user-script": true,
@@ -47,7 +47,7 @@ pub(crate) fn definition() -> ToolDefinition {
                 "code": { "type": "string", "description": "Monty Python script source; may use user.secret/text/confirm/choose/format_secret" },
                 "cwd": { "type": "string", "description": "Working directory, absolute or relative to asking agent cwd" },
                 "share": { "type": "string", "enum": ["status", "output"], "description": "Default status; user can always downgrade to status" },
-                "wait": { "type": "string", "enum": ["blocking", "whenever"], "description": "Default blocking in interactive modes, whenever in unattended" },
+                "wait": { "type": "string", "enum": ["blocking", "whenever"], "description": "Default blocking in interactive modes, whenever in yolo and unattended" },
                 "cpuSecs": { "type": "integer", "minimum": 1, "description": "VM CPU budget in seconds (excludes user input waits)" },
                 "maxCalls": { "type": "integer", "minimum": 1, "description": "Host tool call limit (excludes user.* prompts)" }
             },
@@ -88,19 +88,24 @@ fn parse_args(
         "output" => ShareMode::Output,
         _ => return Err(EngineError::bad("share must be status or output")),
     };
-    let unattended = control.unattended();
     let wait = match args.get("wait") {
         Some(Value::String(w)) => w.as_str(),
-        None if unattended => "whenever",
-        None => "blocking",
+        // Yolo and unattended never wait for a person: blocking defaults to
+        // whenever there.
+        None if control.may_wait_for_person() => "blocking",
+        None => "whenever",
         _ => return Err(EngineError::bad("wait must be blocking or whenever")),
     };
     if !matches!(wait, "blocking" | "whenever") {
         return Err(EngineError::bad("wait must be blocking or whenever"));
     }
-    if unattended && wait == "blocking" {
-        return Err(EngineError::bad(DISABLED));
-    }
+    // An explicit blocking request is coerced the same way; manual and auto
+    // keep waiting.
+    let wait = if wait == "blocking" && !control.may_wait_for_person() {
+        "whenever"
+    } else {
+        wait
+    };
     let script_cfg = config.lock().unwrap().config().script.clone();
     let cpu_secs = match args.get("cpuSecs") {
         None | Some(Value::Null) => script_cfg.cpu_secs.max(1),
@@ -226,13 +231,10 @@ async fn execute_inner(
     if cancel.is_cancelled() {
         return Err(EngineError::cancelled());
     }
-    if req.wait == "blocking" && control.unattended() {
-        return Err(EngineError::bad(DISABLED));
-    }
     let now = sessions::now();
     // user_script NEVER auto-runs; even blocking requests remain Queued until the user
     // reviews/edits and explicitly runs or rejects them.
-    let item = UserQueueItem {
+    let mut item = UserQueueItem {
         id: id.clone(),
         agent_id: agent_id.into(),
         breadcrumb,
@@ -251,15 +253,18 @@ async fn execute_inner(
         result: None,
         result_delivered: false,
     };
-    if req.wait == "whenever" {
+    let queue = |item| {
         control.upsert_user_queue_item(item)?;
-        return Ok(json!({
+        Ok(json!({
             "id": id,
             "userScriptId": id,
             "status": "queued; result arrives when the user runs or rejects it",
             "review": review,
         })
-        .to_string());
+        .to_string())
+    };
+    if req.wait == "whenever" {
+        return queue(item);
     }
     let (wait_tx, wait_rx) = tokio::sync::oneshot::channel();
     {
@@ -267,8 +272,11 @@ async fn execute_inner(
         if work.closing || work.cancel.is_cancelled() {
             return Err(EngineError::cancelled());
         }
-        if control.unattended() {
-            return Err(EngineError::bad(DISABLED));
+        if !control.may_wait_for_person() {
+            // The mode changed since the arguments were read.
+            drop(work);
+            item.wait = "whenever".into();
+            return queue(item);
         }
         let (envelope, waiting) = {
             let mut j = control.journal.lock().unwrap();

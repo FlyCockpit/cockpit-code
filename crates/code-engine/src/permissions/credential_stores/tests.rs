@@ -243,7 +243,7 @@ async fn wsmp_jobs_input_uses_the_protected_gate() {
 }
 
 #[tokio::test]
-async fn wsmp_yolo_still_asks_for_credentials_and_stateful_jobs_cd() {
+async fn wsmp_yolo_runs_every_credential_operation_without_asking() {
     let (temp, store) = crate::test_support::store(json!({"permissions":{"mode":"yolo"}}));
     let root = temp.path().canonicalize().unwrap();
     let session = crate::Session::create(store, root.clone(), Default::default()).unwrap();
@@ -397,35 +397,39 @@ async fn wsmp_yolo_still_asks_for_credentials_and_stateful_jobs_cd() {
     );
     jobs.shell = "sh".into();
     operations.push(jobs);
+    // Yolo runs the whole list: the protected scan still matches, but no
+    // approval is ever requested and every call is allowed.
+    let asks = Arc::new(Mutex::new(0usize));
+    let counter = asks.clone();
+    let mut events = session.subscribe();
+    tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            if let EngineEvent::ApprovalRequest { .. } = event {
+                *counter.lock().unwrap() += 1;
+            }
+        }
+    });
     for op in operations {
         assert!(gate.protected(&op).is_some(), "{:?}", op.call.arguments);
         let cancel = CancellationToken::new();
-        let mut events = session.subscribe();
-        let answer = async {
-            while let Some(event) = events.recv().await {
-                if let EngineEvent::ApprovalRequest { request } = event {
-                    assert!(request.reason.contains("wsmp login credentials"));
-                    assert!(request.grant_key.is_none());
-                    session
-                        .respond_approval(
-                            &request.id,
-                            ApprovalDecision::Deny {
-                                feedback: "test denial".into(),
-                            },
-                        )
-                        .unwrap();
-                    return;
-                }
-            }
-            panic!("approval event missing");
-        };
-        let (decision, answered) = tokio::join!(
-            gate.decide(&op, &cancel),
-            tokio::time::timeout(std::time::Duration::from_secs(5), answer)
+        let before = *asks.lock().unwrap();
+        let decision =
+            tokio::time::timeout(std::time::Duration::from_secs(5), gate.decide(&op, &cancel))
+                .await
+                .expect("yolo must not wait for a person");
+        assert!(
+            matches!(decision, Ok(Decided::Allowed)),
+            "Yolo must allow {:?}: {decision:?}",
+            op.call.arguments
         );
-        assert!(answered.is_ok(), "Yolo bypassed the credential approval");
-        assert!(decision.is_err());
+        assert_eq!(
+            *asks.lock().unwrap(),
+            before,
+            "Yolo asked for {:?}",
+            op.call.arguments
+        );
     }
+    assert_eq!(*asks.lock().unwrap(), 0, "Yolo asked");
     for command in [
         "rg 'secret-tool' crates",
         "rg 'cockpit-code.*credentials' docs",
@@ -480,6 +484,102 @@ async fn wsmp_yolo_still_asks_for_credentials_and_stateful_jobs_cd() {
         }
     }
     session.shutdown().await.unwrap();
+}
+
+/// Manual and auto keep today's rule for the whole operation list the yolo
+/// test runs: each protected call asks, with no session grant offered.
+#[tokio::test]
+async fn wsmp_manual_and_auto_still_ask_for_credentials_and_stateful_jobs_cd() {
+    for (mode, name) in [
+        (PermissionMode::Manual, "manual"),
+        (PermissionMode::Auto, "auto"),
+    ] {
+        let (temp, store) = crate::test_support::store(json!({"permissions":{"mode":name}}));
+        let root = temp.path().canonicalize().unwrap();
+        let session = crate::Session::create(store, root.clone(), Default::default()).unwrap();
+        let data = &session.control.data_dir;
+        std::fs::create_dir_all(data.join("credentials")).unwrap();
+        let project = root.join("project");
+        std::fs::create_dir(&project).unwrap();
+        let gate = SessionGate::new(session.control.clone(), session.config.clone());
+        let mut operations = vec![
+            shell("rg -n refreshToken", data, None),
+            shell(&format!("cat {}/*/wsmp.json", data.display()), &root, None),
+            shell("python3 -c 'import secretstorage'", &root, None),
+        ];
+        for command in [
+            "rg --sort modified refreshToken".to_owned(),
+            "grep -r --directories recurse refreshToken".to_owned(),
+        ] {
+            operations.push(shell(&command, data, None));
+        }
+        let credential = data.join("credentials/wsmp.json");
+        for command in [
+            format!("rg -f {} docs", credential.display()),
+            format!("grep --color refreshToken {}", credential.display()),
+            format!("'cat {}'", credential.display()),
+            format!("sudo -D {} cat credentials/wsmp.json", data.display()),
+            format!("command cd {} && cat credentials/wsmp.json", data.display()),
+        ] {
+            operations.push(shell(&command, &root, None));
+        }
+        let mut interactive = shell("bash", &root, Some(data.clone()));
+        interactive.call.arguments["tty"] = json!(true);
+        operations.push(interactive);
+        let mut jobs = PreparedOperation::metadata(
+            ToolCall {
+                id: "stateful-cd".into(),
+                name: "jobs".into(),
+                complete: true,
+                arguments: json!({"action":"input","jobId":"test","chars":format!("cd {}\n", data.display())}),
+            },
+            root.clone(),
+            None,
+        );
+        jobs.shell = "sh".into();
+        operations.push(jobs);
+        let asked_count = Arc::new(Mutex::new(0usize));
+        for op in &operations {
+            assert!(gate.protected(op).is_some(), "{:?}", op.call.arguments);
+            let cancel = CancellationToken::new();
+            let mut events = session.subscribe();
+            let answer = async {
+                while let Some(event) = events.recv().await {
+                    if let EngineEvent::ApprovalRequest { request } = event {
+                        assert!(request.reason.contains("wsmp login credentials"));
+                        assert!(request.grant_key.is_none());
+                        *asked_count.lock().unwrap() += 1;
+                        session
+                            .respond_approval(
+                                &request.id,
+                                ApprovalDecision::Deny {
+                                    feedback: "test denial".into(),
+                                },
+                            )
+                            .unwrap();
+                        return;
+                    }
+                }
+                panic!("approval event missing");
+            };
+            let (decision, answered) = tokio::join!(
+                tokio::time::timeout(std::time::Duration::from_secs(5), gate.decide(op, &cancel)),
+                tokio::time::timeout(std::time::Duration::from_secs(5), answer)
+            );
+            assert!(
+                answered.is_ok(),
+                "{mode:?} saw no approval request for {:?}",
+                op.call.arguments
+            );
+            assert!(
+                matches!(decision, Ok(Err(_))),
+                "{mode:?} did not refuse: {decision:?}"
+            );
+        }
+        let asked = *asked_count.lock().unwrap();
+        assert_eq!(asked, operations.len(), "{mode:?} ask count");
+        session.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]

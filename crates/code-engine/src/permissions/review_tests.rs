@@ -63,6 +63,9 @@ pub(super) struct Reviewed {
 }
 impl Reviewed {
     pub(super) fn new(setup: Setup) -> Self {
+        // The first count loads the token table, about a second in a debug build:
+        // that must not come out of a review's time limit.
+        crate::model::count_tokens(b"warm");
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().canonicalize().unwrap();
         // Scratch is used only where no other user can replace it.
@@ -1635,5 +1638,148 @@ async fn stale_safe_verdict_with_empty_one_time_rechecks_after_inflight_root_ste
         2,
         "gate must reject stale Safe verdict (Decided::Again) and re-run review #2"
     );
+    s.session.shutdown().await.unwrap();
+}
+
+/// A mode switch while the sidecar reviews is re-decided under the new
+/// mode, whatever the switch: an unsafe verdict under a captured Auto must
+/// not ask after the switch -- yolo allows at once, unattended refuses
+/// with the verdict's reason; nobody is prompted under stale rules.
+#[tokio::test]
+async fn a_mode_switch_during_a_review_redecides_under_the_new_mode() {
+    // The sidecar refuses the call with a reason while it runs.
+    let script = r#"touch "$2/rev-entered"; while [ ! -f "$2/rev-release" ]; do sleep 0.01; done; printf '%s\n' '{"type":"text","delta":"{\"verdict\":\"unsafe\",\"reason\":\"not safe to run\",\"hint\":\"\"}"}' '{"type":"done","stopReason":"end_turn"}'; exit 0"#;
+    for (from, to) in [("auto", "yolo"), ("auto", "unattended")] {
+        let s = Reviewed::new(Setup {
+            mode: from,
+            script,
+            ..Default::default()
+        });
+        let control = s.session.control.clone();
+        let gate = s.gate.clone();
+        let entered = s.temp.path().join("rev-entered");
+        let release = s.temp.path().join("rev-release");
+        let op = PreparedOperation::metadata(
+            crate::schema::ToolCall {
+                id: format!("tc-switch-{to}"),
+                name: "shell".into(),
+                arguments: json!({"command": "touch notes.txt"}),
+                complete: true,
+            },
+            s.root.clone(),
+            None,
+        );
+        let task =
+            tokio::spawn(async move { gate.authorize(&op, &CancellationToken::new()).await });
+        let dl = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !entered.exists() {
+            assert!(
+                tokio::time::Instant::now() < dl,
+                "timed out waiting for the review to enter"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        control
+            .change_mode(|| {
+                control.setting(
+                    "mode",
+                    serde_json::json!(match to {
+                        "yolo" => PermissionMode::Yolo,
+                        _ => PermissionMode::Unattended,
+                    }),
+                )
+            })
+            .unwrap();
+        std::fs::write(&release, "go").unwrap();
+        let decision = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the re-decided call must not wait for a person")
+            .unwrap();
+        match to {
+            "yolo" => assert!(
+                matches!(decision, Ok(())),
+                "yolo must run it after the switch: {decision:?}"
+            ),
+            _ => assert!(
+                decision
+                    .as_ref()
+                    .err()
+                    .is_some_and(|e| e.to_string().contains("not safe to run")),
+                "unattended must refuse with the verdict reason: {decision:?}"
+            ),
+        }
+        assert_eq!(
+            control.approvals.lock().unwrap().len(),
+            0,
+            "{from}->{to} left a pending approval"
+        );
+        s.session.shutdown().await.unwrap();
+    }
+}
+
+/// A protected write (reviewer guidance) in unattended mode is never waved
+/// through as unreviewed scratch: even inside the session's scratch
+/// directory, where an ordinary write needs no review, the safety sidecar
+/// judges it first.
+#[tokio::test]
+async fn unattended_protected_writes_are_never_waved_through_as_scratch() {
+    let s = Reviewed::new(Setup {
+        mode: "unattended",
+        ..Default::default()
+    });
+    let tools = s.agent("child", "a");
+    let scratch = s.session.control.spaces.scratch().to_owned();
+    let out = run(
+        &tools,
+        "write",
+        json!({"path":scratch.join(".cockpit-code/reviewer-guidance.md"), "content":"guidance"}),
+    )
+    .await;
+    assert!(
+        !out.is_error,
+        "the sidecar judged the guidance write safe: {}",
+        out.output
+    );
+    assert_eq!(
+        s.reviews(),
+        1,
+        "a protected write must be judged by the safety sidecar, never waved through as scratch"
+    );
+    s.session.shutdown().await.unwrap();
+}
+
+/// What needs a person elsewhere is judged in unattended mode, also where
+/// nothing else would have the call reviewed.
+#[tokio::test]
+async fn unattended_has_every_protected_call_judged() {
+    let s = Reviewed::new(Setup::default());
+    let gate = SessionGate::new(s.session.control.clone(), s.session.config.clone());
+    let base = s.root.parent().unwrap().to_owned();
+    let op = |name: &str, arguments, cwd: &PathBuf, target| {
+        let call = crate::schema::ToolCall {
+            id: format!("tc-{}", uuid::Uuid::new_v4()),
+            name: name.into(),
+            arguments,
+            complete: true,
+        };
+        PreparedOperation::metadata(call, cwd.clone(), target)
+    };
+    let cancel = CancellationToken::new();
+    // An approval for the folder, given while a person was there.
+    let path = s.root.join(".cockpit-code/reviewer-guidance.md");
+    let write = op("write", json!({"path":path}), &s.root, Some(path.clone()));
+    let given = super::grant(&write).unwrap();
+    gate.grants.lock().unwrap().insert(given);
+    assert!(super::granted(&gate.grants.lock().unwrap(), &write));
+    assert!(gate.decide(&write, &cancel).await.is_ok());
+    assert_eq!(s.reviews(), 1, "judged, not waved through");
+    // A search inside the project that has the login files below it.
+    let search = op("grep", json!({"path":"."}), &base, Some(base.clone()));
+    assert!(!search.outside());
+    assert!(gate.decide(&search, &cancel).await.is_ok());
+    assert_eq!(s.reviews(), 2);
+    // A mistaken read of that folder is no search.
+    let read = op("read", json!({"path":"."}), &base, Some(base.clone()));
+    assert!(gate.protected(&read).is_none());
     s.session.shutdown().await.unwrap();
 }

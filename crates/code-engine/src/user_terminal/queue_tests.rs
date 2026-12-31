@@ -162,16 +162,19 @@ async fn availability_across_all_modes_and_absent_without_frontend() {
                 .any(ToolDefinition::is_user_queue),
             "mode {mode:?} with frontend should offer user_queue"
         );
-        if mode == PermissionMode::Unattended {
-            let err = call_tool(
+        if matches!(mode, PermissionMode::Unattended | PermissionMode::Yolo) {
+            // These modes never wait for a person: a blocking request queues
+            // as whenever instead of being refused.
+            let ok = call_tool(
                 &state,
                 "terminal",
                 json!({"prompt":"do thing","command":"echo hi","wait":"blocking"}),
             )
             .await
-            .unwrap_err();
-            assert!(err.contains("whenever"), "{err}");
-            // Omitting wait in unattended defaults to whenever and queues cleanly.
+            .unwrap();
+            let v: Value = serde_json::from_str(&ok).unwrap();
+            assert!(v["status"].as_str().unwrap().starts_with("queued"), "{v}");
+            // Omitting wait in these modes defaults to whenever and queues cleanly.
             let ok = call_tool(
                 &state,
                 "terminal",
@@ -843,4 +846,129 @@ async fn security_review_round1_regressions() {
         assert!(j.user_action_already_delivered("t-mbox"));
     }
     replayed.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn never_waits_terminal_and_script_explicit_blocking_return_queued_in_yolo() {
+    let cap = tempfile::tempdir().unwrap();
+    let (temp, store) = store_with_reviewer(cap.path());
+    let cwd = temp.path().canonicalize().unwrap();
+    for mode in [PermissionMode::Yolo, PermissionMode::Unattended] {
+        let session = Session::create(store.clone(), cwd.clone(), Default::default()).unwrap();
+        session.enable_user_terminals().unwrap();
+        session.set_mode(mode).unwrap();
+        assert_eq!(finish(session.send("hi")).await, None);
+
+        // terminal: an explicit blocking request is treated as whenever.
+        let out = {
+            let st = session.state.lock().await;
+            call_tool(
+                &st,
+                "terminal",
+                json!({"prompt": "enter the deploy password", "wait": "blocking"}),
+            )
+            .await
+            .unwrap()
+        };
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            parsed["status"],
+            "queued; result arrives when the user finishes it"
+        );
+        let item_id = parsed["id"].as_str().unwrap().to_owned();
+        let item = session
+            .user_queue()
+            .into_iter()
+            .find(|i| i.id == item_id)
+            .unwrap();
+        assert_eq!(item.wait, "whenever", "{mode:?}: blocking must be coerced");
+        assert_eq!(item.status, UserActionStatus::Queued);
+
+        // user_script: the same coercion, and the call returns promptly.
+        let started = std::time::Instant::now();
+        let script_out = {
+            let st = session.state.lock().await;
+            call_tool(
+                &st,
+                "user_script",
+                json!({"prompt": "update file", "code": "text('hi')", "wait": "blocking"}),
+            )
+            .await
+            .unwrap()
+        };
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{mode:?}: user_script with blocking wait must return at once"
+        );
+        let script_parsed: Value = serde_json::from_str(&script_out).unwrap();
+        assert!(
+            script_parsed["status"]
+                .as_str()
+                .unwrap()
+                .starts_with("queued;"),
+            "{mode:?}: unexpected status {}",
+            script_parsed["status"]
+        );
+        let script_id = script_parsed["userScriptId"].as_str().unwrap().to_owned();
+        let script_item = session
+            .user_queue()
+            .into_iter()
+            .find(|i| i.id == script_id)
+            .unwrap();
+        assert_eq!(
+            script_item.wait, "whenever",
+            "{mode:?}: blocking must be coerced"
+        );
+
+        // Default (no wait) is whenever in these modes too.
+        let default_out = {
+            let st = session.state.lock().await;
+            call_tool(&st, "terminal", json!({"prompt": "check the thing"}))
+                .await
+                .unwrap()
+        };
+        let default_item = session
+            .user_queue()
+            .into_iter()
+            .find(|i| i.id == serde_json::from_str::<Value>(&default_out).unwrap()["id"])
+            .unwrap();
+        assert_eq!(
+            default_item.wait, "whenever",
+            "{mode:?}: default must be whenever"
+        );
+        session.shutdown().await.unwrap();
+    }
+    // Manual keeps blocking as today: the item is Opened with a terminal id
+    // (the call parks on the person, so run it with a cancellation deadline).
+    let session = Session::create(store, cwd, Default::default()).unwrap();
+    session.enable_user_terminals().unwrap();
+    assert_eq!(finish(session.send("hi")).await, None);
+    let cancel = CancellationToken::new();
+    let manual_session = session.clone();
+    let call_cancel = cancel.clone();
+    let call = tokio::spawn(async move {
+        let st = manual_session.state.lock().await;
+        let call = ToolCall {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: "terminal".into(),
+            arguments: json!({"prompt": "enter the deploy password", "wait": "blocking"}),
+            complete: true,
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        crate::execute(&st, call, call_cancel, Default::default(), &tx).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let waiting = session
+        .user_queue()
+        .into_iter()
+        .find(|i| i.wait == "blocking")
+        .expect("manual blocking terminal is queued and opened");
+    assert_eq!(waiting.status, UserActionStatus::Opened);
+    cancel.cancel();
+    let executed = tokio::time::timeout(std::time::Duration::from_secs(10), call)
+        .await
+        .expect("cancelled manual call returns promptly")
+        .unwrap();
+    assert!(executed.is_error || executed.output.contains("cancelled"));
+    session.shutdown().await.unwrap();
 }

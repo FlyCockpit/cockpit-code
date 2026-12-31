@@ -813,6 +813,7 @@ pub(crate) async fn execute(
         return Ok(serde_json::to_string(&state.control.contract(target)).unwrap());
     }
     let mut contract = state.control.contract(target);
+    let known_roadblocks = contract.roadblocks.len();
     if action == "show" {
         return Ok(serde_json::to_string(&contract).unwrap());
     }
@@ -1045,13 +1046,17 @@ pub(crate) async fn execute(
                     return Err(EngineError::bad("self criteria need no owner approval").into());
                 }
             }
-            if target == "root"
-                && let Some(roadblock) = contract.roadblock().cloned()
-            {
-                state.control.goal_roadblocked()?;
-                state.control.emit(EngineEvent::RoadblockRequest { agent_id: target.into(), roadblock });
+            let mut result = json!({"contract":state.control.contract(target),"outputTail":tail});
+            if target == "root" {
+                for roadblock in &contract.roadblocks[known_roadblocks..] {
+                    state.control.goal_roadblocked()?;
+                    state.control.emit(EngineEvent::RoadblockRequest { agent_id: target.into(), roadblock: roadblock.clone() });
+                    if !state.control.roadblock_stops(target) {
+                        result["note"] = json!("The user sees this roadblock in the background and may answer later; this session does not wait for a person. Go on with what you can do without that answer, and report what stays blocked.");
+                    }
+                }
             }
-            Ok(json!({"contract":state.control.contract(target),"outputTail":tail}).to_string())
+            Ok(result.to_string())
         })
         .map_err(|e| EngineError::bad(e.to_string()))
 }
