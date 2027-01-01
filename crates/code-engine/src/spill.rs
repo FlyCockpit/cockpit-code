@@ -154,6 +154,8 @@ impl Spill {
                 Spilled::File {
                     file,
                     len: self.len,
+                    #[cfg(test)]
+                    _closed: None,
                 }
             }
             None => Spilled::Memory(self.memory),
@@ -163,7 +165,13 @@ impl Spill {
 
 pub(crate) enum Spilled {
     Memory(Vec<u8>),
-    File { file: File, len: u64 },
+    File {
+        file: File,
+        len: u64,
+        /// Dropped after `file`: its channel ends only once the file is closed.
+        #[cfg(test)]
+        _closed: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+    },
 }
 impl Spilled {
     pub(crate) fn len(&self) -> u64 {

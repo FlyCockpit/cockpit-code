@@ -5,12 +5,21 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+/// One step of a walk over a line's characters or glyphs. Every loop over them
+/// takes it, so that the tests see how the work grows with the line.
+#[inline]
+fn step() {
+    #[cfg(test)]
+    tests::STEPS.with(|steps| steps.set(steps.get() + 1));
+}
+
 /// Cluster zero-width marks, variation selectors and ZWJ sequences onto the
 /// preceding scalar so wrapping never splits a visible glyph.
 fn graphemes(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut join_next = false;
     for ch in text.chars() {
+        step();
         let cp = ch as u32;
         let combining = (!ch.is_control() && ch.width().unwrap_or(0) == 0)
             || ch == '\u{200d}'
@@ -118,6 +127,7 @@ impl Flat {
         starts.push(scalars.len());
         let mut run_has_text = vec![false; scalars.len()];
         for i in (0..scalars.len()).rev() {
+            step();
             let (ch, style) = scalars[i];
             run_has_text[i] = ch != ' '
                 || scalars
@@ -126,6 +136,7 @@ impl Flat {
         }
         let mut suffix = vec![0; glyphs.len() + 1];
         for i in (0..glyphs.len()).rev() {
+            step();
             suffix[i] = suffix[i + 1] + glyphs[i].0.width();
         }
         Flat {
@@ -175,6 +186,7 @@ impl Flat {
         let mut used = 0usize;
         let mut whitespace_split = None;
         for (index, (grapheme, _)) in self.glyphs.iter().enumerate().skip(start) {
+            step();
             let width = grapheme.width();
             if index > start && used + width > max_width {
                 return whitespace_split.unwrap_or(index);
@@ -198,6 +210,7 @@ impl Flat {
         }
         let mut at = end;
         while self.glyphs[at].0 == " " {
+            step();
             at += 1;
         }
         at
@@ -232,6 +245,7 @@ fn group_into_spans(graphemes: &[Glyph]) -> Vec<Span<'static>> {
     let mut current_text = String::new();
     for (_, styled) in graphemes {
         for &(ch, style) in styled {
+            step();
             match current_style {
                 Some(current) if current == style => current_text.push(ch),
                 _ => {
@@ -347,6 +361,12 @@ pub fn fmt_bytes(n: u64) -> String {
 mod tests {
     use super::*;
     use ratatui::style::Color;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// The steps this thread's walks took: a test wraps on its own thread.
+        pub(super) static STEPS: Cell<usize> = const { Cell::new(0) };
+    }
 
     fn text(line: &Line<'_>) -> String {
         line.spans.iter().map(|s| s.content.as_ref()).collect()
@@ -408,29 +428,42 @@ mod tests {
         );
     }
 
+    /// Wraps `line(n)` to `width`, checking that the walks over it are linear: a
+    /// line eight times as long takes at most eight times the steps, and a few.
+    /// A walk of the rest of the line for every row takes up to 64 times as many,
+    /// which shows on the shorter lines, before the long one would take minutes.
+    fn linear(line: impl Fn(usize) -> String, n: usize, width: usize) -> Vec<String> {
+        let mut shorter = None;
+        let mut wrap = |n| {
+            let line = line(n);
+            let length = line.chars().count();
+            STEPS.set(0);
+            let rows = rows(vec![Span::raw(line)], width);
+            let steps = STEPS.get();
+            assert!(steps >= length, "{steps} steps for {length} characters");
+            if let Some(shorter) = shorter.replace(steps) {
+                assert!(
+                    steps <= 8 * shorter + 1000,
+                    "{steps} steps for {length} characters, {shorter} for an eighth of them"
+                );
+            }
+            rows
+        };
+        wrap(n / 64);
+        wrap(n / 8);
+        wrap(n)
+    }
+
     #[test]
     fn a_line_of_spaces_wraps_in_linear_time() {
-        let started = std::time::Instant::now();
-        let rows = rows(vec![Span::raw(" ".repeat(150_000))], 1);
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "{:?}",
-            started.elapsed()
-        );
+        let rows = linear(|n| " ".repeat(n), 150_000, 1);
         assert_eq!(rows.len(), 150_000);
         assert!(rows.iter().all(|r| r == " "));
     }
 
     #[test]
     fn accented_spaces_wrap_in_linear_time() {
-        let line = "a \u{0301}".repeat(50_000) + "z";
-        let started = std::time::Instant::now();
-        let rows = rows(vec![Span::raw(line)], 1);
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "{:?}",
-            started.elapsed()
-        );
+        let rows = linear(|n| "a \u{0301}".repeat(n) + "z", 50_000, 1);
         assert_eq!(rows.last().map(String::as_str), Some("z"));
     }
 
@@ -438,23 +471,19 @@ mod tests {
     fn a_long_paragraph_wraps_in_linear_time() {
         // 1,600 soft lines joined into one paragraph (about 150 KB): this took
         // tens of seconds when every row re-sliced the rest of the paragraph.
-        let body = (0..1600)
-            .map(|i| {
-                format!(
-                    "root context line {i:04} | archival scrollback material xxxxxxxxxxxxxxxxxxxx"
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        let started = std::time::Instant::now();
-        let rows = wrap_lines(vec![Line::from(body.clone())], 80, &[], &[]);
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "{:?}",
-            started.elapsed()
-        );
+        let body = |lines: usize| {
+            (0..lines)
+                .map(|i| {
+                    format!(
+                        "root context line {i:04} | archival scrollback material xxxxxxxxxxxxxxxxxxxx"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let rows = linear(body, 1600, 80);
         assert!(rows.iter().all(|l| l.width() <= 80));
-        let joined: String = rows.iter().map(|l| text(l)).collect();
-        assert_eq!(joined.replace(' ', ""), body.replace(' ', ""));
+        let joined = rows.concat();
+        assert_eq!(joined.replace(' ', ""), body(1600).replace(' ', ""));
     }
 }

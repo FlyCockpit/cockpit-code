@@ -28,6 +28,25 @@ fn send_frame(out: &Arc<Mutex<io::Stdout>>, value: &Value) {
     let _ = guard.flush();
 }
 
+/// Announce a protocol milestone as assistant text, padded past the client
+/// `StreamFilter`'s rolling hold-back tail so tests observe it immediately.
+fn send_milestone(out: &Arc<Mutex<io::Stdout>>, name: &str) {
+    send_frame(
+        out,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "fake-sess-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": format!("{name};{}\n", ".".repeat(128)) }
+                }
+            }
+        }),
+    );
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let cli_flavor = args
@@ -309,6 +328,8 @@ fn main() {
                                 }),
                             );
                         }
+                        // Frames are ordered: seeing this proves the client read the refusal.
+                        send_milestone(&stdout, "steer_refused");
                     }
                     Ok("internal_error") => {
                         if let Some(id) = id {
@@ -897,6 +918,7 @@ fn main() {
                     if let Some(rest) = text.split("WAIT_FILE:").nth(1) {
                         let sentinel = rest.split_whitespace().next().unwrap_or("");
                         let mut cancelled = false;
+                        send_milestone(&out, "wait_file_ready");
                         for _ in 0..750 {
                             if cancelled_arc.load(Ordering::SeqCst) {
                                 cancelled = true;
@@ -968,21 +990,7 @@ fn main() {
                             .unwrap_or("cancelled");
                         reply_text.push_str(&format!("custom_opt={chosen};"));
                     } else if text.contains("SLOW_TURN") {
-                        let ready = format!("slow_started;{}\n", ".".repeat(128));
-                        send_frame(
-                            &out,
-                            &json!({
-                                "jsonrpc": "2.0",
-                                "method": "session/update",
-                                "params": {
-                                    "sessionId": "fake-sess-1",
-                                    "update": {
-                                        "sessionUpdate": "agent_message_chunk",
-                                        "content": { "type": "text", "text": ready }
-                                    }
-                                }
-                            }),
-                        );
+                        send_milestone(&out, "slow_started");
                         for _ in 0..25 {
                             if cancelled_arc.load(Ordering::SeqCst) {
                                 send_frame(
@@ -1363,23 +1371,8 @@ fn main() {
                     }
 
                     if text.contains("STEER_WAIT") {
-                        // Emit readiness marker padded past StreamFilter's hold-back tail so
-                        // tests synchronize deterministically without sleeps.
-                        let ready = format!("steer_ready;{}\n", ".".repeat(128));
-                        send_frame(
-                            &out,
-                            &json!({
-                                "jsonrpc": "2.0",
-                                "method": "session/update",
-                                "params": {
-                                    "sessionId": "fake-sess-1",
-                                    "update": {
-                                        "sessionUpdate": "agent_message_chunk",
-                                        "content": { "type": "text", "text": ready }
-                                    }
-                                }
-                            }),
-                        );
+                        // Tests synchronize on this marker instead of sleeping.
+                        send_milestone(&out, "steer_ready");
                         // Wait up to 10s for either a mid-turn steer or cancel.
                         for _ in 0..500 {
                             if cancelled_arc.load(Ordering::SeqCst) {
@@ -1778,10 +1771,9 @@ fn main() {
                     }
 
                     if text.contains("WAIT_CANCEL") {
-                        for _ in 0..100 {
-                            if cancelled_arc.load(Ordering::SeqCst) {
-                                break;
-                            }
+                        send_milestone(&out, "cancel_ready");
+                        // Only a real `session/cancel` may end this turn as cancelled.
+                        while !cancelled_arc.load(Ordering::SeqCst) {
                             std::thread::sleep(Duration::from_millis(25));
                         }
                         if let Some(id) = id.as_ref() {

@@ -11,7 +11,7 @@ use crate::{
 use code_config::{CredentialStoreKind, LoginRef};
 pub(crate) use lock::lock;
 #[cfg(test)]
-pub(crate) use lock::lock_file;
+pub(crate) use lock::{LOCK_BUSY, lock_file};
 use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,
@@ -63,12 +63,13 @@ impl Credential {
             scope,
         })
     }
-    pub(crate) fn recovery_backend(
+    /// The login this credential itself names, once it proves valid for it.
+    fn recovery_login(
         &self,
         id: &str,
         data: &std::path::Path,
         kind: CredentialStoreKind,
-    ) -> Result<Box<dyn CredentialStore>, LoginError> {
+    ) -> Result<LoginRef, LoginError> {
         let login = LoginRef::new(
             id,
             data,
@@ -79,7 +80,7 @@ impl Credential {
             },
         );
         self.validate(&login)?;
-        backend(&login)
+        Ok(login)
     }
     pub(crate) fn validate(&self, login: &LoginRef) -> Result<(), LoginError> {
         let fail =
@@ -212,6 +213,16 @@ pub(crate) fn backend(login: &LoginRef) -> Result<Box<dyn CredentialStore>, Logi
             Box::new(keychain::KeychainStore::new(login)?)
         }
     })
+}
+/// The backend that owns a recovered credential, which is validated before the
+/// backend is opened.
+pub(crate) fn recovery_backend(
+    credential: &Credential,
+    id: &str,
+    data: &std::path::Path,
+    kind: CredentialStoreKind,
+) -> Result<Box<dyn CredentialStore>, LoginError> {
+    backend(&credential.recovery_login(id, data, kind)?)
 }
 pub(crate) use generation::read as generation;
 pub(crate) async fn choose_kind() -> Result<CredentialStoreKind, LoginError> {

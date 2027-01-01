@@ -320,7 +320,7 @@ mod tests {
         answer.send(false).unwrap();
         assert!(!task.await.unwrap());
     }
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn login_finish_waits_for_cancelled_operation_to_report_done() {
         let mut state = State::default();
         let cancel = CancellationToken::new();
@@ -333,12 +333,19 @@ mod tests {
                 .send(Update::Done(Err("login cancelled".into())))
                 .unwrap();
         });
+        let started = tokio::time::Instant::now();
         finish(&mut state).await;
+        // It waited for the report, and not until the shutdown deadline.
+        let waited = started.elapsed();
+        assert!(
+            waited >= std::time::Duration::from_millis(80) && waited < SHUTDOWN_TIMEOUT,
+            "{waited:?}"
+        );
         assert!(!state.busy());
         assert!(task.is_finished());
         task.await.unwrap();
     }
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cancelled_login_declines_an_outstanding_prompt() {
         let (sender, receiver) = mpsc::channel();
         let cancel = CancellationToken::new();
@@ -361,7 +368,7 @@ mod tests {
         drop(prompt);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn login_finish_shares_one_deadline_and_calls_drain_once() {
         use std::{cell::Cell, time::Duration};
         let mut state = State::default();
@@ -371,24 +378,24 @@ mod tests {
         state
             .finish_with(Duration::from_millis(45), |remaining| {
                 calls.set(calls.get() + 1);
-                assert!(remaining <= Duration::from_millis(1));
+                assert_eq!(remaining, Duration::ZERO);
                 async {}
             })
             .await;
         assert_eq!(calls.get(), 1);
-        assert!(started.elapsed() >= Duration::from_millis(45));
+        assert_eq!(started.elapsed(), Duration::from_millis(45));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn login_finish_gives_drain_the_remaining_budget() {
-        use std::{cell::Cell, time::Duration};
+        use std::cell::Cell;
         let mut state = State::default();
         let calls = Cell::new(0);
         state
             .finish_with(SHUTDOWN_TIMEOUT, |remaining| {
                 calls.set(calls.get() + 1);
                 // An idle UI must leave the full production grace for registered work.
-                assert!(remaining > SHUTDOWN_TIMEOUT - Duration::from_secs(1));
+                assert_eq!(remaining, SHUTDOWN_TIMEOUT);
                 async {}
             })
             .await;

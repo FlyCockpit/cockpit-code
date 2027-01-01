@@ -18,15 +18,16 @@ async fn end_turn(turn: &mut mpsc::UnboundedReceiver<EngineEvent>) {
     panic!("turn ended without TurnEnd");
 }
 async fn published(scene: &Scene, id: &str) {
-    until("child result published", || {
-        scene
-            .session
-            .control
-            .runtime
-            .result_published(id)
-            .then_some(())
-    })
-    .await;
+    scene
+        .until("child result published", || {
+            scene
+                .session
+                .control
+                .runtime
+                .result_published(id)
+                .then_some(())
+        })
+        .await;
 }
 fn words(scene: &Scene, id: &str) -> Vec<String> {
     scene

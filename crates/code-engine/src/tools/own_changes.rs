@@ -472,14 +472,36 @@ mod tests {
     #[cfg(unix)]
     use crate::{
         schema::ToolCall,
+        test_support::{Milestone, until},
         tools::{CommitBarrier, ToolOutput},
     };
     use serde_json::json;
-    #[cfg(unix)]
-    use std::time::Duration;
 
+    /// A command that tells when it got this far, then waits for the file `go`. For one
+    /// run: its pipe ends with it.
     #[cfg(unix)]
-    const WAIT: &str = "until [ -e go ]; do sleep 0.02; done";
+    struct Held {
+        dir: tempfile::TempDir,
+        reached: Milestone,
+    }
+    #[cfg(unix)]
+    impl Held {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let reached = Milestone::create(dir.path().join("reached"));
+            Self { dir, reached }
+        }
+        fn command(&self) -> String {
+            let pipe = self.dir.path().join("reached");
+            format!(
+                "echo here >> {}; until [ -e go ]; do sleep 0.02; done",
+                pipe.display()
+            )
+        }
+        async fn reached(&mut self) {
+            assert_eq!(self.reached.line().await.as_deref(), Some("here"));
+        }
+    }
 
     #[cfg(unix)]
     async fn run(tools: &ToolBox, name: &str, arguments: Value) -> ToolOutput {
@@ -520,16 +542,6 @@ mod tests {
         for file in ["f", "g"] {
             assert!(!run(tools, "read", json!({"path":file})).await.is_error);
         }
-    }
-    #[cfg(unix)]
-    async fn until(what: &str, mut ready: impl FnMut() -> bool) {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            while !ready() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("timed out: {what}"));
     }
     #[cfg(unix)]
     fn running(tools: &ToolBox, count: usize) -> bool {
@@ -640,14 +652,17 @@ mod tests {
     #[tokio::test]
     async fn another_agents_write_is_never_taken() {
         let (_dir, tools) = scene().await;
+        let mut held = Held::new();
+        let command = held.command();
         let other = tools.fork_for_agent("other".into(), "other".into(), tools.cwd.clone());
         let write = async {
-            until("the command", || running(&tools, 1)).await;
+            held.reached().await;
+            assert!(running(&tools, 1));
             let args = json!({"path":"f","content":"theirs\n"});
             assert!(!run(&other, "write", args).await.is_error);
             std::fs::write(tools.cwd.join("go"), "").unwrap();
         };
-        let (output, ()) = tokio::join!(shell(&tools, WAIT), write);
+        let (output, ()) = tokio::join!(shell(&tools, &command), write);
         assert!(!output.contains("taken as"), "{output}");
         assert_eq!(observed(&tools), ["f"]);
         assert!(observed(&other).is_empty());
@@ -656,13 +671,16 @@ mod tests {
         std::fs::remove_file(tools.cwd.join("go")).unwrap();
         read(&tools).await;
         read(&other).await;
+        let mut held = Held::new();
+        let command = held.command();
         let again = async {
-            until("the command", || running(&tools, 1)).await;
+            held.reached().await;
+            assert!(running(&tools, 1));
             let args = json!({"path":"f","content":"theirs\n"});
             assert!(!run(&other, "write", args).await.is_error);
             std::fs::write(tools.cwd.join("go"), "").unwrap();
         };
-        let (output, ()) = tokio::join!(shell(&tools, WAIT), again);
+        let (output, ()) = tokio::join!(shell(&tools, &command), again);
         assert!(!output.contains("taken as"), "{output}");
         assert_eq!(observed(&tools), ["f"]);
     }
@@ -679,8 +697,11 @@ mod tests {
             .unwrap();
         let tools = ToolBox::attached(cwd.clone(), Arc::new(YoloGate), &session.control);
         let other = tools.fork_for_agent("other".into(), "other".into(), cwd.clone());
+        let mut held = Held::new();
+        let command = format!(": > f; {}", held.command());
         let write = async {
-            until("the redirect", || cwd.join("f").exists()).await;
+            held.reached().await;
+            assert!(cwd.join("f").exists());
             let path = cwd.join("f");
             std::fs::write(&path, "theirs\n").unwrap();
             other.remember_write(&path, b"theirs\n");
@@ -690,7 +711,6 @@ mod tests {
                 .unwrap();
             std::fs::write(cwd.join("go"), "").unwrap();
         };
-        let command = format!(": > f; {WAIT}");
         let (output, ()) = tokio::join!(shell(&tools, &command), write);
         assert!(!output.contains("f changed"), "{output}");
         let source = {
@@ -725,13 +745,16 @@ mod tests {
     #[tokio::test]
     async fn dropped_records_leave_changes_external() {
         let (_dir, tools) = scene().await;
+        let mut held = Held::new();
+        let command = held.command();
         let write = async {
-            until("the command", || running(&tools, 1)).await;
+            held.reached().await;
+            assert!(running(&tools, 1));
             std::fs::write(tools.cwd.join("f"), "x").unwrap();
             tools.own_writes.lock().unwrap().dropped = u64::MAX;
             std::fs::write(tools.cwd.join("go"), "").unwrap();
         };
-        let (output, ()) = tokio::join!(shell(&tools, WAIT), write);
+        let (output, ()) = tokio::join!(shell(&tools, &command), write);
         assert!(!output.contains("taken as"), "{output}");
         assert_eq!(observed(&tools), ["f"]);
         tools.own_writes.lock().unwrap().dropped = 0;
@@ -746,16 +769,19 @@ mod tests {
     #[tokio::test]
     async fn overlapping_commands_own_only_files_they_name() {
         let (_dir, tools) = scene().await;
+        let mut held = Held::new();
+        let command = held.command();
         let other = tools.fork_for_agent("other".into(), "other".into(), tools.cwd.clone());
         let write = async {
-            until("the command", || running(&tools, 1)).await;
+            held.reached().await;
+            assert!(running(&tools, 1));
             shell(
                 &other,
                 "printf x | tee ./f; printf x | tee \"$(printf '\\147')\"; touch go",
             )
             .await
         };
-        let (output, theirs) = tokio::join!(shell(&tools, WAIT), write);
+        let (output, theirs) = tokio::join!(shell(&tools, &command), write);
         assert!(!output.contains("taken as"), "{output}");
         assert_eq!(observed(&tools), ["f", "g"]);
         assert!(theirs.contains("f changed"), "{theirs}");
@@ -781,7 +807,8 @@ mod tests {
             .unwrap();
         let tools = ToolBox::attached(cwd.clone(), Arc::new(YoloGate), &session.control);
         read(&tools).await;
-        let command = format!("printf x | tee f; {WAIT}; printf x | tee g");
+        let mut held = Held::new();
+        let command = format!("printf x | tee f; {}; printf x | tee g", held.command());
         let output = run(
             &tools,
             "shell",
@@ -789,14 +816,13 @@ mod tests {
         )
         .await;
         assert!(!output.is_error, "{}", output.output);
-        until("the change", || {
-            std::fs::read_to_string(cwd.join("f")).is_ok_and(|text| text == "x")
-        })
-        .await;
+        held.reached().await;
+        assert_eq!(std::fs::read_to_string(cwd.join("f")).unwrap(), "x");
         assert!(tools.command_running());
         assert_eq!(observed(&tools), ["f"]);
         std::fs::write(cwd.join("go"), "").unwrap();
-        until("the end", || !tools.command_running()).await;
+        let ended = || (!tools.command_running()).then_some(());
+        until(&session, "the command did not end", ended).await;
         assert_eq!(observed(&tools), ["f"]);
         session.shutdown().await.unwrap();
     }
@@ -826,11 +852,15 @@ mod tests {
                 .is_some_and(|p| p.changes.contains_key(&cwd.join("f")))
         };
         let deliver = async {
-            until("the notice", pending).await;
+            until(&session, "no notice", || pending().then_some(())).await;
             session.control.deliver_subscriptions("root").unwrap();
             std::fs::write(cwd.join("go"), "").unwrap();
         };
-        let command = format!("printf x | tee f; {WAIT}");
+        let held = Held::new();
+        // Replaced in one step: the watcher may look while a file that is written over is
+        // still empty, and would publish that change too.
+        let new = held.dir.path().join("new").display().to_string();
+        let command = format!("printf x > {new}; mv {new} f; {}", held.command());
         let (output, ()) = tokio::join!(shell(&other, &command), deliver);
         assert!(output.contains("f changed"), "{output}");
         assert!(!pending());
@@ -863,11 +893,17 @@ mod tests {
                 .map(|p| p.changes.keys().cloned().collect::<Vec<_>>())
                 .unwrap_or_default()
         };
-        // The watcher's echo brings nothing either.
-        tokio::time::sleep(Duration::from_millis(900)).await;
-        assert!(pending().is_empty(), "{:?}", pending());
+        let noticed = async |expected: &[PathBuf]| {
+            let noticed = || (pending() == expected).then_some(());
+            until(&session, "no notice of the user's change", noticed).await
+        };
+        // The watcher's echo brings nothing either: it reads its events in order, and
+        // those of one read by path, so the user's file is the last it looks at.
+        let last = cwd.join("zz-last");
+        std::fs::write(&last, "user\n").unwrap();
+        noticed(std::slice::from_ref(&last)).await;
         std::fs::write(cwd.join("f"), "user\n").unwrap();
-        until("the notice", || pending() == [cwd.join("f")]).await;
+        noticed(&[cwd.join("f"), last]).await;
         session.shutdown().await.unwrap();
     }
 }

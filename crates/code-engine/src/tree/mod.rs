@@ -686,6 +686,9 @@ async fn wait_change(
     ready: impl Fn() -> Option<Value>,
 ) -> Result<Value, EngineError> {
     let deadline = tokio::time::Instant::now() + duration;
+    // A test sees that the wait began.
+    #[cfg(test)]
+    control.changed.notify_waiters();
     loop {
         let notified = control.changed.notified();
         tokio::pin!(notified);

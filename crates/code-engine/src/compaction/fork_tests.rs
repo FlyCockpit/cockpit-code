@@ -3,7 +3,7 @@ use crate::{Session, schema::*};
 use serde_json::{Value, json};
 use std::{
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
@@ -29,7 +29,8 @@ pub(crate) enum Reply {
 /// already sent as the prefix of an earlier request is reported as cached.
 /// OpenAI does not render `tool_choice` into the prompt; Anthropic does
 /// (ahead of the messages), so there it is part of the compared bytes.
-/// Prefill takes a modeled 10µs per uncached and 1µs per cached token.
+/// Prefill takes a modeled 10µs per uncached and 1µs per cached token, which is
+/// only counted: every request is answered at once.
 pub(crate) struct Provider {
     pub(crate) base: String,
     log: Arc<Mutex<Vec<Sent>>>,
@@ -73,7 +74,6 @@ impl Provider {
                     });
                     (input, cached)
                 };
-                tokio::time::sleep(Duration::from_micros(10 * (input - cached) + cached)).await;
                 let (status, reply) = match answer(&text) {
                     Reply::Reject => (400, json!({"error":{"message":"no"}}).to_string()),
                     Reply::Window(limit) => (400, json!({"error":{"message":format!("This model's maximum context length is {limit} tokens. Please reduce the length of the messages or completion.")}}).to_string()),
@@ -257,6 +257,23 @@ pub(crate) fn compacted(session: &Session) -> bool {
     history(session)
         .iter()
         .any(|e| matches!(e, HistoryEvent::Compaction { summary } if summary.contains(HANDOFF)))
+}
+
+/// How long the session's one compaction took: the journal says when root began
+/// to compact and when it ran on.
+pub(crate) fn compaction_time(session: &Session) -> Duration {
+    let dir = session.control.journal.lock().unwrap().dir.clone();
+    let contexts = crate::sessions::read_contexts(&dir).unwrap();
+    let mut states = contexts["root"].values().flatten().filter_map(|e| {
+        let HistoryEvent::AgentState { agent } = &e.event else {
+            return None;
+        };
+        let at = chrono::DateTime::parse_from_rfc3339(&e.ts).unwrap();
+        Some((agent.status.as_str(), at))
+    });
+    let (_, began) = states.find(|(status, _)| *status == "compacting").unwrap();
+    let (_, ended) = states.find(|(status, _)| *status == "running").unwrap();
+    (ended - began).to_std().unwrap()
 }
 
 pub(crate) fn contains(haystack: &[u8], needle: &str) -> bool {
@@ -745,7 +762,10 @@ async fn command_providers_compact_through_the_transcript() {
 }
 
 /// Cached-input share and wall time of compacting one long session, by fork
-/// and by transcript, on each HTTP wire. A measurement, not a check:
+/// and by transcript, on each HTTP wire. `measured_ms` is real time by the journal:
+/// the engine and a local server that answers at once. `modeled_prefill_ms` is what
+/// a real provider's prefill would add, computed from the tokens and never waited
+/// for (see [`Provider`]). `total_ms` is their sum. A measurement, not a check:
 /// `cargo test -p code-engine measure_compaction_cache -- --ignored --nocapture`.
 #[tokio::test]
 #[ignore]
@@ -762,25 +782,25 @@ async fn measure_compaction_cache() {
             let before = server.sent().len();
             let mut state = session.state.lock().await;
             let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-            let start = Instant::now();
             crate::compact(&mut state, None, overflow, &tx, &CancellationToken::new())
                 .await
                 .unwrap();
-            let elapsed = start.elapsed();
             drop(state);
             assert!(compacted(&session));
             let sent = &server.sent()[before..];
             let input: u64 = sent.iter().map(|s| s.input).sum();
             let cached: u64 = sent.iter().map(|s| s.cached).sum();
             let prefill: u64 = sent.iter().map(|s| s.micros).sum();
+            let measured = compaction_time(&session).as_millis();
             println!(
-                "MEASURE wire={wire} path={} requests={} input_tokens={input} cached_tokens={cached} uncached_tokens={} cached_share={:.1}% modeled_prefill_ms={} compaction_wall_ms={}",
+                "MEASURE wire={wire} path={} requests={} input_tokens={input} cached_tokens={cached} uncached_tokens={} cached_share={:.1}% measured_ms={} modeled_prefill_ms={} total_ms={}",
                 if overflow { "transcript" } else { "fork" },
                 sent.len(),
                 input - cached,
                 cached as f64 * 100.0 / input.max(1) as f64,
+                measured,
                 prefill / 1000,
-                elapsed.as_millis()
+                measured + u128::from(prefill / 1000)
             );
             session.shutdown().await.unwrap();
         }

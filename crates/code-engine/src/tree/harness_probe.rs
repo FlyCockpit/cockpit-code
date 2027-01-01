@@ -48,6 +48,21 @@ pub struct HarnessStatusView {
     pub checked_at_unix: Option<u64>,
 }
 
+/// How long startup probing may hold up a session.
+struct ProbeTiming {
+    first_message_wait: Duration,
+    probe_timeout: Duration,
+}
+
+impl Default for ProbeTiming {
+    fn default() -> Self {
+        Self {
+            first_message_wait: DEFAULT_FIRST_MESSAGE_PROBE_WAIT,
+            probe_timeout: DEFAULT_SINGLE_HARNESS_PROBE_TIMEOUT,
+        }
+    }
+}
+
 /// Encapsulated per-session state for startup capability probing.
 #[derive(Default)]
 pub(crate) struct HarnessProbeState {
@@ -55,8 +70,7 @@ pub(crate) struct HarnessProbeState {
     initial_wait_done: bool,
     capabilities: BTreeMap<String, ExternalHarnessCapability>,
     probing: BTreeSet<String>,
-    first_message_wait: Option<Duration>,
-    probe_timeout: Option<Duration>,
+    timing: ProbeTiming,
     save_lock: Arc<std::sync::Mutex<()>>,
 }
 
@@ -120,18 +134,19 @@ impl HarnessProbeState {
     }
 
     pub(crate) fn first_message_wait(&self) -> Duration {
-        self.first_message_wait
-            .unwrap_or(DEFAULT_FIRST_MESSAGE_PROBE_WAIT)
+        self.timing.first_message_wait
     }
 
     pub(crate) fn probe_timeout(&self) -> Duration {
-        self.probe_timeout
-            .unwrap_or(DEFAULT_SINGLE_HARNESS_PROBE_TIMEOUT)
+        self.timing.probe_timeout
     }
 
-    pub(crate) fn set_test_timings(&mut self, first_msg_wait: Duration, probe_timeout: Duration) {
-        self.first_message_wait = Some(first_msg_wait);
-        self.probe_timeout = Some(probe_timeout);
+    /// Replace the default waits, for probes and first messages from now on.
+    pub(crate) fn limit_waits(&mut self, first_message: Duration, probe: Duration) {
+        self.timing = ProbeTiming {
+            first_message_wait: first_message,
+            probe_timeout: probe,
+        };
     }
 }
 
@@ -717,7 +732,7 @@ impl Session {
             .harness_probes
             .lock()
             .unwrap()
-            .set_test_timings(first_msg_wait, probe_timeout);
+            .limit_waits(first_msg_wait, probe_timeout);
     }
 
     /// Enable or disable ALL external harnesses for the current session.
@@ -833,4 +848,19 @@ pub fn persist_harness_to_config_json(
     };
     dirs.set_harness_override(name, entry)
         .map_err(|e| EngineError::bad(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_waits_keep_their_defaults_until_limited() {
+        let mut state = HarnessProbeState::default();
+        assert_eq!(state.first_message_wait(), Duration::from_secs(5));
+        assert_eq!(state.probe_timeout(), Duration::from_secs(10));
+        state.limit_waits(Duration::from_millis(50), Duration::from_secs(2));
+        assert_eq!(state.first_message_wait(), Duration::from_millis(50));
+        assert_eq!(state.probe_timeout(), Duration::from_secs(2));
+    }
 }

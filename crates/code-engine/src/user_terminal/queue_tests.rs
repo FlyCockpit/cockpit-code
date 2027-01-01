@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Session, schema::*};
+use crate::{Session, schema::*, test_support::until};
 use code_config::{ConfigStore, PermissionMode};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -726,16 +726,11 @@ async fn security_review_round1_regressions() {
         .await;
         let _ = tx_res.send(out);
     });
-    let blocking_id = loop {
-        if let Some(t) = session
-            .terminals()
-            .into_iter()
-            .find(|t| t.status == "running")
-        {
-            break t.id;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
+    let blocking_id = until(&session, "no terminal opened", || {
+        let mut terminals = session.terminals().into_iter();
+        terminals.find(|t| t.status == "running").map(|t| t.id)
+    })
+    .await;
     session
         .user_queue_reject(&blocking_id, Some("rejected by user".into()))
         .await
@@ -885,21 +880,20 @@ async fn never_waits_terminal_and_script_explicit_blocking_return_queued_in_yolo
         assert_eq!(item.status, UserActionStatus::Queued);
 
         // user_script: the same coercion, and the call returns promptly.
-        let started = std::time::Instant::now();
         let script_out = {
             let st = session.state.lock().await;
-            call_tool(
+            let call = call_tool(
                 &st,
                 "user_script",
                 json!({"prompt": "update file", "code": "text('hi')", "wait": "blocking"}),
-            )
-            .await
-            .unwrap()
+            );
+            tokio::time::timeout(Duration::from_secs(10), call)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("{mode:?}: user_script with blocking wait must return at once")
+                })
+                .unwrap()
         };
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(10),
-            "{mode:?}: user_script with blocking wait must return at once"
-        );
         let script_parsed: Value = serde_json::from_str(&script_out).unwrap();
         assert!(
             script_parsed["status"]
@@ -957,12 +951,15 @@ async fn never_waits_terminal_and_script_explicit_blocking_return_queued_in_yolo
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         crate::execute(&st, call, call_cancel, Default::default(), &tx).await
     });
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    let waiting = session
-        .user_queue()
-        .into_iter()
-        .find(|i| i.wait == "blocking")
-        .expect("manual blocking terminal is queued and opened");
+    let waiting = until(
+        &session,
+        "manual blocking terminal is queued and opened",
+        || {
+            let mut queue = session.user_queue().into_iter();
+            queue.find(|i| i.wait == "blocking")
+        },
+    )
+    .await;
     assert_eq!(waiting.status, UserActionStatus::Opened);
     cancel.cancel();
     let executed = tokio::time::timeout(std::time::Duration::from_secs(10), call)

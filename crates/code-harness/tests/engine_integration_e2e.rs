@@ -181,36 +181,57 @@ async fn run_turn_collect(
     let mut text = String::new();
     let mut events = Vec::new();
     let mut approval_ids = Vec::new();
-    let deadline = tokio::time::sleep(Duration::from_secs(20));
-    tokio::pin!(deadline);
 
-    loop {
-        tokio::select! {
-            _ = &mut deadline => panic!("timed out waiting for turn to end; text so far: {text:?}"),
-            ev = rx.recv() => {
-                let Some(ev) = ev else { break };
-                match &ev {
-                    EngineEvent::Text { delta } => text.push_str(delta),
-                    EngineEvent::Error { error } => {
-                        text.push_str(&format!("[ENGINE_ERROR:{}]", error.message));
-                    }
-                    EngineEvent::ApprovalRequest { request } => {
-                        approval_ids.push(request.id.clone());
-                        if let Some(dec) = auto_decision.clone() {
-                            let _ = session.respond_approval(&request.id, dec);
-                        }
-                    }
-                    EngineEvent::TurnEnd { .. } => {
-                        events.push(ev);
-                        break;
-                    }
-                    _ => {}
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let ev = rx.recv().await;
+            let Some(ev) = ev else { break };
+            match &ev {
+                EngineEvent::Text { delta } => text.push_str(delta),
+                EngineEvent::Error { error } => {
+                    text.push_str(&format!("[ENGINE_ERROR:{}]", error.message));
                 }
-                events.push(ev);
+                EngineEvent::ApprovalRequest { request } => {
+                    approval_ids.push(request.id.clone());
+                    if let Some(dec) = auto_decision.clone() {
+                        let _ = session.respond_approval(&request.id, dec);
+                    }
+                }
+                EngineEvent::TurnEnd { .. } => {
+                    events.push(ev);
+                    break;
+                }
+                _ => {}
+            }
+            events.push(ev);
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for turn to end; text so far: {text:?}"));
+    (text, events, approval_ids)
+}
+
+/// Consume session events until `agent` has streamed `marker`.
+async fn wait_for_text(rx: &mut mpsc::UnboundedReceiver<EngineEvent>, agent: &str, marker: &str) {
+    let mut seen = String::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !seen.contains(marker) {
+            match rx.recv().await {
+                Some(EngineEvent::Text { delta }) if agent == "root" => seen.push_str(&delta),
+                Some(EngineEvent::AgentEvent {
+                    agent_id, event, ..
+                }) if agent_id == agent => {
+                    if let EngineEvent::Text { delta } = *event {
+                        seen.push_str(&delta);
+                    }
+                }
+                Some(_) => {}
+                None => panic!("event stream closed before {agent} sent {marker:?}"),
             }
         }
-    }
-    (text, events, approval_ids)
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {marker:?} from {agent}; seen={seen:?}"));
 }
 
 #[tokio::test]
@@ -393,42 +414,39 @@ async fn engine_task_runs_codex_app_server_approvals_and_steer() {
     let mut steer_sent = false;
     let mut job_done = false;
     let mut steered_output = String::new();
-    let deadline = tokio::time::sleep(Duration::from_secs(15));
-    tokio::pin!(deadline);
 
-    while !job_done {
-        tokio::select! {
-            _ = &mut deadline => panic!("timed out waiting for steered codex background task"),
-            ev = sub.recv() => {
-                let Some(ev) = ev else { break };
-                match ev {
-                    EngineEvent::AgentStarted { agent, .. } if agent.agent == "codex" => {
-                        child_id = Some(agent.agent_id.clone());
-                    }
-                    EngineEvent::AgentEvent { agent_id, event, .. }
-                        if !steer_sent
-                            && Some(agent_id.as_str()) == child_id.as_deref() =>
-                    {
-                        if let EngineEvent::Text { delta } = event.as_ref()
-                            && delta.contains("waiting;")
-                        {
-                            steer_sent = true;
-                            session
-                                .queue_message(&agent_id, "pivot-now", QueueClass::Steer)
-                                .unwrap();
-                        }
-                    }
-                    EngineEvent::AgentFinished { agent_id, report, .. }
-                        if Some(agent_id.as_str()) == child_id.as_deref() =>
-                    {
-                        steered_output = report;
-                        job_done = true;
-                    }
-                    _ => {}
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !job_done {
+            let ev = sub.recv().await;
+            let Some(ev) = ev else { break };
+            match ev {
+                EngineEvent::AgentStarted { agent, .. } if agent.agent == "codex" => {
+                    child_id = Some(agent.agent_id.clone());
                 }
+                EngineEvent::AgentEvent {
+                    agent_id, event, ..
+                } if !steer_sent && Some(agent_id.as_str()) == child_id.as_deref() => {
+                    if let EngineEvent::Text { delta } = event.as_ref()
+                        && delta.contains("waiting;")
+                    {
+                        steer_sent = true;
+                        session
+                            .queue_message(&agent_id, "pivot-now", QueueClass::Steer)
+                            .unwrap();
+                    }
+                }
+                EngineEvent::AgentFinished {
+                    agent_id, report, ..
+                } if Some(agent_id.as_str()) == child_id.as_deref() => {
+                    steered_output = report;
+                    job_done = true;
+                }
+                _ => {}
             }
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for steered codex background task"));
     assert!(steer_sent, "expected mid-turn waiting marker before steer");
     assert!(
         steered_output.contains("steered=pivot-now"),
@@ -632,26 +650,25 @@ async fn engine_tree_max_depth_disabled_harness_and_cancel_cascade() {
         "TASK:{}",
         json!({ "agent": "claude", "title": "wait-cancel", "prompt": "WAIT_CANCEL", "background": true })
     );
+    let mut child_events = session.subscribe();
     let mut rx = session.send(&wait_prompt);
     let mut child_id = None;
-    let deadline = tokio::time::sleep(Duration::from_secs(10));
-    tokio::pin!(deadline);
-    loop {
-        tokio::select! {
-            _ = &mut deadline => panic!("timed out waiting for background harness start"),
-            ev = rx.recv() => {
-                let Some(ev) = ev else { break };
-                if let EngineEvent::AgentStarted { agent, .. } = ev
-                    && agent.agent == "claude"
-                {
-                    child_id = Some(agent.agent_id);
-                    break;
-                }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let ev = rx.recv().await;
+            let Some(ev) = ev else { break };
+            if let EngineEvent::AgentStarted { agent, .. } = ev
+                && agent.agent == "claude"
+            {
+                child_id = Some(agent.agent_id);
+                break;
             }
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for background harness start"));
     let cid = child_id.expect("expected child agent id");
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_for_text(&mut child_events, &cid, "cancel_ready;").await;
     session.stop_agent(&cid, "test cancel").await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), session.shutdown())
         .await
@@ -793,23 +810,21 @@ async fn engine_concurrent_siblings_keep_independent_relay_callbacks_and_interru
     );
     let mut rx1 = session.send(&child1_prompt);
     let mut child1_id = None;
-    let deadline = tokio::time::sleep(Duration::from_secs(10));
-    tokio::pin!(deadline);
-    loop {
-        tokio::select! {
-            _ = &mut deadline => panic!("timed out waiting for sibling-1"),
-            ev = rx1.recv() => {
-                let Some(ev) = ev else { break };
-                match ev {
-                    EngineEvent::AgentStarted { agent, .. } if agent.agent == "claude" => {
-                        child1_id = Some(agent.agent_id);
-                    }
-                    EngineEvent::TurnEnd { .. } => break,
-                    _ => {}
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let ev = rx1.recv().await;
+            let Some(ev) = ev else { break };
+            match ev {
+                EngineEvent::AgentStarted { agent, .. } if agent.agent == "claude" => {
+                    child1_id = Some(agent.agent_id);
                 }
+                EngineEvent::TurnEnd { .. } => break,
+                _ => {}
             }
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for sibling-1"));
     let cid1 = child1_id.expect("sibling-1 agent id");
 
     // Launch Child 2 in the background, then stop Child 2 immediately.
@@ -826,25 +841,23 @@ async fn engine_concurrent_siblings_keep_independent_relay_callbacks_and_interru
     );
     let mut rx2 = session.send(&child2_prompt);
     let mut child2_id = None;
-    let deadline2 = tokio::time::sleep(Duration::from_secs(10));
-    tokio::pin!(deadline2);
-    loop {
-        tokio::select! {
-            _ = &mut deadline2 => panic!("timed out waiting for sibling-2"),
-            ev = rx2.recv() => {
-                let Some(ev) = ev else { break };
-                match ev {
-                    EngineEvent::AgentStarted { agent, .. }
-                        if agent.agent == "claude" && agent.agent_id != cid1 =>
-                    {
-                        child2_id = Some(agent.agent_id);
-                    }
-                    EngineEvent::TurnEnd { .. } => break,
-                    _ => {}
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let ev = rx2.recv().await;
+            let Some(ev) = ev else { break };
+            match ev {
+                EngineEvent::AgentStarted { agent, .. }
+                    if agent.agent == "claude" && agent.agent_id != cid1 =>
+                {
+                    child2_id = Some(agent.agent_id);
                 }
+                EngineEvent::TurnEnd { .. } => break,
+                _ => {}
             }
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for sibling-2"));
     let cid2 = child2_id.expect("sibling-2 agent id");
     session
         .stop_agent(&cid2, "close newest sibling")
@@ -860,20 +873,23 @@ async fn engine_concurrent_siblings_keep_independent_relay_callbacks_and_interru
         .queue_message(&cid1, "RELAY_TOOLS", code_config::QueueClass::Interrupt)
         .unwrap();
 
-    let wait_done = tokio::time::sleep(Duration::from_secs(15));
-    tokio::pin!(wait_done);
-    let (finished_status, report) = loop {
-        tokio::select! {
-            _ = &mut wait_done => panic!("timed out waiting for sibling-1 interrupt replacement"),
-            ev = sub.recv() => {
-                if let Some(EngineEvent::AgentFinished { agent_id, status, report, .. }) = ev
-                    && agent_id == cid1
-                {
-                    break (status, report);
-                }
+    let (finished_status, report) = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let ev = sub.recv().await;
+            if let Some(EngineEvent::AgentFinished {
+                agent_id,
+                status,
+                report,
+                ..
+            }) = ev
+                && agent_id == cid1
+            {
+                break (status, report);
             }
         }
-    };
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for sibling-1 interrupt replacement"));
     assert_eq!(
         finished_status, "done",
         "interrupt replacement must complete cleanly as done, report: {report}"
@@ -920,28 +936,34 @@ async fn engine_harness_enable_disable_and_mid_session_drain_and_tree_cancel() {
     let mut rx_cancel = session.send(&p_cancel);
     let mut rx_cancel_done = false;
     let mut cid_cancel = None;
-    let deadline_cancel = tokio::time::sleep(Duration::from_secs(10));
-    tokio::pin!(deadline_cancel);
-    loop {
-        if rx_cancel_done && cid_cancel.is_some() {
-            break;
-        }
-        tokio::select! {
-            _ = &mut deadline_cancel => panic!("timed out waiting for cancel-me to start (rx_done={rx_cancel_done}, cid={cid_cancel:?})"),
-            ev = rx_cancel.recv(), if !rx_cancel_done => {
-                if ev.is_none() || matches!(ev, Some(EngineEvent::TurnEnd { .. })) {
-                    rx_cancel_done = true;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if rx_cancel_done && cid_cancel.is_some() {
+                break;
+            }
+            tokio::select! {
+                ev = rx_cancel.recv(), if !rx_cancel_done => {
+                    if ev.is_none() || matches!(ev, Some(EngineEvent::TurnEnd { .. })) {
+                        rx_cancel_done = true;
+                    }
+                }
+                ev = sub.recv() => {
+                    if let Some(EngineEvent::AgentStarted { agent, .. }) = ev
+                        && agent.agent == "claude"
+                    {
+                        cid_cancel = Some(agent.agent_id);
+                    }
                 }
             }
-            ev = sub.recv() => {
-                if let Some(EngineEvent::AgentStarted { agent, .. }) = ev
-                    && agent.agent == "claude"
-                {
-                    cid_cancel = Some(agent.agent_id);
-                }
-            }
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for cancel-me to start \
+             (rx_done={rx_cancel_done}, cid={cid_cancel:?})"
+        )
+    });
     let cid_cancel = cid_cancel.unwrap();
 
     let p_drain = format!(
@@ -953,45 +975,51 @@ async fn engine_harness_enable_disable_and_mid_session_drain_and_tree_cancel() {
     let mut cid_drain = None;
     let mut slow_started = false;
     let mut drain_finished: Option<(String, String)> = None;
-    let deadline_drain = tokio::time::sleep(Duration::from_secs(10));
-    tokio::pin!(deadline_drain);
-    loop {
-        if rx_drain_done && cid_drain.is_some() && (slow_started || drain_finished.is_some()) {
-            break;
-        }
-        tokio::select! {
-            _ = &mut deadline_drain => panic!("timed out waiting for drain-me to start (rx_done={rx_drain_done}, cid={cid_drain:?}, started={slow_started})"),
-            ev = rx_drain.recv(), if !rx_drain_done => {
-                if ev.is_none() || matches!(ev, Some(EngineEvent::TurnEnd { .. })) {
-                    rx_drain_done = true;
-                }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if rx_drain_done && cid_drain.is_some() && (slow_started || drain_finished.is_some()) {
+                break;
             }
-            ev = sub.recv() => {
-                match ev {
-                    Some(EngineEvent::AgentStarted { agent, .. })
-                        if agent.agent == "claude" && agent.agent_id != cid_cancel =>
-                    {
-                        cid_drain = Some(agent.agent_id);
+            tokio::select! {
+                ev = rx_drain.recv(), if !rx_drain_done => {
+                    if ev.is_none() || matches!(ev, Some(EngineEvent::TurnEnd { .. })) {
+                        rx_drain_done = true;
                     }
-                    Some(EngineEvent::AgentEvent { agent_id, event, .. })
-                        if Some(agent_id.as_str()) == cid_drain.as_deref() =>
-                    {
-                        if let EngineEvent::Text { delta } = event.as_ref()
-                            && delta.contains("slow_started;")
+                }
+                ev = sub.recv() => {
+                    match ev {
+                        Some(EngineEvent::AgentStarted { agent, .. })
+                            if agent.agent == "claude" && agent.agent_id != cid_cancel =>
                         {
-                            slow_started = true;
+                            cid_drain = Some(agent.agent_id);
                         }
+                        Some(EngineEvent::AgentEvent { agent_id, event, .. })
+                            if Some(agent_id.as_str()) == cid_drain.as_deref() =>
+                        {
+                            if let EngineEvent::Text { delta } = event.as_ref()
+                                && delta.contains("slow_started;")
+                            {
+                                slow_started = true;
+                            }
+                        }
+                        Some(EngineEvent::AgentFinished { agent_id, status, report, .. })
+                            if Some(agent_id.as_str()) == cid_drain.as_deref() =>
+                        {
+                            drain_finished = Some((status, report));
+                        }
+                        _ => {}
                     }
-                    Some(EngineEvent::AgentFinished { agent_id, status, report, .. })
-                        if Some(agent_id.as_str()) == cid_drain.as_deref() =>
-                    {
-                        drain_finished = Some((status, report));
-                    }
-                    _ => {}
                 }
             }
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for drain-me to start (rx_done={rx_drain_done}, \
+             cid={cid_drain:?}, started={slow_started})"
+        )
+    });
     let cid_drain = cid_drain.unwrap();
 
     // 2) Disable `claude` mid-session:
@@ -1025,20 +1053,23 @@ async fn engine_harness_enable_disable_and_mid_session_drain_and_tree_cancel() {
     let (drain_status, drain_report) = if let Some(done) = drain_finished {
         done
     } else {
-        let wait_drain = tokio::time::sleep(Duration::from_secs(15));
-        tokio::pin!(wait_drain);
-        loop {
-            tokio::select! {
-                _ = &mut wait_drain => panic!("timed out waiting for draining child to finish turn"),
-                ev = sub.recv() => {
-                    if let Some(EngineEvent::AgentFinished { agent_id, status, report, .. }) = ev
-                        && agent_id == cid_drain
-                    {
-                        break (status, report);
-                    }
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let ev = sub.recv().await;
+                if let Some(EngineEvent::AgentFinished {
+                    agent_id,
+                    status,
+                    report,
+                    ..
+                }) = ev
+                    && agent_id == cid_drain
+                {
+                    break (status, report);
                 }
             }
-        }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for draining child to finish turn"))
     };
     assert_eq!(drain_status, "done");
     assert!(
@@ -1048,25 +1079,23 @@ async fn engine_harness_enable_disable_and_mid_session_drain_and_tree_cancel() {
 
     // Background child completion may automatically trigger a root wake-up turn;
     // wait for root to settle idle before sending the next explicit turn.
-    let settle_deadline = tokio::time::sleep(Duration::from_secs(10));
-    tokio::pin!(settle_deadline);
-    loop {
-        if !session.is_active() {
-            // Give any just-scheduled mailbox wake-up one scheduler tick to start.
-            tokio::task::yield_now().await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
             if !session.is_active() {
-                break;
-            }
-        }
-        tokio::select! {
-            _ = &mut settle_deadline => panic!("timed out waiting for root to settle after draining child"),
-            ev = sub.recv() => {
-                if ev.is_none() {
+                // Give any just-scheduled mailbox wake-up one scheduler tick to start.
+                tokio::task::yield_now().await;
+                if !session.is_active() {
                     break;
                 }
             }
+            let ev = sub.recv().await;
+            if ev.is_none() {
+                break;
+            }
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for root to settle after draining child"));
 
     // Continuing `cid_drain` after its draining turn ended must fail because it shut down.
     let (cont_text, _, _) = run_turn_collect(
@@ -1234,30 +1263,30 @@ async fn engine_harness_startup_probe_cache_slow_timeout_and_auth_failure() {
     );
 
     // Wait for slow-acp probe to complete in background and emit HarnessCapabilitiesUpdated.
-    let deadline = tokio::time::sleep(Duration::from_secs(15));
-    tokio::pin!(deadline);
-    loop {
-        if session.harnesses_probing().is_empty()
-            && session
-                .harness_models()
-                .iter()
-                .any(|(id, _, _)| id == "harness:slow-acp/slow-fast")
-        {
-            break;
-        }
-        tokio::select! {
-            _ = &mut deadline => panic!(
-                "timed out waiting for background probe completion; probing={:?} models={:?}",
-                session.harnesses_probing(),
-                session.harness_models()
-            ),
-            ev = sub.recv() => {
-                if ev.is_none() {
-                    break;
-                }
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if session.harnesses_probing().is_empty()
+                && session
+                    .harness_models()
+                    .iter()
+                    .any(|(id, _, _)| id == "harness:slow-acp/slow-fast")
+            {
+                break;
+            }
+            let ev = sub.recv().await;
+            if ev.is_none() {
+                break;
             }
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for background probe completion; probing={:?} models={:?}",
+            session.harnesses_probing(),
+            session.harness_models()
+        )
+    });
 
     let statuses = session.harness_statuses();
     let codex_st = statuses.iter().find(|s| s.name == "codex").unwrap();

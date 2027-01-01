@@ -30,36 +30,57 @@ async fn run_turn_collect(
     let mut text = String::new();
     let mut events = Vec::new();
     let mut approval_ids = Vec::new();
-    let deadline = tokio::time::sleep(Duration::from_secs(20));
-    tokio::pin!(deadline);
 
-    loop {
-        tokio::select! {
-            _ = &mut deadline => panic!("timed out waiting for turn to end; text so far: {text:?}"),
-            ev = rx.recv() => {
-                let Some(ev) = ev else { break };
-                match &ev {
-                    EngineEvent::Text { delta } => text.push_str(delta),
-                    EngineEvent::Error { error } => {
-                        text.push_str(&format!("[ENGINE_ERROR:{}]", error.message));
-                    }
-                    EngineEvent::ApprovalRequest { request } => {
-                        approval_ids.push(request.id.clone());
-                        if let Some(dec) = auto_decision.clone() {
-                            let _ = session.respond_approval(&request.id, dec);
-                        }
-                    }
-                    EngineEvent::TurnEnd { .. } => {
-                        events.push(ev);
-                        break;
-                    }
-                    _ => {}
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let ev = rx.recv().await;
+            let Some(ev) = ev else { break };
+            match &ev {
+                EngineEvent::Text { delta } => text.push_str(delta),
+                EngineEvent::Error { error } => {
+                    text.push_str(&format!("[ENGINE_ERROR:{}]", error.message));
                 }
-                events.push(ev);
+                EngineEvent::ApprovalRequest { request } => {
+                    approval_ids.push(request.id.clone());
+                    if let Some(dec) = auto_decision.clone() {
+                        let _ = session.respond_approval(&request.id, dec);
+                    }
+                }
+                EngineEvent::TurnEnd { .. } => {
+                    events.push(ev);
+                    break;
+                }
+                _ => {}
+            }
+            events.push(ev);
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for turn to end; text so far: {text:?}"));
+    (text, events, approval_ids)
+}
+
+/// Consume session events until `agent` has streamed `marker`.
+async fn wait_for_text(rx: &mut mpsc::UnboundedReceiver<EngineEvent>, agent: &str, marker: &str) {
+    let mut seen = String::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !seen.contains(marker) {
+            match rx.recv().await {
+                Some(EngineEvent::Text { delta }) if agent == "root" => seen.push_str(&delta),
+                Some(EngineEvent::AgentEvent {
+                    agent_id, event, ..
+                }) if agent_id == agent => {
+                    if let EngineEvent::Text { delta } = *event {
+                        seen.push_str(&delta);
+                    }
+                }
+                Some(_) => {}
+                None => panic!("event stream closed before {agent} sent {marker:?}"),
             }
         }
-    }
-    (text, events, approval_ids)
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {marker:?} from {agent}; seen={seen:?}"));
 }
 
 const MOCK_MCP_PY: &str = r#"#!/usr/bin/env python3
@@ -290,34 +311,38 @@ async fn engine_root_acp_harness_as_main_agent_tools_permissions_steer_resume_an
     let mut first_out = String::new();
     let mut steer_sent = false;
     let mut delivered_event_seen = false;
-    let q_deadline = tokio::time::sleep(Duration::from_secs(15));
-    tokio::pin!(q_deadline);
-    loop {
-        tokio::select! {
-            _ = &mut q_deadline => panic!("timed out waiting for live steer on claude root; first_out={first_out:?}"),
-            ev = sub_q.recv() => {
-                match ev {
-                    Some(EngineEvent::Text { delta }) => {
-                        first_out.push_str(&delta);
-                        if !steer_sent && first_out.contains("steer_ready;") {
-                            steer_sent = true;
-                            session
-                                .queue_message("root", "PIVOT_CLAUDE_ROOT", code_config::QueueClass::Steer)
-                                .unwrap();
-                        }
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let ev = sub_q.recv().await;
+            match ev {
+                Some(EngineEvent::Text { delta }) => {
+                    first_out.push_str(&delta);
+                    if !steer_sent && first_out.contains("steer_ready;") {
+                        steer_sent = true;
+                        session
+                            .queue_message(
+                                "root",
+                                "PIVOT_CLAUDE_ROOT",
+                                code_config::QueueClass::Steer,
+                            )
+                            .unwrap();
                     }
-                    Some(EngineEvent::QueuedMessageDelivered { message })
-                        if message.agent == "root" && message.text.contains("PIVOT_CLAUDE_ROOT") =>
-                    {
-                        delivered_event_seen = true;
-                    }
-                    Some(EngineEvent::TurnEnd { .. }) => break,
-                    None => break,
-                    _ => {}
                 }
+                Some(EngineEvent::QueuedMessageDelivered { message })
+                    if message.agent == "root" && message.text.contains("PIVOT_CLAUDE_ROOT") =>
+                {
+                    delivered_event_seen = true;
+                }
+                Some(EngineEvent::TurnEnd { .. }) => break,
+                None => break,
+                _ => {}
             }
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("timed out waiting for live steer on claude root; first_out={first_out:?}")
+    });
     assert!(
         delivered_event_seen,
         "live steer on claude root must emit QueuedMessageDelivered"
@@ -332,29 +357,29 @@ async fn engine_root_acp_harness_as_main_agent_tools_permissions_steer_resume_an
     // replacement message delivers immediately without stranding!
     let mut sub_int = session.subscribe();
     let int_rx = session.send("WAIT_CANCEL");
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    wait_for_text(&mut sub_int, "root", "cancel_ready;").await;
     session
         .queue_message("root", "ECHO_CONTEXT", code_config::QueueClass::Interrupt)
         .unwrap();
     let _ = run_turn_collect(&session, int_rx, Some(ApprovalDecision::Once)).await;
     let mut rep_text = String::new();
-    let rep_deadline = tokio::time::sleep(Duration::from_secs(10));
-    tokio::pin!(rep_deadline);
-    loop {
-        tokio::select! {
-            _ = &mut rep_deadline => panic!("timed out waiting for root Interrupt replacement turn; rep_text={rep_text:?}"),
-            ev = sub_int.recv() => {
-                match ev {
-                    Some(EngineEvent::Text { delta }) => {
-                        rep_text.push_str(&delta);
-                    }
-                    Some(EngineEvent::TurnEnd { .. }) if rep_text.contains("resumed=") => break,
-                    None => break,
-                    _ => {}
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let ev = sub_int.recv().await;
+            match ev {
+                Some(EngineEvent::Text { delta }) => {
+                    rep_text.push_str(&delta);
                 }
+                Some(EngineEvent::TurnEnd { .. }) if rep_text.contains("resumed=") => break,
+                None => break,
+                _ => {}
             }
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("timed out waiting for root Interrupt replacement turn; rep_text={rep_text:?}")
+    });
     assert!(
         rep_text.contains("resumed="),
         "root Interrupt replacement must execute cleanly; got: {rep_text:?}"
@@ -362,8 +387,8 @@ async fn engine_root_acp_harness_as_main_agent_tools_permissions_steer_resume_an
 
     // Explicit `session.cancel()` during an active root turn must NOT leave a
     // dead/poisoned handle under `"root"` for the next turn.
-    let cancel_rx = session.send("WAIT_CANCEL");
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    let mut cancel_rx = session.send("WAIT_CANCEL");
+    wait_for_text(&mut cancel_rx, "root", "cancel_ready;").await;
     session.cancel();
     let _ = run_turn_collect(&session, cancel_rx, Some(ApprovalDecision::Once)).await;
     let (after_cancel_out, _, _) = run_turn_collect(
@@ -516,34 +541,38 @@ async fn engine_root_codex_app_server_as_main_agent_approvals_relay_and_steer() 
     let mut steer_sent = false;
     let mut delivered_event_seen = false;
     let mut turn_out = String::new();
-    let q_deadline = tokio::time::sleep(Duration::from_secs(15));
-    tokio::pin!(q_deadline);
-    loop {
-        tokio::select! {
-            _ = &mut q_deadline => panic!("timed out waiting for live steer on codex root; turn_out={turn_out:?}"),
-            ev = sub_q.recv() => {
-                match ev {
-                    Some(EngineEvent::Text { delta }) => {
-                        turn_out.push_str(&delta);
-                        if !steer_sent && turn_out.contains("waiting;") {
-                            steer_sent = true;
-                            session
-                                .queue_message("root", "LIVE_STEER_CODEX", code_config::QueueClass::Steer)
-                                .unwrap();
-                        }
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let ev = sub_q.recv().await;
+            match ev {
+                Some(EngineEvent::Text { delta }) => {
+                    turn_out.push_str(&delta);
+                    if !steer_sent && turn_out.contains("waiting;") {
+                        steer_sent = true;
+                        session
+                            .queue_message(
+                                "root",
+                                "LIVE_STEER_CODEX",
+                                code_config::QueueClass::Steer,
+                            )
+                            .unwrap();
                     }
-                    Some(EngineEvent::QueuedMessageDelivered { message })
-                        if message.agent == "root" && message.text.contains("LIVE_STEER_CODEX") =>
-                    {
-                        delivered_event_seen = true;
-                    }
-                    Some(EngineEvent::TurnEnd { .. }) => break,
-                    None => break,
-                    _ => {}
                 }
+                Some(EngineEvent::QueuedMessageDelivered { message })
+                    if message.agent == "root" && message.text.contains("LIVE_STEER_CODEX") =>
+                {
+                    delivered_event_seen = true;
+                }
+                Some(EngineEvent::TurnEnd { .. }) => break,
+                None => break,
+                _ => {}
             }
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("timed out waiting for live steer on codex root; turn_out={turn_out:?}")
+    });
     assert!(
         delivered_event_seen,
         "live steer on codex root must emit QueuedMessageDelivered"
@@ -721,32 +750,36 @@ async fn engine_harness_only_user_toolless_safety_compaction_and_native_subagent
 
     // Release the deterministic sentinel file and require this exact child to reach `"done"`.
     std::fs::write(&bg_release, "go").unwrap();
-    let bg_deadline = tokio::time::sleep(Duration::from_secs(15));
-    tokio::pin!(bg_deadline);
     let mut bg_done = false;
-    loop {
-        tokio::select! {
-            _ = &mut bg_deadline => panic!("timed out waiting for background native subagent {bg_agent_id} to finish after release"),
-            ev = sub.recv() => {
-                match ev {
-                    Some(EngineEvent::AgentStatus { agent_id, status, .. })
-                        if agent_id == bg_agent_id =>
-                    {
-                        if status == "done" {
-                            bg_done = true;
-                            break;
-                        }
-                        assert!(
-                            status != "killed" && status != "failed",
-                            "background native subagent {agent_id} must not be cancelled/failed when root turn ends normally (got status={status})"
-                        );
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let ev = sub.recv().await;
+            match ev {
+                Some(EngineEvent::AgentStatus {
+                    agent_id, status, ..
+                }) if agent_id == bg_agent_id => {
+                    if status == "done" {
+                        bg_done = true;
+                        break;
                     }
-                    None => break,
-                    _ => {}
+                    assert!(
+                        status != "killed" && status != "failed",
+                        "background native subagent {agent_id} must not be cancelled/failed \
+                         when root turn ends normally (got status={status})"
+                    );
                 }
+                None => break,
+                _ => {}
             }
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for background native subagent {bg_agent_id} to \
+             finish after release"
+        )
+    });
     assert!(
         bg_done,
         "background native subagent {bg_agent_id} must finish cleanly after external root turn ends"
@@ -1073,7 +1106,6 @@ async fn canonical_harness_policy_toggles_startup_race_and_case_sensitivity() {
 
     // 2) Case-distinct models (`Fast` vs `fast`), continuation toggle enforcement,
     //    and mid-startup toggle race.
-    let live_fail_steer_arrived = temp.path().join("live-fail-steer-arrived");
     let live_fail_prompt_log = temp.path().join("live-fail-prompt.log");
     let agy_disabled_prompt_log = temp.path().join("agy-disabled-prompt.log");
     std::fs::write(
@@ -1117,7 +1149,6 @@ async fn canonical_harness_policy_toggles_startup_race_and_case_sensitivity() {
                     "args": ["--flavor", "claude"],
                     "env": {
                         "FAKE_ACP_STEER_MODE": "method_not_found",
-                        "FAKE_ACP_STEER_ARRIVED_FILE": live_fail_steer_arrived.display().to_string(),
                         "FAKE_ACP_PROMPT_LOG": live_fail_prompt_log.display().to_string()
                     }
                 }
@@ -1219,24 +1250,24 @@ async fn canonical_harness_policy_toggles_startup_race_and_case_sensitivity() {
         .unwrap();
     let mut sub2 = session2.subscribe();
     std::fs::write(&release_running, "go").unwrap();
-    let bg_deadline = tokio::time::sleep(Duration::from_secs(15));
-    tokio::pin!(bg_deadline);
     let mut bg_report = None;
-    loop {
-        tokio::select! {
-            _ = &mut bg_deadline => panic!("timed out waiting for bg child {bg_id} to finish"),
-            ev = sub2.recv() => {
-                match ev {
-                    Some(EngineEvent::AgentFinished { agent_id, report, .. }) if agent_id == bg_id => {
-                        bg_report = Some(report);
-                        break;
-                    }
-                    None => break,
-                    _ => {}
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let ev = sub2.recv().await;
+            match ev {
+                Some(EngineEvent::AgentFinished {
+                    agent_id, report, ..
+                }) if agent_id == bg_id => {
+                    bg_report = Some(report);
+                    break;
                 }
+                None => break,
+                _ => {}
             }
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for bg child {bg_id} to finish"));
     let bg_report = bg_report.expect("bg child finished report");
     assert!(
         !bg_report.contains("SHOULD_NOT_DISPATCH_NEXT_TURN"),
@@ -1275,24 +1306,24 @@ async fn canonical_harness_policy_toggles_startup_race_and_case_sensitivity() {
         .unwrap();
     let mut sub_nl = session2.subscribe();
     std::fs::write(&release_nonlive, "go").unwrap();
-    let nl_deadline = tokio::time::sleep(Duration::from_secs(15));
-    tokio::pin!(nl_deadline);
     let mut nl_report = None;
-    loop {
-        tokio::select! {
-            _ = &mut nl_deadline => panic!("timed out waiting for nonlive child {nl_id} to finish"),
-            ev = sub_nl.recv() => {
-                match ev {
-                    Some(EngineEvent::AgentFinished { agent_id, report, .. }) if agent_id == nl_id => {
-                        nl_report = Some(report);
-                        break;
-                    }
-                    None => break,
-                    _ => {}
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let ev = sub_nl.recv().await;
+            match ev {
+                Some(EngineEvent::AgentFinished {
+                    agent_id, report, ..
+                }) if agent_id == nl_id => {
+                    nl_report = Some(report);
+                    break;
                 }
+                None => break,
+                _ => {}
             }
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for nonlive child {nl_id} to finish"));
     let nl_report = nl_report.expect("nonlive child finished report");
     assert!(
         !nl_report.contains("SHOULD_NOT_DISPATCH_DEFERRED_STEER"),
@@ -1310,6 +1341,7 @@ async fn canonical_harness_policy_toggles_startup_race_and_case_sensitivity() {
         r#"RELAY_CALL:agents:{{"action":"start","agent":"live-fail-acp","title":"bg-live-fail","model":"Fast","background":true,"prompt":"\u0057AIT_FILE:{} livefail turn 1"}}"#,
         release_live_fail.display()
     );
+    let mut sub_lf = session2.subscribe();
     let (lf_start_out, _, _) =
         run_turn_collect(&session2, session2.send(start_live_fail), None).await;
     let lf_id = lf_start_out
@@ -1320,34 +1352,16 @@ async fn canonical_harness_policy_toggles_startup_race_and_case_sensitivity() {
         .to_owned();
     // Wait until Turn 1's `session/prompt` has arrived at the fake ACP agent so
     // `AcpSession::steer_live` sees an active turn and sends `_session/steering`.
-    let prompt_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let log = std::fs::read_to_string(&live_fail_prompt_log).unwrap_or_default();
-        if log.contains("livefail turn 1") {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < prompt_deadline,
-            "timed out waiting for live-fail-acp Turn 1 prompt to start; log={log:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let mut sub_lf = session2.subscribe();
+    wait_for_text(&mut sub_lf, &lf_id, "wait_file_ready;").await;
+    let live_fail_prompts = std::fs::read_to_string(&live_fail_prompt_log).unwrap();
+    assert!(live_fail_prompts.contains("livefail turn 1"));
     let steer_live_fail = format!(
         r#"RELAY_CALL:agents:{{"action":"message","agentId":"{lf_id}","text":"SHOULD_NOT_DISPATCH_FAILED_LIVE_STEER"}}"#
     );
     let _ = run_turn_collect(&session2, session2.send(steer_live_fail), None).await;
-    let steer_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while !live_fail_steer_arrived.exists() {
-        assert!(
-            tokio::time::Instant::now() < steer_deadline,
-            "timed out waiting for _session/steering RPC to reach live-fail-acp"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    // Give the `-32601` error reply a moment to settle into the engine's `next_turn`
-    // queue while Turn 1 is still blocked on `release_live_fail`.
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    // The client has read the `-32601` reply while Turn 1 is still blocked on
+    // `release_live_fail`, so the steer now belongs to the engine's `next_turn` queue.
+    wait_for_text(&mut sub_lf, &lf_id, "steer_refused;").await;
     session2
         .set_subagent_toggles(
             ["harness:live-fail-acp/Fast".into()].into_iter().collect(),
@@ -1355,37 +1369,42 @@ async fn canonical_harness_policy_toggles_startup_race_and_case_sensitivity() {
         )
         .unwrap();
     std::fs::write(&release_live_fail, "go").unwrap();
-    let lf_deadline = tokio::time::sleep(Duration::from_secs(15));
-    tokio::pin!(lf_deadline);
     let mut lf_report = None;
     let mut saw_lf_refusal = false;
-    loop {
-        if lf_report.is_some() && saw_lf_refusal {
-            break;
-        }
-        tokio::select! {
-            _ = &mut lf_deadline => panic!(
-                "timed out waiting for live-fail child {lf_id} finish/refusal (report={lf_report:?}, saw_refusal={saw_lf_refusal})"
-            ),
-            ev = sub_lf.recv() => {
-                match ev {
-                    Some(EngineEvent::AgentFinished { agent_id, report, .. }) if agent_id == lf_id => {
-                        lf_report = Some(report);
-                    }
-                    Some(EngineEvent::AgentEvent { agent_id, event, .. }) if agent_id == lf_id => {
-                        if let EngineEvent::Error { error } = event.as_ref()
-                            && (error.message.contains("disabled")
-                                || error.message.contains("not allowed"))
-                        {
-                            saw_lf_refusal = true;
-                        }
-                    }
-                    None => break,
-                    _ => {}
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if lf_report.is_some() && saw_lf_refusal {
+                break;
+            }
+            let ev = sub_lf.recv().await;
+            match ev {
+                Some(EngineEvent::AgentFinished {
+                    agent_id, report, ..
+                }) if agent_id == lf_id => {
+                    lf_report = Some(report);
                 }
+                Some(EngineEvent::AgentEvent {
+                    agent_id, event, ..
+                }) if agent_id == lf_id => {
+                    if let EngineEvent::Error { error } = event.as_ref()
+                        && (error.message.contains("disabled")
+                            || error.message.contains("not allowed"))
+                    {
+                        saw_lf_refusal = true;
+                    }
+                }
+                None => break,
+                _ => {}
             }
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for live-fail child {lf_id} finish/refusal \
+             (report={lf_report:?}, saw_refusal={saw_lf_refusal})"
+        )
+    });
     let lf_report = lf_report.expect("live-fail child finished report");
     assert!(
         saw_lf_refusal,
@@ -1412,6 +1431,7 @@ async fn canonical_harness_policy_toggles_startup_race_and_case_sensitivity() {
         r#"RELAY_CALL:agents:{{"action":"start","agent":"agy","title":"bg-agy-disabled","model":"Fast","background":true,"prompt":"\u0057AIT_FILE:{} agy disabled turn 1"}}"#,
         release_agy_disabled.display()
     );
+    let mut sub_agy_d = session2.subscribe();
     let (agy_d_start_out, _, _) =
         run_turn_collect(&session2, session2.send(start_agy_disabled), None).await;
     let agy_d_id = agy_d_start_out
@@ -1420,19 +1440,9 @@ async fn canonical_harness_policy_toggles_startup_race_and_case_sensitivity() {
         .and_then(|s| s.split('"').next())
         .expect("agy disabled agentId")
         .to_owned();
-    let agy_d_prompt_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let log = std::fs::read_to_string(&agy_disabled_prompt_log).unwrap_or_default();
-        if log.contains("agy disabled turn 1") {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < agy_d_prompt_deadline,
-            "timed out waiting for agy (midTurnSteer: false) Turn 1 prompt; log={log:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let mut sub_agy_d = session2.subscribe();
+    wait_for_text(&mut sub_agy_d, &agy_d_id, "wait_file_ready;").await;
+    let agy_d_prompts = std::fs::read_to_string(&agy_disabled_prompt_log).unwrap();
+    assert!(agy_d_prompts.contains("agy disabled turn 1"));
     let steer_agy_disabled = format!(
         r#"RELAY_CALL:agents:{{"action":"message","agentId":"{agy_d_id}","text":"SHOULD_NOT_DISPATCH_AGY_DISABLED"}}"#
     );
@@ -1444,37 +1454,42 @@ async fn canonical_harness_policy_toggles_startup_race_and_case_sensitivity() {
         )
         .unwrap();
     std::fs::write(&release_agy_disabled, "go").unwrap();
-    let agy_d_deadline = tokio::time::sleep(Duration::from_secs(15));
-    tokio::pin!(agy_d_deadline);
     let mut agy_d_report = None;
     let mut saw_agy_d_refusal = false;
-    loop {
-        if agy_d_report.is_some() && saw_agy_d_refusal {
-            break;
-        }
-        tokio::select! {
-            _ = &mut agy_d_deadline => panic!(
-                "timed out waiting for agy-disabled finish/refusal (report={agy_d_report:?}, saw_refusal={saw_agy_d_refusal})"
-            ),
-            ev = sub_agy_d.recv() => {
-                match ev {
-                    Some(EngineEvent::AgentFinished { agent_id, report, .. }) if agent_id == agy_d_id => {
-                        agy_d_report = Some(report);
-                    }
-                    Some(EngineEvent::AgentEvent { agent_id, event, .. }) if agent_id == agy_d_id => {
-                        if let EngineEvent::Error { error } = event.as_ref()
-                            && (error.message.contains("disabled")
-                                || error.message.contains("not allowed"))
-                        {
-                            saw_agy_d_refusal = true;
-                        }
-                    }
-                    None => break,
-                    _ => {}
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if agy_d_report.is_some() && saw_agy_d_refusal {
+                break;
+            }
+            let ev = sub_agy_d.recv().await;
+            match ev {
+                Some(EngineEvent::AgentFinished {
+                    agent_id, report, ..
+                }) if agent_id == agy_d_id => {
+                    agy_d_report = Some(report);
                 }
+                Some(EngineEvent::AgentEvent {
+                    agent_id, event, ..
+                }) if agent_id == agy_d_id => {
+                    if let EngineEvent::Error { error } = event.as_ref()
+                        && (error.message.contains("disabled")
+                            || error.message.contains("not allowed"))
+                    {
+                        saw_agy_d_refusal = true;
+                    }
+                }
+                None => break,
+                _ => {}
             }
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for agy-disabled finish/refusal \
+             (report={agy_d_report:?}, saw_refusal={saw_agy_d_refusal})"
+        )
+    });
     let agy_d_report = agy_d_report.expect("agy-disabled finished report");
     assert!(
         saw_agy_d_refusal,
@@ -1566,7 +1581,6 @@ async fn canonical_harness_policy_toggles_startup_race_and_case_sensitivity() {
     //    that latches off on `-32601` MUST NOT fall back to the legacy `handle.steer()`
     //    path on subsequent steers: Turn 2 steer must route through the engine queue
     //    and be refused at the turn boundary when `harness:agy/Fast` is disabled mid-turn.
-    let agy_steer_arrived = temp.path().join("agy-latched-steer-arrived");
     let agy_latched_prompt_log = temp.path().join("agy-latched-prompt.log");
     std::fs::write(
         cfg_dir.join("config.json"),
@@ -1583,7 +1597,6 @@ async fn canonical_harness_policy_toggles_startup_race_and_case_sensitivity() {
                         "FAKE_ACP_FLAVOR": "agy",
                         "FAKE_ACP_ADVERTISE_STEERING": "1",
                         "FAKE_ACP_STEER_MODE": "method_not_found",
-                        "FAKE_ACP_STEER_ARRIVED_FILE": agy_steer_arrived.display().to_string(),
                         "FAKE_ACP_PROMPT_LOG": agy_latched_prompt_log.display().to_string()
                     }
                 },
@@ -1613,6 +1626,7 @@ async fn canonical_harness_policy_toggles_startup_race_and_case_sensitivity() {
         r#"RELAY_CALL:agents:{{"action":"start","agent":"agy","title":"bg-agy-latched","model":"Fast","background":true,"prompt":"\u0057AIT_FILE:{} agy latched turn 1"}}"#,
         release_agy_t1.display()
     );
+    let mut sub_agy_l = session3.subscribe();
     let (agy_l_start_out, _, _) =
         run_turn_collect(&session3, session3.send(start_agy_latched), None).await;
     let agy_l_id = agy_l_start_out
@@ -1621,18 +1635,9 @@ async fn canonical_harness_policy_toggles_startup_race_and_case_sensitivity() {
         .and_then(|s| s.split('"').next())
         .expect("agy latched agentId")
         .to_owned();
-    let t1_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let log = std::fs::read_to_string(&agy_latched_prompt_log).unwrap_or_default();
-        if log.contains("agy latched turn 1") {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < t1_deadline,
-            "timed out waiting for agy latched Turn 1; log={log:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_for_text(&mut sub_agy_l, &agy_l_id, "wait_file_ready;").await;
+    let agy_l_prompts = std::fs::read_to_string(&agy_latched_prompt_log).unwrap();
+    assert!(agy_l_prompts.contains("agy latched turn 1"));
     // First steer hits `_session/steering` -> `-32601`, latching confirmed steering off,
     // and falls back through the engine queue to start Turn 2 once Turn 1 releases.
     let steer_agy_t1 = format!(
@@ -1640,32 +1645,14 @@ async fn canonical_harness_policy_toggles_startup_race_and_case_sensitivity() {
         release_agy_t2.display()
     );
     let _ = run_turn_collect(&session3, session3.send(steer_agy_t1), None).await;
-    let steer1_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while !agy_steer_arrived.exists() {
-        assert!(
-            tokio::time::Instant::now() < steer1_deadline,
-            "timed out waiting for _session/steering on agy Turn 1"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    wait_for_text(&mut sub_agy_l, &agy_l_id, "steer_refused;").await;
     std::fs::write(&release_agy_t1, "go").unwrap();
     // Wait until Turn 2 (dispatched from the engine queue after `-32601` latch) is active.
-    let t2_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let log = std::fs::read_to_string(&agy_latched_prompt_log).unwrap_or_default();
-        if log.contains("agy latched turn 2") {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < t2_deadline,
-            "timed out waiting for agy latched Turn 2; log={log:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_for_text(&mut sub_agy_l, &agy_l_id, "wait_file_ready;").await;
+    let agy_l_prompts = std::fs::read_to_string(&agy_latched_prompt_log).unwrap();
+    assert!(agy_l_prompts.contains("agy latched turn 2"));
     // Second steer after confirmed steering is latched off MUST go to the engine queue
     // (never `handle.steer()` / `AcpSession::queued_steers`).
-    let mut sub_agy_l = session3.subscribe();
     let steer_agy_t2 = format!(
         r#"RELAY_CALL:agents:{{"action":"message","agentId":"{agy_l_id}","text":"SHOULD_NOT_DISPATCH_AGY_AFTER_LATCH"}}"#
     );
@@ -1677,37 +1664,42 @@ async fn canonical_harness_policy_toggles_startup_race_and_case_sensitivity() {
         )
         .unwrap();
     std::fs::write(&release_agy_t2, "go").unwrap();
-    let agy_l_deadline = tokio::time::sleep(Duration::from_secs(15));
-    tokio::pin!(agy_l_deadline);
     let mut agy_l_report = None;
     let mut saw_agy_l_refusal = false;
-    loop {
-        if agy_l_report.is_some() && saw_agy_l_refusal {
-            break;
-        }
-        tokio::select! {
-            _ = &mut agy_l_deadline => panic!(
-                "timed out waiting for agy-latched finish/refusal (report={agy_l_report:?}, saw_refusal={saw_agy_l_refusal})"
-            ),
-            ev = sub_agy_l.recv() => {
-                match ev {
-                    Some(EngineEvent::AgentFinished { agent_id, report, .. }) if agent_id == agy_l_id => {
-                        agy_l_report = Some(report);
-                    }
-                    Some(EngineEvent::AgentEvent { agent_id, event, .. }) if agent_id == agy_l_id => {
-                        if let EngineEvent::Error { error } = event.as_ref()
-                            && (error.message.contains("disabled")
-                                || error.message.contains("not allowed"))
-                        {
-                            saw_agy_l_refusal = true;
-                        }
-                    }
-                    None => break,
-                    _ => {}
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if agy_l_report.is_some() && saw_agy_l_refusal {
+                break;
+            }
+            let ev = sub_agy_l.recv().await;
+            match ev {
+                Some(EngineEvent::AgentFinished {
+                    agent_id, report, ..
+                }) if agent_id == agy_l_id => {
+                    agy_l_report = Some(report);
                 }
+                Some(EngineEvent::AgentEvent {
+                    agent_id, event, ..
+                }) if agent_id == agy_l_id => {
+                    if let EngineEvent::Error { error } = event.as_ref()
+                        && (error.message.contains("disabled")
+                            || error.message.contains("not allowed"))
+                    {
+                        saw_agy_l_refusal = true;
+                    }
+                }
+                None => break,
+                _ => {}
             }
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for agy-latched finish/refusal \
+             (report={agy_l_report:?}, saw_refusal={saw_agy_l_refusal})"
+        )
+    });
     let agy_l_report = agy_l_report.expect("agy-latched finished report");
     assert!(
         saw_agy_l_refusal,

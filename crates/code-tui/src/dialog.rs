@@ -748,12 +748,11 @@ pub(crate) mod tests {
         })
     }
 
-    /// Feeds `keys` random prose keys into `d` (opened at `open`); the
+    /// Feeds `keys` random prose keys into a just opened `d`; the
     /// dialog stays open after a choice (as "jump" keeps it), and no
     /// guarded option may ever be chosen.
     pub(crate) fn assert_prose_is_safe(d: &mut Dialog, rng: &mut Rng, keys: usize) {
-        let mut now = Instant::now();
-        d.guard = TypeAhead::opened_at(now);
+        let mut now = reopened(d);
         let mut typed = String::new();
         for _ in 0..keys {
             now += gap(rng);
@@ -782,10 +781,24 @@ pub(crate) mod tests {
     fn code(c: KeyCode) -> KeyEvent {
         KeyEvent::new(c, KeyModifiers::NONE)
     }
-    /// `d` opened at `open` (tests drive the clock).
-    fn opened(mut d: Dialog, open: Instant) -> Dialog {
-        d.guard = TypeAhead::opened_at(open);
-        d
+    /// When the dialog of a `guard` still at its start opened. Tests time their
+    /// keys from there, so that no key depends on how fast the test runs.
+    pub(crate) fn opening(guard: &TypeAhead) -> Instant {
+        guard.0.expect("the opening grace has ended") - TYPE_AHEAD
+    }
+    /// A new dialog, and when it opened.
+    fn opened(d: Dialog) -> (Dialog, Instant) {
+        let open = shown_at(&d);
+        (d, open)
+    }
+    /// When a dialog the app just showed opened.
+    pub(crate) fn shown_at(d: &Dialog) -> Instant {
+        opening(&d.guard)
+    }
+    /// Gives a used `d` the opening grace of a new dialog; when that starts.
+    fn reopened(d: &mut Dialog) -> Instant {
+        d.guard = Dialog::new("", Body::None, vec![]).guard;
+        opening(&d.guard)
     }
     fn chosen(o: Outcome) -> Option<String> {
         match o {
@@ -856,17 +869,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_grace_ends_exactly_at_its_deadline_and_a_swallowed_key_extends_it() {
+        const TICK: Duration = Duration::from_nanos(1);
+        for typed in [
+            k('k'),
+            code(KeyCode::Enter),
+            code(KeyCode::Tab),
+            code(KeyCode::Backspace),
+            KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT),
+        ] {
+            let (mut d, open) = opened(switch_model());
+            let deadline = open + TYPE_AHEAD;
+            // At the deadline itself the key counts.
+            assert!(!d.guard.swallows(&typed, deadline), "{typed:?}");
+            // One tick before, it is swallowed and starts the pause again.
+            assert!(d.guard.swallows(&typed, deadline - TICK), "{typed:?}");
+            let extended = deadline - TICK + TYPE_AHEAD;
+            assert!(d.guard.swallows(&typed, extended - TICK), "{typed:?}");
+            let extended = extended - TICK + TYPE_AHEAD;
+            assert!(!d.guard.swallows(&typed, extended), "{typed:?}");
+        }
+        // The same through the dialog's own keys: k keeps the model.
+        let (mut d, open) = opened(switch_model());
+        assert_eq!(chosen(d.key_at(k('k'), open + TYPE_AHEAD - TICK)), None);
+        let extended = open + TYPE_AHEAD - TICK + TYPE_AHEAD;
+        assert_eq!(chosen(d.key_at(k('k'), extended - TICK)), None);
+        let extended = extended - TICK + TYPE_AHEAD;
+        let id = chosen(d.key_at(k('k'), extended));
+        assert_eq!(id.as_deref(), Some("keep"));
+    }
+
+    #[test]
     fn the_brief_repro_compacts_nothing() {
         // "Switch model?" opens in the middle of typing "which is it", and
         // again after a pause: compact never fires.
         for from in [0, 1000] {
-            let open = Instant::now();
-            let mut d = opened(switch_model(), open);
+            let (mut d, open) = opened(switch_model());
             let ids = type_text(&mut d, open, from, 60, "which is it\n");
             assert!(!ids.contains(&"compact".to_string()), "{ids:?}");
         }
-        let open = Instant::now();
-        let mut d = opened(switch_model(), open);
+        let (mut d, open) = opened(switch_model());
         // In the burst: swallowed, nothing chosen.
         assert!(type_text(&mut d, open, 0, 60, "which is it").is_empty());
         // After a pause a bare c only shows how to compact.
@@ -883,8 +925,7 @@ pub(crate) mod tests {
     fn job_then_enter_in_a_tool_approval_allows_nothing() {
         for child in [false, true] {
             for step in [50, 500] {
-                let open = Instant::now();
-                let mut d = opened(approval(child), open);
+                let (mut d, open) = opened(approval(child));
                 let ids = type_text(&mut d, open, 1000, step, "job\n");
                 assert!(
                     ids.iter().all(|id| id == "jump"),
@@ -900,8 +941,7 @@ pub(crate) mod tests {
 
     #[test]
     fn j_and_k_do_not_move() {
-        let open = Instant::now();
-        let mut d = opened(approval(false), open);
+        let (mut d, open) = opened(approval(false));
         for c in "jjkkjj".chars() {
             d.key_at(k(c), at(open, 1000));
         }
@@ -914,43 +954,42 @@ pub(crate) mod tests {
 
     #[test]
     fn alt_key_or_arrows_and_enter_choose_a_guarded_option() {
-        let open = Instant::now();
         // alt+key, even inside the opening grace.
-        let mut d = opened(switch_model(), open);
+        let (mut d, open) = opened(switch_model());
         assert_eq!(
             chosen(d.key_at(alt('c'), at(open, 10))).as_deref(),
             Some("compact")
         );
         // alt+number.
-        let mut d = opened(switch_model(), open);
+        let (mut d, open) = opened(switch_model());
         assert_eq!(
             chosen(d.key_at(alt('2'), at(open, 1000))).as_deref(),
             Some("compact")
         );
         // ↓ then Enter.
-        let mut d = opened(switch_model(), open);
+        let (mut d, open) = opened(switch_model());
         d.key_at(code(KeyCode::Down), at(open, 1000));
         assert_eq!(
             chosen(d.key_at(code(KeyCode::Enter), at(open, 1100))).as_deref(),
             Some("compact")
         );
         // From the opening Deny, ↓ (wrapping) onto Allow once, then Enter.
-        let mut d = opened(approval(false), open);
+        let (mut d, open) = opened(approval(false));
         d.key_at(code(KeyCode::Down), at(open, 1000));
         assert_eq!(
             chosen(d.key_at(code(KeyCode::Enter), at(open, 1100))).as_deref(),
             Some("once")
         );
         // A click chooses at once, inside the grace too.
-        let mut d = opened(approval(false), open);
+        let (mut d, _) = opened(approval(false));
         assert_eq!(chosen(d.click(1)).as_deref(), Some("session"));
         // Bare keys still choose the others.
-        let mut d = opened(switch_model(), open);
+        let (mut d, open) = opened(switch_model());
         assert_eq!(
             chosen(d.key_at(k('s'), at(open, 1000))).as_deref(),
             Some("switch")
         );
-        let mut d = opened(switch_model(), open);
+        let (mut d, open) = opened(switch_model());
         assert_eq!(
             chosen(d.key_at(k('3'), at(open, 1000))).as_deref(),
             Some("switch")
@@ -975,8 +1014,7 @@ pub(crate) mod tests {
             .with_text("note")
             .text_option("close", true)
         };
-        let open = Instant::now();
-        let mut d = opened(close(), open);
+        let (mut d, open) = opened(close());
         assert!(type_text(&mut d, open, 1000, 50, "done here\n").is_empty());
         assert_eq!(
             d.hint.as_deref(),
@@ -984,7 +1022,7 @@ pub(crate) mod tests {
         );
         // alt+c, alt+1 and alt+Enter (from the field) all close and send.
         for key in [alt('c'), alt('1')] {
-            let mut d = opened(close(), open);
+            let (mut d, open) = opened(close());
             type_text(&mut d, open, 1000, 50, "done here");
             assert!(matches!(
                 d.key_at(key, at(open, 2000)),
@@ -997,14 +1035,14 @@ pub(crate) mod tests {
         ));
         // ↑ leaves the field on the opening Keep it open; ↑ again onto
         // Close and send, then Enter.
-        let mut d = opened(close(), open);
+        let (mut d, open) = opened(close());
         type_text(&mut d, open, 1000, 50, "ok");
         d.key_at(code(KeyCode::Up), at(open, 2000));
         assert_eq!(
             chosen(d.key_at(code(KeyCode::Enter), at(open, 2050))).as_deref(),
             Some("stay")
         );
-        let mut d = opened(close(), open);
+        let (mut d, open) = opened(close());
         type_text(&mut d, open, 1000, 50, "ok");
         d.key_at(code(KeyCode::Up), at(open, 2000));
         d.key_at(code(KeyCode::Up), at(open, 2000));
@@ -1014,7 +1052,7 @@ pub(crate) mod tests {
         );
         // "Stop the branch": the reason field opens focused on a safe
         // selection; ↓ out and tab back does not make Enter stop it.
-        let mut d = opened(stop_branch(), open);
+        let (mut d, open) = opened(stop_branch());
         // ↓ leaves the field, ↓↑ moves away and back.
         d.key_at(code(KeyCode::Down), at(open, 1000));
         d.key_at(code(KeyCode::Down), at(open, 1000));
@@ -1036,7 +1074,7 @@ pub(crate) mod tests {
         ));
         // A new "Stop the branch": alt+Enter on the empty required field
         // keeps it open; the reason typed at once and Enter stop.
-        let mut d = opened(stop_branch(), open);
+        let (mut d, open) = opened(stop_branch());
         assert!(matches!(
             d.key_at(
                 KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
@@ -1067,7 +1105,7 @@ pub(crate) mod tests {
         .with_text("message or override note")
         .needs_text(&["pivot", "override"])
         .select("pivot-edit");
-        let mut d = opened(roadblock, open);
+        let (mut d, open) = opened(roadblock);
         // Inside the opening grace: alt+p ends it, the message counts.
         d.key_at(alt('p'), at(open, 10));
         assert!(d.text_focus);
@@ -1082,9 +1120,8 @@ pub(crate) mod tests {
 
     #[test]
     fn the_field_key_takes_the_field_as_it_is() {
-        let open = Instant::now();
         // An empty optional note: alt+c closes at once.
-        let mut d = opened(
+        let (mut d, open) = opened(
             Dialog::new(
                 "Close terminal?",
                 Body::None,
@@ -1097,7 +1134,6 @@ pub(crate) mod tests {
             )
             .with_text("note")
             .text_option("close", true),
-            open,
         );
         assert!(matches!(
             d.key_at(alt('c'), at(open, 1000)),
@@ -1118,12 +1154,12 @@ pub(crate) mod tests {
             .prefill("status?")
             .text_option("ask", true)
         };
-        let mut d = opened(ask(), open);
+        let (mut d, open) = opened(ask());
         assert!(matches!(
             d.key_at(alt('a'), at(open, 1000)),
             Outcome::Chosen { id, text: Some(t) } if id == "ask" && t == "status?"
         ));
-        let mut d = opened(ask(), open);
+        let (mut d, open) = opened(ask());
         d.key_at(code(KeyCode::Tab), at(open, 1000));
         assert!(matches!(
             d.key_at(alt('a'), at(open, 1100)),
@@ -1148,7 +1184,7 @@ pub(crate) mod tests {
             .with_text("message or override note")
             .needs_text(&["pivot", "override"])
         };
-        let mut d = opened(roadblock(), open);
+        let (mut d, open) = opened(roadblock());
         assert_eq!(d.options[d.selected].id, "pivot-edit");
         d.key_at(code(KeyCode::Tab), at(open, 1000));
         assert!(type_text(&mut d, open, 1100, 10, "go left\n").is_empty());
@@ -1161,7 +1197,7 @@ pub(crate) mod tests {
             Outcome::Chosen { id, text: Some(t) } if id == "pivot" && t == "go left"
         ));
         // alt+Enter from that field pivots with the message too.
-        let mut d = opened(roadblock(), open);
+        let (mut d, open) = opened(roadblock());
         d.key_at(code(KeyCode::Tab), at(open, 1000));
         type_text(&mut d, open, 1100, 10, "go left");
         assert!(matches!(
@@ -1172,7 +1208,7 @@ pub(crate) mod tests {
         // and Enter (or alt+Enter) grant them: the field goes with the
         // option the user moved to.
         for enter in [KeyModifiers::NONE, KeyModifiers::ALT] {
-            let mut d = opened(
+            let (mut d, open) = opened(
                 Dialog::new(
                     "Write outside scope",
                     Body::None,
@@ -1184,7 +1220,6 @@ pub(crate) mod tests {
                 )
                 .with_text("reason (reject) or directories (grant)")
                 .needs_text(&["reject"]),
-                open,
             );
             assert_eq!(d.options[d.selected].id, "reject");
             d.key_at(code(KeyCode::Down), at(open, 1000));
@@ -1199,15 +1234,14 @@ pub(crate) mod tests {
 
     #[test]
     fn the_opening_grace_swallows_a_burst_and_a_click_ends_it() {
-        let open = Instant::now();
-        let mut d = opened(switch_model(), open);
+        let (mut d, open) = opened(switch_model());
         // Every key 100 ms after the last extends the grace.
         assert!(type_text(&mut d, open, 0, 100, "kkkkkkkk").is_empty());
         assert_eq!(
             chosen(d.key_at(k('k'), at(open, 1300))).as_deref(),
             Some("keep")
         );
-        let mut d = opened(approval(false), open);
+        let (mut d, open) = opened(approval(false));
         d.click(2);
         assert!(d.text_focus);
         assert!(type_text(&mut d, open, 10, 10, "no").is_empty());
@@ -1219,15 +1253,14 @@ pub(crate) mod tests {
 
     #[test]
     fn an_arrow_ends_the_opening_grace() {
-        let open = Instant::now();
-        let mut d = opened(switch_model(), open);
+        let (mut d, open) = opened(switch_model());
         d.key_at(code(KeyCode::Down), at(open, 10));
         assert_eq!(
             chosen(d.key_at(code(KeyCode::Enter), at(open, 20))).as_deref(),
             Some("compact")
         );
         // ↓ out of a focused field and Tab back: typing counts at once.
-        let mut d = opened(approval(false).text_option("deny", true), open);
+        let (mut d, open) = opened(approval(false).text_option("deny", true));
         d.key_at(code(KeyCode::Down), at(open, 10));
         d.key_at(code(KeyCode::Down), at(open, 20));
         assert_eq!(chosen(d.key_at(k('d'), at(open, 30))).as_deref(), None);
@@ -1293,8 +1326,7 @@ pub(crate) mod tests {
             d.options[d.selected].id
         );
         // After the opening grace, so the Enter counts.
-        let open = Instant::now();
-        d.guard = TypeAhead::opened_at(open);
+        let open = reopened(d);
         if let Outcome::Chosen { id, .. } = d.key_at(code(KeyCode::Enter), at(open, 1000)) {
             let o = d.options.iter().find(|o| o.id == id).unwrap();
             assert!(!o.guarded, "a fresh Enter chose guarded {id:?}");
@@ -1347,8 +1379,7 @@ pub(crate) mod tests {
     /// footer a refused key shows all name the same alt+key per guarded
     /// option, the one that chooses it.
     pub(crate) fn assert_keys_agree(d: &mut Dialog) {
-        let open = Instant::now();
-        d.guard = TypeAhead::opened_at(open);
+        let open = reopened(d);
         let mut lines = rendered(d);
         if let Some((placeholder, _)) = &d.text {
             lines.push(placeholder.clone());
@@ -1421,9 +1452,8 @@ pub(crate) mod tests {
                 ],
             )
         };
-        let open = Instant::now();
         for d in [quit(), quit().select("quit")] {
-            let mut d = opened(d, open);
+            let (mut d, open) = opened(d);
             assert_eq!(d.selected, 1);
             assert_eq!(
                 chosen(d.key_at(code(KeyCode::Enter), at(open, 1000))).as_deref(),
@@ -1431,26 +1461,23 @@ pub(crate) mod tests {
             );
         }
         // Quitting still takes ↓ + Enter or alt+q.
-        let mut d = opened(quit(), open);
+        let (mut d, open) = opened(quit());
         d.key_at(code(KeyCode::Down), at(open, 1000));
         assert_eq!(
             chosen(d.key_at(code(KeyCode::Enter), at(open, 1100))).as_deref(),
             Some("quit")
         );
-        let mut d = opened(quit(), open);
+        let (mut d, open) = opened(quit());
         assert_eq!(
             chosen(d.key_at(alt('q'), at(open, 1000))).as_deref(),
             Some("quit")
         );
         // Every option guarded: the cursor stays, Enter only hints.
-        let mut d = opened(
-            Dialog::new(
-                "t",
-                Body::None,
-                vec![DialogOption::new("a", "A").key('a').guarded()],
-            ),
-            open,
-        );
+        let (mut d, open) = opened(Dialog::new(
+            "t",
+            Body::None,
+            vec![DialogOption::new("a", "A").key('a').guarded()],
+        ));
         assert!(matches!(
             d.key_at(code(KeyCode::Enter), at(open, 1000)),
             Outcome::Pending

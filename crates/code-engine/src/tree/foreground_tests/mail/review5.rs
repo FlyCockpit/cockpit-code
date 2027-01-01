@@ -71,10 +71,9 @@ async fn stop_between_terminal_snapshot_and_write_keeps_mail_queued() {
         let id = id.clone();
         tokio::spawn(async move { session.stop_agent(&id, "stop before terminal write").await })
     };
-    until("stop serialized before terminal write", || {
-        run.cancel.is_cancelled().then_some(())
-    })
-    .await;
+    tokio::time::timeout(LIMIT, run.cancel.cancelled())
+        .await
+        .unwrap();
     assert!(!stop.is_finished(), "stop joins the finishing runner");
     terminal.release.notify_one();
     tokio::time::timeout(LIMIT, stop)
@@ -82,10 +81,11 @@ async fn stop_between_terminal_snapshot_and_write_keeps_mail_queued() {
         .unwrap()
         .unwrap()
         .unwrap();
-    until("mail driver settled", || {
-        (!scene.session.control.mail_pending()).then_some(())
-    })
-    .await;
+    scene
+        .until("mail driver settled", || {
+            (!scene.session.control.mail_pending()).then_some(())
+        })
+        .await;
     assert_eq!(scene.child("KID-A").status, "killed");
     assert_eq!(
         run.result

@@ -1,6 +1,5 @@
 //! Reviews of a turn's later calls start while the earlier ones are unfinished; the
 //! calls still run in order, and nothing runs on what an earlier call changed.
-use super::ledger::until;
 use super::*;
 
 /// The agents' model makes the calls in `calls` once, then ends its turn.
@@ -8,7 +7,7 @@ const MAIN: &str = r#"if [ -f "$2/turned" ]; then printf '%s\n' '{"type":"text",
 /// A review that ends with `$1` as its verdict.
 const ANSWER: &str = r#"answer() { printf '%s\n' "{\"type\":\"text\",\"delta\":\"{\\\"verdict\\\":\\\"$1\\\",\\\"reason\\\":\\\"$1 it is\\\",\\\"hint\\\":\\\"\\\"}\"}" '{"type":"done","stopReason":"end_turn"}'; exit 0; };"#;
 /// Notes an early review in `early` and keeps its messages; notes others in `late`.
-const LOG: &str = r#"if grep -q earlierCalls "$1"; then EARLY=1; printf x >> "$2/early"; mkdir -p "$2/seen"; cp "$1" "$2/seen/$$"; else EARLY=; printf x >> "$2/late"; fi; :"#;
+const LOG: &str = r#"if grep -q earlierCalls "$1"; then EARLY=1; printf x >> "$2/early"; mkdir -p "$2/seen"; cp "$1" "$2/seen/$$"; else EARLY=; printf x >> "$2/late"; fi; echo >> "$2/logged"; :"#;
 
 fn setup<'a>(script: &'a str) -> Setup<'a> {
     Setup {
@@ -369,9 +368,9 @@ fn root_tools(s: &Reviewed) -> ToolBox {
 #[tokio::test]
 async fn a_mode_change_or_cancel_ends_unused_reviews() {
     let script = format!(
-        r#"{LOG}; if [ -n "$EARLY" ] && [ ! -f "$2/switched" ]; then if mkdir "$2/held"; then :; else touch "$2/streaming"; exec sleep 60; fi; fi"#
+        r#"{LOG}; if [ -n "$EARLY" ] && [ ! -f "$2/switched" ]; then if mkdir "$2/held"; then :; else touch "$2/streaming"; echo >> "$2/logged"; exec sleep 60; fi; fi"#
     );
-    let first = r#"touch started; while [ ! -f go ]; do sleep 0.05; done"#;
+    let first = r#"touch started; echo >> ../logged; while [ ! -f go ]; do sleep 0.05; done"#;
     for modes in [
         vec![PermissionMode::Unattended],
         vec![PermissionMode::Manual, PermissionMode::Auto],
@@ -384,9 +383,9 @@ async fn a_mode_change_or_cancel_ends_unused_reviews() {
         });
         let calls = [shell(first), shell("touch fb"), shell("touch fc")];
         let act = async {
-            let streaming = s.temp.path().join("streaming");
             let started = s.root.join("started");
-            until("no reviews", || streaming.exists() && started.exists()).await;
+            s.until("no reviews", || s.made("streaming") && started.exists())
+                .await;
             std::fs::write(s.temp.path().join("switched"), "").unwrap();
             for mode in &modes {
                 s.session.set_mode(*mode).unwrap();
@@ -432,7 +431,7 @@ async fn a_mode_change_during_a_review_ends_it() {
         ..setup(&script)
     });
     let act = async {
-        until("no review", || s.temp.path().join("late").exists()).await;
+        s.until("no review", || s.made("late")).await;
         s.session.set_mode(PermissionMode::Manual).unwrap();
         s.session.set_mode(PermissionMode::Auto).unwrap();
         std::fs::write(s.temp.path().join("go"), "").unwrap();
@@ -486,7 +485,7 @@ async fn a_mode_round_trip_before_the_authorization_ends_every_review() {
         };
         let act = async {
             if !adopted {
-                until("no review", || s.temp.path().join("late").exists()).await;
+                s.until("no review", || s.made("late")).await;
                 round_trip();
                 std::fs::write(s.temp.path().join("go"), "").unwrap();
             }

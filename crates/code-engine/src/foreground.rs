@@ -390,6 +390,7 @@ pub(crate) async fn execute(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::test_support::{Milestone, hold_clock};
     use serde_json::{Value, json};
 
     async fn session(mode: &str) -> (tempfile::TempDir, crate::Session) {
@@ -552,8 +553,9 @@ mod tests {
         session.shutdown().await.unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_default_yield_is_fifteen_seconds_from_the_start() {
+        let _clock = hold_clock();
         let (_temp, session) = session("yolo").await;
         let state = session.state.lock().await;
         let call = ToolCall {
@@ -573,7 +575,7 @@ mod tests {
         assert!(!result.is_error, "{}", result.output);
         let wait = std::time::Duration::from_secs(15);
         let at = output.yield_at.lock().unwrap().unwrap();
-        assert!(at >= before + wait && at <= Instant::now() + wait);
+        assert_eq!(at, before + wait);
         drop(state);
         session.shutdown().await.unwrap();
     }
@@ -599,33 +601,37 @@ mod tests {
     #[tokio::test]
     async fn timeout_secs_leaves_no_time_to_a_command_that_ignores_interrupts() {
         let (temp, session) = session("yolo").await;
+        // Every process of the commands holds this open, so it ends with the last one.
+        let mut alive = Milestone::create(temp.path().join("alive"));
         let state = session.state.lock().await;
         let value = result(
             &run(
                 &state,
                 "shell",
-                json!({"command":"trap '' INT; sleep 2; touch late","yieldMs":0,"timeout_secs":1}),
+                json!({"command":"exec 3>alive; trap '' INT; echo ready >&3; sleep 2; touch late","yieldMs":0,"timeout_secs":1}),
             )
             .await,
         );
         let job = finished(&session, value["jobId"].as_str().unwrap()).await;
         assert_eq!(job.status, "failed");
+        assert_eq!(alive.line().await.as_deref(), Some("ready"));
+        assert_eq!(alive.line().await, None);
+        assert!(!temp.path().join("late").exists());
         // An interrupt's grace does not outlast the deadline either.
+        let mut alive = Milestone::create(temp.path().join("alive2"));
         let value = result(
             &run(
                 &state,
                 "shell",
-                json!({"command":"trap '' INT; touch ready; sleep 2; touch late","background":true,"timeout_secs":1}),
+                json!({"command":"exec 3>alive2; trap '' INT; echo ready >&3; sleep 2; touch late","background":true,"timeout_secs":1}),
             )
             .await,
         );
-        while !temp.path().join("ready").exists() {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        assert_eq!(alive.line().await.as_deref(), Some("ready"));
         let id = value["jobId"].as_str().unwrap();
         session.control.kill_job("root", id).await.unwrap();
         assert_eq!(finished(&session, id).await.status, "killed");
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert_eq!(alive.line().await, None);
         assert!(!temp.path().join("late").exists());
         drop(state);
         session.shutdown().await.unwrap();
@@ -767,7 +773,7 @@ mod tests {
         session.shutdown().await.unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn waiting_for_approval_does_not_count_towards_the_yield() {
         let (temp, session) = session("manual").await;
         let mut events = session.subscribe();
@@ -785,9 +791,11 @@ mod tests {
         };
         tokio::select! {
             output = &mut call => panic!("returned before approval: {}", output.output),
-            _ = tokio::time::sleep(std::time::Duration::from_millis(300)) => {}
+            _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
         }
         assert!(session.jobs().is_empty());
+        // From here on real processes take real time.
+        tokio::time::resume();
         session
             .respond_approval(&id, ApprovalDecision::Once)
             .unwrap();

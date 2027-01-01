@@ -3,7 +3,14 @@ use crate::merge_provider_models as merge;
 use serde_json::{Value, json};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::time::Instant;
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+};
 
 struct Temp(PathBuf);
 impl Temp {
@@ -76,13 +83,13 @@ impl Temp {
             .unwrap();
         store
     }
-    /// Pretend `path` was written two days ago.
+    /// Pretend `path` was written two days earlier than it was.
     fn age(&self, path: &Path) {
         fs::File::options()
             .write(true)
             .open(path)
             .unwrap()
-            .set_modified(SystemTime::now() - Duration::from_secs(2 * 86400))
+            .set_modified(modified(path).unwrap() - Duration::from_secs(2 * 86400))
             .unwrap();
     }
     /// Let the success cache of `p` expire.
@@ -116,6 +123,14 @@ fn answer_file(path: &Path) -> String {
 }
 fn ps_path(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "''"))
+}
+/// What `work` returns. Taking 30 s only ever fails a stuck test.
+fn unstuck<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    let (done, result) = mpsc::channel();
+    std::thread::spawn(move || done.send(work()));
+    result
+        .recv_timeout(Duration::from_secs(30))
+        .expect("stuck, or failed above")
 }
 fn models(store: &ConfigStore) -> Vec<String> {
     store.models().map(|(_, _, id, _)| id.clone()).collect()
@@ -531,38 +546,122 @@ fn a_missing_or_unstartable_program_is_named() {
     );
 }
 
+/// The list and the failure of a provider are kept for exactly their times.
+#[test]
+fn a_list_and_a_failure_expire_exactly_at_their_limits() {
+    let temp = Temp::new("limits");
+    let (cache, source) = (
+        cache_path(&temp.dirs(), "p"),
+        source_path(&temp.dirs(), "p"),
+    );
+    let nanosecond = Duration::from_nanos(1);
+    let read = |at| {
+        let store = temp.store();
+        Cached::read(store.provider("p").unwrap(), &cache, &source, at)
+    };
+    for (discover, ttl) in [(json!({"ttlSecs":60}), 60), (json!({}), 86400)] {
+        temp.provider(&list("one"), json!({"command":{"discover":discover}}));
+        temp.refresh(true);
+        let written = modified(&cache).unwrap();
+        let limit = written + Duration::from_secs(ttl);
+        assert!(!read(written).due());
+        assert!(!read(limit - nanosecond).due());
+        let expired = read(limit);
+        assert!(expired.due());
+        // Still used until another replaces it.
+        assert!(expired.provider.unwrap().models.contains_key("one"));
+    }
+    temp.provider("exit 1", json!({}));
+    temp.refresh(true);
+    let failure: Failure = parse(&failure_path(&cache)).unwrap();
+    let limit = UNIX_EPOCH + Duration::from_secs(failure.failed_at + FAILURE_TTL_SECS);
+    let kept = read(limit - nanosecond);
+    assert!(!kept.due());
+    assert_eq!(kept.failure.unwrap().kind, DiscoveryErrorKind::Exit);
+    let expired = read(limit);
+    assert!(expired.due() && expired.failure.is_none());
+}
+
 #[cfg(unix)]
 #[test]
 fn a_descendant_holding_the_pipes_does_not_block() {
     let temp = Temp::new("pipes");
-    // `setsid` is not on macOS; perl is on both.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    // The command answers only once its descendant left the group and says so;
+    // that one then holds the pipes until it is told to go. `setsid` is not on
+    // macOS; perl is on both. The alarm ends it after a failed test.
     temp.provider(
         &format!(
-            "perl -e 'use POSIX; if (!fork) {{ setsid(); sleep 20 }}'; {}",
+            r#"perl -MPOSIX -MIO::Socket::INET -e '
+                pipe(my $ready, my $tell) or die;
+                if (!fork) {{
+                    alarm 60; setsid();
+                    my $test = IO::Socket::INET->new("127.0.0.1:{}") or die;
+                    syswrite($test, "holding\n"); syswrite($tell, "\n");
+                    <$test>; syswrite($test, "released\n"); exit;
+                }}
+                close $tell; <$ready>;'; {}"#,
+            listener.local_addr().unwrap().port(),
             list("one")
         ),
         json!({}),
     );
-    let started = Instant::now();
-    assert_eq!(models(&temp.refresh(false)), ["one"]);
-    assert!(started.elapsed() < Duration::from_secs(15));
+    unstuck(move || {
+        assert_eq!(models(&temp.refresh(false)), ["one"]);
+        let (mut descendant, _) = listener.accept().unwrap();
+        descendant.write_all(b"\n").unwrap();
+        let mut said = String::new();
+        descendant.read_to_string(&mut said).unwrap();
+        assert_eq!(said, "holding\nreleased\n");
+    });
 }
 
 #[test]
 fn cancelling_stops_the_command_and_caches_no_failure() {
     let temp = Temp::new("cancel");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // A child of the command holds the connection too where there is a fork.
     let script = if cfg!(windows) {
-        "Start-Sleep -Seconds 30"
+        format!(
+            "$test = [Net.Sockets.TcpClient]::new('127.0.0.1', {port}).GetStream(); $test.WriteByte(10); Start-Sleep -Seconds 300"
+        )
     } else {
-        "sleep 30"
+        format!(
+            r#"perl -MIO::Socket::INET -e '
+                my $test = IO::Socket::INET->new("127.0.0.1:{port}") or die;
+                defined(my $child = fork) or die;
+                syswrite($test, "\n") if $child;
+                sleep 300;'"#
+        )
     };
-    temp.provider(script, json!({}));
-    let mut store = temp.store();
-    let started = Instant::now();
-    store
-        .refresh_discovery_provider("p", false, &|| true)
-        .unwrap();
-    assert!(started.elapsed() < Duration::from_secs(15));
+    temp.provider(&script, json!({}));
+    let started = Arc::new(AtomicBool::new(false));
+    let running = started.clone();
+    let (gone, stopped) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut command = BufReader::new(listener.accept().unwrap().0);
+        command.read_line(&mut String::new()).unwrap();
+        running.store(true, Ordering::SeqCst);
+        // Ends, or is reset, once no process has the connection.
+        let _ = command.read_to_end(&mut vec![]);
+        gone.send(()).unwrap();
+    });
+    let temp = unstuck(move || {
+        let mut store = temp.store();
+        store
+            .refresh_discovery_provider("p", false, &|| started.load(Ordering::SeqCst))
+            .unwrap();
+        assert_eq!(
+            store.discovery_error("p").unwrap().kind,
+            DiscoveryErrorKind::Cancelled
+        );
+        temp
+    });
+    stopped
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the command still runs");
+    assert_eq!(temp.runs(), 1);
     assert!(!failure_path(&cache_path(&temp.dirs(), "p")).exists());
     assert_eq!(temp.store().discovery_due().len(), 1);
 }

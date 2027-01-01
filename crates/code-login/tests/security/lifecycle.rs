@@ -10,14 +10,21 @@ async fn drain_waits_for_slow_refresh_and_saves_rotation() {
     let server = Server::start().await;
     let tmp = tempfile::tempdir().unwrap();
     let login = seed(&server, tmp.path(), 30).await;
-    server.delay("/api/auth/oauth2/token", Duration::from_millis(100));
+    let mut refreshes = server.hold("/api/auth/oauth2/token");
     let client = server.client();
     let reference = login.clone();
     let task = tokio::spawn(async move { access_token(&client, &reference, None).await });
-    server.wait_for("/api/auth/oauth2/token", 1).await;
+    let answer = refreshes.arrival().await;
     task.abort();
     let _ = task.await;
-    drain(Duration::from_secs(3)).await;
+    let drained = drain(Duration::from_secs(30));
+    tokio::pin!(drained);
+    tokio::select! { biased;
+        _ = &mut drained => panic!("drained while a refresh was unanswered"),
+        _ = tokio::task::yield_now() => {},
+    }
+    answer.release();
+    drained.await;
     let credential = store::backend(&login)
         .unwrap()
         .load()
@@ -34,7 +41,7 @@ async fn cancelled_or_dropped_redemption_revokes_without_saving() {
         for abort in [false, true] {
             let server = Arc::new(Server::start().await);
             let tmp = tempfile::tempdir().unwrap();
-            server.delay("/api/auth/oauth2/token", Duration::from_millis(100));
+            let mut redemptions = server.hold("/api/auth/oauth2/token");
             let cancel = CancellationToken::new();
             let task_cancel = cancel.clone();
             let client = server.client();
@@ -50,18 +57,20 @@ async fn cancelled_or_dropped_redemption_revokes_without_saving() {
                 )
                 .await
             });
-            server.wait_for("/api/auth/oauth2/token", 1).await;
+            let answer = redemptions.arrival().await;
             if abort {
                 task.abort();
             } else {
                 cancel.cancel();
             }
-            let result = tokio::time::timeout(Duration::from_millis(80), task)
+            let result = tokio::time::timeout(Duration::from_secs(30), task)
                 .await
                 .expect("cancellation must return while owned redemption continues");
             if !abort {
                 assert!(matches!(result.unwrap(), Err(LoginError::Cancelled)));
             }
+            assert_eq!(server.count("/api/auth/oauth2/revoke"), 0);
+            answer.release();
             drain(Duration::from_secs(3)).await;
             server.wait_for("/api/auth/oauth2/revoke", 1).await;
             assert!(server.saw_revocation("refresh-secret-0"));
@@ -197,6 +206,63 @@ async fn reject_revokes_matching_refresh_token_and_reports_store_failure() {
     ));
 }
 
+const DRAINING: &str = "draining";
+
+/// A process that runs `subprocess_access_token_helper` and tells how far it is.
+struct TokenProcess {
+    child: tokio::process::Child,
+    stderr: tokio::io::BufReader<tokio::process::ChildStderr>,
+}
+impl TokenProcess {
+    fn spawn(server: &Server, data: &std::path::Path, vars: &[(&str, &str)]) -> Self {
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "security_tests::lifecycle::subprocess_access_token_helper",
+                "--nocapture",
+            ])
+            .env("WSMP_TEST_PROCESS_DATA", data)
+            .env("WSMP_TEST_PROCESS_ORIGIN", server.origin())
+            .envs(vars.iter().copied())
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stderr = tokio::io::BufReader::new(child.stderr.take().unwrap());
+        Self { child, stderr }
+    }
+    /// Waits until the process says `milestone`.
+    async fn reaches(&mut self, milestone: &str) {
+        use tokio::io::AsyncBufReadExt;
+        let mut said = String::new();
+        let reached = async {
+            while said.lines().last() != Some(milestone) {
+                let read = self.stderr.read_line(&mut said).await.unwrap();
+                assert!(read > 0, "ended before {milestone:?}: {said}");
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), reached)
+            .await
+            .unwrap_or_else(|_| panic!("never reached {milestone:?}"));
+    }
+    fn close_input(&mut self) {
+        drop(self.child.stdin.take());
+    }
+    async fn succeeds(mut self) {
+        use tokio::io::AsyncReadExt;
+        let mut said = String::new();
+        let ended = async {
+            self.stderr.read_to_string(&mut said).await.unwrap();
+            self.child.wait().await.unwrap()
+        };
+        let status = tokio::time::timeout(Duration::from_secs(60), ended)
+            .await
+            .expect("the process did not end");
+        assert!(status.success(), "{said}");
+    }
+}
+
 #[tokio::test]
 #[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
 async fn subprocess_access_token_helper() {
@@ -237,11 +303,14 @@ async fn subprocess_access_token_helper() {
     if std::env::var_os("WSMP_TEST_DRAIN_EXIT").is_some() {
         let reference = login.clone();
         let task = tokio::spawn(async move { access_token(&client, &reference, None).await });
-        while !login.data_dir().join("exit-now").exists() {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
+        // The parent closes the input once the refresh has reached the server.
+        tokio::task::spawn_blocking(|| std::io::copy(&mut std::io::stdin(), &mut std::io::sink()))
+            .await
+            .unwrap()
+            .unwrap();
         task.abort();
         let _ = task.await;
+        eprintln!("{DRAINING}");
         drain(Duration::from_secs(3)).await;
     } else {
         let token = access_token(&client, &login, None).await.unwrap();
@@ -256,29 +325,20 @@ async fn two_processes_share_one_refresh_and_both_read_rotated_token() {
     let server = Server::start().await;
     let tmp = tempfile::tempdir().unwrap();
     seed(&server, tmp.path(), 30).await;
-    server.delay("/api/auth/oauth2/token", Duration::from_millis(150));
-    let mut children = Vec::new();
-    for _ in 0..2 {
-        children.push(
-            std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "security_tests::lifecycle::subprocess_access_token_helper",
-                    "--nocapture",
-                ])
-                .env("WSMP_TEST_PROCESS_DATA", tmp.path())
-                .env("WSMP_TEST_PROCESS_ORIGIN", server.origin())
-                .spawn()
-                .unwrap(),
-        );
+    let mut refreshes = server.hold("/api/auth/oauth2/token");
+    let mut processes = [(); 2].map(|()| TokenProcess::spawn(&server, tmp.path(), &[]));
+    let answer = refreshes.arrival().await;
+    // The refresh stays unanswered until the other process has found the lock taken.
+    let [first, second] = &mut processes;
+    tokio::select! {
+        _ = first.reaches(store::LOCK_BUSY) => {},
+        _ = second.reaches(store::LOCK_BUSY) => {},
+        _ = refreshes.arrival() => panic!("both processes refresh at once"),
     }
-    for mut child in children {
-        assert!(
-            tokio::task::spawn_blocking(move || child.wait().unwrap())
-                .await
-                .unwrap()
-                .success()
-        );
+    answer.release();
+    drop(refreshes);
+    for process in processes {
+        process.succeeds().await;
     }
     assert_eq!(server.refresh_count(), 1);
 }
@@ -380,24 +440,17 @@ async fn unreadable_old_credential_allows_approved_relogin_with_dashboard_notice
     assert!(access_token(&server.client(), &login, None).await.is_ok());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn device_poll_interval_resets_after_transient_response() {
     let server = Server::start().await;
     server.polls(&["server_error", "authorization_pending"]);
-    let discovered = instance(&server).await;
-    flow::authorize(
-        &server.client(),
-        &discovered,
-        Flow::Device,
-        "machine",
-        &Ui::new(),
-        &CancellationToken::new(),
-    )
-    .await
-    .unwrap();
-    let gaps = server.poll_gaps();
-    assert!(gaps[0] >= Duration::from_secs(2));
-    assert!(gaps[1] < Duration::from_millis(1800));
+    let mut login = DeviceLogin::start(&server).await;
+    for secs in [1, 2] {
+        let poll = login.poll_after(secs).await;
+        login.keep_polling(poll).await;
+    }
+    let granted = login.poll_after(1).await;
+    login.finish(granted).await.unwrap();
 }
 
 struct LockQuestion {
@@ -408,7 +461,7 @@ struct LockQuestion {
 impl LoginUi for LockQuestion {
     async fn ask(&self, question: Question) -> bool {
         assert!(matches!(question, Question::RemoveProvider { .. }));
-        let _guard = tokio::time::timeout(Duration::from_millis(200), store::lock(&self.login))
+        let _guard = tokio::time::timeout(Duration::from_secs(30), store::lock(&self.login))
             .await
             .expect("logout must release credential lock before prompting")
             .unwrap();
@@ -710,22 +763,15 @@ async fn reject_validates_token_destination_before_revoking() {
     assert!(path.exists());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn device_issued_grant_is_accepted_when_response_straddles_local_deadline() {
     let server = Server::start().await;
     server.set_device(json!({"device_code":"device-secret", "user_code":"WDJB-MJHT", "verification_uri":format!("{}/device",server.origin()), "expires_in":2, "interval":1}));
-    server.delay("/api/auth/oauth2/token", Duration::from_millis(1500));
-    let discovered = instance(&server).await;
-    let mut grant = flow::authorize(
-        &server.client(),
-        &discovered,
-        Flow::Device,
-        "machine",
-        &Ui::new(),
-        &CancellationToken::new(),
-    )
-    .await
-    .unwrap();
+    let mut login = DeviceLogin::start(&server).await;
+    let issued = login.poll_after(1).await;
+    // The code expired half a second ago when the answer comes.
+    tokio::time::advance(Duration::from_millis(1500)).await;
+    let mut grant = login.finish(issued).await.unwrap();
     assert_eq!(server.count("/api/auth/oauth2/revoke"), 0);
     grant.revoke().await;
 }
@@ -736,26 +782,13 @@ async fn normal_process_exit_drains_refresh_before_runtime_shutdown() {
     let server = Server::start().await;
     let tmp = tempfile::tempdir().unwrap();
     let login = seed(&server, tmp.path(), 30).await;
-    server.delay("/api/auth/oauth2/token", Duration::from_millis(150));
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "security_tests::lifecycle::subprocess_access_token_helper",
-            "--nocapture",
-        ])
-        .env("WSMP_TEST_PROCESS_DATA", tmp.path())
-        .env("WSMP_TEST_PROCESS_ORIGIN", server.origin())
-        .env("WSMP_TEST_DRAIN_EXIT", "1")
-        .spawn()
-        .unwrap();
-    server.wait_for("/api/auth/oauth2/token", 1).await;
-    std::fs::write(tmp.path().join("exit-now"), b"").unwrap();
-    assert!(
-        tokio::task::spawn_blocking(move || child.wait().unwrap())
-            .await
-            .unwrap()
-            .success()
-    );
+    let mut refreshes = server.hold("/api/auth/oauth2/token");
+    let mut process = TokenProcess::spawn(&server, tmp.path(), &[("WSMP_TEST_DRAIN_EXIT", "1")]);
+    let answer = refreshes.arrival().await;
+    process.close_input();
+    process.reaches(DRAINING).await;
+    answer.release();
+    process.succeeds().await;
     assert!(
         store::backend(&login)
             .unwrap()
@@ -842,22 +875,9 @@ async fn grace_recovery_in_another_process_never_revokes_pending_rotation() {
         );
         assert_eq!(server.refresh_count(), 1);
         drop(guard);
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "security_tests::lifecycle::subprocess_access_token_helper",
-                "--nocapture",
-            ])
-            .env("WSMP_TEST_PROCESS_DATA", tmp.path())
-            .env("WSMP_TEST_PROCESS_ORIGIN", server.origin())
-            .spawn()
-            .unwrap();
-        assert!(
-            tokio::task::spawn_blocking(move || child.wait().unwrap())
-                .await
-                .unwrap()
-                .success()
-        );
+        TokenProcess::spawn(&server, tmp.path(), &[])
+            .succeeds()
+            .await;
         if shutdown {
             drain(Duration::from_secs(3)).await;
         }
@@ -933,23 +953,9 @@ async fn separate_process_logout_and_relogin_invalidate_cached_token() {
     for action in ["delete", "replace"] {
         let login = seed(&server, tmp.path(), 600).await;
         let old = access_token(&server.client(), &login, None).await.unwrap();
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "security_tests::lifecycle::subprocess_access_token_helper",
-                "--nocapture",
-            ])
-            .env("WSMP_TEST_PROCESS_DATA", tmp.path())
-            .env("WSMP_TEST_PROCESS_ORIGIN", server.origin())
-            .env("WSMP_TEST_MUTATE", action)
-            .spawn()
-            .unwrap();
-        assert!(
-            tokio::task::spawn_blocking(move || child.wait().unwrap())
-                .await
-                .unwrap()
-                .success()
-        );
+        TokenProcess::spawn(&server, tmp.path(), &[("WSMP_TEST_MUTATE", action)])
+            .succeeds()
+            .await;
         let token = access_token(&server.client(), &login, None).await;
         if action == "delete" {
             assert!(matches!(token, Err(TokenError::LoggedOut { .. })));
@@ -958,4 +964,82 @@ async fn separate_process_logout_and_relogin_invalidate_cached_token() {
         }
     }
     assert_eq!(server.refresh_count(), 0);
+}
+
+#[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
+async fn the_prior_refresh_token_recovers_a_rotation_only_within_the_servers_grace() {
+    let server = Server::start().await;
+    // Three copies of one login: the first rotates it, the others hold the prior token.
+    let copies = [(); 3].map(|()| tempfile::tempdir().unwrap());
+    let mut logins = Vec::new();
+    for copy in &copies {
+        logins.push(seed(&server, copy.path(), 30).await);
+    }
+    let client = server.client();
+    let rotated = access_token(&client, &logins[0], None).await.unwrap();
+    server.advance(Duration::from_secs(29));
+    let recovered = access_token(&client, &logins[1], None).await.unwrap();
+    assert!(recovered == rotated && recovered == Secret::new("access-secret-1"));
+    server.advance(Duration::from_secs(1));
+    assert!(matches!(
+        access_token(&client, &logins[2], None).await,
+        Err(TokenError::LoggedOut { .. })
+    ));
+    assert_eq!(server.refresh_count(), 3);
+}
+
+/// A recovered credential opens a store only for the exact origin and provider it is
+/// valid for, whichever store it came from.
+#[tokio::test]
+#[cfg_attr(windows, ignore = "requires wsmp credential persistence")]
+async fn recovery_validates_a_credential_before_it_opens_either_store() {
+    let server = Server::start().await;
+    let good = serde_json::to_value(test_credential(&server, 600).await).unwrap();
+    let elsewhere = "https://elsewhere.invalid";
+    let bad = [
+        ("version", json!(2)),
+        ("origin", json!(elsewhere)),
+        ("origin", json!(format!("{}/", server.origin()))),
+        ("clientId", json!("other")),
+        ("tokenEndpoint", json!(format!("{elsewhere}/token"))),
+        ("revocationEndpoint", json!(format!("{elsewhere}/revoke"))),
+        ("refreshToken", json!("")),
+        ("accessToken", json!("")),
+    ];
+    for kind in [CredentialStoreKind::File, CredentialStoreKind::Keychain] {
+        let tmp = tempfile::tempdir().unwrap();
+        let open = |value: &Value, id: &str| {
+            let credential: Credential = serde_json::from_value(value.clone()).unwrap();
+            store::recovery_backend(&credential, id, tmp.path(), kind)
+        };
+        for (field, wrong) in &bad {
+            let mut value = good.clone();
+            value[*field] = wrong.clone();
+            let error = open(&value, "wsmp").err().expect(field);
+            assert!(error.to_string().contains("does not match this provider"));
+        }
+        assert!(open(&good, "../wsmp").is_err());
+        // Opening the keychain store creates this directory.
+        assert!(!tmp.path().join("credentials").exists());
+        assert!(open(&good, "wsmp").is_ok());
+        assert_eq!(
+            tmp.path().join("credentials").exists(),
+            kind == CredentialStoreKind::Keychain
+        );
+    }
+
+    // The file store it selects is the one of that login.
+    let tmp = tempfile::tempdir().unwrap();
+    let login = seed(&server, tmp.path(), 600).await;
+    let credential = store::backend(&login).unwrap().load().await.unwrap();
+    let selected = store::recovery_backend(
+        &credential.unwrap(),
+        "wsmp",
+        tmp.path(),
+        CredentialStoreKind::File,
+    )
+    .unwrap();
+    selected.delete().await.unwrap();
+    assert!(!store::credential_path(&login).unwrap().exists());
 }

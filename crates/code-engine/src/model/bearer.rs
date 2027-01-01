@@ -129,74 +129,81 @@ fn token_error(error: TokenError) -> EngineError {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::{
-        io::{Read, Write},
-        net::TcpListener,
+    use std::{net::TcpListener, time::Duration};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
     };
+
+    /// Answers `count` requests, one connection each: `answer` gets the number of the
+    /// request and its text, and says the status and the body.
+    fn serve(
+        count: usize,
+        mut answer: impl FnMut(usize, &str) -> (u16, String) + Send + 'static,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let task = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let mut requests = vec![];
+                for index in 0..count {
+                    let next = async {
+                        let (mut stream, _) = listener.accept().await.unwrap();
+                        let request = read_request(&mut stream).await;
+                        (stream, request)
+                    };
+                    let (mut stream, request) = tokio::time::timeout(Duration::from_secs(10), next)
+                        .await
+                        .expect("request did not arrive");
+                    let (status, body) = answer(index, &request);
+                    let response = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                    requests.push(request);
+                }
+                requests
+            })
+        });
+        (origin, task)
+    }
+    async fn read_request(stream: &mut TcpStream) -> String {
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(stream.read_u8().await.unwrap());
+        }
+        let length = String::from_utf8_lossy(&request)
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).await.unwrap();
+        request.extend(body);
+        String::from_utf8(request).unwrap()
+    }
 
     fn server(statuses: Vec<u16>) -> (String, std::thread::JoinHandle<Vec<String>>) {
         server_with_body(statuses, "")
     }
-    pub(crate) fn server_with_body(
+    fn server_with_body(
         statuses: Vec<u16>,
         response_body: &str,
     ) -> (String, std::thread::JoinHandle<Vec<String>>) {
-        let response_body = response_body.to_owned();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let url = format!("http://{}/", listener.local_addr().unwrap());
-        let task = std::thread::spawn(move || {
-            statuses
-                .into_iter()
-                .map(|status| {
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                    let mut stream = loop {
-                        match listener.accept() {
-                            // BSD sockets inherit the listener's non-blocking mode.
-                            Ok((stream, _)) => {
-                                stream.set_nonblocking(false).unwrap();
-                                break stream;
-                            }
-                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                                assert!(
-                                    std::time::Instant::now() < deadline,
-                                    "request did not arrive"
-                                );
-                                std::thread::sleep(std::time::Duration::from_millis(1));
-                            }
-                            Err(_) => panic!("local listener failed"),
-                        }
-                    };
-                    stream
-                        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                        .unwrap();
-                    let mut request = Vec::new();
-                    while !request.ends_with(b"\r\n\r\n") {
-                        let mut byte = [0];
-                        stream.read_exact(&mut byte).unwrap();
-                        request.push(byte[0]);
-                    }
-                    let length = String::from_utf8_lossy(&request)
-                        .lines()
-                        .find_map(|line| {
-                            let (name, value) = line.split_once(':')?;
-                            name.eq_ignore_ascii_case("content-length")
-                                .then(|| value.trim().parse::<usize>().unwrap())
-                        })
-                        .unwrap_or(0);
-                    let mut body = vec![0; length];
-                    stream.read_exact(&mut body).unwrap();
-                    request.extend(body);
-                    write!(
-                        stream,
-                        "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}", response_body.len()
-                    )
-                    .unwrap();
-                    String::from_utf8(request).unwrap()
-                })
-                .collect()
-        });
-        (url, task)
+        let body = response_body.to_owned();
+        serve(statuses.len(), move |index, _| {
+            (statuses[index], body.clone())
+        })
     }
 
     #[test]
@@ -357,6 +364,10 @@ pub(crate) mod tests {
         server.join().unwrap();
     }
 
+    /// When the fixture's first token expires: the year 2100.
+    #[cfg(unix)]
+    const FRESH: u64 = 4_102_444_800;
+
     /// Exercises production send -> login token layer -> private file store,
     /// including the persistence boundary before the second model request.
     #[cfg(unix)]
@@ -370,7 +381,6 @@ pub(crate) mod tests {
                 Arc,
                 atomic::{AtomicUsize, Ordering},
             },
-            time::{Duration, SystemTime, UNIX_EPOCH},
         };
         for final_status in [200, 401] {
             let dir = tempfile::tempdir().unwrap();
@@ -378,89 +388,40 @@ pub(crate) mod tests {
             fs::create_dir(&credentials).unwrap();
             fs::set_permissions(&credentials, fs::Permissions::from_mode(0o700)).unwrap();
             let path = credentials.join("engine.json");
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let origin = format!("http://{}", listener.local_addr().unwrap());
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
+            let saved = path.clone();
+            let count = if final_status == 401 { 4 } else { 3 };
+            let (origin, server) = serve(count, move |index, request| match index {
+                0 => {
+                    assert!(request.contains("authorization: Bearer fixture-first"));
+                    (401, String::new())
+                }
+                1 => {
+                    assert!(request.starts_with("POST /token "));
+                    assert!(request.contains("refresh_token=fixture-refresh-first"));
+                    (200, serde_json::json!({"access_token":"fixture-second","refresh_token":"fixture-refresh-second", "token_type":"Bearer","expires_in":600,"scope":"models:invoke models:list"}).to_string())
+                }
+                2 => {
+                    let saved: serde_json::Value =
+                        serde_json::from_slice(&fs::read(&saved).unwrap()).unwrap();
+                    assert!(
+                        saved["refreshToken"] == "fixture-refresh-second",
+                        "rotation not saved before use"
+                    );
+                    assert!(request.contains("authorization: Bearer fixture-second"));
+                    (final_status, String::new())
+                }
+                _ => {
+                    assert!(request.starts_with("POST /revoke "));
+                    assert!(request.contains("token=fixture-refresh-second"));
+                    (200, String::new())
+                }
+            });
             let fixture = serde_json::json!({"version":1,"origin":origin,"clientId":"cockpit-code",
                 "tokenEndpoint":format!("{origin}/token"),"revocationEndpoint":format!("{origin}/revoke"),
-                "accessToken":"fixture-first","refreshToken":"fixture-refresh-first","accessExpiresAt":now+600,
+                "accessToken":"fixture-first","refreshToken":"fixture-refresh-first","accessExpiresAt":FRESH,
                 "scope":"models:invoke models:list"});
             fs::write(&path, fixture.to_string()).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-            let saved = path.clone();
-            let server = std::thread::spawn(move || {
-                for index in 0..if final_status == 401 { 4 } else { 3 } {
-                    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-                    let mut stream = loop {
-                        match listener.accept() {
-                            Ok((stream, _)) => {
-                                stream.set_nonblocking(false).unwrap();
-                                break stream;
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                assert!(
-                                    std::time::Instant::now() < deadline,
-                                    "login request missing"
-                                );
-                                std::thread::sleep(Duration::from_millis(1));
-                            }
-                            Err(_) => panic!("listener failed"),
-                        }
-                    };
-                    stream
-                        .set_read_timeout(Some(Duration::from_secs(5)))
-                        .unwrap();
-                    let mut request = Vec::new();
-                    while !request.ends_with(b"\r\n\r\n") {
-                        let mut byte = [0];
-                        stream.read_exact(&mut byte).unwrap();
-                        request.push(byte[0]);
-                    }
-                    let length = String::from_utf8_lossy(&request)
-                        .lines()
-                        .find_map(|line| {
-                            let (name, value) = line.split_once(':')?;
-                            name.eq_ignore_ascii_case("content-length")
-                                .then(|| value.trim().parse::<usize>().unwrap())
-                        })
-                        .unwrap_or(0);
-                    let mut body = vec![0; length];
-                    stream.read_exact(&mut body).unwrap();
-                    request.extend(body);
-                    let request = String::from_utf8(request).unwrap();
-                    let (status, body) = match index {
-                        0 => {
-                            assert!(request.contains("authorization: Bearer fixture-first"));
-                            (401, String::new())
-                        }
-                        1 => {
-                            assert!(request.starts_with("POST /token "));
-                            assert!(request.contains("refresh_token=fixture-refresh-first"));
-                            (200, serde_json::json!({"access_token":"fixture-second","refresh_token":"fixture-refresh-second", "token_type":"Bearer","expires_in":600,"scope":"models:invoke models:list"}).to_string())
-                        }
-                        2 => {
-                            let saved: serde_json::Value =
-                                serde_json::from_slice(&fs::read(&saved).unwrap()).unwrap();
-                            assert!(
-                                saved["refreshToken"] == "fixture-refresh-second",
-                                "rotation not saved before use"
-                            );
-                            assert!(request.contains("authorization: Bearer fixture-second"));
-                            (final_status, String::new())
-                        }
-                        _ => {
-                            assert!(request.starts_with("POST /revoke "));
-                            assert!(request.contains("token=fixture-refresh-second"));
-                            (200, String::new())
-                        }
-                    };
-                    write!(stream, "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-                }
-            });
             // An injected recording proxy proves the actual bearer request selects
             // the direct client; selecting the supplied client increments this count.
             let proxy_calls = Arc::new(AtomicUsize::new(0));

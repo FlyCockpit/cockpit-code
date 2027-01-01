@@ -52,27 +52,25 @@ async fn run_turn_collect(
     auto_decision: Option<ApprovalDecision>,
 ) -> Vec<EngineEvent> {
     let mut events = Vec::new();
-    let deadline = tokio::time::sleep(Duration::from_secs(20));
-    tokio::pin!(deadline);
 
-    loop {
-        tokio::select! {
-            _ = &mut deadline => panic!("timed out waiting for turn to end; events={}", events.len()),
-            ev = rx.recv() => {
-                let Some(ev) = ev else { break };
-                if let EngineEvent::ApprovalRequest { request } = &ev
-                    && let Some(dec) = auto_decision.clone()
-                {
-                    let _ = session.respond_approval(&request.id, dec);
-                }
-                let done = matches!(ev, EngineEvent::TurnEnd { .. });
-                events.push(ev);
-                if done {
-                    break;
-                }
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let ev = rx.recv().await;
+            let Some(ev) = ev else { break };
+            if let EngineEvent::ApprovalRequest { request } = &ev
+                && let Some(dec) = auto_decision.clone()
+            {
+                let _ = session.respond_approval(&request.id, dec);
+            }
+            let done = matches!(ev, EngineEvent::TurnEnd { .. });
+            events.push(ev);
+            if done {
+                break;
             }
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for turn to end; events={}", events.len()));
     events
 }
 

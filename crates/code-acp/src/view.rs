@@ -427,13 +427,12 @@ mod tests {
         // Mutant: View::child silently drops errors without a historical task card.
         use code_config::{ConfigStore, Directories};
         use code_engine::Session;
-        let root = std::env::temp_dir().join(format!(
-            "code-acp-loaded-error-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        // A directory that this test itself made, whatever an earlier process left.
+        let root = (0..100)
+            .map(|n| format!("code-acp-loaded-error-{}-{n}", std::process::id()))
+            .map(|name| std::env::temp_dir().join(name))
+            .find(|dir| std::fs::create_dir(dir).is_ok())
+            .expect("a new fixture directory");
         let config = root.join("config");
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(

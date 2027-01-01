@@ -913,18 +913,33 @@ fn destructive_flag_abbreviations_and_clusters_raise_the_tier() {
 
 #[test]
 fn nested_expansions_are_analyzed_in_linear_work() {
-    let depth = 30;
-    let command = format!("echo {}1{}", "$((".repeat(depth), "))".repeat(depth));
-    let started = std::time::Instant::now();
-    let classification = classify(&command);
-    assert!(
-        classification.simple_commands().len() <= 1,
-        "{classification:?}"
-    );
-    let nested = format!("echo {}x{}", "$(echo ".repeat(depth), ")".repeat(depth));
-    assert!(classify(&nested).simple_commands().len() <= depth + 1);
-    assert!(classify::path_words(&command).len() <= 2 * depth + 2);
-    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    // What each analysis of expansions nested `depth` deep parsed.
+    let parsed = |depth: usize| {
+        let parsed = || classify::PARSED.replace(0);
+        parsed();
+        let command = format!("echo {}1{}", "$((".repeat(depth), "))".repeat(depth));
+        let classification = classify(&command);
+        let arithmetic = parsed();
+        assert!(
+            classification.simple_commands().len() <= 1,
+            "{classification:?}"
+        );
+        let nested = format!("echo {}x{}", "$(echo ".repeat(depth), ")".repeat(depth));
+        assert!(classify(&nested).simple_commands().len() <= depth + 1);
+        let substitutions = parsed();
+        assert!(classify::path_words(&command).len() <= 2 * depth + 2);
+        [arithmetic, substitutions, parsed()]
+    };
+    // Twice as deep is at most twice the work; the shallow ones fail in time where
+    // the deep one would not end.
+    let mut half = parsed(8);
+    assert!(half.iter().all(|parsed| *parsed >= 8), "{half:?}");
+    for depth in [16, 32] {
+        let full = parsed(depth);
+        let linear = half.iter().zip(&full).all(|(half, full)| *full <= 2 * half);
+        assert!(linear, "{half:?}, then {full:?} at {depth}");
+        half = full;
+    }
 }
 
 /// A run-owned layout for grant scope: `root/repo` is the approved cwd,

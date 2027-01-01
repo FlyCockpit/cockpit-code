@@ -319,9 +319,7 @@ async fn a_review_does_not_decide_once_the_user_approves_calls() {
     let cancel = CancellationToken::new();
     let authorize = s.gate.authorize(&op, &cancel);
     let answer = async {
-        while s.reviews() == 0 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        s.until("no review", || s.reviews() > 0).await;
         s.session.set_mode(PermissionMode::Manual).unwrap();
         go(&s);
         let request = asked(&mut events).await;

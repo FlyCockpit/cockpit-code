@@ -1168,25 +1168,32 @@ mod tests {
             .unwrap();
 
         // Wait deterministically for the EngineEvent::Error emitted by the failed commit.
-        let mut saw_journal_error = false;
-        let dl = tokio::time::sleep(Duration::from_secs(5));
-        tokio::pin!(dl);
-        loop {
-            tokio::select! {
-                _ = &mut dl => panic!("timed out waiting for injected journal error"),
-                ev = rx.recv() => match ev {
-                    Some(EngineEvent::Error { error })
-                        if error.message.contains("injected root steer journal failure") =>
-                    {
-                        saw_journal_error = true;
-                        break;
-                    }
-                    None => break,
-                    _ => {}
+        let journal_error = async {
+            while let Some(event) = rx.recv().await {
+                if let EngineEvent::Error { error } = event
+                    && error
+                        .message
+                        .contains("injected root steer journal failure")
+                {
+                    return true;
                 }
             }
-        }
+            false
+        };
+        let saw_journal_error = tokio::time::timeout(Duration::from_secs(30), journal_error)
+            .await
+            .expect("timed out waiting for injected journal error");
         assert!(saw_journal_error);
+        // The dispatch was attempted: it took the injected failure.
+        assert_eq!(
+            session
+                .control
+                .journal
+                .lock()
+                .unwrap()
+                .fail_next_root_steer_appends,
+            0
+        );
         assert_eq!(
             handle.steer_calls.load(Ordering::SeqCst),
             0,

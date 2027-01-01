@@ -2137,21 +2137,33 @@ impl Journal {
     }
     /// Whether nothing has sent `agent`'s conversation, as far as it goes, for `secs`.
     pub fn idle_for(&self, agent: &str, secs: u64) -> bool {
+        self.idle_at(agent, secs, chrono::Utc::now(), boot_time())
+    }
+    /// [`Self::idle_for`] at the time `now`, `uptime` after boot.
+    fn idle_at(
+        &self,
+        agent: &str,
+        secs: u64,
+        now: chrono::DateTime<chrono::Utc>,
+        uptime: Option<Duration>,
+    ) -> bool {
         let limit = Duration::from_secs(secs);
         let idle = |agent| {
-            let (last, uptime) = self.used.get(agent)?;
+            let (last, used) = self.used.get(agent)?;
             let last = chrono::DateTime::parse_from_rfc3339(last).ok()?;
-            let idle = chrono::Utc::now() - last.with_timezone(&chrono::Utc);
+            let idle = now - last.with_timezone(&chrono::Utc);
             let idle = idle.to_std().unwrap_or_default();
             // The wall clock may have been set meanwhile.
-            Some(match (uptime, boot_time()) {
+            Some(match (used, uptime) {
                 (Some(then), Some(now)) => idle.min(now.saturating_sub(*then)),
                 _ => idle,
             })
         };
         idle(agent).is_some_and(|idle| idle > limit)
             && idle(ANY_AGENT).is_none_or(|idle| idle > limit)
-            && self.related_idle().is_none_or(|idle| idle > limit)
+            && self
+                .related_idle(now.into())
+                .is_none_or(|idle| idle > limit)
     }
     /// Deterministically age recorded prompt-cache usage timestamps (in memory, in
     /// persisted journal context logs, and via context file `mtime`) so cache-expiry
@@ -2171,9 +2183,6 @@ impl Journal {
             // fall back to `None` (same as `Session::resume`) on newly booted VMs.
             *uptime = uptime.and_then(|then| then.checked_sub(elapsed));
         }
-        let target_mtime = std::time::SystemTime::now()
-            .checked_sub(elapsed)
-            .unwrap_or(std::time::UNIX_EPOCH);
         let agents_dir = self.dir.join("agents");
         let agents = fs::read_dir(&agents_dir).expect("read session agents directory");
         for agent in agents {
@@ -2187,6 +2196,8 @@ impl Journal {
                 if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
                     continue;
                 }
+                let written = fs::metadata(&path).and_then(|meta| meta.modified());
+                let written = written.expect("read context jsonl mtime");
                 let raw = fs::read_to_string(&path).expect("read context jsonl");
                 let mut out = String::with_capacity(raw.len());
                 for line in raw.lines() {
@@ -2206,14 +2217,14 @@ impl Journal {
                     .write(true)
                     .open(&path)
                     .expect("open context jsonl for mtime update")
-                    .set_modified(target_mtime)
+                    .set_modified(written - elapsed)
                     .expect("backdate context jsonl mtime");
             }
         }
     }
     /// Time since a session that shares history with this one, through session forks, was
     /// last written.
-    fn related_idle(&self) -> Option<Duration> {
+    fn related_idle(&self, now: std::time::SystemTime) -> Option<Duration> {
         let root = self.dir.parent()?;
         let source: BTreeMap<String, String> = fs::read_dir(root)
             .ok()?
@@ -2244,7 +2255,7 @@ impl Journal {
             .flatten()
             .filter_map(|file| file.ok()?.metadata().ok()?.modified().ok())
             .max()
-            .map(|last| last.elapsed().unwrap_or_default())
+            .map(|last| now.duration_since(last).unwrap_or_default())
     }
     /// Whether `agent`'s last request no longer tells how large its context is.
     pub fn shed_since_request(&self, agent: &str) -> bool {
@@ -3745,17 +3756,51 @@ mod tests {
             .unwrap();
     }
 
-    #[test]
-    fn usage_is_counted_once_across_rotation_and_replay() {
-        let (_temp, store, mut journal) = fixture();
-        let usage: UsageRecord = serde_json::from_value(serde_json::json!({
+    fn usage(journal: &Journal) -> HistoryEvent {
+        let usage = serde_json::from_value(serde_json::json!({
             "callId":"call-1", "model":"m", "kind":"agent",
             "sessionId":journal.header.id, "agentId":"root", "provider":"p", "endpoint":"p:command", "attempt":0,
             "tokens":{"inputTokens":100,"outputTokens":20},
             "costUsd":0.25, "partial":false
         }))
         .unwrap();
-        let event = HistoryEvent::Usage { usage };
+        HistoryEvent::Usage { usage }
+    }
+
+    #[test]
+    fn a_conversation_is_idle_only_after_the_whole_cache_lifetime() {
+        let (_temp, _store, mut journal) = fixture();
+        let event = usage(&journal);
+        let sent = journal.append("root", event).unwrap();
+        let at = chrono::DateTime::parse_from_rfc3339(&sent.ts)
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let limit = Duration::from_secs(300);
+        let nanosecond = Duration::from_nanos(1);
+        let booted = Duration::from_secs(1000);
+        // Loaded from disk, only the wall clock tells.
+        journal.note_use("root", &sent, None);
+        for (age, idle) in [
+            (limit - nanosecond, false),
+            (limit, false),
+            (limit + nanosecond, true),
+        ] {
+            assert_eq!(journal.idle_at("root", 300, at + age, Some(booted)), idle);
+        }
+        // Else the shorter time of the two counts: the wall clock may have been set.
+        journal.note_use("root", &sent, Some(booted));
+        let later = at + limit * 10;
+        for (age, idle) in [(limit, false), (limit + nanosecond, true)] {
+            let uptime = Some(booted + age);
+            assert_eq!(journal.idle_at("root", 300, later, uptime), idle);
+            assert!(!journal.idle_at("root", 300, at + limit, uptime));
+        }
+    }
+
+    #[test]
+    fn usage_is_counted_once_across_rotation_and_replay() {
+        let (_temp, store, mut journal) = fixture();
+        let event = usage(&journal);
         journal.append("root", event.clone()).unwrap();
         journal.rotate("root", vec![event]).unwrap();
         assert_eq!(journal.totals.calls, 1);

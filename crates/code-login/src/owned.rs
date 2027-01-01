@@ -118,72 +118,62 @@ mod tests {
         }
     }
     #[cfg(unix)]
-    #[test]
-    fn second_interrupt_during_drain_exits_immediately() {
-        use std::{
-            io::BufRead,
-            process::{Command, Stdio},
-            time::{Duration, Instant},
+    #[tokio::test]
+    async fn second_interrupt_during_drain_exits_immediately() {
+        use std::process::Stdio;
+        use tokio::{
+            io::{AsyncBufReadExt, BufReader},
+            process::Command,
+            time::timeout,
         };
-        struct Child(std::process::Child);
-        impl Drop for Child {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
-        let mut child = Child(
-            Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "owned::tests::drain_interrupt_helper",
-                    "--nocapture",
-                ])
-                .env("WSMP_DRAIN_INTERRUPT_HELPER", "1")
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap(),
-        );
-        let stderr = child.0.stderr.take().unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            for line in std::io::BufReader::new(stderr)
-                .lines()
-                .map_while(std::result::Result::ok)
-            {
+        // Nothing but the interrupt ends the helper, so this only bounds a failure.
+        const BOUND: Duration = Duration::from_secs(10);
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "owned::tests::drain_interrupt_helper",
+                "--nocapture",
+            ])
+            .env("WSMP_DRAIN_INTERRUPT_HELPER", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
+        timeout(BOUND, async {
+            while let Some(line) = stderr.next_line().await.unwrap() {
                 if line == "finishing the wsmp login… (Ctrl-C again to quit now)" {
-                    let _ = tx.send(());
-                } else if line.starts_with("in-flight wsmp credential work was abandoned;") {
-                    assert!(line.contains(
-                        "if the next request says the login ended, run /login wsmp again"
-                    ));
-                    return true;
+                    return;
                 }
             }
-            false
-        });
-        rx.recv_timeout(Duration::from_secs(5))
-            .expect("drain notice missing");
+            panic!("drain notice missing");
+        })
+        .await
+        .expect("drain notice missing");
         assert!(
             Command::new("kill")
-                .args(["-INT", &child.0.id().to_string()])
+                .args(["-INT", &child.id().unwrap().to_string()])
                 .status()
+                .await
                 .unwrap()
                 .success()
         );
-        let start = Instant::now();
-        let status = loop {
-            if let Some(status) = child.0.try_wait().unwrap() {
-                break status;
-            }
-            assert!(
-                start.elapsed() < Duration::from_secs(2),
-                "Ctrl-C did not interrupt the drain"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        };
+        let status = timeout(BOUND, child.wait())
+            .await
+            .expect("Ctrl-C did not interrupt the drain")
+            .unwrap();
         assert_eq!(status.code(), Some(130));
-        assert!(reader.join().unwrap(), "abandonment notice missing");
+        let notice = timeout(BOUND, async {
+            while let Some(line) = stderr.next_line().await.unwrap() {
+                if line.starts_with("in-flight wsmp credential work was abandoned;") {
+                    return line;
+                }
+            }
+            panic!("abandonment notice missing");
+        })
+        .await
+        .expect("abandonment notice missing");
+        assert!(notice.contains("if the next request says the login ended, run /login wsmp again"));
     }
 }

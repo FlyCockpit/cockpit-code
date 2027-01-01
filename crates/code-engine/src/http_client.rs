@@ -108,12 +108,8 @@ pub(crate) fn proxy_credentials(url: &reqwest::Url) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::http_client;
-    use std::{
-        cell::Cell,
-        io::{ErrorKind, Read},
-        net::TcpListener,
-        time::{Duration, Instant},
-    };
+    use std::{cell::Cell, time::Duration};
+    use tokio::io::AsyncReadExt;
 
     const X25519MLKEM768: u16 = 0x11ec;
     const SECP256R1: u16 = 0x0017;
@@ -122,41 +118,25 @@ mod tests {
 
     /// The groups a client offers: (supported_groups, key_share groups),
     /// read from the first ClientHello it sends to a local listener.
-    fn offered_groups(client: reqwest::Client) -> (Vec<u16>, Vec<u16>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    async fn offered_groups(client: reqwest::Client) -> (Vec<u16>, Vec<u16>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("https://{}/", listener.local_addr().unwrap());
-        listener.set_nonblocking(true).unwrap();
-        let server = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let mut stream = loop {
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                        assert!(Instant::now() < deadline, "the client never connected");
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(error) => panic!("{error}"),
-                }
-            };
-            stream.set_nonblocking(false).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(10)))
-                .unwrap();
+        let hello = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
             let mut header = [0; 5];
-            stream.read_exact(&mut header).unwrap();
+            stream.read_exact(&mut header).await.unwrap();
             assert_eq!(header[0], 0x16, "not a TLS handshake record");
             let mut record = vec![0; usize::from(u16::from_be_bytes([header[3], header[4]]))];
-            stream.read_exact(&mut record).unwrap();
+            stream.read_exact(&mut record).await.unwrap();
             record
-        });
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        };
         // The listener hangs up after the ClientHello, so the request fails.
-        let request = client.get(url).timeout(Duration::from_secs(10));
-        assert!(runtime.block_on(async { request.send().await }).is_err());
-        client_hello_groups(&server.join().unwrap())
+        let both = async { tokio::join!(client.get(url).send(), hello) };
+        let (response, record) = tokio::time::timeout(Duration::from_secs(10), both)
+            .await
+            .expect("the client sent no ClientHello");
+        assert!(response.is_err());
+        client_hello_groups(&record)
     }
 
     fn client_hello_groups(record: &[u8]) -> (Vec<u16>, Vec<u16>) {
@@ -195,8 +175,8 @@ mod tests {
         (supported, shares)
     }
 
-    #[test]
-    fn clients_offer_hybrid_post_quantum_key_exchange_first() {
+    #[tokio::test]
+    async fn clients_offer_hybrid_post_quantum_key_exchange_first() {
         let platform = http_client(|| reqwest::Client::builder().no_proxy()).unwrap();
         let attempts = Cell::new(0);
         // A first build that fails takes the bundled-roots path.
@@ -212,7 +192,7 @@ mod tests {
         .unwrap();
         assert_eq!(attempts.get(), 2);
         for client in [platform, bundled] {
-            let (supported, shares) = offered_groups(client);
+            let (supported, shares) = offered_groups(client).await;
             assert_eq!(
                 supported,
                 [X25519MLKEM768, SECP384R1, X25519, SECP256R1],

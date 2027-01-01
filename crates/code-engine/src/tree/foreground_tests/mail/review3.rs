@@ -98,7 +98,9 @@ async fn inspection_prefers_the_newest_job_or_agent_report() {
     let root = scene.call("ROOT-START", 2).await;
     let job = root.value("a")["jobId"].as_str().unwrap().to_owned();
     root.tools(&[("collect", "jobs", json!({"action":"wait","jobId":job}))]);
-    until("original job wait", || scene.session.job_wait()).await;
+    scene
+        .until("original job wait", || scene.session.job_wait())
+        .await;
     first.text("original job report");
     let root = scene.call("ROOT-START", 3).await;
     assert_eq!(root.value("collect")["report"], "original job report");
@@ -183,10 +185,11 @@ async fn parent_continuation_clears_roadblocked_mail_refusal() {
         assert_eq!(call.count("mail for parent continuation"), 1);
         if let Some(pause) = attempted {
             pause.release.notify_one();
-            until("racing refusal cleared", || {
-                (!scene.session.control.mail_pending()).then_some(())
-            })
-            .await;
+            scene
+                .until("racing refusal cleared", || {
+                    (!scene.session.control.mail_pending()).then_some(())
+                })
+                .await;
         }
         assert!(scene.session.mail_refusal(&id).is_none());
         no_errors(&mut events);

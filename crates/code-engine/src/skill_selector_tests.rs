@@ -9,10 +9,10 @@ if grep -q 'You select installed skills' "$3"; then
     cp "$1" "$2/selector-$n"
     cp "$3" "$2/selector-system"
     printf '%s' "$4" > "$2/selector-model"
-    echo $$ > "$2/selector-pid"
+    if [ -p "$2/selector-alive" ]; then exec 3> "$2/selector-alive"; echo started >&3; fi
     touch "$2/selector-started"
+    echo >> "$2/logged"
     while [ -f "$2/hold" ] && [ ! -f "$2/release" ]; do sleep 0.02; done
-    touch "$2/selector-ended"
     if [ -f "$2/reply-$n" ]; then cat "$2/reply-$n"; else cat "$2/reply"; fi
 elif grep -q 'Write a faithful context handoff' "$3"; then
     printf '%s\n' '{"type":"text","delta":"Objective: help.\nDecisions and constraints: preserve request.\nCompleted work and evidence: none.\nFiles and important facts: none.\nUnfinished work and next steps: respond."}' '{"type":"done","stopReason":"end_turn"}'
@@ -26,6 +26,7 @@ else
     printf x >> "$2/agent-calls"
     n=$(wc -c < "$2/agent-calls" | tr -d ' ')
     cp "$1" "$2/agent-$n"
+    echo >> "$2/logged"
     while [ -f "$2/hold-agent" ] || [ -f "$2/hold-agent-$n" ]; do sleep 0.02; done
     if [ -f "$2/agent-reply-$n" ]; then cat "$2/agent-reply-$n"; else printf '%s\n' '{"type":"text","delta":"ok"}' '{"type":"done","stopReason":"end_turn"}'; fi
 fi"#;
@@ -34,6 +35,7 @@ struct Fixture {
     session: Session,
     store: code_config::ConfigStore,
     model: String,
+    logged: crate::test_support::Logged,
 }
 impl Fixture {
     async fn new(config: Value, count: usize) -> Self {
@@ -125,6 +127,7 @@ impl Fixture {
                 .unwrap();
         }
         let fixture = Self {
+            logged: crate::test_support::Logged::create(temp.path().join("logged")),
             temp,
             session,
             store,
@@ -156,17 +159,50 @@ impl Fixture {
         drain(self.session.send(text)).await
     }
     async fn wait(&self, name: &str) {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !self.path(name).exists() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("missing {name}"));
+        let exists = || self.path(name).exists().then_some(());
+        self.logged
+            .until(&self.session, || format!("missing {name}"), exists)
+            .await;
+    }
+    /// Holds each index build of the session on its thread once it has started.
+    fn hold_builds(&self) -> HeldBuilds {
+        let (start, started) = tokio::sync::mpsc::unbounded_channel();
+        let release = CancellationToken::new();
+        let released = release.clone();
+        let hook = move || {
+            let _ = start.send(());
+            tokio::runtime::Handle::current().block_on(released.cancelled());
+        };
+        *self.session.control.skill_index_hook.lock().unwrap() = Some(Arc::new(hook));
+        HeldBuilds {
+            started,
+            _release_on_drop: release.clone().drop_guard(),
+            release,
+        }
+    }
+    /// The index of the build under way, once it is done; the build must not have been
+    /// dropped.
+    async fn built(&self) -> Arc<SkillIndex> {
+        let cell = {
+            let indexes = self.session.control.skill_indexes.lock().unwrap();
+            indexes.front().unwrap().1.clone()
+        };
+        let dropped = || async { Err("the detached build was dropped") };
+        tokio::time::timeout(Duration::from_secs(30), cell.get_or_try_init(dropped))
+            .await
+            .expect("detached build must populate cache")
+            .unwrap()
+            .clone()
     }
     fn records(&self) -> Vec<SkillSuggestion> {
         self.session.skill_suggestions(None)
     }
+}
+struct HeldBuilds {
+    started: tokio::sync::mpsc::UnboundedReceiver<()>,
+    release: CancellationToken,
+    // A test that failed leaves no build behind for its runtime to wait for.
+    _release_on_drop: tokio_util::sync::DropGuard,
 }
 fn script_reply(code: &str) -> String {
     format!(
@@ -344,18 +380,13 @@ async fn skill_selection_timeout_starts_the_agent_without_a_frame() {
 async fn skill_selection_cancel_stops_both_requests_without_an_event() {
     let f = Fixture::new(json!({}), 1).await;
     f.write("hold", "");
+    let mut selector = crate::test_support::Milestone::create(f.path("selector-alive"));
     let turn = f.session.send("topic0000");
-    f.wait("selector-started").await;
-    let pid: i32 = f.read("selector-pid").trim().parse().unwrap();
+    assert_eq!(selector.line().await.as_deref(), Some("started"));
     f.session.cancel();
     assert_eq!(drain(turn).await, "cancelled");
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while unsafe { libc::kill(pid, 0) } == 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("selector process survived cancellation");
+    // The pipe ends with the last process that has it open.
+    assert_eq!(selector.line().await, None);
     assert!(f.records().is_empty());
     assert!(!f.path("agent-calls").exists());
     assert!(f.session.control.skill_pending.lock().unwrap().is_empty());
@@ -741,40 +772,25 @@ async fn skill_selection_excludes_installed_malicious_names_everywhere() {
 #[tokio::test]
 async fn skill_selection_index_build_is_timed_and_does_not_hold_the_map_lock() {
     let f = Fixture::new(json!({"skills":{"suggestTimeoutSecs":1}}), 1).await;
-    f.session
-        .control
-        .skill_index_delay_ms
-        .store(3000, Ordering::Relaxed);
+    let mut builds = f.hold_builds();
+    // The turn ends while the build is still held: only the selector's deadline can.
     assert_eq!(f.turn("topic0000").await, "end_turn");
+    builds.started.try_recv().unwrap();
     let record = &f.records()[0];
-    let timeout = Duration::from_secs(f.store.config().skills.suggest_timeout_secs);
-    // Measure the selector deadline, excluding HOME scans and agent/provider startup.
-    assert!(Duration::from_millis(record.duration_ms) < timeout * 2);
     assert_eq!(record.error.as_deref(), Some("selector failed: timeout"));
+    let timeout = Duration::from_secs(f.store.config().skills.suggest_timeout_secs);
+    // The configured deadline, not a longer one. This is the selector's own time, without
+    // HOME scans and agent/provider startup.
+    assert!(Duration::from_millis(record.duration_ms) < timeout * 2);
     assert!(f.session.control.skill_indexes.try_lock().is_ok());
     assert!(!f.path("selector-calls").exists());
     assert!(f.read("agent-1").contains("topic0000"));
-    // Keep the slow-build hook enabled: a restarted build would time out again.
-    let cell = f
-        .session
-        .control
-        .skill_indexes
-        .lock()
-        .unwrap()
-        .front()
-        .unwrap()
-        .1
-        .clone();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while cell.get().is_none() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("detached build must populate cache");
+    builds.release.cancel();
+    f.built().await;
     assert_eq!(f.turn("topic0000 again").await, "end_turn");
     assert_eq!(f.records().last().unwrap().names, ["skill-0000"]);
     assert!(f.records().last().unwrap().error.is_none());
+    assert!(builds.started.try_recv().is_err(), "the build ran again");
     f.session.shutdown().await.unwrap();
 }
 
@@ -985,20 +1001,17 @@ async fn skill_selection_loaded_tool_names_follow_the_frozen_model() {
 #[tokio::test]
 async fn skill_selection_index_build_cancel_drops_pending_work() {
     let f = Fixture::new(json!({}), 1).await;
-    f.session
-        .control
-        .skill_index_delay_ms
-        .store(1000, Ordering::Relaxed);
+    let mut builds = f.hold_builds();
     let turn = f.session.send("topic0000");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while f.session.control.skill_indexes.lock().unwrap().is_empty() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), builds.started.recv())
+        .await
+        .expect("the build never started")
+        .unwrap();
     f.session.cancel();
     assert_eq!(drain(turn).await, "cancelled");
+    // The build outlives its selection, whose work does not resume with it.
+    builds.release.cancel();
+    f.built().await;
     assert!(f.session.control.skill_pending.lock().unwrap().is_empty());
     assert!(f.session.control.skill_runs.lock().unwrap().is_empty());
     assert!(f.records().is_empty());
@@ -1373,17 +1386,8 @@ async fn skill_selection_and_skill_tool_refuse_fifo_devices_and_oversize_files_p
         );
         assert!(started.elapsed() < Duration::from_secs(5));
         let state = f.session.state.lock().await;
-        let (tx, _) = mpsc::unbounded_channel();
         let started = Instant::now();
-        let error = read(
-            &state,
-            &json!({"name":"skill-0000"}),
-            &CancellationToken::new(),
-            Arc::new(CommitBarrier::default()),
-            &tx,
-        )
-        .await
-        .unwrap_err();
+        let error = read_call(&state, &json!({"name":"skill-0000"})).unwrap_err();
         assert!(
             error.message.contains(if replacement == "oversize" {
                 "exceeds 1 MiB"
@@ -1396,6 +1400,37 @@ async fn skill_selection_and_skill_tool_refuse_fifo_devices_and_oversize_files_p
         drop(state);
         f.session.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn a_skill_call_answers_like_the_read_it_makes() {
+    let f = Fixture::new(json!({}), 1).await;
+    let mut state = f.session.state.lock().await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let load = async |state: &State| {
+        let call = ToolCall {
+            id: "load".into(),
+            name: "skill".into(),
+            arguments: json!({"name":"skill-0000"}),
+            complete: true,
+        };
+        let barrier = Arc::new(crate::CommitBarrier::default());
+        crate::execute(state, call, CancellationToken::new(), barrier, &tx).await
+    };
+    let loaded = load(&state).await;
+    assert!(!loaded.is_error, "{}", loaded.output);
+    assert!(loaded.output.contains("BODY_SECRET_0"));
+
+    let gate = Arc::new(crate::test_support::RefusingGate::default());
+    state.tools = state.tools.clone().with_gate(gate.clone());
+    let refused = load(&state).await;
+    assert!(refused.is_error, "{}", refused.output);
+    assert!(refused.output.contains("refused"), "{}", refused.output);
+    assert!(!refused.output.contains("BODY_SECRET_0"));
+    let asked = gate.requested();
+    assert!(asked[0].ends_with("skill-0000/SKILL.md"), "{asked:?}");
+    drop(state);
+    f.session.shutdown().await.unwrap();
 }
 
 #[tokio::test]

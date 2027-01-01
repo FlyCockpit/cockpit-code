@@ -495,6 +495,7 @@ impl App {
 // These queue integration tests use POSIX shell providers and a FIFO fixture.
 #[cfg(all(test, unix))]
 mod tests {
+    use super::super::tests::until;
     use super::*;
     use crate::engine::test_support::{self, TestDir};
     use std::time::Duration;
@@ -535,38 +536,21 @@ else echo '{"type":"text","delta":"done"}'; fi
  echo '{"type":"done","stopReason":"'"$reason"'"}'"#, 4).await;
         app.engine.rename("fresh retry hints").unwrap();
         app.send("ROOT-START".into());
-        let child = tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                while app.next_engine_event() {}
-                if !app.running
-                    && let Some(a) = app
-                        .engine
-                        .agents()
-                        .into_iter()
-                        .find(|a| a.task == "NESTED-CHILD" && a.status == "done")
-                {
-                    break a.id;
-                }
-                tokio::task::yield_now().await;
-            }
+        let child = until(&mut app, |app| {
+            let mut agents = app.engine.agents().into_iter();
+            let child = agents.find(|a| a.task == "NESTED-CHILD" && a.status == "done")?;
+            (!app.running).then_some(child.id)
         })
         .await
         .unwrap();
         app.view = Some(child.clone());
         app.enqueue("initial refusal".into());
         for action in ["enqueue", "requeue", "reclassify"] {
-            tokio::time::timeout(Duration::from_secs(20), async {
-                loop {
-                    while app.next_engine_event() {}
-                    if app
-                        .engine
-                        .queue_effect(&child, QueueClass::NextTurn)
-                        .starts_with("not sent:")
-                    {
-                        break;
-                    }
-                    tokio::task::yield_now().await;
-                }
+            until(&mut app, |app| {
+                app.engine
+                    .queue_effect(&child, QueueClass::NextTurn)
+                    .starts_with("not sent:")
+                    .then_some(())
             })
             .await
             .unwrap();
@@ -605,14 +589,9 @@ elif grep -q ROOT-START "$1" && ! grep -q tool_result "$1"; then
 else echo '{"type":"text","delta":"done"}'; echo '{"type":"done","stopReason":"end_turn"}'; fi"#, 4,
         ).await;
         app.send("ROOT-START".into());
-        let child = tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                while app.next_engine_event() {}
-                if let Some(a) = app.engine.agents().into_iter().find(|a| a.status == "done") {
-                    break a.id;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+        let child = until(&mut app, |app| {
+            let mut agents = app.engine.agents().into_iter();
+            agents.find(|a| a.status == "done").map(|a| a.id)
         })
         .await
         .expect("the subagent never finished");
@@ -636,14 +615,16 @@ else echo '{"type":"text","delta":"done"}'; echo '{"type":"done","stopReason":"e
             .then_some(())
             .unwrap();
         app.engine.after_enqueue = Some(|session, agent| {
-            let deadline = std::time::Instant::now() + Duration::from_secs(20);
-            while !session.queued_messages(agent).is_empty() {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "mail was not delivered"
-                );
-                std::thread::yield_now();
-            }
+            // Subscribed before the first look: every delivery after it is an event.
+            let mut events = session.subscribe();
+            let delivered = async {
+                while !session.queued_messages(agent).is_empty() {
+                    events.recv().await.expect("the session ended");
+                }
+            };
+            let delivered = tokio::time::timeout(Duration::from_secs(20), delivered);
+            tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(delivered))
+                .expect("mail was not delivered");
         });
         app.view = Some(child.clone());
         app.enqueue("never push again".into());
@@ -654,20 +635,13 @@ else echo '{"type":"text","delta":"done"}'; echo '{"type":"done","stopReason":"e
         let hint = &app.hint.as_ref().unwrap().0;
         assert!(hint.contains("starts its next turn"), "{hint}");
         std::fs::write(_dir.0.join("mail-release"), "release\n").unwrap();
-        tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                while app.next_engine_event() {}
-                if let Some(i) = app.tree.index(&child) {
-                    let tr = &app.tree.agents[i].transcript;
-                    if (0..tr.len()).any(|n| {
-                        matches!(&tr.entry(n).unwrap().kind(),
-                        Kind::Assistant(text) if text == "KID-RESUMED")
-                    }) {
-                        break;
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+        until(&mut app, |app| {
+            let agent = &app.tree.agents[app.tree.index(&child)?];
+            agent
+                .transcript
+                .kinds()
+                .any(|kind| matches!(kind, Kind::Assistant(text) if text == "KID-RESUMED"))
+                .then_some(())
         })
         .await
         .expect("the finished subagent never took the message");
@@ -680,7 +654,7 @@ else echo '{"type":"text","delta":"done"}'; echo '{"type":"done","stopReason":"e
         // Mutant: edit removes stopped-child mail and promises that enter puts it back.
         let (dir, mut app) = scripted(r#"cat > /dev/null
 reason=end_turn
-if ! grep -q ROOT-START "$1" && grep -q BLOCKED-CHILD "$1"; then touch child-started; exec sleep 60
+if ! grep -q ROOT-START "$1" && grep -q BLOCKED-CHILD "$1"; then echo '{"type":"text","delta":"CHILD-STARTED"}'; exec sleep 60
 elif ! grep -q tool_result "$1"; then
  reason=tool_use
  echo '{"type":"tool_call","id":"a","name":"task","arguments":{"agent":"explore","title":"child","prompt":"BLOCKED-CHILD","background":true}}'
@@ -694,22 +668,18 @@ else echo '{"type":"text","delta":"done"}'; fi
  echo '{"type":"done","stopReason":"'"$reason"'"}'"#, 4).await;
         app.engine.rename("stopped queue edit").unwrap();
         app.send("ROOT-START".into());
-        let child = tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                while app.next_engine_event() {}
-                if let Some(a) = app
-                    .engine
-                    .agents()
-                    .into_iter()
-                    .find(|a| a.task == "BLOCKED-CHILD" && dir.0.join("child-started").exists())
-                {
-                    break a.id;
-                }
-                tokio::task::yield_now().await;
-            }
+        let child = until(&mut app, |app| {
+            let mut agents = app.tree.agents.iter();
+            let child = agents.find(|a| {
+                a.transcript
+                    .kinds()
+                    .any(|kind| matches!(kind, Kind::Assistant(text) if text == "CHILD-STARTED"))
+            })?;
+            assert_eq!(child.view.task, "BLOCKED-CHILD");
+            Some(child.view.id.clone())
         })
         .await
-        .unwrap();
+        .expect("the child's process never started");
         app.view = Some(child.clone());
         app.engine
             .queue_message(&child, "retained mail".into(), QueueClass::NextTurn)
@@ -717,22 +687,12 @@ else echo '{"type":"text","delta":"done"}'; fi
         // Let the root's scripted stop target the actual full ID without parsing model JSON.
         std::fs::write(dir.0.join("stop-target"), &child).unwrap();
         std::fs::write(dir.0.join("stop-release"), "release\n").unwrap();
-        tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                while app.next_engine_event() {}
-                if app
-                    .engine
-                    .agents()
-                    .iter()
-                    .any(|a| a.id == child && a.status == "killed")
-                {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
+        until(&mut app, |app| {
+            let mut agents = app.engine.agents().into_iter();
+            agents.find(|a| a.id == child && a.status == "killed")
         })
         .await
-        .unwrap();
+        .expect("the child was never stopped");
         let id = app.engine.queued(&child)[0].id;
         app.edit_queued(id);
         assert_eq!(app.engine.queued(&child).len(), 1);
@@ -759,33 +719,29 @@ elif grep -q ROOT-START "$1" && ! grep -q BLOCKER "$1"; then
  echo '{"type":"done","stopReason":"tool_use"}'
 else echo '{"type":"text","delta":"done"}'; echo '{"type":"done","stopReason":"end_turn"}'; fi"#, 1).await;
         app.send("ROOT-START".into());
-        let child = tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                while app.next_engine_event() {}
-                let agents = app.engine.agents();
-                if !app.running
-                    && agents.iter().any(|a| a.status == "running")
-                    && let Some(a) = agents.iter().find(|a| a.status == "done")
-                {
-                    break a.id.clone();
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+        let child = until(&mut app, |app| {
+            let agents = app.engine.agents();
+            let blocked = !app.running && agents.iter().any(|a| a.status == "running");
+            let mut agents = agents.into_iter().filter(|_| blocked);
+            agents.find(|a| a.status == "done").map(|a| a.id)
         })
         .await
         .expect("the blocker never started");
         app.view = Some(child.clone());
         app.enqueue("held mail".into());
-        tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                while app.next_engine_event() {}
-                let i = app.tree.index(&child).unwrap();
-                let tr = &app.tree.agents[i].transcript;
-                if (0..tr.len()).any(|n| matches!(&tr.entry(n).unwrap().kind(),
-                    Kind::Notice(_, text) if text.contains("maxConcurrentChildren") && text.contains("still queued"))) { break; }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        }).await.expect("continuation error was not shown in the child's view");
+        until(&mut app, |app| {
+            let agent = &app.tree.agents[app.tree.index(&child).unwrap()];
+            agent
+                .transcript
+                .kinds()
+                .any(|kind| {
+                    matches!(kind, Kind::Notice(_, text)
+                        if text.contains("maxConcurrentChildren") && text.contains("still queued"))
+                })
+                .then_some(())
+        })
+        .await
+        .expect("continuation error was not shown in the child's view");
         assert_eq!(app.engine.queued(&child).len(), 1);
         app.engine.close().await;
     }
@@ -838,36 +794,26 @@ echo '{"type":"done","stopReason":"end_turn"}'"#,"safety","{messagesFile}"],"out
         let mut app = App::new(engine, rx, None);
         app.engine.rename("detached mail status").unwrap();
         app.send("ROOT-START".into());
-        let child = tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                while app.next_engine_event() {}
-                if !app.running
-                    && let Some(a) = app.engine.agents().into_iter().find(|a| a.status == "done")
-                {
-                    break a.id;
-                }
-                tokio::task::yield_now().await;
-            }
+        let child = until(&mut app, |app| {
+            let mut agents = app.engine.agents().into_iter();
+            let child = agents.find(|a| a.status == "done")?;
+            (!app.running).then_some(child.id)
         })
         .await
         .expect("initial foreground task never ended");
         assert!(matches!(app.phase, Phase::Idle));
         app.view = Some(child.clone());
         app.enqueue("never push again".into());
-        tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            while app.next_engine_event() {}
-            if let Some(i) = app.tree.index(&child) {
-                let a = &app.tree.agents[i];
-                if a.view.status == "done" && (0..a.transcript.len()).any(|n| {
-                    matches!(a.transcript.entry(n).unwrap().kind(), Kind::Assistant(text) if text == "KID-RESUMED")
-                }) {
-                    break;
-                }
-            }
-            tokio::task::yield_now().await;
-        }
-    }).await.expect("mail continuation never finished");
+        until(&mut app, |app| {
+            let agent = &app.tree.agents[app.tree.index(&child)?];
+            let resumed = agent
+                .transcript
+                .kinds()
+                .any(|kind| matches!(kind, Kind::Assistant(text) if text == "KID-RESUMED"));
+            (agent.view.status == "done" && resumed).then_some(())
+        })
+        .await
+        .expect("mail continuation never finished");
         assert!(dir.0.join("ledger-mail-read").exists());
         assert!(app.engine.queued(&child).is_empty());
         let running = app.running;

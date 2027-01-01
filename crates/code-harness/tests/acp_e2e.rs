@@ -118,6 +118,22 @@ fn fake_acp_plan(kind: HarnessKind, flavor: &str) -> LaunchPlan {
     .with_env("FAKE_ACP_FLAVOR", flavor)
 }
 
+/// Drain turn events until the harness has streamed `marker`.
+async fn wait_for_text(rx: &mut mpsc::Receiver<ExternalHarnessEvent>, marker: &str) {
+    let mut seen = String::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !seen.contains(marker) {
+            match rx.recv().await {
+                Some(ExternalHarnessEvent::TextDelta { text }) => seen.push_str(&text),
+                Some(_) => {}
+                None => panic!("event stream closed before {marker:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {marker:?}; seen={seen:?}"));
+}
+
 #[tokio::test]
 async fn acp_permission_decisions_reach_the_harness() {
     let dir = tempfile::tempdir().unwrap();
@@ -234,7 +250,7 @@ async fn acp_mid_turn_steering_end_of_turn_queue_ungated_and_large_frames() {
     let s1 = Arc::clone(&session);
     let cancel = CancellationToken::new();
     let turn = tokio::spawn(async move { s1.prompt("STEER_WAIT", &cancel).await });
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    wait_for_text(&mut rx, "steer_ready;").await;
     let steer_res = session.steer("change-course").await.unwrap();
     assert_eq!(steer_res, ExternalHarnessSteerResult::InjectedMidTurn);
     let outcome = turn.await.unwrap().unwrap();
@@ -269,7 +285,7 @@ async fn acp_mid_turn_steering_end_of_turn_queue_ungated_and_large_frames() {
 #[tokio::test]
 async fn acp_grok_end_of_turn_steer_and_interrupt_cancel() {
     let dir = tempfile::tempdir().unwrap();
-    let (tx, _rx) = mpsc::channel(256);
+    let (tx, mut rx) = mpsc::channel(256);
     let session = Arc::new(
         HarnessLauncher::launch_with_plan_and_bridge(
             &fake_acp_plan(HarnessKind::Grok, "grok"),
@@ -293,7 +309,7 @@ async fn acp_grok_end_of_turn_steer_and_interrupt_cancel() {
     let s1 = Arc::clone(&session);
     let c1 = CancellationToken::new();
     let waiting = tokio::spawn(async move { s1.prompt("WAIT_CANCEL", &c1).await });
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    wait_for_text(&mut rx, "cancel_ready;").await;
     let queued = session.steer("queued-for-next").await.unwrap();
     assert_eq!(queued, ExternalHarnessSteerResult::QueuedForEndOfTurn);
 

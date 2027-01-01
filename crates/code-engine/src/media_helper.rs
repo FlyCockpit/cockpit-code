@@ -193,8 +193,9 @@ mod tests {
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0";
     /// `p/blind` reads e1.png when asked to "look" and otherwise answers; `p/eyes` reports.
-    /// Their requests land in `blind/` and `eyes/`, one file each.
-    const ADAPTER: &str = r#"cat > /dev/null; cd "$0"; n=$(ls "$2" | wc -l); cp "$1" "$2/$(printf %03d "$n")"
+    /// Their requests land in `blind/` and `eyes/`, one file each; `logged`, if a test made
+    /// it, is told of each.
+    const ADAPTER: &str = r#"cat > /dev/null; cd "$0"; n=$(ls "$2" | wc -l); cp "$1" "$2/$(printf %03d "$n")"; [ -p logged ] && echo >> logged
 if [ "$2" = eyes ]; then [ -e broken ] && exit 1; while [ -e wait ]; do sleep 0.05; done; [ "$3" = yolo ] || exit 1; grep -q '"attachments":\[{' "$1" || exit 1; if [ -e verbose ]; then printf '{"type":"text","delta":"%s END"}\n{"type":"done","stopReason":"end_turn"}\n' "$(yes page | head -c 60000 | tr '\n' ' ')"; exit; fi; printf '%s\n' "{\"type\":\"text\",\"delta\":\"$(cat report 2>/dev/null || echo a red chart)\"}" '{"type":"usage","inputTokens":5,"outputTokens":1,"costUsd":0.25}' '{"type":"done","stopReason":"end_turn"}'; exit; fi
 [ "$2" = dead ] && exit 1
 if grep -q "TRANSCRIPT DATA" "$1"; then printf '%s\n' '{"type":"text","delta":"Objective: o\nDecisions and constraints: d\nCompleted work and evidence: c\nFiles and important facts: f\nUnfinished work and next steps: u"}' '{"type":"done","stopReason":"end_turn"}'; exit; fi
@@ -456,20 +457,24 @@ printf '%s\n' '{"type":"text","delta":"done"}' '{"type":"done","stopReason":"end
         let (_a, root, reading) = workspace_with("helper-a/blind", helpers, &providers);
         let (_b, _, other) = workspace_with("helper-a/blind", json!({}), &providers);
         std::fs::write(root.join("wait"), "").unwrap();
+        let logged = crate::test_support::Logged::create(root.join("logged"));
         let image = reading.attach_bytes("a.png", "image/png", PNG).unwrap();
         let waiting = turn(&reading, vec![image]);
         let meanwhile = async {
-            while requests(&root, "eyes").is_empty() {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
+            let asked = || (!requests(&root, "eyes").is_empty()).then_some(());
+            let never = || "the helper was never asked".into();
+            logged.until(&reading, never, asked).await;
             let free = std::time::Duration::from_secs(15);
             let result = tokio::time::timeout(free, turn(&other, vec![])).await;
+            // The agent still waits: its helper gives its report only from here on.
+            assert!(requests(&root, "blind").is_empty());
             std::fs::remove_file(root.join("wait")).unwrap();
             result
         };
         let (waited, free) = tokio::join!(waiting, meanwhile);
         assert!(waited.is_none(), "{waited:?}");
         assert!(free.expect("the slot was held").is_none());
+        assert_eq!(requests(&root, "blind").len(), 1);
         reading.shutdown().await.unwrap();
         other.shutdown().await.unwrap();
     }

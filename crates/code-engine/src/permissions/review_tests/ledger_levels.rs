@@ -229,7 +229,7 @@ async fn a_verifier_timeout_keeps_typed_limits_and_drops_the_permission() {
     let typed = "You may deploy locally, never deploy to prod or staging";
     s.says("root", typed);
     // Eager writing has its own deadline, independent of a waiting review.
-    until("the verifier timeout was not settled", || {
+    s.until("the verifier timeout was not settled", || {
         !s.session.approval_ledger().is_empty()
     })
     .await;
@@ -591,7 +591,8 @@ async fn a_stopped_verification_resumes_without_writing_the_message_again() {
     let child = s.agent("child", "a");
     let cancel = CancellationToken::new();
     let stop = async {
-        until("verification did not begin", || s.count("verifies") == 1).await;
+        s.until("verification did not begin", || s.count("verifies") == 1)
+            .await;
         cancel.cancel();
     };
     tokio::join!(
@@ -603,7 +604,7 @@ async fn a_stopped_verification_resumes_without_writing_the_message_again() {
         ),
         stop
     );
-    until("verification did not stop", || {
+    s.until("verification did not stop", || {
         s.session
             .control
             .reading_words

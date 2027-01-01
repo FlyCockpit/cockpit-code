@@ -1,5 +1,5 @@
 use crate::{Session, State, schema::*, sessions::AgentRecord};
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use code_config::{ConfigStore, PermissionMode};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -27,6 +27,46 @@ printf '%s\n' '{"type":"done","stopReason":"end_turn"}'"#;
     .unwrap();
     let store = ConfigStore::load(store.directories()).unwrap();
     (temp, store)
+}
+
+/// The time a record states.
+fn at(ts: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(ts).unwrap().to_utc()
+}
+fn heartbeat(session: &Session, id: &str) -> HeartbeatRecord {
+    let mut all = session.heartbeats().into_iter();
+    all.find(|h| h.id == id).unwrap()
+}
+/// Saves a heartbeat for `agent`, set when `like` was.
+fn save_like(
+    journal: &mut crate::sessions::Journal,
+    like: &HeartbeatRecord,
+    (agent, id): (&str, &str),
+) {
+    let heartbeat = HeartbeatRecord {
+        id: id.into(),
+        agent_id: agent.into(),
+        breadcrumb: format!("root › {agent}"),
+        label: Some("child check".into()),
+        ..like.clone()
+    };
+    let event = HistoryEvent::HeartbeatUpserted {
+        heartbeat: Box::new(heartbeat),
+    };
+    journal.append(agent, event).unwrap();
+}
+/// The check-ins root got.
+fn check_ins(session: &Session) -> Vec<String> {
+    let journal = session.control.journal.lock().unwrap();
+    let texts = journal.histories["root"].iter().filter_map(|e| match e {
+        HistoryEvent::Message { from, to, text }
+            if from == "jobs" && to == "root" && text.starts_with("Heartbeat check-in") =>
+        {
+            Some(text.clone())
+        }
+        _ => None,
+    });
+    texts.collect()
 }
 
 async fn finish(mut turn: tokio::sync::mpsc::UnboundedReceiver<EngineEvent>) -> Option<String> {
@@ -201,6 +241,7 @@ async fn heartbeat_caps_ownership_firing_count_one_coalescing_expiry_and_privacy
                 .unwrap();
         }
     }
+    let like = heartbeat(&session, &ids[3]);
     let cancelled = session.cancel_heartbeat(&ids[3]).unwrap();
     assert_eq!(cancelled.status, HeartbeatStatus::Cancelled);
     assert_eq!(session.active_heartbeat_count(), 0);
@@ -218,7 +259,7 @@ async fn heartbeat_caps_ownership_firing_count_one_coalescing_expiry_and_privacy
                 agent: cid.into(),
                 model: Some("p/m".into()),
                 status: "running".into(),
-                created_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                created_at: like.created_at.clone(),
                 stable_prompt: String::new(),
             })
             .unwrap();
@@ -240,33 +281,7 @@ async fn heartbeat_caps_ownership_firing_count_one_coalescing_expiry_and_privacy
                 },
             );
         }
-        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let child_hb = HeartbeatRecord {
-            id: "hb-child-a".into(),
-            agent_id: "child-a".into(),
-            breadcrumb: "root › child-a".into(),
-            label: Some("child check".into()),
-            interval_secs: 300,
-            max_duration_secs: 900,
-            max_count: Some(1),
-            fired_count: 0,
-            status: HeartbeatStatus::Active,
-            created_at: now.clone(),
-            expires_at: (Utc::now() + ChronoDuration::seconds(900))
-                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            next_fire_at: (Utc::now() + ChronoDuration::seconds(300))
-                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            last_check_at: now.clone(),
-            updated_at: now,
-            end_reason: None,
-        };
-        j.append(
-            "child-a",
-            HistoryEvent::HeartbeatUpserted {
-                heartbeat: Box::new(child_hb),
-            },
-        )
-        .unwrap();
+        save_like(&mut j, &like, ("child-a", "hb-child-a"));
     }
     // Exercise sibling child-b: list must be empty and stop must be refused!
     {
@@ -354,7 +369,6 @@ async fn heartbeat_caps_ownership_firing_count_one_coalescing_expiry_and_privacy
         )
         .unwrap();
     }
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
     // Schedule boundary one-shot (maxDurationSecs == intervalSecs == 300, count: 1)
     // AND a recurring heartbeat (intervalSecs: 300, maxDurationSecs: 700).
@@ -370,8 +384,6 @@ async fn heartbeat_caps_ownership_firing_count_one_coalescing_expiry_and_privacy
             .unwrap(),
         )
         .unwrap();
-        // Ensure distinct millisecond timestamps so o1 deterministically fires before o2.
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         let o2: Value = serde_json::from_str(
             &call_tool(
                 &st,
@@ -387,7 +399,6 @@ async fn heartbeat_caps_ownership_firing_count_one_coalescing_expiry_and_privacy
             o2["heartbeatId"].as_str().unwrap().to_owned(),
         )
     };
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
     // Mark child's sub/secret-private.txt as private via secret subscription guard.
     {
@@ -397,7 +408,7 @@ async fn heartbeat_caps_ownership_firing_count_one_coalescing_expiry_and_privacy
     }
     // Commit: child-a relative write to "secret-private.txt" (resolves to sub/secret-private.txt -> private!),
     // failed write to failed-write.txt, and successful write to public-change.txt.
-    {
+    let first_write = {
         let mut j = session.control.journal.lock().unwrap();
         j.append(
             "child-a",
@@ -411,17 +422,18 @@ async fn heartbeat_caps_ownership_firing_count_one_coalescing_expiry_and_privacy
             },
         )
         .unwrap();
-        j.append(
-            "child-a",
-            HistoryEvent::ToolResult {
-                id: "c-priv".into(),
-                name: "write".into(),
-                output: "ok".into(),
-                is_error: false,
-                details: Default::default(),
-            },
-        )
-        .unwrap();
+        let first = j
+            .append(
+                "child-a",
+                HistoryEvent::ToolResult {
+                    id: "c-priv".into(),
+                    name: "write".into(),
+                    output: "ok".into(),
+                    is_error: false,
+                    details: Default::default(),
+                },
+            )
+            .unwrap();
         j.append(
             "root",
             HistoryEvent::ToolCall {
@@ -468,12 +480,38 @@ async fn heartbeat_caps_ownership_firing_count_one_coalescing_expiry_and_privacy
             },
         )
         .unwrap();
+        first.ts
+    };
+    // Both were set, within the same millisecond, just when the first of those writes was
+    // made: the stale one is before their last check, and the one-shot fires first.
+    let start = at(&heartbeat(&session, &oneshot_id).created_at);
+    let ts = |time: DateTime<Utc>| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    for (id, late) in [(&oneshot_id, 0), (&recurring_id, 1)] {
+        let mut set = heartbeat(&session, id);
+        assert_eq!(set.last_check_at, set.created_at);
+        let created = start + ChronoDuration::milliseconds(late);
+        set.created_at = ts(created);
+        set.next_fire_at = ts(created + ChronoDuration::seconds(300));
+        set.expires_at = ts(created + ChronoDuration::seconds(set.max_duration_secs as i64));
+        set.last_check_at = first_write.clone();
+        let event = HistoryEvent::HeartbeatUpserted {
+            heartbeat: Box::new(set),
+        };
+        let mut j = session.control.journal.lock().unwrap();
+        j.append("root", event).unwrap();
     }
+
+    // Nothing fires a millisecond early.
+    let due = start + ChronoDuration::seconds(300);
+    let early = due - ChronoDuration::milliseconds(1);
+    let _ = session.control.process_due_heartbeats(early);
+    assert!(check_ins(&session).is_empty());
+    assert_eq!(session.active_heartbeat_count(), 2);
 
     // Advance simulated clock by 302s (within boundary wake grace!):
     // - boundary-one-shot (maxDurationSecs == intervalSecs == 300) MUST fire and complete!
     // - recurring check MUST coalesce because an unread Heartbeat check-in is now in root's mailbox!
-    let t1 = Utc::now() + ChronoDuration::seconds(302);
+    let t1 = start + ChronoDuration::seconds(302);
     let _ = session.control.process_due_heartbeats(t1);
 
     let hbs = session.heartbeats();
@@ -494,20 +532,7 @@ async fn heartbeat_caps_ownership_firing_count_one_coalescing_expiry_and_privacy
 
     // Verify committed check-in message content: untrusted from "jobs", includes public-change.txt,
     // excludes stale-before-hb.txt, failed-write.txt, and child subdir secret-private.txt!
-    let msgs: Vec<String> = {
-        let j = session.control.journal.lock().unwrap();
-        j.histories["root"]
-            .iter()
-            .filter_map(|e| match e {
-                HistoryEvent::Message { from, to, text }
-                    if from == "jobs" && to == "root" && text.starts_with("Heartbeat check-in") =>
-                {
-                    Some(text.clone())
-                }
-                _ => None,
-            })
-            .collect()
-    };
+    let msgs = check_ins(&session);
     assert_eq!(msgs.len(), 1, "expected exactly 1 coalesced check-in");
     assert!(msgs[0].contains("boundary-one-shot"));
     assert!(msgs[0].contains("public-change.txt"));
@@ -535,17 +560,53 @@ async fn heartbeat_caps_ownership_firing_count_one_coalescing_expiry_and_privacy
     };
     assert_eq!(user_hb_events, 0);
 
-    // Advance simulated clock well past maxDurationSecs (750s) -> recurring expires without firing.
-    let t2 = Utc::now() + ChronoDuration::seconds(750);
+    // A millisecond before its next check-in, which is its last, the recurring one still lives.
+    // Nothing but its deadline stops it from firing: root has read its mail.
+    session.state.lock().await.drain_mail(false).unwrap();
+    let last = at(&heartbeat(&session, &recurring_id).next_fire_at);
+    assert_eq!(last, start + ChronoDuration::milliseconds(600_001));
+    let _ = session
+        .control
+        .process_due_heartbeats(last - ChronoDuration::milliseconds(1));
+    let waiting = heartbeat(&session, &recurring_id);
+    assert_eq!(waiting.status, HeartbeatStatus::Active);
+    // Well past maxDurationSecs (750s) -> recurring expires without firing.
+    let t2 = start + ChronoDuration::seconds(750);
     let _ = session.control.process_due_heartbeats(t2);
-    let recurring_after = session
-        .heartbeats()
-        .into_iter()
-        .find(|h| h.id == recurring_id)
-        .unwrap();
-    assert_eq!(recurring_after.status, HeartbeatStatus::Expired);
+    let expired = heartbeat(&session, &recurring_id);
+    assert_eq!(expired.status, HeartbeatStatus::Expired);
+    assert_eq!(expired.fired_count, 0);
+    assert_eq!(check_ins(&session).len(), 1);
 
     let _ = session.shutdown().await;
+}
+
+/// A check-in that is due when its heartbeat ends may come 30 s late, and no later.
+#[tokio::test]
+async fn a_late_heartbeat_fires_up_to_its_grace_and_then_only_expires() {
+    let (temp, store) = mock_store();
+    let session = Session::create(store, temp.path().into(), Default::default()).unwrap();
+    assert_eq!(finish(session.send("init")).await, None);
+    for (late, fires) in [(0, 1), (30_000, 1), (30_001, 0)] {
+        let set = json!({"action": "set", "intervalSecs": 300, "maxDurationSecs": 300});
+        let id = {
+            let state = session.state.lock().await;
+            let set = call_tool(&state, "heartbeat", set).await.unwrap();
+            let set: Value = serde_json::from_str(&set).unwrap();
+            set["heartbeatId"].as_str().unwrap().to_owned()
+        };
+        let before = check_ins(&session).len();
+        let end = at(&heartbeat(&session, &id).expires_at);
+        let now = end + ChronoDuration::milliseconds(late);
+        let _ = session.control.process_due_heartbeats(now);
+        let ended = heartbeat(&session, &id);
+        assert_eq!(ended.status, HeartbeatStatus::Expired, "{late}");
+        assert_eq!(ended.fired_count, fires, "{late}");
+        assert_eq!(check_ins(&session).len() - before, fires as usize, "{late}");
+        // Unread mail would hold back the next one.
+        session.state.lock().await.drain_mail(false).unwrap();
+    }
+    session.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -573,11 +634,13 @@ async fn heartbeats_end_with_session_and_when_goal_finishes_and_invalidate_pendi
     };
     assert_eq!(session.active_heartbeat_count(), 1);
 
+    let like = heartbeat(&session, &hb_id);
+
     // Fire once so a pending unread check-in is in root's mailbox, then finish the goal:
     // goal completion MUST end active heartbeats AND invalidate pending unread heartbeat mail!
     let _ = session
         .control
-        .process_due_heartbeats(Utc::now() + ChronoDuration::seconds(305));
+        .process_due_heartbeats(at(&like.next_fire_at) + ChronoDuration::seconds(5));
     assert!(
         session
             .control
@@ -789,7 +852,8 @@ async fn heartbeats_end_with_session_and_when_goal_finishes_and_invalidate_pendi
             "redundant flush of an already-terminal goal must not double-bump goal_generation"
         );
     }
-    let far_future = Utc::now() + ChronoDuration::seconds(310);
+    let far_future =
+        at(&heartbeat(&session, &hb_interleave_id).next_fire_at) + ChronoDuration::seconds(10);
     session.control.process_due_heartbeats(far_future);
     assert!(
         !session
@@ -850,28 +914,32 @@ async fn heartbeats_end_with_session_and_when_goal_finishes_and_invalidate_pendi
         projected_session.end_reason.as_deref(),
         Some("previous session ended")
     );
-    // Immediate wake returns backoff (~5s, NOT 50ms tight loop).
+    // The retry backs off ~5s (NOT 50ms tight loop).
+    let still_active = || {
+        let journal = session.control.journal.lock().unwrap();
+        journal.heartbeat(&hb2_id).unwrap().status.is_active()
+    };
+    let retry_at = {
+        let mut backoff = session.control.heartbeat_backoff.lock().unwrap();
+        let retry_at = backoff.get_mut(&hb2_id).expect("failed end must back off");
+        let set_at = at(&heartbeat(&session, &hb2_id).created_at);
+        assert!(*retry_at >= set_at + ChronoDuration::seconds(5));
+        // Out of reach of the session's own scheduler.
+        *retry_at += ChronoDuration::hours(1);
+        *retry_at
+    };
     let backoff_wait = session
         .control
-        .process_due_heartbeats(Utc::now())
+        .process_due_heartbeats(retry_at - ChronoDuration::milliseconds(1))
         .expect("pending retry must schedule a backoff wake");
     assert!(
-        backoff_wait >= std::time::Duration::from_secs(3),
-        "expected >=3s retry backoff, got {backoff_wait:?}"
+        backoff_wait >= std::time::Duration::from_secs(1800),
+        "the wake must wait for the retry, got {backoff_wait:?}"
     );
+    assert!(still_active(), "retried before its backoff was over");
     // Once past backoff & storage recovered, scheduler persists Ended("previous session ended").
-    session.control.process_due_heartbeats(far_future);
-    assert!(
-        !session
-            .control
-            .journal
-            .lock()
-            .unwrap()
-            .heartbeat(&hb2_id)
-            .unwrap()
-            .status
-            .is_active()
-    );
+    session.control.process_due_heartbeats(retry_at);
+    assert!(!still_active());
     let ended_session_hb = session
         .heartbeats()
         .into_iter()
@@ -895,7 +963,7 @@ async fn heartbeats_end_with_session_and_when_goal_finishes_and_invalidate_pendi
             agent: "explore".into(),
             model: Some("p/m".into()),
             status: "running".into(),
-            created_at: Utc::now().to_rfc3339(),
+            created_at: like.created_at.clone(),
             stable_prompt: String::new(),
         })
         .unwrap();
@@ -916,31 +984,7 @@ async fn heartbeats_end_with_session_and_when_goal_finishes_and_invalidate_pendi
                 background: false,
             },
         );
-        let now_str = Utc::now().to_rfc3339();
-        let hb_child = HeartbeatRecord {
-            id: "hb-child-fin".into(),
-            agent_id: "child-fin".into(),
-            breadcrumb: "child-fin".into(),
-            label: Some("fin check".into()),
-            interval_secs: 300,
-            max_duration_secs: 1200,
-            max_count: None,
-            fired_count: 0,
-            status: HeartbeatStatus::Active,
-            created_at: now_str.clone(),
-            expires_at: (Utc::now() + ChronoDuration::seconds(1200)).to_rfc3339(),
-            next_fire_at: (Utc::now() + ChronoDuration::seconds(300)).to_rfc3339(),
-            last_check_at: now_str.clone(),
-            updated_at: now_str,
-            end_reason: None,
-        };
-        j.append(
-            "child-fin",
-            HistoryEvent::HeartbeatUpserted {
-                heartbeat: Box::new(hb_child),
-            },
-        )
-        .unwrap();
+        save_like(&mut j, &like, ("child-fin", "hb-child-fin"));
         // Inject write failure on the durable ending write triggered by finalize_subtree.
         j.fail_next_heartbeat_appends = 1;
     }
@@ -967,7 +1011,7 @@ async fn heartbeats_end_with_session_and_when_goal_finishes_and_invalidate_pendi
     session.control.agent_status("child-fin", "done").unwrap();
     // Even past next_fire_at on a resumable "done" child, hb-child-fin MUST NOT fire or enqueue mail;
     // once storage recovered, it persists Ended("agent finalizing").
-    let future4 = Utc::now() + ChronoDuration::seconds(310);
+    let future4 = at(&like.next_fire_at) + ChronoDuration::seconds(10);
     session.control.process_due_heartbeats(future4);
     assert!(
         !session
@@ -997,35 +1041,11 @@ async fn heartbeats_end_with_session_and_when_goal_finishes_and_invalidate_pendi
             agent: "explore".into(),
             model: Some("p/m".into()),
             status: "running".into(),
-            created_at: Utc::now().to_rfc3339(),
+            created_at: like.created_at.clone(),
             stable_prompt: String::new(),
         })
         .unwrap();
-        let now_str = Utc::now().to_rfc3339();
-        let hb_live = HeartbeatRecord {
-            id: "hb-child-live".into(),
-            agent_id: "child-live".into(),
-            breadcrumb: "child-live".into(),
-            label: Some("live check".into()),
-            interval_secs: 300,
-            max_duration_secs: 1200,
-            max_count: None,
-            fired_count: 0,
-            status: HeartbeatStatus::Active,
-            created_at: now_str.clone(),
-            expires_at: (Utc::now() + ChronoDuration::seconds(1200)).to_rfc3339(),
-            next_fire_at: (Utc::now() + ChronoDuration::seconds(300)).to_rfc3339(),
-            last_check_at: now_str.clone(),
-            updated_at: now_str,
-            end_reason: None,
-        };
-        j.append(
-            "child-live",
-            HistoryEvent::HeartbeatUpserted {
-                heartbeat: Box::new(hb_live),
-            },
-        )
-        .unwrap();
+        save_like(&mut j, &like, ("child-live", "hb-child-live"));
         assert!(j.heartbeat_is_live("hb-child-live"));
     }
     // (a) Stale generation ONLY (hb-child-live is Active & live, child-live is running).
@@ -1082,33 +1102,9 @@ async fn heartbeats_end_with_session_and_when_goal_finishes_and_invalidate_pendi
             .agent_status("child-live", "killed")
             .unwrap();
         let cur_gen = session.control.heartbeat_epoch();
-        let now_str = Utc::now().to_rfc3339();
-        let hb_killed = HeartbeatRecord {
-            id: "hb-child-killed".into(),
-            agent_id: "child-live".into(),
-            breadcrumb: "child-live".into(),
-            label: Some("killed check".into()),
-            interval_secs: 300,
-            max_duration_secs: 1200,
-            max_count: None,
-            fired_count: 0,
-            status: HeartbeatStatus::Active,
-            created_at: now_str.clone(),
-            expires_at: (Utc::now() + ChronoDuration::seconds(1200)).to_rfc3339(),
-            next_fire_at: (Utc::now() + ChronoDuration::seconds(300)).to_rfc3339(),
-            last_check_at: now_str.clone(),
-            updated_at: now_str,
-            end_reason: None,
-        };
         {
             let mut j = session.control.journal.lock().unwrap();
-            j.append(
-                "child-live",
-                HistoryEvent::HeartbeatUpserted {
-                    heartbeat: Box::new(hb_killed),
-                },
-            )
-            .unwrap();
+            save_like(&mut j, &like, ("child-live", "hb-child-killed"));
             assert!(j.heartbeat_is_live("hb-child-killed"));
         }
         session.control.queue.lock().unwrap().push_heartbeat_mail(
@@ -1186,7 +1182,7 @@ async fn heartbeats_end_with_session_and_when_goal_finishes_and_invalidate_pendi
         .unwrap();
         out["heartbeatId"].as_str().unwrap().to_owned()
     };
-    let future5 = Utc::now() + ChronoDuration::seconds(310);
+    let future5 = at(&heartbeat(&session, &hb_root_id).next_fire_at) + ChronoDuration::seconds(10);
     // First test injected write failure on root firing -> backoff ~5s.
     {
         session
@@ -1209,9 +1205,9 @@ async fn heartbeats_end_with_session_and_when_goal_finishes_and_invalidate_pendi
         .copied()
         .expect("failed root fire must record retry deadline");
     assert!(
-        retry_deadline >= future5 + ChronoDuration::seconds(4)
+        retry_deadline == future5 + ChronoDuration::seconds(5)
             && fire_backoff >= std::time::Duration::from_secs(3),
-        "failed root fire must back off ~5s past now, got deadline={retry_deadline} wait={fire_backoff:?}"
+        "failed root fire must back off 5s past now, got deadline={retry_deadline} wait={fire_backoff:?}"
     );
     // Clear backoff and let root heartbeat fire cleanly.
     session

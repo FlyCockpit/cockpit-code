@@ -573,14 +573,10 @@ printf '%s\n' '{"type":"text","delta":"done"}' '{"type":"done","stopReason":"end
     }
 
     async fn described(session: &Session, image: &Attachment) {
-        let described = async {
-            while session.control.description(image).is_none() {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(20), described)
-            .await
-            .unwrap();
+        crate::test_support::until(session, "the image was never described", || {
+            session.control.description(image)
+        })
+        .await;
     }
     /// The models of the description calls.
     fn describers(session: &Session) -> Vec<String> {

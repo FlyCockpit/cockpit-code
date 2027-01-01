@@ -75,7 +75,7 @@ async fn skill_selection_pending_results_survive_repeated_compaction_before_comm
             None,
             &tx,
             &cancel,
-            Arc::new(CommitBarrier::default())
+            Arc::new(crate::CommitBarrier::default())
         )
         .await
         .unwrap(),

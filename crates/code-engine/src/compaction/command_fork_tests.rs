@@ -1,17 +1,19 @@
 //! Compaction forks on command providers: only for helpers that declare and
 //! are passed `{toolChoice}` and `{ephemeral}`, and never kept by either side.
-use super::fork_tests::{MARKER, Provider, answer, compacted, configured, contains, errors, files};
-use crate::{Session, schema::*};
+use super::fork_tests::{
+    MARKER, Provider, answer, compacted, compaction_time, configured, contains, errors, files,
+};
+use crate::{Session, schema::*, test_support::Milestone};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 /// A helper that keeps its own provider-side conversation, keyed by
 /// `{conversationId}`, and records every request in `calls/N/`. It honors
 /// `{ephemeral}`; a fork that arrives without the flag leaves `violation`.
 /// With a `tool-mode` file it answers forks with a tool call, with a
-/// `slow-mode` file it never answers forks or transcript drafts.
+/// `slow-mode` pipe it writes there that it got a fork or a transcript draft,
+/// and never answers it.
 const HELPER: &str = r#"cd "$0"
 mkdir -p calls; n=$(ls calls | wc -l | tr -d ' '); mkdir "calls/$n"
 cp "$1" "calls/$n/messages.json"; cp "$2" "calls/$n/tools.json"; cp "$3" "calls/$n/system.txt"; cp "$8" "calls/$n/delta.json"
@@ -22,8 +24,8 @@ key=$(printf %s "$6" | cksum | cut -d' ' -f1)
 id=$9
 if [ "$5" != true ]; then if [ -z "$id" ]; then id="remote-$n"; fi; cat "$8" >> "conversation-$key"; echo "$id" > "remote-$key"; fi
 if [ -n "$id" ]; then printf '{"type":"start","model":"m","providerConversationId":"%s"}\n' "$id"; else printf '%s\n' '{"type":"start","model":"m"}'; fi
-if [ -n "$fork" ] && [ -f slow-mode ]; then touch fork-started; exec sleep 30; fi
-if [ -f slow-mode ] && grep -q "TRANSCRIPT DATA" "$1"; then touch transcript-started; exec sleep 30; fi
+if [ -n "$fork" ] && [ -p slow-mode ]; then echo fork > slow-mode; exec sleep 30; fi
+if [ -p slow-mode ] && grep -q "TRANSCRIPT DATA" "$1"; then echo transcript > slow-mode; exec sleep 30; fi
 if [ -n "$fork" ] && [ -f tool-mode ]; then printf '%s\n' '{"type":"tool_call","id":"c1","name":"shell","arguments":{"command":"touch PWNED"}}' '{"type":"done","stopReason":"tool_use"}'; exit; fi
 if [ -n "$fork" ] || grep -q "TRANSCRIPT DATA" "$1"; then printf '%s\n' '{"type":"text","delta":"Objective: keep working\nDecisions and constraints: none\nCompleted work and evidence: turns ran\nFiles and important facts: none\nUnfinished work and next steps: none"}' '{"type":"usage","inputTokens":1000,"outputTokens":5,"cacheReadTokens":990,"contextUsed":777777,"contextWindow":1000000}' '{"type":"done","stopReason":"end_turn"}'; exit; fi
 printf '%s\n' '{"type":"text","delta":"done"}' '{"type":"done","stopReason":"end_turn"}'
@@ -271,16 +273,12 @@ async fn a_command_fork_that_calls_a_tool_falls_back() {
 #[tokio::test]
 async fn a_cancelled_command_fork_stops_the_compaction() {
     let work = tempfile::tempdir().unwrap();
-    std::fs::write(work.path().join("slow-mode"), "").unwrap();
+    let mut started = Milestone::create(work.path().join("slow-mode"));
     let features = json!(["toolChoice", "ephemeral"]);
     let (dir, session) = helper_session(work.path(), "full", features, &PASSED);
     assert_eq!(errors(session.send("start")).await, Vec::<String>::new());
     let mut events = session.compact(None);
-    let started = Instant::now();
-    while !work.path().join("fork-started").exists() {
-        assert!(started.elapsed().as_secs() < 30, "the fork never started");
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    assert_eq!(started.line().await.as_deref(), Some("fork"));
     session.cancel();
     while let Some(event) = events.recv().await {
         if matches!(event, EngineEvent::TurnEnd { .. }) {
@@ -301,15 +299,11 @@ async fn a_cancelled_command_fork_stops_the_compaction() {
 #[tokio::test]
 async fn a_cancelled_command_transcript_draft_stops_the_compaction() {
     let work = tempfile::tempdir().unwrap();
-    std::fs::write(work.path().join("slow-mode"), "").unwrap();
+    let mut started = Milestone::create(work.path().join("slow-mode"));
     let (dir, session) = helper_session(work.path(), "full", Value::Null, &PASSED);
     assert_eq!(errors(session.send("start")).await, Vec::<String>::new());
     let mut events = session.compact(None);
-    let started = Instant::now();
-    while !work.path().join("transcript-started").exists() {
-        assert!(started.elapsed().as_secs() < 30, "the draft never started");
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    assert_eq!(started.line().await.as_deref(), Some("transcript"));
     session.cancel();
     while let Some(event) = events.recv().await {
         if matches!(event, EngineEvent::TurnEnd { .. }) {
@@ -608,7 +602,9 @@ async fn the_reference_helper_refuses_a_fork_it_cannot_resume() {
 /// Cached-input share and wall time of compacting one long session through
 /// the reference helper, by transcript (a helper without the features) and
 /// by fork. Cached tokens are what the helper reported (`cacheReadTokens`)
-/// and the session recorded. A measurement, not a check:
+/// and the session recorded. `measured_ms` is real time by the journal, helper
+/// processes included; `modeled_prefill_ms` is computed from the tokens and never
+/// waited for; `total_ms` is their sum. A measurement, not a check:
 /// `cargo test -p code-engine measure_command_compaction_cache -- --ignored --nocapture`.
 #[tokio::test]
 #[ignore]
@@ -633,11 +629,9 @@ async fn measure_command_compaction_cache() {
         let before = server.sent().len();
         let mut state = session.state.lock().await;
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let start = Instant::now();
         crate::compact(&mut state, None, false, &tx, &CancellationToken::new())
             .await
             .unwrap();
-        let elapsed = start.elapsed();
         drop(state);
         assert!(compacted(&session));
         let usage = compaction_usage(dir.path());
@@ -650,8 +644,9 @@ async fn measure_command_compaction_cache() {
             .iter()
             .map(|s| 10 * (s.input - s.cached) + s.cached)
             .sum();
+        let measured = compaction_time(&session).as_millis();
         println!(
-            "MEASURE wire=command(reference helper, openai-chat upstream) path={} requests={} input_tokens={input} cached_tokens={cached} uncached_tokens={} cached_share={:.1}% modeled_prefill_ms={} compaction_wall_ms={}",
+            "MEASURE wire=command(reference helper, openai-chat upstream) path={} requests={} input_tokens={input} cached_tokens={cached} uncached_tokens={} cached_share={:.1}% measured_ms={} modeled_prefill_ms={} total_ms={}",
             if features.is_null() {
                 "transcript"
             } else {
@@ -660,8 +655,9 @@ async fn measure_command_compaction_cache() {
             usage.len(),
             input - cached,
             cached as f64 * 100.0 / input.max(1) as f64,
+            measured,
             prefill / 1000,
-            elapsed.as_millis()
+            measured + u128::from(prefill / 1000)
         );
         session.shutdown().await.unwrap();
     }

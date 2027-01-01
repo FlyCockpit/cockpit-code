@@ -63,10 +63,11 @@ async fn explicit_retry_racing_delivery_failure_is_not_swallowed() {
         entered(&attempted).await;
         if !pending {
             attempted.release.notify_one();
-            until("driver no longer pending", || {
-                (!scene.session.control.mail_pending()).then_some(())
-            })
-            .await;
+            scene
+                .until("driver no longer pending", || {
+                    (!scene.session.control.mail_pending()).then_some(())
+                })
+                .await;
         }
         scene.session.control.queue.lock().unwrap().fail_delivery = Some(0);
         started.release.notify_one();
@@ -130,10 +131,9 @@ async fn ordinary_admission_failure_kicks_mail_and_preserves_a_racing_stop() {
             tokio::spawn(async move { session.stop_agent(&id, "stop in ordinary admission").await })
         });
         if let Some(stop_task) = &stop_task {
-            until("ordinary run cancelled", || {
-                run.cancel.is_cancelled().then_some(())
-            })
-            .await;
+            tokio::time::timeout(LIMIT, run.cancel.cancelled())
+                .await
+                .unwrap();
             assert!(!stop_task.is_finished(), "stop must join the admitted run");
         }
         admitted.release.notify_one();

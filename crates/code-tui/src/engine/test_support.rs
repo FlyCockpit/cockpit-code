@@ -213,18 +213,50 @@ pub(crate) async fn session_with_usage(
     (dir, engine, rx)
 }
 
+/// A new directory that no other test has: making it fails when it exists, as one
+/// left by a killed run whose process id came round again does.
+fn own_dir() -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let path = std::env::temp_dir().join(format!(
+            "code-tui-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        match std::fs::create_dir(&path) {
+            Ok(()) => return path,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => panic!("{}: {e}", path.display()),
+        }
+    }
+}
+
+/// Waits until a background worker has sent its `answer` or is gone; the channel
+/// returned then holds what it sent, for the code that polls it.
+pub(crate) async fn answered<T: Send + 'static>(
+    answer: std_mpsc::Receiver<T>,
+) -> std_mpsc::Receiver<T> {
+    let wait = move || answer.recv_timeout(std::time::Duration::from_secs(20));
+    let sent = tokio::task::spawn_blocking(wait).await.unwrap();
+    let (tx, rx) = std_mpsc::channel();
+    match sent {
+        Ok(sent) => tx.send(sent).unwrap(),
+        Err(std_mpsc::RecvTimeoutError::Disconnected) => {}
+        Err(std_mpsc::RecvTimeoutError::Timeout) => panic!("the background worker never answered"),
+    }
+    rx
+}
+
+/// Waits until the model selection in progress, if any, has its result to poll.
+pub(crate) async fn model_selection_answered(engine: &mut Engine) {
+    if let Some(selection) = engine.model_selection.take() {
+        engine.model_selection = Some(answered(selection).await);
+    }
+}
+
 /// An engine whose default model is a `sh` script over the messages file (`$1`).
 pub(crate) fn engine_with(model: Option<&str>) -> (TestDir, Engine, EventRx) {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let path = std::env::temp_dir().join(format!(
-        "code-tui-{}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-        NEXT.fetch_add(1, Ordering::Relaxed),
-    ));
+    let path = own_dir();
     let directories = Directories {
         config: path.join("config"),
         data: path.join("data"),

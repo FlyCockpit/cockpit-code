@@ -55,17 +55,6 @@ impl Reviewed {
             .unwrap();
     }
 }
-/// Waits until `done`, at most 10 s.
-pub(super) async fn until(what: &str, done: impl Fn() -> bool) {
-    let wait = async {
-        while !done() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(10), wait)
-        .await
-        .unwrap_or_else(|_| panic!("{what}"));
-}
 /// Keeps the messages and the system prompt of each review.
 const KEEP: &str = r#"cat "$1" > "$2/messages"; cat "$4" > "$2/system""#;
 
@@ -212,10 +201,13 @@ async fn a_review_waits_for_the_users_message_within_its_deadline() {
         });
         s.permits("You may touch x");
         std::fs::write(s.temp.path().join("slow"), "").unwrap();
-        // It does not hold up the message itself.
-        let started = std::time::Instant::now();
         s.says("root", "You may touch x");
-        assert!(started.elapsed() < Duration::from_secs(2));
+        // It does not hold up the message itself, which is still to be read.
+        let unread = |s: &Reviewed| {
+            let journal = s.session.control.journal.lock().unwrap();
+            journal.unread_words().is_some()
+        };
+        assert!(unread(&s));
         let out = run(
             &s.agent("child", "a"),
             "shell",
@@ -290,7 +282,7 @@ async fn a_revocation_covers_messages_sent_before_it_that_are_read_later() {
     s.says("root", "You may push");
     let writing = s.read_all();
     let revoke = async {
-        until("the older message was not being written", || {
+        s.until("the older message was not being written", || {
             s.count("extracts") == 2
         })
         .await;
@@ -324,7 +316,7 @@ async fn a_revocation_covers_messages_sent_before_it_that_are_read_later() {
 async fn a_review_overtaken_by_a_message_or_a_revocation_runs_again() {
     for revoke in [false, true] {
         let s = Reviewed::new(Setup {
-            script: r#"cat "$1" > "$2/messages"; if [ ! -f "$2/go" ]; then touch "$2/in"; while [ ! -f "$2/go" ]; do sleep 0.05; done; fi"#,
+            script: r#"cat "$1" > "$2/messages"; if [ ! -f "$2/go" ]; then touch "$2/in"; echo >> "$2/logged"; while [ ! -f "$2/go" ]; do sleep 0.05; done; fi"#,
             ..Default::default()
         });
         s.permits("You may touch x");
@@ -332,9 +324,7 @@ async fn a_review_overtaken_by_a_message_or_a_revocation_runs_again() {
         s.read_all().await;
         let child = s.agent("child", "a");
         let overtake = async {
-            while !s.temp.path().join("in").exists() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            s.until("no review", || s.made("in")).await;
             if revoke {
                 let id = s.session.approval_ledger()[0].id.clone();
                 s.session.revoke_approval(&id).unwrap();
@@ -709,7 +699,7 @@ async fn steering_a_finished_child_is_read_too() {
             .is_empty()
     );
     drop(state);
-    until("queued message was not delivered", || {
+    s.until("queued message was not delivered", || {
         s.session.queued_messages(child).is_empty()
     })
     .await;
@@ -849,7 +839,10 @@ async fn manual_mode_and_limited_models_read_messages_when_a_review_needs_them()
             ..Default::default()
         });
         s.says("root", "hello");
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // A reading that waits for nobody starts with the message, or not at all.
+        let control = &s.session.control;
+        assert!(control.reading_words.lock().unwrap().reading.is_none());
+        assert!(control.journal.lock().unwrap().unread_words().is_some());
         assert_eq!(s.count("extracts"), 0);
         if mode == "unattended" {
             run(
@@ -861,11 +854,14 @@ async fn manual_mode_and_limited_models_read_messages_when_a_review_needs_them()
             assert_eq!((s.count("extracts"), s.reviews()), (1, 1));
         }
         s.session.shutdown().await.unwrap();
+        let read = usize::from(mode == "unattended");
+        assert_eq!(s.count("extracts"), read, "{mode}");
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_reading_that_waits_for_a_busy_slot_keeps_the_reviews_time() {
+    let _clock = hold_clock();
     let s = Reviewed::new(Setup {
         safety: "main/safe",
         main_limit: Some(1),
@@ -881,8 +877,13 @@ async fn a_reading_that_waits_for_a_busy_slot_keeps_the_reviews_time() {
     let child = s.agent("child", "a");
     let call = run(&child, "shell", json!({"command":"touch x"}));
     let streaming = async {
-        tokio::time::sleep(Duration::from_millis(2500)).await;
+        // The review waits already: only it has the message read.
+        let control = &s.session.control;
+        let waits = || control.reading_words.lock().unwrap().slot_wait.is_some();
+        s.until("the reading waits for the slot", waits).await;
+        tokio::time::advance(Duration::from_millis(2500)).await;
         assert_eq!(s.count("extracts"), 0);
+        assert!(waits());
         drop(stream);
     };
     let (out, ()) = tokio::join!(call, streaming);
@@ -917,7 +918,8 @@ async fn a_review_out_of_time_for_slots_stops_a_reading_as_late() {
         let reader = control.reading_words.lock().unwrap();
         reader.progress.as_ref().map_or(0, |p| p.stalls)
     };
-    until("the stopped reading counts as late", || stalls() == 1).await;
+    s.until("the stopped reading counts as late", || stalls() == 1)
+        .await;
     assert_eq!(s.count("extracts"), 0);
     s.session.shutdown().await.unwrap();
 }
@@ -950,7 +952,7 @@ async fn a_review_polled_late_still_joins_the_readings_wait_for_a_slot() {
     );
     let reading = || control.reading_words.lock().unwrap().reading.is_some();
     for _ in 0..15 {
-        until("the last reading stopped", || !reading()).await;
+        s.until("the last reading stopped", || !reading()).await;
         let clock = Arc::new(Clock::new(
             Duration::from_millis(300),
             Duration::from_secs(60),
@@ -961,7 +963,7 @@ async fn a_review_polled_late_still_joins_the_readings_wait_for_a_slot() {
         // time; the review is polled again only after its own time is up.
         assert!((&mut review).now_or_never().is_none());
         let waits = || control.reading_words.lock().unwrap().slot_wait.is_some();
-        until("the reading waits for the slot", waits).await;
+        s.until("the reading waits for the slot", waits).await;
         tokio::time::sleep(Duration::from_millis(400)).await;
         let seen = tokio::time::timeout(Duration::from_millis(300), &mut review).await;
         assert!(seen.is_err(), "the review did not wait with the reading");
@@ -1004,12 +1006,12 @@ async fn a_slot_wait_that_ended_before_the_review_was_polled_still_counts() {
     tokio::pin!(review);
     assert!((&mut review).now_or_never().is_none());
     let waits = || control.reading_words.lock().unwrap().slot_wait.is_some();
-    until("the reading waits for the slot", waits).await;
+    s.until("the reading waits for the slot", waits).await;
     // The reading waits 1.2 s for the slot, and then reads on; the review is not
     // polled meanwhile.
     tokio::time::sleep(Duration::from_millis(1200)).await;
     drop(stream);
-    until("the reading has the slot", || !waits()).await;
+    s.until("the reading has the slot", || !waits()).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     let seen = tokio::time::timeout(Duration::from_millis(100), &mut review).await;
     assert!(seen.is_err(), "the wait was not the review's");
@@ -1201,13 +1203,13 @@ async fn a_reading_only_a_cancelled_review_waited_for_stops() {
         cancel.clone(),
     );
     let stop = async {
-        until("no reading", || s.count("extracts") > 0).await;
+        s.until("no reading", || s.count("extracts") > 0).await;
         cancel.cancel();
     };
     tokio::join!(call, stop);
     let control = &s.session.control;
     let reading = || control.reading_words.lock().unwrap().reading.is_some();
-    let stopped = tokio::time::timeout(Duration::from_millis(1500), until("", || !reading()));
+    let stopped = tokio::time::timeout(Duration::from_millis(1500), s.until("", || !reading()));
     assert!(stopped.await.is_ok(), "the reading held the model's slot");
     // Its message waits for the next review, which reads it.
     assert!(control.journal.lock().unwrap().unread_words().is_some());
@@ -1227,14 +1229,14 @@ async fn a_reading_that_would_now_hold_a_limited_slot_waits_for_a_review() {
     });
     std::fs::write(s.temp.path().join("slow"), "").unwrap();
     s.says("root", "first");
-    until("no reading", || s.count("extracts") > 0).await;
+    s.until("no reading", || s.count("extracts") > 0).await;
     // The agents' provider, with its one slot, reviews from now on.
     let limited = s.main.replace("/m", "/safe");
     s.session.set_safety_model(limited).unwrap();
     s.says("root", "second");
     let control = &s.session.control;
     let reading = || control.reading_words.lock().unwrap().reading.is_some();
-    until("the reading went on", || !reading()).await;
+    s.until("the reading went on", || !reading()).await;
     assert_eq!(s.count("extracts"), 1);
     let unread = control.journal.lock().unwrap().unread_words().cloned();
     assert_eq!(unread.unwrap().text, "second");
@@ -1265,17 +1267,11 @@ async fn a_message_no_review_can_wait_to_read_is_kept_unread() {
         let out = run(&child, "shell", json!({"command":"touch x"})).await;
         assert!(out.output.contains("timed out"), "{}", out.output);
     }
-    let unread = async {
-        loop {
-            if let Some(e) = s.session.approval_ledger().first() {
-                break e.clone();
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    let entry = tokio::time::timeout(Duration::from_secs(10), unread)
-        .await
-        .expect("the message was never kept");
+    s.until("the message was never kept", || {
+        !s.session.approval_ledger().is_empty()
+    })
+    .await;
+    let entry = s.session.approval_ledger()[0].clone();
     assert!(
         matches!(entry.origin, Origin::Unread { ref reason } if reason.contains("longer than a review could wait"))
     );
@@ -1344,7 +1340,7 @@ async fn interrupting_a_reading_never_ends_what_was_allowed() {
             cancel.clone(),
         );
         let stop = async {
-            until("the message was not read again", || {
+            s.until("the message was not read again", || {
                 s.count("extracts") > before
             })
             .await;
@@ -1352,7 +1348,7 @@ async fn interrupting_a_reading_never_ends_what_was_allowed() {
         };
         tokio::join!(call, stop);
         let control = &s.session.control;
-        until("the reading went on", || {
+        s.until("the reading went on", || {
             control.reading_words.lock().unwrap().reading.is_none()
         })
         .await;
@@ -1434,24 +1430,50 @@ async fn without_a_safety_model_a_message_waits_unread() {
     s.session.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn overlapping_reviews_stop_a_reading_as_one_would() {
+    let _clock = hold_clock();
     let s = Reviewed::new(Setup {
         safety_limit: Some(1),
         timeout_secs: 2,
         ..Default::default()
     });
-    std::fs::write(s.temp.path().join("slow"), "").unwrap();
+    std::fs::write(s.temp.path().join("slow"), "always").unwrap();
     s.says("root", "You may touch x");
     let (one, two) = (s.agent("one", "a"), s.agent("two", "b"));
+    let mut events = s.session.subscribe();
+    let (start, started) = tokio::sync::oneshot::channel();
     let first = run(&one, "shell", json!({"command":"touch x"}));
     let second = async {
-        tokio::time::sleep(Duration::from_millis(1000)).await;
+        started.await.unwrap();
         run(&two, "shell", json!({"command":"touch y"})).await
     };
-    let (a, b) = tokio::join!(first, second);
+    let half = Duration::from_secs(1);
+    let time = async {
+        s.until("no reading", || s.count("extracts") == 1).await;
+        tokio::time::advance(half).await;
+        // The second review waits for the same reading from half of the first's time.
+        start.send(()).unwrap();
+        loop {
+            if let EngineEvent::AgentEvent {
+                agent_id, event, ..
+            } = events.recv().await.unwrap()
+                && agent_id == "two"
+                && matches!(&*event, EngineEvent::SafetyReview { phase, .. } if phase == "queued")
+            {
+                break;
+            }
+        }
+        // The first one's deadline, then the second one's.
+        tokio::time::advance(half).await;
+        s.until("not taken up again", || s.count("extracts") == 2)
+            .await;
+        assert!(s.session.approval_ledger().is_empty());
+        tokio::time::advance(half).await;
+    };
+    let (a, b, ()) = tokio::join!(first, second, time);
     assert!(a.output.contains("timed out") && b.output.contains("timed out"));
-    until("the message was never kept", || {
+    s.until("the message was never kept", || {
         !s.session.approval_ledger().is_empty()
     })
     .await;

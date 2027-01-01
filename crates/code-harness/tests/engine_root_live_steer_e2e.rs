@@ -2,7 +2,7 @@
 //! external-harness main/root agents (`claude`, `codex`, `grok`, `opencode`,
 //! `agy`, and custom opt-in ACP harnesses).
 //!
-//! All synchronization uses explicit events and sentinel files (zero timing sleeps).
+//! All synchronization uses explicit events, named pipes and sentinel files (zero timing sleeps).
 
 #![cfg(unix)]
 
@@ -15,11 +15,8 @@ use code_engine::{
 };
 use code_harness::HarnessHost;
 use serde_json::json;
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
-use tokio::sync::mpsc;
+use std::{os::unix::ffi::OsStrExt, path::PathBuf, time::Duration};
+use tokio::{io::AsyncReadExt, sync::mpsc};
 
 fn fake_acp_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_fake-acp-agent"))
@@ -41,15 +38,35 @@ fn session_envelopes(session: &Session) -> Vec<code_engine::schema::EventEnvelop
     out
 }
 
-async fn wait_for_file(path: &Path, timeout: Duration) {
-    let deadline = tokio::time::Instant::now() + timeout;
-    while !path.exists() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for sentinel file {}",
-            path.display()
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
+/// A named pipe the fake harness writes when it reaches a protocol milestone, so
+/// tests wait for that write itself. Keep it alive for the whole test: the fake
+/// blocks when it opens a pipe that has no reader.
+struct Milestone {
+    path: PathBuf,
+    pipe: tokio::net::unix::pipe::Receiver,
+}
+
+impl Milestone {
+    fn create(path: PathBuf) -> Self {
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated string for the whole call.
+        let made = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(made, 0, "mkfifo: {}", std::io::Error::last_os_error());
+        let pipe = tokio::net::unix::pipe::OpenOptions::new()
+            .open_receiver(&path)
+            .unwrap();
+        Self { path, pipe }
+    }
+
+    /// Wait until the fake has written the milestone and return what it wrote.
+    async fn reached(&mut self, timeout: Duration) -> String {
+        let mut content = String::new();
+        tokio::time::timeout(timeout, self.pipe.read_to_string(&mut content))
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {}", self.path.display()))
+            .unwrap();
+        assert!(!content.is_empty(), "{} was empty", self.path.display());
+        content
     }
 }
 
@@ -60,30 +77,28 @@ async fn collect_turn(
 ) -> (String, Vec<EngineEvent>) {
     let mut text = String::new();
     let mut events = Vec::new();
-    let deadline = tokio::time::sleep(Duration::from_secs(20));
-    tokio::pin!(deadline);
-    loop {
-        tokio::select! {
-            _ = &mut deadline => panic!("timed out waiting for TurnEnd; text={text:?}"),
-            ev = rx.recv() => {
-                let Some(ev) = ev else { break };
-                match &ev {
-                    EngineEvent::Text { delta } => text.push_str(delta),
-                    EngineEvent::ApprovalRequest { request } => {
-                        if let Some(dec) = auto_decision.clone() {
-                            let _ = session.respond_approval(&request.id, dec);
-                        }
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let ev = rx.recv().await;
+            let Some(ev) = ev else { break };
+            match &ev {
+                EngineEvent::Text { delta } => text.push_str(delta),
+                EngineEvent::ApprovalRequest { request } => {
+                    if let Some(dec) = auto_decision.clone() {
+                        let _ = session.respond_approval(&request.id, dec);
                     }
-                    EngineEvent::TurnEnd { .. } => {
-                        events.push(ev);
-                        break;
-                    }
-                    _ => {}
                 }
-                events.push(ev);
+                EngineEvent::TurnEnd { .. } => {
+                    events.push(ev);
+                    break;
+                }
+                _ => {}
             }
+            events.push(ev);
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for TurnEnd; text={text:?}"));
     (text, events)
 }
 
@@ -152,17 +167,17 @@ async fn matrix_01_acp_claude_root_live_steer_happy_path_and_idempotency_key() {
     let mut text = String::new();
     let mut sent = false;
     let mut delivered = 0usize;
-    let deadline = tokio::time::sleep(Duration::from_secs(15));
-    tokio::pin!(deadline);
-    loop {
-        tokio::select! {
-            _ = &mut deadline => panic!("timed out on claude live steer; text={text:?}"),
-            ev = sub.recv() => match ev {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let ev = sub.recv().await;
+            match ev {
                 Some(EngineEvent::Text { delta }) => {
                     text.push_str(&delta);
                     if !sent && text.contains("steer_ready;") {
                         sent = true;
-                        session.queue_message("root", "PIVOT_ACP_1", QueueClass::Steer).unwrap();
+                        session
+                            .queue_message("root", "PIVOT_ACP_1", QueueClass::Steer)
+                            .unwrap();
                     }
                 }
                 Some(EngineEvent::QueuedMessageDelivered { message })
@@ -175,7 +190,9 @@ async fn matrix_01_acp_claude_root_live_steer_happy_path_and_idempotency_key() {
                 _ => {}
             }
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out on claude live steer; text={text:?}"));
 
     assert_eq!(delivered, 1, "QueuedMessageDelivered must fire once");
     assert!(
@@ -242,7 +259,7 @@ async fn matrix_01_acp_claude_root_live_steer_happy_path_and_idempotency_key() {
 #[tokio::test]
 async fn matrix_02_codex_root_live_steer_waits_for_turn_id_readiness_barrier() {
     let barrier_dir = tempfile::tempdir().unwrap();
-    let arrived = barrier_dir.path().join("turn_start.arrived");
+    let mut arrived = Milestone::create(barrier_dir.path().join("turn_start.arrived"));
     let release = barrier_dir.path().join("turn_start.release");
     let steer_log = barrier_dir.path().join("codex_steer.log");
 
@@ -260,7 +277,7 @@ async fn matrix_02_codex_root_live_steer_waits_for_turn_id_readiness_barrier() {
                 "path": fake_codex_bin(),
                 "enabled": true,
                 "env": {
-                    "FAKE_CODEX_TURN_START_ARRIVED_FILE": arrived.to_string_lossy(),
+                    "FAKE_CODEX_TURN_START_ARRIVED_FILE": arrived.path.to_string_lossy(),
                     "FAKE_CODEX_TURN_START_RELEASE_FILE": release.to_string_lossy(),
                     "FAKE_CODEX_STEER_LOG": steer_log.to_string_lossy()
                 }
@@ -281,8 +298,7 @@ async fn matrix_02_codex_root_live_steer_waits_for_turn_id_readiness_barrier() {
     let rx = session.send("STEER_WAIT");
     // Wait deterministically until `codex` has received `turn/start` and is
     // holding the response (`TurnStarting` state in CodexTurnManager).
-    wait_for_file(&arrived, Duration::from_secs(10)).await;
-    let expected_tid = std::fs::read_to_string(&arrived).unwrap();
+    let expected_tid = arrived.reached(Duration::from_secs(10)).await;
 
     session
         .queue_message("root", "PIVOT_CODEX_READY", QueueClass::Steer)
@@ -325,6 +341,7 @@ async fn matrix_02_codex_root_live_steer_waits_for_turn_id_readiness_barrier() {
 async fn matrix_03_custom_acp_method_not_found_demotes_and_latches_off() {
     let dir = tempfile::tempdir().unwrap();
     let steer_log = dir.path().join("custom_steer.log");
+    let mut steer_arrived = Milestone::create(dir.path().join("custom_steer.arrived"));
     let (_tmp, store, work) = make_env(json!({
         "defaultModel": "harness:myacp/myacp-fast",
         "permissions": { "mode": "manual" },
@@ -344,6 +361,7 @@ async fn matrix_03_custom_acp_method_not_found_demotes_and_latches_off() {
                 "midTurnSteer": true,
                 "env": {
                     "FAKE_ACP_STEER_MODE": "method_not_found",
+                    "FAKE_ACP_STEER_ARRIVED_FILE": steer_arrived.path.to_string_lossy(),
                     "FAKE_ACP_STEER_LOG": steer_log.to_string_lossy()
                 }
             }
@@ -367,21 +385,21 @@ async fn matrix_03_custom_acp_method_not_found_demotes_and_latches_off() {
     let mut latched_note = false;
     let mut turns_ended = 0usize;
     let mut turn2_out = String::new();
-    let deadline = tokio::time::sleep(Duration::from_secs(15));
-    tokio::pin!(deadline);
-    loop {
-        tokio::select! {
-            _ = &mut deadline => panic!("timed out waiting for -32601 demotion and next turn"),
-            ev = sub.recv() => match ev {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let ev = sub.recv().await;
+            match ev {
                 Some(EngineEvent::ApprovalRequest { request }) => {
                     if !sent {
                         sent = true;
                         session
                             .queue_message("root", "DEMOTED_AFTER_32601", QueueClass::Steer)
                             .unwrap();
-                        wait_for_file(&steer_log, Duration::from_secs(5)).await;
+                        steer_arrived.reached(Duration::from_secs(5)).await;
                     }
-                    session.respond_approval(&request.id, ApprovalDecision::Once).unwrap();
+                    session
+                        .respond_approval(&request.id, ApprovalDecision::Once)
+                        .unwrap();
                 }
                 Some(EngineEvent::AgentMessage { text, .. })
                     if text.contains("queued: myacp cannot take input mid-turn") =>
@@ -401,7 +419,9 @@ async fn matrix_03_custom_acp_method_not_found_demotes_and_latches_off() {
                 _ => {}
             }
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for -32601 demotion and next turn"));
     assert!(latched_note, "latched-off refusal must emit UI note");
     assert!(
         turn2_out.contains("echo:DEMOTED_AFTER_32601"),
@@ -422,12 +442,10 @@ async fn matrix_03_custom_acp_method_not_found_demotes_and_latches_off() {
     let _rx2 = session.send("PERM");
     let mut sent2 = false;
     let mut turns2 = 0usize;
-    let deadline2 = tokio::time::sleep(Duration::from_secs(15));
-    tokio::pin!(deadline2);
-    loop {
-        tokio::select! {
-            _ = &mut deadline2 => panic!("timed out on second turn after latch-off"),
-            ev = sub2.recv() => match ev {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let ev = sub2.recv().await;
+            match ev {
                 Some(EngineEvent::ApprovalRequest { request }) => {
                     if !sent2 {
                         sent2 = true;
@@ -437,7 +455,9 @@ async fn matrix_03_custom_acp_method_not_found_demotes_and_latches_off() {
                         let err = session.reclassify(qid, QueueClass::Steer).unwrap_err();
                         assert!(err.message.contains("cannot take input mid-turn"));
                     }
-                    session.respond_approval(&request.id, ApprovalDecision::Once).unwrap();
+                    session
+                        .respond_approval(&request.id, ApprovalDecision::Once)
+                        .unwrap();
                 }
                 Some(EngineEvent::TurnEnd { .. }) => {
                     turns2 += 1;
@@ -449,7 +469,9 @@ async fn matrix_03_custom_acp_method_not_found_demotes_and_latches_off() {
                 _ => {}
             }
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out on second turn after latch-off"));
     let logged = std::fs::read_to_string(&steer_log).unwrap();
     assert_eq!(
         logged.lines().count(),
@@ -519,12 +541,10 @@ async fn matrix_04_non_live_harnesses_grok_opencode_agy_queue_next_turn_with_zer
         let mut turns = 0usize;
         let mut turn2_out = String::new();
         let expected_note = format!("queued: {harness} cannot take input mid-turn");
-        let deadline = tokio::time::sleep(Duration::from_secs(15));
-        tokio::pin!(deadline);
-        loop {
-            tokio::select! {
-                _ = &mut deadline => panic!("timed out for non-live harness {harness}"),
-                ev = sub.recv() => match ev {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let ev = sub.recv().await;
+                match ev {
                     Some(EngineEvent::ApprovalRequest { request }) => {
                         if !sent {
                             sent = true;
@@ -538,9 +558,13 @@ async fn matrix_04_non_live_harnesses_grok_opencode_agy_queue_next_turn_with_zer
                                 err.message
                             );
                         }
-                        session.respond_approval(&request.id, ApprovalDecision::Once).unwrap();
+                        session
+                            .respond_approval(&request.id, ApprovalDecision::Once)
+                            .unwrap();
                     }
-                    Some(EngineEvent::AgentMessage { text, .. }) if text.contains(&expected_note) => {
+                    Some(EngineEvent::AgentMessage { text, .. })
+                        if text.contains(&expected_note) =>
+                    {
                         note_seen = true;
                     }
                     Some(EngineEvent::Text { delta }) if turns >= 1 => {
@@ -556,7 +580,9 @@ async fn matrix_04_non_live_harnesses_grok_opencode_agy_queue_next_turn_with_zer
                     _ => {}
                 }
             }
-        }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out for non-live harness {harness}"));
         assert!(note_seen, "{harness}: expected UI note '{expected_note}'");
         assert!(
             turn2_out.contains("echo:NEXT_TURN_ONLY"),
@@ -624,12 +650,10 @@ async fn matrix_06_indeterminate_steer_cancels_children_persists_across_resume_a
     let mut indeterminate_seen = None;
     let mut error_seen = false;
     let mut child_id: Option<String> = None;
-    let deadline = tokio::time::sleep(Duration::from_secs(20));
-    tokio::pin!(deadline);
-    loop {
-        tokio::select! {
-            _ = &mut deadline => panic!("timed out waiting for indeterminate steer; text={text:?}"),
-            ev = sub.recv() => match ev {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let ev = sub.recv().await;
+            match ev {
                 Some(EngineEvent::AgentStarted { agent, .. }) if agent.agent_id != "root" => {
                     child_id = Some(agent.agent_id);
                 }
@@ -657,7 +681,9 @@ async fn matrix_06_indeterminate_steer_cancels_children_persists_across_resume_a
                 _ => {}
             }
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for indeterminate steer; text={text:?}"));
 
     let ind = indeterminate_seen.expect("must emit IndeterminateSteer event");
     assert_eq!(ind.text, "NEVER_AUTO_REPLAY_RESTRICT");
@@ -668,22 +694,27 @@ async fn matrix_06_indeterminate_steer_cancels_children_persists_across_resume_a
 
     // Verify child cancellation cascade reached the background child!
     let cid = child_id.expect("background child must have been spawned");
-    let cancel_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let status = session
-            .agents()
-            .into_iter()
-            .find(|a| a.agent_id == cid)
-            .map(|a| a.status);
-        if matches!(status.as_deref(), Some("killed" | "failed" | "done")) {
-            break;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let status = session
+                .agents()
+                .into_iter()
+                .find(|a| a.agent_id == cid)
+                .map(|a| a.status);
+            if matches!(status.as_deref(), Some("killed" | "failed" | "done")) {
+                break;
+            }
+            // Status is committed before its event is emitted, so re-check per event.
+            assert!(
+                sub.recv().await.is_some(),
+                "events closed; status={status:?}"
+            );
         }
-        assert!(
-            tokio::time::Instant::now() < cancel_deadline,
-            "indeterminate steer cancellation must reach background child {cid}; status={status:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("indeterminate steer cancellation must reach background child {cid}")
+    });
 
     // Steer must NOT have been auto-replayed AND dependent follow-up must still wait.
     let pending = session.indeterminate_steers();
@@ -753,19 +784,19 @@ async fn matrix_06_indeterminate_steer_cancels_children_persists_across_resume_a
             .is_err()
     );
     let mut resent_out = String::new();
-    let rdeadline = tokio::time::sleep(Duration::from_secs(15));
-    tokio::pin!(rdeadline);
-    loop {
-        tokio::select! {
-            _ = &mut rdeadline => panic!("timed out waiting for resent steer turn"),
-            ev = rsub.recv() => match ev {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let ev = rsub.recv().await;
+            match ev {
                 Some(EngineEvent::Text { delta }) => resent_out.push_str(&delta),
                 Some(EngineEvent::TurnEnd { .. }) => break,
                 None => break,
                 _ => {}
             }
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for resent steer turn"));
     assert!(
         resent_out.contains("NEVER_AUTO_REPLAY_RESTRICT"),
         "resolved Resend steer must execute cleanly; got: {resent_out:?}"
@@ -812,12 +843,10 @@ async fn matrix_07_and_12_single_loop_permission_no_abba_deadlock_and_inflight_g
     let mut inflight_unqueue_rejected = false;
     let mut inflight_reclass_rejected = false;
     let mut words_committed_before_perm_reply = false;
-    let deadline = tokio::time::sleep(Duration::from_secs(15));
-    tokio::pin!(deadline);
-    loop {
-        tokio::select! {
-            _ = &mut deadline => panic!("AB-BA deadlock or timeout in SINGLE_LOOP_PERM; text={text:?}"),
-            ev = sub.recv() => match ev {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let ev = sub.recv().await;
+            match ev {
                 Some(EngineEvent::ApprovalRequest { request }) => {
                     if steer_qid.is_none() {
                         // Single-loop fake harness is now proven blocked awaiting this
@@ -828,7 +857,9 @@ async fn matrix_07_and_12_single_loop_permission_no_abba_deadlock_and_inflight_g
                         steer_qid = Some(qid);
                         pending_perm_id = Some(request.id);
                     } else {
-                        session.respond_approval(&request.id, ApprovalDecision::Once).unwrap();
+                        session
+                            .respond_approval(&request.id, ApprovalDecision::Once)
+                            .unwrap();
                     }
                 }
                 Some(EngineEvent::Committed { envelope })
@@ -855,7 +886,9 @@ async fn matrix_07_and_12_single_loop_permission_no_abba_deadlock_and_inflight_g
                     }
                     if let Some(pid) = pending_perm_id.take() {
                         // Answering permission MUST NOT block on the in-flight steer RPC!
-                        session.respond_approval(&pid, ApprovalDecision::Once).unwrap();
+                        session
+                            .respond_approval(&pid, ApprovalDecision::Once)
+                            .unwrap();
                     }
                 }
                 Some(EngineEvent::Text { delta }) => text.push_str(&delta),
@@ -864,7 +897,9 @@ async fn matrix_07_and_12_single_loop_permission_no_abba_deadlock_and_inflight_g
                 _ => {}
             }
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("AB-BA deadlock or timeout in SINGLE_LOOP_PERM; text={text:?}"));
 
     assert!(
         words_committed_before_perm_reply,
@@ -902,7 +937,7 @@ async fn matrix_07_and_12_single_loop_permission_no_abba_deadlock_and_inflight_g
 #[tokio::test]
 async fn matrix_08_concurrent_child_sees_inflight_root_steer_restriction_immediately() {
     let dir = tempfile::tempdir().unwrap();
-    let steer_arrived = dir.path().join("root_steer.arrived");
+    let mut steer_arrived = Milestone::create(dir.path().join("root_steer.arrived"));
     let steer_release = dir.path().join("root_steer.release");
     let child_go = dir.path().join("child_go.sentinel");
 
@@ -920,7 +955,7 @@ async fn matrix_08_concurrent_child_sees_inflight_root_steer_restriction_immedia
                 "adapterPath": fake_acp_bin(),
                 "enabled": true,
                 "env": {
-                    "FAKE_ACP_STEER_ARRIVED_FILE": steer_arrived.to_string_lossy(),
+                    "FAKE_ACP_STEER_ARRIVED_FILE": steer_arrived.path.to_string_lossy(),
                     "FAKE_ACP_STEER_RELEASE_FILE": steer_release.to_string_lossy()
                 }
             }
@@ -953,12 +988,10 @@ async fn matrix_08_concurrent_child_sees_inflight_root_steer_restriction_immedia
     let mut child_denied = false;
     let mut trace: Vec<String> = Vec::new();
 
-    let deadline = tokio::time::sleep(Duration::from_secs(20));
-    tokio::pin!(deadline);
-    loop {
-        tokio::select! {
-            _ = &mut deadline => panic!("timed out in matrix #8; text={text:?}, child_id={child_id:?}, trace={trace:?}"),
-            ev = sub.recv() => match ev {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let ev = sub.recv().await;
+            match ev {
                 Some(EngineEvent::AgentStarted { agent, .. }) if agent.agent_id != "root" => {
                     trace.push(format!("started:{}", agent.agent_id));
                     child_id = Some(agent.agent_id);
@@ -973,7 +1006,7 @@ async fn matrix_08_concurrent_child_sees_inflight_root_steer_restriction_immedia
                             .unwrap();
                         // Wait until root's `_session/steering` RPC has arrived at the fake
                         // harness and is STILL HELD IN FLIGHT (unacknowledged!).
-                        wait_for_file(&steer_arrived, Duration::from_secs(5)).await;
+                        steer_arrived.reached(Duration::from_secs(5)).await;
                         trace.push("steer_arrived".into());
                         // Now trigger the concurrent child's permission request while root steer
                         // is STILL IN FLIGHT!
@@ -1030,7 +1063,11 @@ async fn matrix_08_concurrent_child_sees_inflight_root_steer_restriction_immedia
                 _ => {}
             }
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("timed out in matrix #8; text={text:?}, child_id={child_id:?}, trace={trace:?}")
+    });
 
     assert!(
         child_denied,
@@ -1083,12 +1120,10 @@ async fn matrix_10_fifo_attachments_block_text_overtake() {
     let mut queued = false;
     let mut turns = 0usize;
     let mut turn2_out = String::new();
-    let deadline = tokio::time::sleep(Duration::from_secs(15));
-    tokio::pin!(deadline);
-    loop {
-        tokio::select! {
-            _ = &mut deadline => panic!("timed out waiting for FIFO attachment delivery"),
-            ev = sub.recv() => match ev {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let ev = sub.recv().await;
+            match ev {
                 Some(EngineEvent::ApprovalRequest { request }) => {
                     if !queued {
                         queued = true;
@@ -1104,7 +1139,9 @@ async fn matrix_10_fifo_attachments_block_text_overtake() {
                             .queue_message("root", "SECOND_TEXT_ONLY", QueueClass::Steer)
                             .unwrap();
                     }
-                    session.respond_approval(&request.id, ApprovalDecision::Once).unwrap();
+                    session
+                        .respond_approval(&request.id, ApprovalDecision::Once)
+                        .unwrap();
                 }
                 Some(EngineEvent::Text { delta }) if turns >= 1 => {
                     turn2_out.push_str(&delta);
@@ -1119,7 +1156,9 @@ async fn matrix_10_fifo_attachments_block_text_overtake() {
                 _ => {}
             }
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for FIFO attachment delivery"));
 
     assert!(
         !steer_log.exists(),
@@ -1141,7 +1180,7 @@ async fn matrix_10_fifo_attachments_block_text_overtake() {
 #[tokio::test]
 async fn matrix_11_interrupt_preempts_inflight_steer_without_stranding() {
     let dir = tempfile::tempdir().unwrap();
-    let steer_arrived = dir.path().join("int_steer.arrived");
+    let mut steer_arrived = Milestone::create(dir.path().join("int_steer.arrived"));
     let steer_release = dir.path().join("int_steer.release");
 
     let (_tmp, store, work) = make_env(json!({
@@ -1158,7 +1197,7 @@ async fn matrix_11_interrupt_preempts_inflight_steer_without_stranding() {
                 "adapterPath": fake_acp_bin(),
                 "enabled": true,
                 "env": {
-                    "FAKE_ACP_STEER_ARRIVED_FILE": steer_arrived.to_string_lossy(),
+                    "FAKE_ACP_STEER_ARRIVED_FILE": steer_arrived.path.to_string_lossy(),
                     "FAKE_ACP_STEER_RELEASE_FILE": steer_release.to_string_lossy()
                 }
             }
@@ -1181,12 +1220,10 @@ async fn matrix_11_interrupt_preempts_inflight_steer_without_stranding() {
     let mut sent = false;
     let mut turns = 0usize;
     let mut rep_out = String::new();
-    let deadline = tokio::time::sleep(Duration::from_secs(15));
-    tokio::pin!(deadline);
-    loop {
-        tokio::select! {
-            _ = &mut deadline => panic!("timed out on interrupt preemption; turns={turns} rep={rep_out:?}"),
-            ev = sub.recv() => match ev {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let ev = sub.recv().await;
+            match ev {
                 Some(EngineEvent::Text { delta }) => {
                     if turns == 0 {
                         text.push_str(&delta);
@@ -1195,11 +1232,15 @@ async fn matrix_11_interrupt_preempts_inflight_steer_without_stranding() {
                             session
                                 .queue_message("root", "STEER_BEFORE_INT", QueueClass::Steer)
                                 .unwrap();
-                            wait_for_file(&steer_arrived, Duration::from_secs(5)).await;
+                            steer_arrived.reached(Duration::from_secs(5)).await;
                             // Queue Interrupt while steer is in flight; fake agent unblocks
                             // steer on cancel and returns cancelled so replacement runs immediately.
                             session
-                                .queue_message("root", "REPLACEMENT_AFTER_INT", QueueClass::Interrupt)
+                                .queue_message(
+                                    "root",
+                                    "REPLACEMENT_AFTER_INT",
+                                    QueueClass::Interrupt,
+                                )
                                 .unwrap();
                         }
                     } else {
@@ -1216,7 +1257,9 @@ async fn matrix_11_interrupt_preempts_inflight_steer_without_stranding() {
                 _ => {}
             }
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out on interrupt preemption; turns={turns} rep={rep_out:?}"));
 
     let assistant_text: String = session_envelopes(&session)
         .into_iter()
@@ -1240,7 +1283,7 @@ async fn matrix_11_interrupt_preempts_inflight_steer_without_stranding() {
 #[tokio::test]
 async fn matrix_05_codex_pre_dispatch_drain_race_zero_wire_bytes_no_false_indeterminate() {
     let dir = tempfile::tempdir().unwrap();
-    let arrived = dir.path().join("drain_start.arrived");
+    let mut arrived = Milestone::create(dir.path().join("drain_start.arrived"));
     let release = dir.path().join("drain_start.release");
     let steer_log = dir.path().join("drain_steer.log");
 
@@ -1258,7 +1301,7 @@ async fn matrix_05_codex_pre_dispatch_drain_race_zero_wire_bytes_no_false_indete
                 "path": fake_codex_bin(),
                 "enabled": true,
                 "env": {
-                    "FAKE_CODEX_TURN_START_ARRIVED_FILE": arrived.to_string_lossy(),
+                    "FAKE_CODEX_TURN_START_ARRIVED_FILE": arrived.path.to_string_lossy(),
                     "FAKE_CODEX_TURN_START_RELEASE_FILE": release.to_string_lossy(),
                     "FAKE_CODEX_STEER_LOG": steer_log.to_string_lossy()
                 }
@@ -1277,7 +1320,7 @@ async fn matrix_05_codex_pre_dispatch_drain_race_zero_wire_bytes_no_false_indete
     .unwrap();
 
     let rx = session.send("PLAIN_TURN");
-    wait_for_file(&arrived, Duration::from_secs(10)).await;
+    arrived.reached(Duration::from_secs(10)).await;
     // Subcase A: Queue `Steer` FIRST while Codex is in `TurnStarting` (so the root
     // turn loop actively waits on `wait_live_steer_ready()`), THEN disable codex
     // mid-turn (invoking `clear_queued_steers()` and waking `turn_id_ready`) BEFORE
@@ -1339,12 +1382,10 @@ async fn matrix_05_codex_pre_dispatch_drain_race_zero_wire_bytes_no_false_indete
     let mut text_b = String::new();
     let mut drained_b = false;
     let mut ind_b = false;
-    let dl_b = tokio::time::sleep(Duration::from_secs(15));
-    tokio::pin!(dl_b);
-    loop {
-        tokio::select! {
-            _ = &mut dl_b => panic!("timed out in ready-state drain subcase"),
-            ev = sub_b.recv() => match ev {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let ev = sub_b.recv().await;
+            match ev {
                 Some(EngineEvent::Text { delta }) => {
                     text_b.push_str(&delta);
                     if !drained_b && text_b.contains("waiting;") {
@@ -1362,7 +1403,9 @@ async fn matrix_05_codex_pre_dispatch_drain_race_zero_wire_bytes_no_false_indete
                 _ => {}
             }
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out in ready-state drain subcase"));
     assert!(drained_b);
     assert!(
         !ind_b,
@@ -1413,12 +1456,10 @@ async fn matrix_06b_codex_eof_indeterminate_never_replays_and_dismisses() {
     let mut text = String::new();
     let mut sent = false;
     let mut ind = None;
-    let deadline = tokio::time::sleep(Duration::from_secs(15));
-    tokio::pin!(deadline);
-    loop {
-        tokio::select! {
-            _ = &mut deadline => panic!("timed out waiting for codex EOF indeterminate"),
-            ev = sub.recv() => match ev {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let ev = sub.recv().await;
+            match ev {
                 Some(EngineEvent::Text { delta }) => {
                     text.push_str(&delta);
                     if !sent && text.contains("waiting;") {
@@ -1434,7 +1475,9 @@ async fn matrix_06b_codex_eof_indeterminate_never_replays_and_dismisses() {
                 _ => {}
             }
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for codex EOF indeterminate"));
 
     let ind = ind.expect("codex transport EOF on turn/steer must emit IndeterminateSteer");
     assert_eq!(ind.text, "CODEX_EOF_STEER");

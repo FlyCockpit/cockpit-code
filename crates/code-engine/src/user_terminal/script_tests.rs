@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Session, schema::*};
+use crate::{Session, schema::*, test_support::until};
 use code_config::{ConfigStore, PermissionMode};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -108,19 +108,26 @@ async fn wait_for_prompt(
     prev_id: Option<&str>,
     run_task: &mut tokio::task::JoinHandle<Result<UserQueueItem, EngineError>>,
 ) -> UserScriptPromptRequest {
-    for _ in 0..500 {
-        if let Some(req) = session.active_user_script_prompt(id)
-            && prev_id != Some(req.prompt_id.as_str())
-        {
-            return req;
+    // Each prompt is told as an event once it can be answered.
+    let mut events = session.subscribe();
+    let prompt = async {
+        loop {
+            if let Some(req) = session.active_user_script_prompt(id)
+                && prev_id != Some(req.prompt_id.as_str())
+            {
+                return req;
+            }
+            tokio::select! {
+                event = events.recv() => { event.expect("the session ended"); }
+                res = &mut *run_task => {
+                    panic!("user_script {id} finished before prompt arrived: {res:?}");
+                }
+            }
         }
-        if run_task.is_finished() {
-            let res = run_task.await;
-            panic!("user_script {id} finished before prompt arrived: {res:?}");
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("timed out waiting for prompt on user_script {id}");
+    };
+    tokio::time::timeout(Duration::from_secs(10), prompt)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for prompt on user_script {id}"))
 }
 
 fn session_files_text(session: &Session) -> String {
@@ -742,7 +749,8 @@ async fn user_script_budgets_exclude_user_input_waits_and_prompts() {
     session.enable_user_terminals().unwrap();
     assert_eq!(finish(session.send("hi")).await, None);
 
-    // cpuSecs=1, maxCalls=1, yet script performs 3 user.* calls with a 1.3s pause + 1 read()
+    // cpuSecs=1, maxCalls=1, yet script performs 3 user.* calls, one of them answered only
+    // after another script used up its own cpuSecs=1, + 1 read()
     let code = r#"
 a = user.text("first")
 b = user.confirm("second")
@@ -770,8 +778,30 @@ assert "world" in content
     let mut task = tokio::spawn(async move { runner.user_script_run(&run_id, None, None).await });
 
     let p1 = wait_for_prompt(&session, &id, None, &mut task).await;
-    // Sleep longer than cpuSecs (1s) while waiting for user input!
-    tokio::time::sleep(Duration::from_millis(1300)).await;
+    // Wait longer than cpuSecs (1s) for user input: as long as a script that waits for
+    // nobody may run with the same budget.
+    let busy = {
+        let st = session.state.lock().await;
+        call_tool(
+            &st,
+            "user_script",
+            json!({"prompt": "budget spent", "code": "while True:\n    pass", "share": "output", "wait": "whenever", "cpuSecs": 1}),
+        )
+        .await
+        .unwrap()
+    };
+    let busy = serde_json::from_str::<Value>(&busy).unwrap();
+    let busy = busy["userScriptId"].as_str().unwrap();
+    let spent = session.user_script_run(busy, None, None).await.unwrap();
+    assert_eq!(spent.status, UserActionStatus::Failed);
+    let spent = spent.result.unwrap();
+    assert!(
+        spent["error"]
+            .as_str()
+            .unwrap()
+            .contains("time limit exceeded"),
+        "{spent}"
+    );
     session
         .user_script_answer(
             &id,
@@ -803,7 +833,7 @@ assert "world" in content
     );
     // Secret was collected via user.secret() without dispatching it, so shared value is
     // uniformly suppressed to "[secret]"; Completed status + `assert "world" in content`
-    // proves the 1.3s input wait and 3 user.* calls did not consume cpuSecs=1 or maxCalls=1.
+    // proves the input wait longer than cpuSecs and 3 user.* calls did not consume cpuSecs=1 or maxCalls=1.
     assert_eq!(finished.result.unwrap()["value"], "[secret]");
 
     let _ = session.shutdown().await;
@@ -1205,16 +1235,13 @@ raise RuntimeError("exfil:" + x)
         )
         .await
     });
-    let blocking_id = loop {
-        if let Some(item) = session
-            .user_queue()
-            .into_iter()
-            .find(|i| i.prompt == "blocking before unattended")
-        {
-            break item.id;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
+    let blocking_id = until(&session, "the blocking user_script is not parked", || {
+        let mut queue = session.user_queue().into_iter();
+        let item = queue.find(|i| i.prompt == "blocking before unattended")?;
+        let waiters = session.control.terminals.queue_waiters.lock().unwrap();
+        waiters.contains_key(&item.id).then_some(item.id)
+    })
+    .await;
     session.set_mode(PermissionMode::Unattended).unwrap();
     let unblocked = tokio::time::timeout(Duration::from_secs(3), block_task)
         .await

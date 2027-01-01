@@ -464,25 +464,11 @@ mod tests {
     use code_config::ToolView;
 
     fn shell(id: &str, cmd: &str) -> Tool {
-        Tool {
-            id: id.into(),
-            name: "shell".into(),
-            args: serde_json::json!({ "command": cmd }),
-            output: None,
-            is_error: false,
-            started: std::time::Instant::now(),
-            duration: None,
-            replayed: false,
-            child: None,
-            review: None,
-            inner: vec![],
-            edits: vec![],
-            variation_notes: vec![],
-            moved: None,
-            waited: Duration::ZERO,
-            wait_from: None,
-            local: false,
-        }
+        Tool::started(
+            id.into(),
+            "shell".into(),
+            serde_json::json!({ "command": cmd }),
+        )
     }
 
     #[test]

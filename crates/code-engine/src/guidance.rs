@@ -989,7 +989,6 @@ printf '%s\n' '{"type":"done","stopReason":"end_turn"}'"#;
             std::fs::write(&path, b"untrusted guidance").unwrap();
             let session = Session::create(store, cwd.clone(), Default::default()).unwrap();
             assert_eq!(finish_turn(&session).await, None);
-            let started = std::time::Instant::now();
             // The untrusted project file must not hold the turn: the read
             // returns None at once, the trust request stays pending in the
             // background, and nothing was pinned or auto-trusted.
@@ -1002,10 +1001,6 @@ printf '%s\n' '{"type":"done","stopReason":"end_turn"}'"#;
             .await
             .expect("project guidance must not wait for a person in this mode")
             .unwrap();
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(5),
-                "{mode:?}: guidance read took too long"
-            );
             assert_eq!(guidance, None, "{mode:?}: never returns untrusted content");
             assert_eq!(
                 session.pending_reviewer_guidance().len(),
@@ -1087,7 +1082,7 @@ printf '%s\n' '{"type":"done","stopReason":"end_turn"}'"#;
             std::fs::create_dir_all(&cwd).unwrap();
             let session = Session::create(store_mode, cwd, Default::default()).unwrap();
             assert_eq!(finish_turn(&session).await, None);
-            let _question = session.ask_question("root", "which database?");
+            let question = session.ask_question("root", "which database?").unwrap();
             assert!(
                 !session.mail_dialog_open(),
                 "{mode:?}: an open background question must not hold mail back"
@@ -1107,7 +1102,6 @@ printf '%s\n' '{"type":"done","stopReason":"end_turn"}'"#;
                     "Subagent report: done with the sweep".into(),
                 )
                 .unwrap();
-            let started = std::time::Instant::now();
             let outcome = tokio::time::timeout(std::time::Duration::from_secs(20), async {
                 let mut turn = session.launch_mail_turn();
                 while let Some(event) = turn.recv().await {
@@ -1121,10 +1115,12 @@ printf '%s\n' '{"type":"done","stopReason":"end_turn"}'"#;
                 outcome.is_ok(),
                 "{mode:?}: mail turn with an open question must run"
             );
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(15),
-                "{mode:?}: mail turn must not stall on the open question"
-            );
+            // Nobody answered it: the turn did not wait for that.
+            let open = {
+                let journal = session.control.journal.lock().unwrap();
+                journal.questions[&question].answer.is_none()
+            };
+            assert!(open, "{mode:?}: the question must stay open");
             session.shutdown().await.unwrap();
         }
         // Manual keeps waiting for the person.
@@ -1158,7 +1154,6 @@ printf '%s\n' '{"type":"done","stopReason":"end_turn"}'"#;
             std::fs::create_dir_all(&cwd).unwrap();
             let session = Arc::new(Session::create(store, cwd, Default::default()).unwrap());
             assert_eq!(finish_turn(&session).await, None);
-            let started = std::time::Instant::now();
             let session_for_call = session.clone();
             let result = tokio::time::timeout(std::time::Duration::from_secs(20), async move {
                 let st = session_for_call.state.lock().await;
@@ -1176,10 +1171,6 @@ printf '%s\n' '{"type":"done","stopReason":"end_turn"}'"#;
             })
             .await
             .expect("{mode:?}: a blocking question must not wait for a person");
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(10),
-                "{mode:?}: question call returned too late"
-            );
             assert!(!result.is_error, "{mode:?}: {}", result.output);
             let parsed: serde_json::Value = serde_json::from_str(&result.output).unwrap();
             assert_eq!(
