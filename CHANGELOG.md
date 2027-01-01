@@ -4,7 +4,7 @@ All notable changes to Cockpit Code are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 1.2.0 - 2026-12-31
 
 ### Added
 
@@ -19,6 +19,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Models from a ws-model-proxy server are read with their image support, context size and reasoning levels. The model list is refreshed in the background, and a context limit that a provider states in an error is remembered.
 - The tokens used are shown also when a model's limit is unknown.
 - Startup is faster: terminal checks no longer block it, and language servers are found in the background.
+- Safety reviews of several tool calls in one turn start together; the calls still run in order.
 - Agents write short updates between tool calls.
 - Upgraded dependencies within the seven-day release-age policy.
 
